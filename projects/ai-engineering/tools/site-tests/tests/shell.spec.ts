@@ -115,6 +115,8 @@ for (const path of pages()) {
 }
 
 test("the menu is the only navigation panel on every AI page", async ({ page }) => {
+  // Visits every AI page in one test; slower engines need more than 30 s.
+  test.setTimeout(180_000);
   for (const path of pages()) {
     await page.goto(path);
     await expect(page.locator("div.zi-shell, aside.zi-side"), `${path}: left panel`).toHaveCount(0);

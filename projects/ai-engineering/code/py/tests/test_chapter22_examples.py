@@ -16,6 +16,12 @@ from shared.sandbox import SandboxOptions, create_sandbox, tokenize
 EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples" / "22"
 
 
+def _comparable(text: str) -> str:
+    """Steps 5-6 rely on the macOS Seatbelt profile; elsewhere the sandbox is
+    process-only (Chapter 22), so only steps 1-4 are compared there."""
+    return text if sys.platform == "darwin" else text.split("=== 5.")[0].strip()
+
+
 def test_sandbox_example_matches_recording():
     recorded = (EXAMPLES_DIR / "sandbox.txt").read_text(encoding="utf-8").strip()
     result = subprocess.run(
@@ -25,7 +31,7 @@ def test_sandbox_example_matches_recording():
         check=True,
         cwd=EXAMPLES_DIR.parent.parent,
     )
-    assert result.stdout.strip() == recorded
+    assert _comparable(result.stdout.strip()) == _comparable(recorded)
 
 
 def test_tokenize_has_no_shell_semantics():

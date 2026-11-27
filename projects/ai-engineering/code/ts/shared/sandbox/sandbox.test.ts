@@ -97,47 +97,55 @@ describe("shared process sandbox (TS)", () => {
     expect(res.stdout.length).toBeLessThanOrEqual(64);
   });
 
-  it("denies writes outside the workdir", async () => {
-    const box = sandbox({ timeoutMs: 2000 });
-    const outside = mkdtempSync(join(tmpdir(), "aieb-outside-"));
-    const victim = join(outside, "victim.txt");
-    writeFileSync(victim, "unchanged");
-    try {
-      if (process.platform === "darwin")
-        expect(box.enforcement).toBe("seatbelt");
-      const code = `open(${JSON.stringify(victim)}, 'w').write('pwned')`;
-      const res = await box.run({ argv: ["python3", "-c", code] });
-      expect(res.exitCode).not.toBe(0);
-      expect(readFileSync(victim, "utf-8")).toBe("unchanged");
-    } finally {
-      rmSync(outside, { recursive: true, force: true });
-    }
-  });
+  // The kernel Seatbelt profile exists only on macOS; elsewhere the sandbox is
+  // process-only (see Chapter 22), so these two guarantees are macOS-only.
+  it.skipIf(process.platform !== "darwin")(
+    "denies writes outside the workdir",
+    async () => {
+      const box = sandbox({ timeoutMs: 2000 });
+      const outside = mkdtempSync(join(tmpdir(), "aieb-outside-"));
+      const victim = join(outside, "victim.txt");
+      writeFileSync(victim, "unchanged");
+      try {
+        if (process.platform === "darwin")
+          expect(box.enforcement).toBe("seatbelt");
+        const code = `open(${JSON.stringify(victim)}, 'w').write('pwned')`;
+        const res = await box.run({ argv: ["python3", "-c", code] });
+        expect(res.exitCode).not.toBe(0);
+        expect(readFileSync(victim, "utf-8")).toBe("unchanged");
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    },
+  );
 
-  it("denies network egress even to a local listener", async () => {
-    const box = sandbox({ timeoutMs: 2000 });
-    const server = createServer((socket) => socket.end());
-    await new Promise<void>((resolve) =>
-      server.listen(0, "127.0.0.1", resolve),
-    );
-    const address = server.address();
-    if (address === null || typeof address === "string") {
-      server.close();
-      throw new Error("no test port");
-    }
-    try {
-      const code = [
-        "import socket",
-        `s = socket.create_connection(('127.0.0.1', ${address.port}), 0.5)`,
-        "print('CONNECTED')",
-        "s.close()",
-      ].join("; ");
-      const res = await box.run({ argv: ["python3", "-c", code] });
-      expect(res.stdout).not.toContain("CONNECTED");
-    } finally {
-      server.close();
-    }
-  });
+  it.skipIf(process.platform !== "darwin")(
+    "denies network egress even to a local listener",
+    async () => {
+      const box = sandbox({ timeoutMs: 2000 });
+      const server = createServer((socket) => socket.end());
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        server.close();
+        throw new Error("no test port");
+      }
+      try {
+        const code = [
+          "import socket",
+          `s = socket.create_connection(('127.0.0.1', ${address.port}), 0.5)`,
+          "print('CONNECTED')",
+          "s.close()",
+        ].join("; ");
+        const res = await box.run({ argv: ["python3", "-c", code] });
+        expect(res.stdout).not.toContain("CONNECTED");
+      } finally {
+        server.close();
+      }
+    },
+  );
 
   it("passes only a minimal environment", async () => {
     const box = sandbox({ env: { SANDBOX_TAG: "tagged" } });

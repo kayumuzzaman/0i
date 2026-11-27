@@ -173,8 +173,9 @@ for (const viewport of [WIDE, NARROW]) {
           const target = targets.nth(i);
           const box = await target.boundingBox();
           const name = `${path}: ${await target.evaluate((el) => el.outerHTML.slice(0, 80))}`;
-          expect(box?.width ?? 0, name).toBeGreaterThanOrEqual(minimum);
-          expect(box?.height ?? 0, name).toBeGreaterThanOrEqual(minimum);
+          // Half a pixel of slack for sub-pixel layout (Firefox reports 43.99999).
+          expect(box?.width ?? 0, name).toBeGreaterThanOrEqual(minimum - 0.5);
+          expect(box?.height ?? 0, name).toBeGreaterThanOrEqual(minimum - 0.5);
         }
       }
     });

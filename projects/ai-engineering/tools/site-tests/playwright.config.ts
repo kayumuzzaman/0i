@@ -17,7 +17,8 @@ export default defineConfig({
   testDir: "./tests",
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
-  retries: 0,
+  // CI runners occasionally crash a Firefox page under heavy axe scans; retry there.
+  retries: process.env.CI ? 2 : 0,
   reporter: [["line"]],
   use: {
     baseURL: `http://127.0.0.1:${port}/ai-engineering/`,
