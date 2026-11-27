@@ -35,7 +35,10 @@ describe("Capstone v4 = v3 + real sandbox and recorded ambient seams", () => {
     const ok = await sandbox.execute({ argv: ["echo", "hello-sandbox"] });
     expect(ok.success).toBe(true);
     expect(ok.stdout.trim()).toBe("hello-sandbox");
-    expect(ok.enforcement).toBe("seatbelt");
+    // Seatbelt is macOS-only; elsewhere the sandbox is process-only (Chapter 22).
+    expect(ok.enforcement).toBe(
+      process.platform === "darwin" ? "seatbelt" : "process-only",
+    );
 
     const denied = await sandbox.execute({
       argv: ["sh", "-c", "echo should-not-run"],
@@ -63,24 +66,27 @@ describe("Capstone v4 = v3 + real sandbox and recorded ambient seams", () => {
     sandbox.close();
   });
 
-  it("blocks writes outside the working directory and network egress", async () => {
-    const { service } = await prepare(v4 as never, {
-      prompt: "x",
-      tokens: ["y"],
-    });
-    const sandbox = v4.sandboxOf(service) as V4Module.LoreSandboxExecutor;
-    const target = `/tmp/lore-sandbox-escape-${process.pid}`;
-    const write = await sandbox.execute({
-      argv: ["node", "-e", `require('fs').writeFileSync('${target}','x')`],
-    });
-    expect(write.success).toBe(false);
-    expect(existsSync(target)).toBe(false);
-    const egress = await sandbox.execute({
-      argv: ["node", "-e", "require('https').get('https://example.com')"],
-    });
-    expect(egress.exitCode).not.toBe(0);
-    sandbox.close();
-  });
+  it.skipIf(process.platform !== "darwin")(
+    "blocks writes outside the working directory and network egress",
+    async () => {
+      const { service } = await prepare(v4 as never, {
+        prompt: "x",
+        tokens: ["y"],
+      });
+      const sandbox = v4.sandboxOf(service) as V4Module.LoreSandboxExecutor;
+      const target = `/tmp/lore-sandbox-escape-${process.pid}`;
+      const write = await sandbox.execute({
+        argv: ["node", "-e", `require('fs').writeFileSync('${target}','x')`],
+      });
+      expect(write.success).toBe(false);
+      expect(existsSync(target)).toBe(false);
+      const egress = await sandbox.execute({
+        argv: ["node", "-e", "require('https').get('https://example.com')"],
+      });
+      expect(egress.exitCode).not.toBe(0);
+      sandbox.close();
+    },
+  );
 
   it("uses recorded media fixtures instead of canned transcriptions", async () => {
     const audio = Buffer.from("pcm-bytes").toString("base64");

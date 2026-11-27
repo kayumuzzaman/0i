@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import base64
+import sys
 from pathlib import Path
+
+import pytest
 
 from bookrun.target import load
 from capstone.tests._harness import TENANT, auth, capabilities, prepare, response
@@ -30,7 +33,8 @@ def test_allowlisted_process_runs_and_denied_binary_does_not() -> None:
     ok = sandbox.execute(["echo", "hello-sandbox"])
     assert ok.success is True
     assert ok.stdout.strip() == "hello-sandbox"
-    assert ok.enforcement == "seatbelt"
+    # Seatbelt is macOS-only; elsewhere the sandbox is process-only (Chapter 22).
+    assert ok.enforcement == ("seatbelt" if sys.platform == "darwin" else "process-only")
     denied = sandbox.execute(["sh", "-c", "echo should-not-run"])
     assert denied.success is False
     assert denied.exit_code == v4.DENIED_EXIT_CODE
@@ -50,6 +54,7 @@ def test_timeout_kills_a_runaway_process() -> None:
     sandbox.close()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS-only")
 def test_writes_outside_workdir_and_egress_fail() -> None:
     prepared = prepare(v4, prompt="x", tokens=["y"])
     sandbox = v4.sandbox_of(prepared.service)

@@ -205,7 +205,7 @@ class Sandbox:
         return full
 
     def _preexec(self) -> None:
-        """Apply rlimits before exec. macOS does not enforce RLIMIT_AS."""
+        """Apply rlimits before exec: CPU seconds and file size."""
         cpu_seconds = max(1, -(-self._opts.timeout_ms // 1000))
         for limit, value in (
             (resource.RLIMIT_CPU, cpu_seconds),
@@ -215,12 +215,10 @@ class Sandbox:
                 resource.setrlimit(limit, (value, value))
             except (ValueError, OSError):
                 pass
-        if sys.platform.startswith("linux"):
-            try:
-                memory = max(64 * 1024 * 1024, self._opts.max_output_bytes * 256)
-                resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
-            except (ValueError, OSError):
-                pass
+        # No RLIMIT_AS: an address-space cap crashes runtimes that reserve large
+        # virtual ranges up front (Node's V8 segfaults under it on Linux), and
+        # the TypeScript sandbox sets none either. CPU, file size, the wall-clock
+        # deadline and the output ceiling still bound the child.
 
     def run(self, command: str | dict[str, Any] | list[str], input: str = "") -> SandboxResult:
         """Run ``command`` with ``input`` on stdin and capture the real result."""
