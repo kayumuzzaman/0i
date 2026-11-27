@@ -1,0 +1,405 @@
+<!--meta
+{ "description": "Redis taught on one sample shop: strings, expiry, hashes, lists and sorted sets, cache-aside for a product page, a rate limiter, a flash-sale stock counter, and what you lose when Redis restarts. Every session was run on Redis 7.0.",
+  "lede": "The product page is read thousands of times an hour and changes once a week, and PostgreSQL answers the same question every time. This chapter shows what a key-value store in memory does about that, the patterns built on it (cache, cart, session, rate limit, leaderboard), and why Redis is rarely the place where the truth lives.",
+  "level": "Basic",
+  "updated": "2026-11-17" }
+-->
+
+<h2 id="why">A fast copy in memory</h2>
+<p>Jhuri’s tea page shows a name, a price and a stock figure. Thousands of customers open it every hour, and the row behind it changes about once a week. Asking PostgreSQL the same question thousands of times is work for nothing. The shop wants to keep the answer somewhere cheaper to read and ask the database only when that copy is missing.</p>
+<p>Redis is built for that job. It is a key-value store that keeps its data in memory: you give it a name and a value, and later you give it the name and get the value back. The value can be a plain string or one of a few structures (hash, list, set, sorted set). It has no tables and no joins: you run one command on one key. <x-ref to="why-nosql"></x-ref> places key-value stores among the four NoSQL families; this chapter uses one.</p>
+<p>Every session below is real, recorded on Redis 7.0.15 with <code>redis-cli</code>, with Jhuri’s real ids.</p>
+
+<h2 id="strings">Keys, values and expiry</h2>
+<p>A <dfn>key</dfn> in a key-value store is the name you use to find a value, and in Redis it is the only way in. There is no <code>WHERE</code>. Teams therefore put structure into the name: <code>product:9</code>, <code>cart:1</code>. The colon is a convention, not syntax.</p>
+<p>The simplest value is a string. Here the app stores product 9 as JSON, as it would after reading the row from PostgreSQL (price 380, stock 120).</p>
+
+<pre data-lang="redis" data-kind="session" data-title="A cached product, with a time to live">
+127.0.0.1:6379> SET product:9 '{"id":9,"name":"Sylhet black tea 400 g","price":380,"stock":120}' EX 300
+OK
+127.0.0.1:6379> GET product:9
+"{\"id\":9,\"name\":\"Sylhet black tea 400 g\",\"price\":380,\"stock\":120}"
+127.0.0.1:6379> TTL product:9
+(integer) 300
+</pre>
+
+<p><code>EX 300</code> gives the key a <dfn>time to live</dfn> (TTL): a number of seconds after which Redis deletes it. Removal because the time ran out is called <dfn>expiry</dfn>. <code>TTL</code> shows the seconds left, and the key is gone when they reach zero. Without an expiry a key lives until something deletes it, and a cache full of keys that never expire is how many Redis outages begin: memory fills, and nobody remembers which keys were meant to be temporary.</p>
+<p><code>NX</code> means “only if the key does not exist”, and a plain <code>SET</code> overwrites whatever is there. Watch what the overwrite does to the expiry.</p>
+
+<pre data-lang="redis" data-kind="session" data-title="NX, and the SET that erases the TTL">
+127.0.0.1:6379> SET product:9 '{"id":9,"name":"Sylhet black tea 400 g","price":400,"stock":120}' NX
+(nil)
+127.0.0.1:6379> SET product:9 '{"id":9,"name":"Sylhet black tea 400 g","price":400,"stock":120}'
+OK
+127.0.0.1:6379> TTL product:9
+(integer) -1
+127.0.0.1:6379> DEL product:9
+(integer) 1
+127.0.0.1:6379> GET product:9
+(nil)
+</pre>
+
+<p>The first command did nothing because the key existed, and <code>(nil)</code> is the answer for “not done”. The second overwrote the value, and <code>TTL</code> now returns <code>-1</code>: the key exists and has no expiry. The documentation says that a successful <code>SET</code> discards any previous time to live, unless you add <code>KEEPTTL</code>. The last two commands show that <code>DEL</code> removes a key and that a missing key reads as <code>(nil)</code>.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Updating a cached value with a plain <code>SET</code> and forgetting <code>EX</code>. The key silently becomes permanent. Write <code>SET key value EX seconds</code> every time, or use <code>KEEPTTL</code> when you mean to keep the old clock. (<code>SETEX</code> and <code>SETNX</code> are older single-purpose commands; <code>SET</code> with <code>EX</code> and <code>NX</code> replaces them.)</p></div>
+
+<div class="mcq" data-qid="redis-q1" data-answer="c">
+<p class="mcq-q">A key has <code>TTL</code> 120. The app runs <code>INCR</code> on it, and then another part of the app runs <code>SET</code> on it without any option. What does <code>TTL</code> return afterwards?</p>
+<ol class="mcq-opts">
+<li data-key="a">120, because the clock never changes once set.<span class="why">Only commands that change a value in place, such as <code>INCR</code>, keep the clock. A <code>SET</code> replaces the whole value and discards it.</span></li>
+<li data-key="b">0, because the key expired.<span class="why">Nothing made the key expire. Expiry happens only when the time runs out.</span></li>
+<li data-key="c">-1: the key exists and never expires.<span class="why">Right. <code>INCR</code> would have left the 120-second clock alone, but the plain <code>SET</code> cleared it.</span></li>
+<li data-key="d">-2, because the key was overwritten.<span class="why"><code>-2</code> means the key does not exist. It still exists, now with no expiry.</span></li>
+</ol>
+</div>
+
+<h2 id="cache-aside">Cache-aside: the product page</h2>
+<p>Now the tea page itself. The pattern has a name, <dfn>cache-aside</dfn>: the application, not the database, looks in the cache first and fills it when needed. Redis stays beside PostgreSQL and the app talks to both. When the key is there, that is a <dfn>cache hit</dfn>; when it is not, a <dfn>cache miss</dfn>, and the app reads the database and stores the answer. A change to the row must also remove the stale copy: that is <dfn>cache invalidation</dfn>. Play the three cases.</p>
+
+<script type="text/x-seq" data-id="fig-cache-aside" data-title="Cache-aside: miss, hit and update" data-caption="On a miss the app reads PostgreSQL and fills the cache. On a hit PostgreSQL is not touched. On an update the app changes the row first, then deletes the key so the next read refills it." data-scenes="miss=Cache miss|hit=Cache hit|update=Price update">
+actors: Browser | Jhuri app | Redis* | PostgreSQL*
+[miss hit] Browser -> Jhuri app : GET /products/9 || A customer opens the tea page.
+[miss hit] Jhuri app -> Redis : GET product:9 || The app asks the cache before the database. ## Cache: product:9 checked
+[miss] Redis --> Jhuri app : (nil) {err} || Nothing is stored under that key: a cache miss. ## Cache: empty
+[hit] Redis --> Jhuri app : the JSON {ok} || The copy is there: a cache hit. The database is never contacted. ## Cache: product:9 (240 s left)
+[miss] Jhuri app -> PostgreSQL : SELECT … WHERE id = 9 @ SELECT product 9 || On a miss the app reads the row from the database. ## Database reads: 1
+[miss] PostgreSQL --> Jhuri app : 1 row || Price 380, stock 120.
+[miss] Jhuri app -> Redis : SET … EX 300 @ SET product:9 EX 300 {ok} || The app stores a copy that expires in five minutes. ## Cache: product:9 (300 s left)
+[miss hit] Jhuri app --> Browser : page || The customer gets the page.
+[update] Browser -> Jhuri app : PUT price 400 || Staff change the tea price to 400.
+[update] Jhuri app -> PostgreSQL : UPDATE products @ UPDATE price = 400 || The database is the source of truth, so it changes first. ## Database: price 400
+[update] PostgreSQL --> Jhuri app : 1 row {ok} || The change is committed.
+[update] Jhuri app -> Redis : DEL product:9 || Then the app deletes the cached copy. It does not try to write the new one. ## Cache: product:9 deleted
+[update] Redis --> Jhuri app : (integer) 1 {ok} || One key was removed. The next reader gets a miss and refills the cache with 400.
+</script>
+
+<p>In code, the read path and the write path are short. This is the shape, not a library’s exact API.</p>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="product.ts: cache-aside read path and write path">
+async function getProduct(id: number) {
+  const key = `product:${id}`;
+  const cached = await redis.get(key);
+  if (cached !== null) return JSON.parse(cached);            // cache hit
+
+  const [row] = await sql`SELECT id, name, price, stock FROM products WHERE id = ${id}`;
+  if (!row) return null;
+  await redis.set(key, JSON.stringify(row), { EX: 300 });    // ✓ always set an expiry
+  return row;
+}
+
+async function changePrice(id: number, price: number) {
+  await sql`UPDATE products SET price = ${price} WHERE id = ${id}`;
+  await redis.del(`product:${id}`);                          // ✓ delete after the database commits
+}
+</pre>
+
+
+<p>The update path deletes the key instead of writing the new JSON. The cached value is a rendering of several fields, and deleting is one line that cannot get its shape wrong. The cost is one miss on the next read.</p>
+
+<p>Three things go wrong with this pattern, and all three are about the gap between the cache and the database.</p>
+<ul>
+<li><b>Stale data.</b> A reader can fetch the old row, lose a race with the update and its <code>DEL</code>, and then store the old copy after the delete. The cache holds the old price until the key expires. The TTL is the safety net: a bug in invalidation costs at most five minutes of wrong data instead of wrong data forever.</li>
+<li><b>Stampede.</b> When a popular key expires, every request that arrives before the first one has refilled it misses at the same moment, and the database gets them all. That is a <dfn>cache stampede</dfn>. Two defenses: add a little random time to each TTL, and let one request rebuild the value while the others wait (a short lock made with <code>SET … NX EX</code>).</li>
+<li><b>Caching what must be exact.</b> The cached JSON above contains <code>stock</code>. Five minutes later the page may say 3 left when there are none. That is acceptable for a catalog page and wrong for checkout, which must read the database. Do not cache values that someone decides money or stock with, and do not put one customer’s data under a key that other customers read.</li>
+</ul>
+
+<div class="note production"><p><span class="label">In real life.</span> News articles, product pages and “top stories” blocks are shown to everyone and change rarely. With a cache in front, the database sees one read per page every few minutes instead of one per visitor. When a sale starts and a hot page expires under heavy traffic, the stampede is the usual first incident.</p></div>
+
+<div class="mcq" data-qid="redis-q2" data-answer="b">
+<p class="mcq-q">Staff change the tea price in PostgreSQL, and the app forgets to delete <code>product:9</code>. The key was written 10 seconds ago with <code>EX 300</code>. What do customers see?</p>
+<ol class="mcq-opts">
+<li data-key="a">The new price immediately, because Redis watches the database.<span class="why">Redis knows nothing about PostgreSQL. It only holds what the app put there.</span></li>
+<li data-key="b">The old price for about 290 more seconds, then the new one.<span class="why">Right. Every read is a hit until the key expires. The next miss reads the new row. That bounded damage is the reason to set a TTL on every cached key.</span></li>
+<li data-key="c">An error, because the copy and the row disagree.<span class="why">Neither side checks. The cache returns what it holds.</span></li>
+<li data-key="d">The old price until someone deletes the key by hand.<span class="why">That would be true only if the key had no expiry.</span></li>
+</ol>
+</div>
+
+<h2 id="structures">Beyond strings: cart, session, recent views, best sellers</h2>
+<p>A string holds one value. Redis also stores structures, so one key can hold a whole cart. Each has commands that change it in place on the server.</p>
+
+<h3 id="hash">A hash for the cart</h3>
+<p>A hash is a small map from field to value inside one key. The cart of customer 1 maps product id to quantity, and it expires after seven days.</p>
+
+<pre data-lang="redis" data-kind="session" data-title="cart:1 is a hash">
+127.0.0.1:6379> HSET cart:1 9 2 10 1
+(integer) 2
+127.0.0.1:6379> HINCRBY cart:1 9 1
+(integer) 3
+127.0.0.1:6379> HGETALL cart:1
+1) "9"
+2) "3"
+3) "10"
+4) "1"
+127.0.0.1:6379> EXPIRE cart:1 604800
+(integer) 1
+127.0.0.1:6379> TTL cart:1
+(integer) 604800
+</pre>
+
+<p>The cart holds 3 teas and 1 mustard oil. <code>HINCRBY</code> added a tea without reading the cart first.</p>
+
+<h3 id="session">A hash for the login session, with a sliding expiry</h3>
+<p>A login session is a hash under <code>session:{token}</code> that should end 30 minutes after the customer’s last request.</p>
+
+<pre data-lang="redis" data-kind="session" data-title="session:k3f9a1 with a sliding expiry">
+127.0.0.1:6379> HSET session:k3f9a1 customer_id 1 created_at 2026-10-29T08:50:00+06:00
+(integer) 2
+127.0.0.1:6379> EXPIRE session:k3f9a1 1800
+(integer) 1
+127.0.0.1:6379> TTL session:k3f9a1
+(integer) 1800
+</pre>
+
+<p>Run the same <code>EXPIRE</code> again on every authenticated request and the clock restarts, so an idle session disappears by itself. A one-time login code works the same way with a short TTL.</p>
+
+<h3 id="list">A list for recently viewed</h3>
+<p>A list keeps order. <code>LPUSH</code> adds at the left, so the newest id is first (with several values it pushes them one by one), and <code>LTRIM</code> cuts the list to the five newest. Customer 1 views products 9, 2, 4, 14, 11 and 3 in that order.</p>
+
+<pre data-lang="redis" data-kind="session" data-title="recent:1 keeps the last five views">
+127.0.0.1:6379> LPUSH recent:1 9 2 4 14 11 3
+(integer) 6
+127.0.0.1:6379> LTRIM recent:1 0 4
+OK
+127.0.0.1:6379> LRANGE recent:1 0 -1
+1) "3"
+2) "11"
+3) "14"
+4) "4"
+5) "2"
+</pre>
+
+<p>Product 9, the oldest view, fell off the end.</p>
+
+<h3 id="sorted-set">A sorted set for best sellers</h3>
+<p>A <dfn>sorted set</dfn> is a collection of unique members, each with a numeric score, kept ordered by score. Adding to a score and reading the top of the ranking are both single commands. Jhuri’s October leaderboard is <code>bestsellers:2026-10</code>: the member is <code>product:{id}</code> and the score is units sold this month. The five orders already placed in October (1024 to 1028) are in it; <code>ZRANGE … REV</code> reads from the highest score down (the older <code>ZREVRANGE</code> is deprecated).</p>
+<p>Order 1029 then arrives: five packs of tea. Before you see the output: what will the top three be?</p>
+
+<div class="mcq predict" data-qid="redis-p1" data-answer="a">
+<p class="mcq-q">Product 11 (notebooks) leads with 4 units. Order 1029 adds 5 units to <code>product:9</code>, which had no sales this month. What does the top of the ranking look like after <code>ZINCRBY bestsellers:2026-10 5 product:9</code>?</p>
+<ol class="mcq-opts">
+<li data-key="a"><code>product:9</code> first with 5, <code>product:11</code> second with 4.<span class="why">Right. <code>ZINCRBY</code> creates the member if it is missing, starting from 0, and the sorted set re-ranks at once. No job sorts anything.</span></li>
+<li data-key="b"><code>product:11</code> stays first, and tea is added at the end.<span class="why">The set is ordered by score, not by insertion order. A score of 5 beats 4.</span></li>
+<li data-key="c">An error, because <code>product:9</code> is not in the set yet.<span class="why"><code>ZINCRBY</code> creates a missing member.</span></li>
+<li data-key="d">The same as before until the next hourly rebuild.<span class="why">There is no rebuild. Each <code>ZINCRBY</code> updates the order as it runs.</span></li>
+</ol>
+</div>
+
+<pre data-lang="redis" data-kind="session" data-title="bestsellers:2026-10 re-ranks as orders arrive">
+127.0.0.1:6379> ZADD bestsellers:2026-10 1 product:3 1 product:7 4 product:11 1 product:5 1 product:6 1 product:14 1 product:2 1 product:12
+(integer) 8
+127.0.0.1:6379> ZRANGE bestsellers:2026-10 0 2 REV WITHSCORES
+1) "product:11"
+2) "4"
+3) "product:7"
+4) "1"
+5) "product:6"
+6) "1"
+127.0.0.1:6379> ZINCRBY bestsellers:2026-10 5 product:9
+"5"
+127.0.0.1:6379> ZRANGE bestsellers:2026-10 0 2 REV WITHSCORES
+1) "product:9"
+2) "5"
+3) "product:11"
+4) "4"
+5) "product:7"
+6) "1"
+127.0.0.1:6379> ZINCRBY bestsellers:2026-10 1 product:2
+"2"
+127.0.0.1:6379> ZRANGE bestsellers:2026-10 0 2 REV WITHSCORES
+1) "product:9"
+2) "5"
+3) "product:11"
+4) "4"
+5) "product:2"
+6) "2"
+</pre>
+
+<p>Order 1030 then adds one pair of earbuds and one charger. Product 2 goes from 1 to 2 and climbs into third place; product 4 enters at 1. Members tied on score are ordered by name, and <code>REV</code> reverses that order, which is why <code>product:7</code> comes before <code>product:6</code> at 1 unit each.</p>
+
+<script type="text/x-rows" data-id="fig-leaderboard" data-title="A sorted set re-ranks as sales arrive" data-caption="Each ZINCRBY changes one score. The top three is read straight from the set; nothing is sorted at read time. Ties at one unit are listed in reverse order of member name.">
+table lines "Order lines arriving": order | product | units
+1029 | 9 | 5
+1030 | 2 | 1
+
+result out "ZRANGE … 0 2 REV (product: units)": after | first | second | third
+start | 11: 4 | 7: 1 | 6: 1
+order 1029 | 9: 5 | 11: 4 | 7: 1
+order 1030 | 9: 5 | 11: 4 | 2: 2
+
+layout: lines | out
+step lines.* -> out.1 || October so far: notebooks lead with 4 units and everything else has one. The order lines below have not arrived yet. ## Leader: product 11
+step lines.1 -> out.2 || ZINCRBY adds 5 to product 9, which was not in the set. It jumps straight to first place. ## Leader: product 9
+step lines.2 -> out.3 || The earbuds go from 1 to 2 and pass every product at 1, so they take third place. ## Third: product 2
+</script>
+
+<div class="note production"><p><span class="label">In real life.</span> “Best sellers this month”, “top players this week” and “trending now” are all this structure: one increment per event, one range read per page view. The key carries the month in its name, so when the month changes the app starts a new key, and the old one can be kept or deleted.</p></div>
+
+<h3 id="types">The structures, side by side</h3>
+<table>
+<thead><tr><th>Type</th><th>Jhuri key</th><th>What it holds</th><th>Expiry</th></tr></thead>
+<tbody>
+<tr><td>String</td><td><code>product:{id}</code></td><td>Cached JSON for the product page</td><td>300 s</td></tr>
+<tr><td>String (counter)</td><td><code>rate:{customer_id}:{yyyymmddhhmm}</code></td><td>Requests in the current minute</td><td>60 s</td></tr>
+<tr><td>String (integer)</td><td><code>stock:{product_id}</code></td><td>Fast stock counter for a flash sale</td><td>none</td></tr>
+<tr><td>Hash</td><td><code>cart:{customer_id}</code></td><td>Product id to quantity</td><td>7 days</td></tr>
+<tr><td>Hash</td><td><code>session:{token}</code></td><td><code>customer_id</code>, <code>created_at</code></td><td>30 min, refreshed on use</td></tr>
+<tr><td>List</td><td><code>recent:{customer_id}</code></td><td>Last five product ids, newest first</td><td>none</td></tr>
+<tr><td>Sorted set</td><td><code>bestsellers:2026-10</code></td><td>Units sold per product</td><td>none</td></tr>
+</tbody>
+</table>
+
+<h2 id="atomic">One command at a time: counters and limits</h2>
+<p>Many app servers talk to one Redis. Redis runs commands one after another, so a single command is an <dfn>atomic command</dfn>: no other client’s command can run in the middle of it. <code>INCR</code> reads the number, adds one and writes it back as one step. Two requests incrementing at once never lose a count, which is the lost update problem from <x-ref to="transactions"></x-ref>, avoided here by doing the arithmetic on the server in one command.</p>
+<p>That is enough for <dfn>rate limiting</dfn>: refusing a client that asks too often. Jhuri allows 60 requests per customer per minute. The key holds the customer and the minute, <code>rate:1:202610290850</code> for customer 1 at 08:50, so each minute starts a new counter. The app runs <code>INCR</code> on every request and refuses once the result passes 60. The counter needs a 60-second expiry so it disappears. This is a fixed window: the count resets at the minute boundary, so a client can send 60 requests at 08:50:59 and 60 more at 08:51:00.</p>
+<p>The trap is in how the expiry is set. Here are the obvious two commands, run as two separate calls.</p>
+
+<pre data-lang="redis" data-kind="session" data-title="INCR first, EXPIRE second: where the gap is">
+127.0.0.1:6379> INCR rate:1:202610290850
+(integer) 1
+127.0.0.1:6379> TTL rate:1:202610290850
+(integer) -1
+</pre>
+
+<p>If the app process dies between those two calls, or the connection drops, the counter exists with no expiry (<code>-1</code>). Nobody ever deletes it.  Here is one fix: put both commands in a <code>MULTI</code> / <code>EXEC</code> block, which Redis runs as one unit with no other client’s command between them, and use <code>EXPIRE … NX</code> (Redis 7.0 or later), which sets the clock only when the key has none. The first request of the minute starts the 60 seconds; on later requests <code>EXPIRE … NX</code> does nothing and replies <code>0</code>. Here are the commands as the app should send them.</p>
+
+<pre data-lang="redis" data-kind="session" data-title="One transaction: queued, then run together">
+127.0.0.1:6379> MULTI
+OK
+127.0.0.1:6379(TX)> INCR rate:1:202610290852
+QUEUED
+127.0.0.1:6379(TX)> EXPIRE rate:1:202610290852 60 NX
+QUEUED
+127.0.0.1:6379(TX)> EXEC
+1) (integer) 1
+2) (integer) 1
+127.0.0.1:6379> TTL rate:1:202610290852
+(integer) 60
+</pre>
+
+<p>Nothing runs until <code>EXEC</code>. If the client disconnects before it, none of the queued commands run, so the counter can never exist without its expiry. Redis has no rollback: if one queued command fails at run time, the rest still run. The documentation of <code>INCR</code> shows this pair in a transaction and warns about the race when they are sent separately.</p>
+
+<script type="text/x-seq" data-id="fig-rate" data-title="A rate limiter, with and without the gap" data-caption="With two separate calls, a crash between them leaves a counter that never expires. Sent as one MULTI and EXEC, the two commands run back to back with nothing between them. If the client vanishes before EXEC, neither runs." data-scenes="gap=Two separate calls|safe=One transaction">
+actors: Jhuri app | Redis*
+[gap] Jhuri app -> Redis : INCR counter @ INCR rate:1:202610290850 || The app counts this request for customer 1 in the 08:50 minute. ## Counter: absent
+[gap] Redis --> Jhuri app : 1 {ok} || The key did not exist, so Redis created it at 0 and added one. It has no expiry yet. ## Counter: 1, no TTL
+[gap] note Jhuri app : process crashes {err} || The app dies before it sends EXPIRE. ## Counter: 1, TTL -1
+[gap] note Redis : key never expires {err} || Nothing will delete the key. One leaked key per customer per minute adds up. ## Leaked keys: growing
+[safe] Jhuri app -> Redis : MULTI, INCR, EXPIRE NX, EXEC @ MULTI … EXEC || Both commands are sent as one transaction. Redis queues them and runs them together on EXEC. ## Counter: absent
+[safe] Redis --> Jhuri app : [1, 1] {ok} || The counter is 1 and the expiry was set. If the client had vanished before EXEC, neither would have run. ## Counter: 1, TTL 60
+[safe] note Redis : key gone after 60 s {ok} || The minute ends, the key expires, and nothing is left behind. ## Counter: gone
+</script>
+
+<h3 id="stock">The stock counter, and its limit</h3>
+<p>For a flash sale the shop keeps a stock counter in <code>stock:{product_id}</code>. The handloom saree (product 8) has one left, and two buyers click at the same time.</p>
+
+<pre data-lang="redis" data-kind="session" data-title="DECR does not stop at zero">
+127.0.0.1:6379> SET stock:8 1
+OK
+127.0.0.1:6379> DECR stock:8
+(integer) 0
+127.0.0.1:6379> DECR stock:8
+(integer) -1
+127.0.0.1:6379> GET stock:8
+"-1"
+</pre>
+
+<p>The first buyer got 0 and the saree is theirs. The second got -1: Redis only counts. The app has to treat any result below 0 as “sold out”, undo it with <code>INCR</code>, and send the buyer away. Even so, the counter is a gate, not a record. The sale is real only when the order exists in PostgreSQL, where <code>products.stock</code> has <code>CHECK (stock &gt;= 0)</code>. If Redis restarts, or the app crashes after <code>DECR</code> and before the order is saved, the two disagree, and the database is right. <x-ref to="transactions"></x-ref> shows the stock update that cannot go below zero, which is what finally decides who gets the last saree.</p>
+
+<h2 id="memory">When memory is full: eviction</h2>
+<p>Redis holds everything in memory, and memory is finite. The setting <code>maxmemory</code> caps what Redis may use. The <dfn>eviction policy</dfn> (<code>maxmemory-policy</code>) says what happens when the cap is reached. Check the instance you are on.</p>
+
+<pre data-lang="redis" data-kind="session" data-title="The memory settings of this instance">
+127.0.0.1:6379> CONFIG GET maxmemory
+1) "maxmemory"
+2) "0"
+127.0.0.1:6379> CONFIG GET maxmemory-policy
+1) "maxmemory-policy"
+2) "noeviction"
+</pre>
+
+<p>Here <code>maxmemory</code> is <code>0</code>, no limit, and the policy is <code>noeviction</code>. The documentation lists more policies than these.</p>
+
+<table>
+<thead><tr><th>Policy</th><th>When memory is full</th><th>Fits</th></tr></thead>
+<tbody>
+<tr><td><code>noeviction</code></td><td>Refuses commands that would add data; reads still work.</td><td>Redis holds data you cannot rebuild.</td></tr>
+<tr><td><code>allkeys-lru</code></td><td>Removes the least recently used key, whatever it is.</td><td>A pure cache: every key can be rebuilt.</td></tr>
+<tr><td><code>volatile-lru</code>, <code>volatile-ttl</code></td><td>Remove only keys that have an expiry (the least recently used, or the shortest time left). With no such keys they behave like <code>noeviction</code>.</td><td>A mix: cached keys have a TTL, and keys with no TTL are protected.</td></tr>
+</tbody>
+</table>
+
+<p>A Redis that only caches should evict. One that also holds carts and sessions must decide which keys may be thrown away, and the <code>volatile-</code> policies decide by TTL. That is another reason every cached key needs one; <code>bestsellers:2026-10</code> and <code>stock:8</code>, which have none, are never evicted under them.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Running Redis with no <code>maxmemory</code> and no expiries on cache keys. It grows until the operating system kills it. Set a limit, choose a policy that matches the contents, and give cache keys a TTL.</p></div>
+
+<h2 id="persistence">What survives a restart</h2>
+<p>Memory is emptied when the process stops. Redis can write to disk in two ways, so that a restart brings data back.</p>
+<ul>
+<li>A <dfn>snapshot (RDB)</dfn> is a point-in-time copy of the whole data set in one file, <code>dump.rdb</code> by default, written at intervals. After a crash you lose everything written since the last snapshot; the documentation says to expect to lose the latest minutes with typical intervals.</li>
+<li>The <dfn>append-only file (AOF)</dfn> logs every write command and replays it on restart. With <code>appendfsync everysec</code>, the default, a crash can lose about one second of writes. <code>always</code> loses almost nothing and is much slower.</li>
+</ul>
+<p>The documentation recommends both for durability comparable to a database, and accepts RDB alone when losing a few minutes is fine. On this instance:</p>
+
+<pre data-lang="redis" data-kind="session" data-title="Persistence settings of this instance">
+127.0.0.1:6379> CONFIG GET appendonly
+1) "appendonly"
+2) "no"
+127.0.0.1:6379> CONFIG GET save
+1) "save"
+2) ""
+</pre>
+
+<p>The append-only file is off and there is no snapshot rule, so a restart of this Redis starts empty. That is fine for a cache. For the rest it is a cost to accept knowingly: a restart empties <code>product:9</code> (rebuilt on the next miss), logs every customer out (their sessions are gone), and empties every cart. Whether losing carts is acceptable is a decision to make before launch, not after the first restart.</p>
+<p>That is why Redis is usually not the <em>source of truth</em> for orders, payments and stock: PostgreSQL is, and Redis holds copies and counters that can be rebuilt or may be lost. <x-ref to="choosing"></x-ref> returns to that split. Replication and clustering, which keep Redis available when a machine fails, are beyond this book: see <a href="../system-design/">The System Design Fieldbook</a>.</p>
+
+<div class="exercise" data-best="b">
+<h4>The flash sale for notebooks</h4>
+<p>Jhuri sells 200 notebooks (product 11) at a discount from noon and expects thousands of clicks in the first minute. It must not oversell, and must not lose a paid order. Which design do you ship?</p>
+<ol class="ex-options">
+<li data-key="a">Redis only: <code>stock:11</code> is set to 200, buyers <code>DECR</code> it, and orders are written to a file for later.<div class="ex-note">Fast, but a restart or crash loses the counter and the file, and nobody can prove who bought what.</div></li>
+<li data-key="b"><code>stock:11</code> in Redis as a gate: <code>DECR</code>, refuse on a result below 0 (putting the unit back), and for each buyer let through, write the order and update <code>products.stock</code> in one PostgreSQL transaction.<div class="ex-note">Memory sorts the crowd; the database sees only buyers who passed and has the final say. A crash can leave the counter too low, which loses a few sales but cannot oversell.</div></li>
+<li data-key="c">PostgreSQL only: every click runs <code>UPDATE products SET stock = stock - 1 WHERE id = 11 AND stock &gt; 0</code>.<div class="ex-note">Correct and simplest, but thousands of clicks queue on one row and everyone may wait.</div></li>
+<li data-key="d">Redis as a gate, using <code>GET</code> to check the stock and <code>SET</code> to write it back.<div class="ex-note">Two buyers read the same value and write the same result: a lost update, and it oversells.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>The crowd is the Redis part and correctness is the PostgreSQL part. Use one atomic command for the counter, and let the database enforce the limit with a guarded <code>UPDATE</code>. Seed the counter from the database before the sale and rebuild it from there after a restart.</p>
+<h5>When this changes</h5>
+<p>If the sale is small, a few requests a second, option C is enough and has one component fewer to run.</p>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="why-nosql"></x-ref>: where key-value stores sit among the NoSQL families, and what they give up.</li>
+<li><x-ref to="transactions"></x-ref>: the guarded stock update that decides the last saree, and the lost update that <code>INCR</code> avoids.</li>
+<li><x-ref to="indexes-explain"></x-ref>: the other way to make a hot read cheap, inside PostgreSQL.</li>
+<li><x-ref to="choosing"></x-ref>: Redis as a cache next to a source of truth, and the dual write that goes wrong.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>Redis keeps named values in memory. You reach a value by its key only, so the structure lives in the key name.</li>
+<li>Give every cache key a TTL. A plain <code>SET</code> on a key that had one removes it unless you pass <code>EX</code> or <code>KEEPTTL</code>.</li>
+<li>Cache-aside: read the cache, on a miss read the database and store the copy with a TTL, and delete the key when the row changes. The TTL bounds the damage when invalidation fails.</li>
+<li>Do not cache what must be exact at the moment of decision, such as stock at checkout.</li>
+<li>A single command is atomic. <code>INCR</code>, <code>HINCRBY</code> and <code>ZINCRBY</code> are safe under many clients; read, change in the app, write back is not. Send <code>INCR</code> and its <code>EXPIRE</code> in one <code>MULTI</code> block.</li>
+<li>A sorted set re-ranks on every write, which makes a leaderboard one increment and one range read.</li>
+<li>Memory is finite and restarts empty it. Choose an eviction policy for what the instance holds, and keep the source of truth in the database.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>A popular cached key expires and the database is hit by hundreds of identical queries at once. What is this, and what two changes reduce it?</summary><p>A cache stampede. Add a small random number of seconds to each TTL so hot keys do not expire together, and let one request rebuild the value (a short lock made with <code>SET … NX EX</code>) while the others wait or serve the old copy.</p></details>
+<details><summary>The tea price changes in PostgreSQL. Why does the app delete <code>product:9</code> instead of writing the new JSON?</summary><p>The cached value is a rendering of several fields, and a delete is one line that cannot get its shape wrong. The next read rebuilds it from the database, the source of truth.</p></details>
+<details><summary>An engineer says: “The rate limiter is atomic, because <code>INCR</code> is atomic.” What is missing?</summary><p>The expiry. <code>INCR</code> is atomic by itself, but <code>EXPIRE</code> is a second command. If the client fails between them, the counter exists without a TTL and is never deleted. Send both in one <code>MULTI</code> and <code>EXEC</code>, with <code>EXPIRE … NX</code> so only the first request starts the clock.</p></details>
+<details><summary>Redis restarts with no persistence configured. What does Jhuri lose, and what does it not lose?</summary><p>It loses every key: cached products (rebuilt on the next miss), sessions (customers must log in again), carts, rate counters, the leaderboard, recently viewed lists and stock counters. It loses no orders, payments or real stock, because those are in PostgreSQL. What is acceptable to lose has to be decided for each key type.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+  <li>Redis, <a href="https://redis.io/docs/latest/commands/set/">Redis documentation: SET</a>, on <code>EX</code>, <code>NX</code>, <code>KEEPTTL</code> and how a successful <code>SET</code> discards a time to live.</li>
+  <li>Redis, <a href="https://redis.io/docs/latest/commands/expire/">Redis documentation: EXPIRE</a>, on the <code>NX</code>, <code>XX</code>, <code>GT</code> and <code>LT</code> options and which commands keep or clear a timeout.</li>
+  <li>Redis, <a href="https://redis.io/docs/latest/commands/incr/">Redis documentation: INCR</a>, including the rate limiter pattern and the race it warns about.</li>
+  <li>Redis, <a href="https://redis.io/docs/latest/develop/using-commands/transactions/">Redis documentation: Transactions</a>, on <code>MULTI</code> and <code>EXEC</code>, sequential execution and the absence of rollback.</li>
+  <li>Redis, <a href="https://redis.io/docs/latest/develop/reference/eviction/">Redis documentation: Key eviction</a>, with the <code>maxmemory</code> setting and the list of eviction policies.</li>
+  <li>Redis, <a href="https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/">Redis documentation: Persistence</a>, on RDB snapshots, the append-only file and <code>appendfsync</code>.</li>
+  <li>Redis, <a href="https://redis.io/docs/latest/commands/zrevrange/">Redis documentation: ZREVRANGE</a>, which marks the command deprecated in favor of <code>ZRANGE</code> with <code>REV</code>.</li>
+</ol></section>

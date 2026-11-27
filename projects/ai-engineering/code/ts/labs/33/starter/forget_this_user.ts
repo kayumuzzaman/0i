@@ -1,0 +1,82 @@
+/**
+ * Lab 33 Starter: Forget-This-User cascading deletion & privacy pipeline.
+ * Complete the TODO sections to pass all checkpoints.
+ */
+
+export interface PiiScanResult {
+  sanitized: string;
+  piiTypes: string[];
+}
+
+export interface FairnessReport {
+  ratio: number;
+  fair: boolean;
+}
+
+export interface StoreReceipt {
+  store: string;
+  purgedCount: number;
+  receiptId: string;
+  tombstoneId: string;
+  cascadeId: string;
+  verified: boolean;
+  error?: string;
+}
+
+export interface DeletionAuditResult {
+  receipts: StoreReceipt[];
+  verified: boolean;
+  cascadeId: string;
+}
+
+export const STORE_NAMES = [
+  "POSTGRES",
+  "MESSAGES",
+  "VECTOR_INDEX",
+  "TRACES",
+  "EVAL_SETS",
+  "FINE_TUNING",
+  "MEMORY",
+  "CACHE",
+] as const;
+
+export class ForgetThisUserPipeline {
+  constructor(_dataDir?: string, _failingStores: readonly string[] = []) {
+    void _dataDir;
+    void _failingStores;
+  }
+
+  close(): void {
+    // TODO: release any resources you allocate.
+  }
+
+  seedUser(
+    _userId: string,
+    _name: string,
+    _messages: string[],
+    _chunkIds: string[],
+    _sessionKeys: string[],
+  ): void {
+    // TODO: seed records into every real store.
+  }
+
+  redact(_text: string): PiiScanResult {
+    // TODO: detect and redact API keys, SSNs and emails.
+    return { sanitized: "", piiTypes: [] };
+  }
+
+  auditFairness(
+    _baselineInputs: string[],
+    _counterfactualInputs: string[],
+    _classifier: (txt: string) => boolean,
+  ): FairnessReport {
+    // TODO: compare paired outcomes and compute the four-fifths ratio.
+    return { ratio: 0, fair: false };
+  }
+
+  forgetUser(_userId: string): DeletionAuditResult {
+    // TODO: append a tombstone to each store before deleting, re-read to verify,
+    // and return a signed receipt per store.
+    return { receipts: [], verified: false, cascadeId: "" };
+  }
+}

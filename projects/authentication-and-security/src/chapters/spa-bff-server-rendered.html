@@ -1,0 +1,490 @@
+<!--meta
+{ "description": "Single-page app calling the API directly, token-mediating backend, backend for frontend (BFF) or server-rendered: where browser tokens live, what XSS, extensions and CSRF can do in each, RFC 10017 (OAuth 2.0 for Browser-Based Applications), third-party cookie restrictions and silent renewal, and WorkSphere’s decision.",
+  "lede": "The mobile app needed tokens because it has no browser cookie jar. The web app has one, and a working server-side session. When Leo asks for a faster, more interactive project board, the team must decide whether the browser should start holding tokens. This chapter compares the architectures that answer that question, shows what an attacker in the page obtains in each, and records why WorkSphere stays server-rendered and acts as its own backend for frontend.",
+  "stage": "stage 3",
+  "updated": "2026-10-27" }
+-->
+
+<h2 id="why">A faster board, and a token in localStorage</h2>
+<p>Stage 3 changed WorkSphere’s back end: an identity provider, a JSON API, JWT access tokens. The web app changed less than anyone expected. Since <x-ref to="authorization-code-pkce"></x-ref>, <code>ws-web</code> signs users in with Authorization Code, PKCE and PAR, authenticates to the identity provider with <code>private_key_jwt</code>, and then keeps its own <code>__Host-ws_sid</code> session exactly as in Part I. The tokens it receives are sealed server-side, tied to that session, and used only when the server calls <code>api.worksphere.example</code>.</p>
+<p>Then Leo brought a requirement: the project board must feel instant. Dragging a task between columns should not reload the page, and customers had compared WorkSphere unfavorably with tools built as single-page apps. Maya had a prototype by Friday.</p>
+<div class="dialogue">
+<p data-who="Maya">The board is a React app now. It logs in with PKCE in the browser, keeps the tokens in localStorage, and calls the API directly. The mobile app already does the same thing.</p>
+<p data-who="Nina">The mobile app keeps its tokens in the Keychain. Where does a script injected into our page find yours?</p>
+<p data-who="Daniel">Before we argue about storage: what are the options, including keeping the server-rendered app and adding interactivity to it? Drag and drop does not need the browser to hold an access token.</p>
+</div>
+<p>Daniel’s question is the subject of this chapter. There are four ways to put a browser front end in front of an OAuth-protected API, and they differ mainly in one property: <em>where the tokens live</em>. That decides what an attacker who runs script in the page can take away with them.</p>
+<ol>
+<li><b>Browser-based OAuth client</b> (“SPA direct”). JavaScript in the page is the OAuth client: it runs Authorization Code with PKCE, holds access and refresh tokens, and calls the API with <code>Authorization: Bearer</code>. It is a public client, like the mobile app (<x-ref to="mobile-and-public-clients"></x-ref>).</li>
+<li><b>Token-mediating backend.</b> A server-side component is the confidential client and keeps the refresh token in a server-side session; it hands the access token to the page, which calls the API directly.</li>
+<li><b>Backend for frontend.</b> A <dfn>backend for frontend</dfn> (BFF) is a server-side component, owned and deployed with one front end, that acts as that front end’s confidential OAuth client, keeps every token on the server tied to a cookie-based session, and forwards the front end’s API calls with the right access token attached. The browser holds only an HttpOnly session cookie.</li>
+<li><b>Server-rendered application.</b> The server builds the pages, keeps the session, and calls the API (or the database) itself. No API call starts in the browser with a credential the page can read. This is WorkSphere today, and functionally it is already a BFF: the board can become a React island that calls same-origin JSON routes on the same server.</li>
+</ol>
+
+<h2 id="standard">What the IETF now says: RFC 10017</h2>
+<p>The IETF’s guidance on this question was a long-running draft, <code>draft-ietf-oauth-browser-based-apps</code>. <span class="claim req">Requirement</span> It was published in August 2026 as <b>RFC 10017, “OAuth 2.0 for Browser-Based Applications”</b>, a Best Current Practice in BCP 212, alongside RFC 8252 for native apps (checked October 2026; earlier material in this book and elsewhere cites the draft). It describes three architecture patterns, presented in decreasing order of security: the BFF, the token-mediating backend, and the browser-based OAuth client. It also lists discouraged patterns, including the implicit grant and handling the OAuth flow in a Service Worker.</p>
+<p>The most useful part of the RFC for a design review is its attacker model. It assumes the attacker can run JavaScript in the application’s origin, through XSS, a compromised dependency or a malicious script include, and asks what that attacker can do in each architecture. It names four scenarios:</p>
+<ul>
+<li><b>Single-execution token theft</b>: read the tokens the app holds right now, once.</li>
+<li><b>Persistent token theft</b>: keep stealing the latest tokens, for example after every refresh. The RFC notes that rotation alone does not stop this.</li>
+<li><b>Acquisition and extraction of new tokens</b>: ignore the app’s tokens, start a fresh, silent authorization flow in a hidden iframe that reuses the user’s session at the authorization server, and redeem the code elsewhere. The RFC calls this the most dangerous scenario and says there are no practical frontend countermeasures to it, not even isolated storage or DPoP, because the attacker brings its own key.</li>
+<li><b>Proxying requests via the user’s browser</b>: send requests from inside the page, which the browser decorates with whatever credentials it would add for the legitimate app. This one works against every architecture, including a server-rendered app with HttpOnly cookies; the RFC calls it inherent to web applications.</li>
+</ul>
+<p>The first three scenarios give the attacker credentials to use from their own machine, for as long as the credentials live. The fourth only works while the victim’s page is open and running the attacker’s code. That difference, between taking credentials away and acting through the page, is the axis on which the architectures differ.</p>
+
+<table>
+<thead><tr><th></th><th>Browser-based OAuth client</th><th>Token-mediating backend</th><th>BFF</th><th>Server-rendered (WorkSphere)</th></tr></thead>
+<tbody>
+<tr><th>OAuth client type</th><td>Public</td><td>Confidential (the backend)</td><td>Confidential (the BFF)</td><td>Confidential (the app server)</td></tr>
+<tr><th>Tokens in the browser</th><td>Access and refresh tokens</td><td>Access token</td><td>None</td><td>None</td></tr>
+<tr><th>Credential the browser sends</th><td><code>Authorization: Bearer</code>, added by code</td><td>Bearer to the API; session cookie to the backend</td><td>HttpOnly session cookie, to the BFF only</td><td>HttpOnly session cookie</td></tr>
+<tr><th>Injected script can take away</th><td>Access and refresh tokens, and a fresh set via a silent flow</td><td>Current access tokens, and new ones from the backend while the page runs</td><td>Nothing. It can act through the BFF while the page runs</td><td>Nothing. It can act through the page while it runs</td></tr>
+<tr><th>CSRF exposure</th><td>None to the API (no ambient credential)</td><td>Backend endpoints</td><td>BFF endpoints: the RFC says MUST defend</td><td>Every state-changing route (Part I defenses)</td></tr>
+<tr><th>Third-party cookie restrictions</th><td>Break iframe-based silent renewal with a cross-site IdP</td><td>Not affected if same-site with the app</td><td>Not affected</td><td>Not affected</td></tr>
+<tr><th>Extra hop on API calls</th><td>No</td><td>No</td><td>Yes, every call</td><td>Server-side calls only</td></tr>
+<tr><th>Server component to run</th><td>Static hosting only</td><td>Small: login, refresh, token handout</td><td>Login, sessions, a proxy with an allowlist</td><td>The app, which exists already</td></tr>
+<tr><th>Calls APIs on other sites from the browser</th><td>Yes, with CORS</td><td>Yes, with CORS</td><td>Through the BFF only</td><td>Through the server only</td></tr>
+<tr><th>RFC 10017 position</th><td>Not recommended for business, sensitive or personal-data apps</td><td>Consider a full BFF first</td><td>Strongly recommended for business, sensitive or personal-data apps</td><td>§7.1: a same-domain app may not need OAuth between front end and back end at all</td></tr>
+</tbody>
+</table>
+<p>Two rows deserve emphasis because they are the ones teams misjudge. First, the BFF and the server-rendered app do <em>not</em> make XSS harmless. An injected script in either can read what Dana sees and do what Dana can do, for as long as her tab is open. What they remove is the attacker’s ability to leave with credentials. Second, the server-rendered row is not a legacy option. RFC 10017 §7.1 makes the same point the WorkSphere team made in <x-ch to="meet-worksphere"></x-ch>: an application whose front end and back end share a domain can use OpenID Connect for login and an ordinary server-side session afterwards, and OAuth tokens between its own front end and back end are “often not needed”.</p>
+
+<div class="mcq" data-qid="spa-bff-server-rendered-q1" data-answer="d">
+<p class="mcq-q">An attacker gets script running in a BFF-based app’s page. According to RFC 10017, which attack scenario remains?</p>
+<ol class="mcq-opts">
+<li data-key="a">Single-execution token theft, because the BFF’s session cookie is a token.<span class="why">The cookie is HttpOnly, so page script cannot read it, and it is not an OAuth token.</span></li>
+<li data-key="b">Acquisition of new tokens through a silent flow in a hidden iframe.<span class="why">The attacker could obtain a code, but the BFF is a confidential client: redeeming the code needs the BFF’s credentials, which never reach the browser.</span></li>
+<li data-key="c">None: a BFF stops XSS.<span class="why">Nothing in the architecture stops script that already runs in the page from using it.</span></li>
+<li data-key="d">Proxying requests through the user’s browser: the script calls the BFF, which attaches the access token as it would for the app.<span class="why">Right. This client hijacking works while the page is open, and only preventing the script from running in the first place (output encoding, CSP) stops it.</span></li>
+</ol>
+</div>
+
+<h2 id="three">One request, three architectures</h2>
+<p>Dana opens project p_19 on the board. Play the same request through each architecture and watch the readout: where tokens are, and what step 5 (or 3, for the SPA) says an injected script obtains.</p>
+
+<figure class="fig wide swap" id="fig-open-project">
+<div class="frame">
+<svg class="dg" viewBox="0 0 760 340" role="img" aria-labelledby="fig-open-project-t fig-open-project-d">
+<title id="fig-open-project-t">Opening a project as a SPA calling the API directly, through a BFF, and as a server-rendered page</title>
+<desc id="fig-open-project-d">On the left is the browser, with the page script at the top and the browser’s storage below it. In the middle is the app server at app.worksphere.example, on the right the API and the identity provider, and at the bottom Eve’s server. In the SPA scene the storage holds access and refresh tokens in localStorage, the page reads them and calls the API directly with a bearer token, and an injected script copies both tokens to Eve’s server, which replays them against the API. In the BFF scene the storage holds only an HttpOnly session cookie; the page calls the BFF, which looks up the session’s access token and calls the API, and returns only JSON; an injected script finds no token. In the server-rendered scene the browser requests a page with its cookie, the server calls the API with the session’s token and returns HTML, and an injected script again finds no token to take away.</desc>
+<rect class="grp" x="10" y="20" width="200" height="250" rx="10"/>
+<text class="tb mid" x="110" y="262">Browser</text>
+<rect class="n" x="25" y="60" width="170" height="50" rx="6"/><text class="tb mid" x="110" y="81">Page script</text><text class="ts mid" x="110" y="98">React board</text>
+<rect class="n" x="570" y="60" width="180" height="60" rx="6"/><text class="tb mid" x="660" y="84">api.worksphere.example</text><text class="ts mid" x="660" y="102">validates the JWT</text>
+<rect class="n" x="570" y="180" width="180" height="60" rx="6"/><text class="tb mid" x="660" y="204">id.worksphere.example</text><text class="ts mid" x="660" y="222">issued the tokens</text>
+<rect class="n fault" x="290" y="282" width="180" height="46" rx="6"/><text class="tb mid" x="380" y="302">Eve’s server</text><text class="ts mid" x="380" y="318">attacker</text>
+<g data-scene="spa">
+<rect class="n fault" x="25" y="190" width="170" height="60" rx="6"/><text class="tb mid" x="110" y="214">localStorage</text><text class="ts mid" x="110" y="232">access + refresh token</text>
+<rect class="n ghost" x="290" y="70" width="180" height="170" rx="6"/><text class="tb mid" x="380" y="150">Static host</text><text class="ts mid" x="380" y="168">serves JavaScript only</text>
+<g data-s="1"><path class="e sig" d="M110 190V110"/><text class="ts" x="118" y="154">1. read token</text></g>
+<g data-s="2"><path class="e sig both" d="M110 60V40H660V60"/><text class="ts mid" x="385" y="33">2. GET /v1/projects/p_19 + Bearer, 200 JSON</text></g>
+<g data-s="3"><path class="e fault" d="M195 230L290 300"/><text class="ts" x="20" y="300">3. XSS copies both</text></g>
+<g data-s="4"><path class="e fault" d="M470 305H660V120"/><text class="ts" x="490" y="298">4. replays from anywhere</text></g>
+</g>
+<g data-scene="bff" class="alt">
+<rect class="n store" x="25" y="190" width="170" height="60" rx="6"/><text class="tb mid" x="110" y="214">Cookie jar</text><text class="ts mid" x="110" y="232">__Host- session, HttpOnly</text>
+<rect class="n sig" x="290" y="70" width="180" height="170" rx="6"/><text class="tb mid" x="380" y="150">BFF</text><text class="ts mid" x="380" y="168">session → sealed tokens</text><text class="ts mid" x="380" y="184">allowlisted proxy</text>
+<g data-s="1"><path class="e sig" d="M195 85H290"/><text class="ts mid" x="242" y="78">1. /bff/…</text></g>
+<g data-s="2"><path class="e sig" d="M470 85H570"/><text class="ts mid" x="520" y="78">2. Bearer AT</text></g>
+<g data-s="3"><path class="e dash" d="M570 110H470"/><text class="ts mid" x="520" y="126">3. JSON</text></g>
+<g data-s="4"><path class="e dash" d="M290 100H195"/><text class="ts mid" x="242" y="118">4. JSON</text></g>
+<g data-s="5" data-packet="none"><text class="ts mid" x="110" y="142">5. XSS: no token to read,</text><text class="ts mid" x="110" y="157">can still call /bff</text></g>
+</g>
+<g data-scene="ssr" class="alt">
+<rect class="n store" x="25" y="190" width="170" height="60" rx="6"/><text class="tb mid" x="110" y="214">Cookie jar</text><text class="ts mid" x="110" y="232">__Host-ws_sid, HttpOnly</text>
+<rect class="n sig" x="290" y="70" width="180" height="170" rx="6"/><text class="tb mid" x="380" y="150">app.worksphere.example</text><text class="ts mid" x="380" y="168">session → sealed tokens</text><text class="ts mid" x="380" y="184">renders HTML</text>
+<g data-s="1"><path class="e sig" d="M195 85H290"/><text class="ts mid" x="242" y="78">1. GET page</text></g>
+<g data-s="2"><path class="e sig" d="M470 85H570"/><text class="ts mid" x="520" y="78">2. Bearer AT</text></g>
+<g data-s="3"><path class="e dash" d="M570 110H470"/><text class="ts mid" x="520" y="126">3. JSON</text></g>
+<g data-s="4"><path class="e dash" d="M290 100H195"/><text class="ts mid" x="242" y="118">4. HTML</text></g>
+<g data-s="5" data-packet="none"><text class="ts mid" x="110" y="142">5. XSS: no token to read,</text><text class="ts mid" x="110" y="157">acts in the page</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="spa" data-label="SPA direct">
+  <li data-msg="getItem" data-state="Tokens in the browser: access + refresh; Tokens on a server: none">The board reads the access token from localStorage, where it was written after the PKCE sign-in in the browser.</li>
+  <li data-msg="Bearer AT">The page calls the API on another origin with the bearer token, and CORS lets it read the JSON response. No server of WorkSphere’s is in the path.</li>
+  <li data-msg="tokens" data-state="Tokens in the browser: access + refresh; Eve holds: access + refresh">A script injected through one unescaped comment reads localStorage and posts both tokens to Eve’s server. It takes one line of JavaScript.</li>
+  <li data-msg="Bearer AT" data-state="Eve holds: 30 days of refresh">Eve uses the tokens from her own machine, long after Dana closed the tab: the refresh token keeps minting access tokens until it expires or is revoked.</li>
+</ol>
+<ol class="steps" data-scene="bff" data-label="BFF">
+  <li data-msg="cookie + header" data-state="Tokens in the browser: none; Tokens on a server: sealed in the session">The board calls a same-origin <code>/bff/</code> route. The browser attaches the HttpOnly cookie; the page adds a static custom header for CSRF defense.</li>
+  <li data-msg="Bearer AT">The BFF finds the session, checks the path against its allowlist, refreshes the access token if needed, and calls the API with it.</li>
+  <li data-msg="200 JSON">The API validates the JWT and applies authorization as for any client. It neither knows nor cares that a browser is behind the BFF.</li>
+  <li data-msg="200 JSON">The BFF returns only the JSON body to the board. No token is in the response, ever.</li>
+  <li data-state="Eve holds: nothing to replay">An injected script finds no token anywhere in the page. It can still call <code>/bff/</code> routes as Dana while her tab is open, which is why CSP still matters.</li>
+</ol>
+<ol class="steps" data-scene="ssr" data-label="Server-rendered">
+  <li data-msg="Cookie: ws_sid" data-state="Tokens in the browser: none; Tokens on a server: sealed in the session">The browser requests the project page, carrying <code>__Host-ws_sid</code>. This is Part I’s flow, unchanged by Stage 3.</li>
+  <li data-msg="Bearer AT">The server looks up the session, takes its sealed access token, and calls the API, exactly as a BFF would.</li>
+  <li data-msg="200 JSON">The API answers with the project data after its own validation and authorization checks.</li>
+  <li data-msg="200 HTML">The server renders the page. A React island for the board can fetch later updates from same-origin JSON routes with the same cookie.</li>
+  <li data-state="Eve holds: nothing to replay">An injected script can read the page and submit forms as Dana while the tab is open, but there is no token or readable session identifier to take away.</li>
+</ol>
+<figcaption>The request path looks similar in all three. The difference is the box on the lower left: what is stored where page script can reach it determines whether XSS ends when the tab closes or lasts as long as a refresh token.</figcaption>
+</figure>
+
+<h2 id="headers">Cookies and Authorization headers in each architecture</h2>
+<p><x-ref to="http-browsers-and-trust"></x-ref> compared the two transports in general: a cookie is attached by the browser, scoped by domain and SameSite, unreadable by script if HttpOnly, and therefore exposed to CSRF; an <code>Authorization</code> header is attached by code, so it is immune to classic CSRF and necessarily readable by that code. Here is what each architecture does with that choice.</p>
+<table>
+<thead><tr><th>Architecture</th><th>Browser → its own server</th><th>Browser → API</th><th>Server → API</th><th>Consequence</th></tr></thead>
+<tbody>
+<tr><th>SPA direct</th><td>No credential (static files)</td><td>Bearer header</td><td>n/a</td><td>No CSRF to the API; every token is readable by page script</td></tr>
+<tr><th>Token-mediating</th><td>HttpOnly cookie, to get tokens</td><td>Bearer header</td><td>Token and refresh requests</td><td>CSRF defense on the token handout; access token readable</td></tr>
+<tr><th>BFF</th><td>HttpOnly cookie plus a static custom header</td><td>None</td><td>Bearer header</td><td>CSRF defense required on every BFF route; no token in the page</td></tr>
+<tr><th>Server-rendered</th><td>HttpOnly cookie; synchronizer token on forms</td><td>None</td><td>Bearer header</td><td>Part I’s CSRF defenses; no token in the page</td></tr>
+</tbody>
+</table>
+<p>So the cookie-versus-header choice is not made once for a system. In WorkSphere, the browser uses a cookie to talk to the app, the app and the mobile client use bearer headers to talk to the API, and both are correct for their hop. A design that sends a cookie to the API from the browser <em>and</em> lets the API accept bearer tokens from the mobile app would need CSRF defenses on the API too, which is one reason WorkSphere’s API accepts only bearer tokens.</p>
+
+<h2 id="storage">Where a browser can keep a credential</h2>
+<p>If the browser does hold tokens, the next question is where. RFC 10017 §8 walks through the options. None protects against the scenarios that do not read storage at all (a new silent flow, or proxying through the page), so the table compares only what a script that reads storage can take, and for how long.</p>
+<table>
+<thead><tr><th></th><th>HttpOnly cookie (BFF session)</th><th>localStorage, sessionStorage, IndexedDB</th><th>In memory (closure variable)</th><th>Web Worker</th><th>Service Worker</th></tr></thead>
+<tbody>
+<tr><th>What it holds</th><td>A session reference, never an OAuth token</td><td>Tokens</td><td>Tokens</td><td>Typically the refresh token; hands out access tokens</td><td>Tokens; can attach them to outgoing requests</td></tr>
+<tr><th>Readable by injected script</th><td>No</td><td>Yes, all of it</td><td>Hard but possible: prototype poisoning of functions the closure calls exposes arguments</td><td>Refresh token no; access tokens it hands out yes</td><td>No, if it never shares them; IndexedDB is shared with the page, so it has no isolated persistent storage</td></tr>
+<tr><th>Survives reload</th><td>Yes</td><td>Yes (sessionStorage: per tab)</td><td>No</td><td>No</td><td>Yes, while registered</td></tr>
+<tr><th>On disk</th><td>Yes, in the browser profile</td><td>Yes, not guaranteed to be encrypted</td><td>No</td><td>No</td><td>Only if it persists them</td></tr>
+<tr><th>Readable by an extension with cookie permission</th><td>Yes</td><td>Yes (content scripts)</td><td>Via the page, yes</td><td>Via messages, the handed-out tokens</td><td>Depends on its message interface</td></tr>
+<tr><th>Stops a new silent flow</th><td>Yes, combined with a confidential client</td><td>No</td><td>No</td><td>No</td><td>No: the RFC lists the Service Worker pattern as discouraged</td></tr>
+<tr><th>RFC 10017</th><td>BFF cookies: MUST Secure and HttpOnly</td><td>Easiest for malicious code to reach</td><td>Limits exposure to the running context</td><td>A practical way to isolate the refresh token</td><td>Discouraged as a pattern (§7.4)</td></tr>
+</tbody>
+</table>
+<p><span class="claim req">Requirement</span> RFC 10017 §8.1 marks one more practice NOT RECOMMENDED: storing a token in a cookie through <code>document.cookie</code> so that script can read it back for an <code>Authorization</code> header. The browser then also sends the token on every request to the app’s own domain, including page loads, which leaks it to places that were never meant to see it.</p>
+<p>Before you open the lab, commit to an answer about the best of the browser-held options.</p>
+
+<div class="mcq predict" data-qid="spa-bff-server-rendered-p1" data-answer="b">
+<p class="mcq-q">A SPA keeps the refresh token in a Web Worker and only short-lived access tokens in page memory. An attacker gets script running in the page. What is the worst they can obtain, assuming the identity provider allows silent sign-in in an iframe?</p>
+<ol class="mcq-opts">
+<li data-key="a">Only the current access token, for at most 15 minutes, because the refresh token is isolated.<span class="why">That is the single-execution theft. The attacker is not limited to the app’s own tokens.</span></li>
+<li data-key="b">A complete new set of tokens, including a refresh token of their own, by running a silent authorization flow in a hidden iframe.<span class="why">Right. The app is a public client, so the attacker can start its own flow with the app’s client_id and its own verifier, read the code from the same-origin frame, and redeem it elsewhere. RFC 10017 §5.1.3 says no frontend storage mechanism stops this.</span></li>
+<li data-key="c">Nothing, because Web Workers cannot be reached from the page.<span class="why">The page can message the worker, and the worker hands it access tokens on request; that is how the app itself gets them.</span></li>
+<li data-key="d">The user’s password, because the iframe shows the sign-in form.<span class="why">With silent sign-in no form is shown. The identity provider’s session cookie is used, and it is HttpOnly on the identity provider’s origin.</span></li>
+</ol>
+</div>
+
+<div class="widget" data-widget="token-explorer">
+<h4>Where do the tokens live? An attacker explorer</h4>
+<p>Pick an architecture and an attacker capability. The result uses WorkSphere’s Stage 3 lifetimes: access tokens 15 minutes, refresh tokens 30 days and not rotating, web sessions 7 days idle and 30 days absolute. Everything here is computed in your browser from fixed text; nothing is sent or stored.</p>
+<div class="controls">
+  <label>Architecture<select name="arch">
+    <option value="spa-ls" selected>SPA, tokens in localStorage</option>
+    <option value="spa-mem">SPA, access token in memory, refresh token in a Web Worker</option>
+    <option value="tmb">Token-mediating backend</option>
+    <option value="bff">BFF with an HttpOnly session cookie</option>
+    <option value="ssr">Server-rendered with a session (WorkSphere)</option>
+  </select></label>
+  <label>Attacker capability<select name="attacker">
+    <option value="xss" selected>Script injected into the page (XSS)</option>
+    <option value="ext">Malicious browser extension with access to the site</option>
+    <option value="net">On-path network attacker who cannot break TLS</option>
+    <option value="laptop">Stolen laptop with a readable browser profile</option>
+    <option value="csrf">A cross-site page the user visits (CSRF)</option>
+  </select></label>
+</div>
+<dl class="results">
+  <div><dt>Attacker obtains</dt><dd data-out="gets">Access and refresh tokens</dd></div>
+  <div><dt>Usable from</dt><dd data-out="where">Anywhere</dd></div>
+  <div><dt>For how long</dt><dd data-out="time">Up to 30 days</dd></div>
+</dl>
+<p class="verdict" data-out="why">One line of injected JavaScript reads localStorage and sends both tokens away. The refresh token mints new access tokens from the attacker’s machine until it expires or is revoked, long after Dana closes the tab. The attacker could also run a new silent flow for a fresh set.</p>
+</div>
+
+<p>Three results in the lab surprise most engineers. A malicious extension with access to the site can read HttpOnly cookies through the browser’s extension cookie API, so HttpOnly is a defense against page script, not against software the user installed with broad permissions. A stolen laptop with a readable profile exposes persistent session cookies too: RFC 10017 §8.6 notes that browser storage is not guaranteed to be encrypted at rest and that malware increasingly harvests browser profiles. And the network attacker obtains nothing in any architecture, as long as every hop is HTTPS with HSTS: the architectures differ in what the endpoint leaks, not in what the wire leaks.</p>
+
+<h2 id="silent">Third-party cookies and the end of iframe silent renewal</h2>
+<p>A browser-based OAuth client has a renewal problem: when its access token expires, it needs a new one without sending the user through a full-page sign-in. For years the common answer was <b>silent renewal</b>: load the authorization endpoint with <code>prompt=none</code> in a hidden iframe. If the user still had a session at the identity provider, the iframe received a code, the app exchanged it, and nobody saw anything. This depends on one browser behavior: the identity provider’s session cookie being sent inside an iframe embedded in another site, which makes it a third-party cookie.</p>
+
+<script type="text/x-seq" data-id="fig-silent-renew" data-title="Silent renewal in a hidden iframe, blocked third-party cookies, and the same flow run by an attacker" data-caption="Silent renewal works only when the browser sends the identity provider’s cookie inside a cross-site iframe. Where it still works, an injected script can use it too, to mint its own tokens." data-scenes="allowed=Third-party cookies sent|blocked=Third-party cookies blocked|xss=Injected script runs it">
+actors: SPA page | Hidden iframe | login.idhost.example
+boundary: Hidden iframe
+note SPA page : access token expires soon || The SPA at <code>app.example</code> uses an identity provider on another site, as many SaaS products do. It wants a new token without interrupting the user. ## SPA holds: access token (expiring); IdP cookie in iframe: depends on the browser
+[allowed blocked] SPA page -> Hidden iframe : add iframe /authorize?prompt=none @ prompt=none || The app creates an invisible frame pointing at the authorization endpoint, with a fresh PKCE challenge and state.
+[allowed] Hidden iframe -> login.idhost.example : GET /authorize + IdP cookie @ GET + IdP cookie || The browser treats the frame’s request as third-party but still attaches the identity provider’s session cookie. ## IdP cookie in iframe: sent
+[allowed] login.idhost.example --> Hidden iframe : 302 redirect_uri?code=C @ 302 ?code=C || The user has a live session, so the server issues a code with no page shown.
+[allowed] Hidden iframe -> SPA page : code returned to the app @ code C || The frame lands on the app’s redirect URI, which is same-origin with the page, and passes the code up.
+[allowed] SPA page -> login.idhost.example : POST /token code + verifier {ok} @ code + verifier || A new access token arrives. The user saw nothing. ## SPA holds: new access token
+[blocked] Hidden iframe -> login.idhost.example : GET /authorize, no cookie {err} @ GET, no cookie || The browser withholds or partitions the cookie: in the frame’s partition the identity provider has never seen this user. ## IdP cookie in iframe: blocked or partitioned (empty)
+[blocked] login.idhost.example --> Hidden iframe : 302 ?error=login_required {err} @ login_required {err} || Without a session the server cannot answer silently, and <code>prompt=none</code> forbids showing a page.
+[blocked] note SPA page : full-page redirect to sign in {err} || The app must navigate the whole window to the identity provider. Unsaved work on the board is at risk unless the app saves it first.
+[xss] note SPA page : injected script adds its own frame {err} || The attacker ignores the app’s tokens. It builds an authorization request with the app’s public client_id and its own verifier. ## Attacker holds: its own verifier
+[xss] SPA page -> Hidden iframe : /authorize?prompt=none {err} @ attacker’s request {err} || The frame is indistinguishable from the app’s own renewal frame.
+[xss] Hidden iframe -> login.idhost.example : GET /authorize + IdP cookie @ GET + IdP cookie || Where third-party cookies are allowed, the user’s session at the identity provider answers this request too.
+[xss] login.idhost.example --> Hidden iframe : 302 redirect_uri?code=C′ @ 302 ?code=C′ || A valid code for the app’s client, bound to the attacker’s challenge.
+[xss] Hidden iframe -> SPA page : script reads the frame URL {err} @ code C′ {err} || Same-origin frames are readable by the page’s script, including the attacker’s. The code goes to Eve’s server, which redeems it as the public client. ## Attacker holds: its own access and refresh tokens
+</script>
+
+<p>Browsers changed this behavior at different times and to different degrees. As checked in October 2026:</p>
+<ul>
+<li><b>Safari</b> has blocked third-party cookies by default since 2020, as part of WebKit’s Intelligent Tracking Prevention.</li>
+<li><b>Firefox</b> has enabled Total Cookie Protection for all users by default since 2022. It partitions cookies by top-level site, so an identity provider’s iframe on <code>app.example</code> sees a separate, empty cookie jar rather than the user’s session.</li>
+<li><b>Chrome</b> planned to phase third-party cookies out and then reversed course. In April 2025 Google announced it would keep its current approach of letting users choose in Chrome’s settings and would not roll out a standalone prompt; Incognito mode blocks third-party cookies by default. In October 2025 it announced retiring most Privacy Sandbox APIs while continuing to support CHIPS (partitioned cookies) and FedCM. In ordinary Chrome profiles third-party cookies therefore remain allowed by default unless the user or an enterprise policy blocks them.</li>
+</ul>
+<p>The practical result is that iframe silent renewal against a cross-site identity provider fails for a large share of users, and for any given user it depends on their browser and settings. It is not a mechanism to design on. <span class="claim ctx">Context-dependent</span> A same-site identity provider changes the picture: <code>id.worksphere.example</code> and <code>app.worksphere.example</code> share the site <code>worksphere.example</code>, so the identity provider’s cookies in a WorkSphere iframe are not third-party cookies. That is a reason the cookie restrictions matter less to WorkSphere, not a reason to adopt iframe renewal; the third scene shows why.</p>
+<p>Where iframe renewal broke, browser-based clients moved to refresh tokens. RFC 10017 says so directly: third-party cookie blocking made refresh tokens in browser apps “significantly more attractive”, and authorization servers that issue them MUST rotate them or sender-constrain them, MUST bound their lifetime, and MUST NOT extend a rotated token’s lifetime past the original. That moves the problem rather than removing it: a long-lived credential now lives in the browser, which is the exposure the lab showed. A BFF or a server-rendered app has none of these problems, because its tokens are refreshed server-to-server and its own session is a first-party cookie.</p>
+
+<div class="mcq" data-qid="spa-bff-server-rendered-q2" data-answer="a">
+<p class="mcq-q">A SPA’s silent renewal works for every tester in Chrome but signs Safari and Firefox users out after the first access token expires. What is the most likely cause?</p>
+<ol class="mcq-opts">
+<li data-key="a">The identity provider is on another site, and those browsers block or partition its cookies in the hidden iframe, so it answers <code>login_required</code>.<span class="why">Right. Ordinary Chrome profiles still send third-party cookies by default (checked October 2026); Safari blocks them and Firefox partitions them.</span></li>
+<li data-key="b">Safari and Firefox do not support PKCE.<span class="why">PKCE is computed by the app and checked by the server. Every current browser can run it.</span></li>
+<li data-key="c">The access token lifetime is shorter in those browsers.<span class="why">The identity provider sets the lifetime; it does not depend on the browser.</span></li>
+<li data-key="d">The SameSite attribute of the app’s own session cookie is too strict.<span class="why">A pure SPA has no session cookie of its own. The cookie that matters belongs to the identity provider.</span></li>
+</ol>
+</div>
+
+<h2 id="bff">The BFF in detail</h2>
+<p>If WorkSphere ever ships a separate React front end, the BFF is the design RFC 10017 recommends for it. The pattern has three responsibilities: be the confidential client, keep tokens in a cookie-based session, and forward API calls with the token attached. The figure traces the login, an API call, and two attacks.</p>
+
+<script type="text/x-seq" data-id="fig-bff-flow" data-title="BFF login, a proxied API call, a cross-site request and an injected script" data-caption="The browser never sees a token. Cross-site requests fail on SameSite and the custom header. An injected script can still use the BFF while the page runs, which is client hijacking, not token theft." data-scenes="login=Login|call=API call|csrf=Cross-site request|xss=Injected script">
+actors: Browser | app (BFF) | id.worksphere.example | api.worksphere.example
+boundary: Browser
+[login] Browser -> app (BFF) : GET /bff/login @ GET /bff/login || The board finds no session and navigates the window to the BFF’s login route. A navigation, not a fetch, so the redirects that follow are ordinary. ## Browser holds: no session; BFF holds: nothing for Dana
+[login] app (BFF) -> id.worksphere.example : POST /par + private_key_jwt @ POST /par || The BFF pushes the authorization request (Chapter 17) and authenticates with its key. The browser never sees the parameters.
+[login] app (BFF) --> Browser : 302 /authorize?request_uri + __Host-ws_txn @ 302 + txn cookie || The transaction cookie holds state, nonce and verifier for this attempt, for ten minutes.
+[login] Browser -> id.worksphere.example : GET /authorize, sign in @ sign in || Dana signs in at the identity provider: password, second factor, or an existing session there.
+[login] id.worksphere.example --> Browser : 302 /auth/callback?code&state&iss @ 302 ?code=C || The code returns to the BFF’s registered callback on app.worksphere.example.
+[login] Browser -> app (BFF) : GET /auth/callback + __Host-ws_txn @ code + txn cookie || The BFF validates state and iss against the transaction cookie, then deletes it.
+[login] app (BFF) -> id.worksphere.example : POST /token code + verifier + key @ code + verifier + key || Client authentication plus PKCE: a stolen code is useless to anyone without the BFF’s private key.
+[login] id.worksphere.example --> app (BFF) : tokens {ok} @ access, ID, refresh || The BFF validates the ID token, seals the tokens with the secret manager’s key, and stores them in a new session row. ## BFF holds: sealed tokens in session S
+[login] app (BFF) --> Browser : 303 /board + Set-Cookie session @ Set-Cookie S || New session identifier at login (Chapter 5). The cookie is Secure and HttpOnly. ## Browser holds: session cookie S only
+[call] Browser -> app (BFF) : GET /bff/api/projects/p_19 @ cookie + X-WS-CSRF: 1 || The board’s fetch sends the cookie automatically and adds the static header. Same origin, so no preflight.
+[call] note app (BFF) : session → token; path allowlisted || The BFF checks the header and Sec-Fetch-Site, looks up the session, refreshes the access token if it expires within a minute, and maps the path to one allowed API route.
+[call] app (BFF) -> api.worksphere.example : GET /v1/projects/p_19 + Bearer @ Bearer AT || The cookie is stripped. The API sees an ordinary bearer request for Dana from <code>ws-web</code>.
+[call] api.worksphere.example --> app (BFF) : 200 project p_19 @ 200 JSON || The API validates the token and enforces authorization itself. The BFF is not an authorization point.
+[call] app (BFF) --> Browser : 200 JSON, no token {ok} @ 200 JSON || Only the response body goes back. Tokens never leave the server.
+[csrf] Browser -> app (BFF) : POST /bff/api/…/archive from evil.example {err} @ cross-site POST {err} || A hidden form on Eve’s page targets the BFF. A form cannot add custom headers, and a cross-site fetch with one would need a preflight the BFF refuses.
+[csrf] note app (BFF) : no cookie, no header: reject {ok} || SameSite kept the cookie off the cross-site POST, and the missing header and <code>Sec-Fetch-Site: cross-site</code> each fail the check on their own.
+[csrf] app (BFF) --> Browser : 403 Forbidden {ok} @ 403 || Nothing was forwarded to the API. The rejection is logged with a request ID.
+[xss] note Browser : injected script runs in the page {err} || One unescaped comment field executes Eve’s script inside app.worksphere.example. ## Script can read: page data, not the cookie
+[xss] Browser -> app (BFF) : fetch /bff/api/… + header {err} @ same as the app {err} || The script sends what the app would send. The browser adds the cookie; the script adds the header.
+[xss] app (BFF) -> api.worksphere.example : forwarded with Bearer @ Bearer AT || The BFF cannot tell this request from a legitimate one. Neither can anything else.
+[xss] app (BFF) --> Browser : 200 data to the script {err} @ data to Eve {err} || The script reads Dana’s projects and sends them away. When Dana closes the tab, the attack stops: Eve holds no credential. ## Eve holds: data seen so far, no token
+</script>
+
+<p>The RFC’s requirements for the BFF are specific, and most of them are things WorkSphere’s server already does for its own session:</p>
+<ul>
+<li><span class="claim req">Requirement</span> The BFF MUST be a confidential client and MUST use the Authorization Code grant. Its cookies MUST be <code>Secure</code> and <code>HttpOnly</code>; they SHOULD be <code>SameSite=Strict</code>, have <code>Path=/</code>, no <code>Domain</code>, and a name with a prefix showing the cookie was set by HTTP, such as <code>__Host-Http-</code>, which comes from the work-in-progress layered cookies draft (Chrome supports it from version 140; check other browsers before relying on it, as of October 2026).</li>
+<li><span class="claim req">Requirement</span> The BFF MUST implement a proper CSRF defense. SameSite alone falls short when other applications share the site, and CORS alone is bypassed by requests that need no preflight. The RFC’s suggested pattern: the BFF SHOULD require a static custom request header, and if it does, MUST check it on every request; framework anti-forgery tokens are an alternative.</li>
+<li><span class="claim req">Requirement</span> The BFF MUST validate destinations before forwarding: an explicit allowlist of resource servers, strict validation for dynamic paths, and ideally per-endpoint methods. A proxy that forwards wherever the path says will attach Dana’s access token to a request to Eve’s server.</li>
+<li><span class="claim ctx">Context-dependent</span> When client-side sessions carry tokens inside the cookie, the BFF SHOULD encrypt them. WorkSphere keeps tokens in the server-side session row instead, encrypted at rest.</li>
+</ul>
+<p>The trace shows the second hop, which is the only place a token appears:</p>
+<pre data-lang="http" data-kind="trace" data-title="A proxied call: the browser to the BFF, then the BFF to the API">
+GET /bff/api/projects/p_19 HTTP/1.1
+Host: app.worksphere.example
+Cookie: __Host-ws_sid=EXAMPLE-r8Jv2nQ0x-NOT-REAL
+X-WS-CSRF: 1
+Sec-Fetch-Site: same-origin
+Sec-Fetch-Mode: cors
+Accept: application/json
+
+GET /v1/projects/p_19 HTTP/1.1
+Host: api.worksphere.example
+Authorization: Bearer eyJhbGciOiJFUzI1NiIsImtpZCI6IndzLTIwMjYtMTAiLCJ0eXAiOiJhdCtqd3QifQ.EXAMPLE.EXAMPLE
+Accept: application/json
+X-Request-Id: req_7f3a-EXAMPLE
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+</pre>
+
+<h3 id="code">Flawed and fixed: the token in the page versus the proxy route</h3>
+<p>Maya’s prototype, reduced to the part that matters:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="board/api.ts: the prototype">
+export async function onLogin(tokens: TokenResponse) {
+  localStorage.setItem('ws_tokens', JSON.stringify(tokens)); // ✗ readable by every script on the origin
+}
+
+export async function getProject(id: string) {
+  const { access_token } = JSON.parse(localStorage.getItem('ws_tokens') ?? '{}');
+  return fetch(`https://api.worksphere.example/v1/projects/${id}`, {
+    headers: { Authorization: `Bearer ${access_token}` },     // ✗ the page holds a bearer credential
+  });
+}
+</pre>
+<p>Nothing in it is a bug in the usual sense: it works, it has no CSRF exposure, and the API validates everything. The flaw is architectural. Every script that ever runs on <code>app.worksphere.example</code>, including every dependency of the board and any XSS anywhere on the origin, can read a 30-day refresh token. The corrected version keeps the board’s code almost identical and moves the credential behind a same-origin route:</p>
+<pre data-lang="ts" data-kind="fixed" data-title="board/api.ts: the board calls its own origin">
+export async function getProject(id: string) {
+  const res = await fetch(`/bff/api/projects/${encodeURIComponent(id)}`, {
+    headers: { 'X-WS-CSRF': '1', Accept: 'application/json' }, // ✓ static header; the cookie is added by the browser
+    credentials: 'same-origin',
+  });
+  if (res.status === 401) location.assign('/bff/login?returnTo=' + encodeURIComponent(location.pathname));
+  return res;
+}
+</pre>
+<pre data-lang="ts" data-kind="illustrative" data-title="server/bff-proxy.ts: framework-neutral proxy handler">
+// One entry per API route the board may use. Anything else is refused.
+const ROUTES: Record&lt;string, { method: string; target: (p: string[]) => string }&gt; = {
+  'GET projects/:id':         { method: 'GET',   target: ([id]) => `/v1/projects/${id}` },
+  'PATCH projects/:id/tasks': { method: 'PATCH', target: ([id]) => `/v1/projects/${id}/tasks` },
+};
+const API = 'https://api.worksphere.example';               // ✓ one fixed upstream origin
+
+export async function bffProxy(req: Req, res: Res) {
+  if (req.get('X-WS-CSRF') !== '1' || req.get('Sec-Fetch-Site') === 'cross-site')
+    return res.status(403).end();                            // ✓ CSRF defense on every route
+  const session = await authenticate(req);                   // Part I middleware: lookup, expiry, status
+  if (!session) return res.status(401).end();
+
+  const match = matchRoute(ROUTES, req.method, req.params.path); // ✓ allowlist, ids validated as [A-Za-z0-9_]+
+  if (!match) return res.status(404).end();
+
+  const accessToken = await tokensFor(session).fresh();      // unseal; refresh server-side if near expiry
+  const upstream = await fetch(API + match.target(match.params), {
+    method: match.method,
+    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json',
+               'X-Request-Id': req.id },                     // ✓ the cookie is not forwarded
+    body: match.method === 'GET' ? undefined : JSON.stringify(req.body),
+  });
+  res.status(upstream.status).type('application/json').send(await upstream.text()); // ✓ body only, no token
+}
+</pre>
+<p><b>Assumptions.</b> The board is served from <code>app.worksphere.example</code>, so the BFF routes are same-origin and need no CORS. <code>tokensFor(session)</code> reads the sealed tokens that the login callback stored, with the key from the secret manager. <b>Required configuration:</b> the API must accept tokens for <code>ws-web</code> with the scopes the board uses; the BFF needs outbound access to the API only. <b>Left out on purpose:</b> streaming large responses, upstream timeouts and error mapping, per-user rate limits (the RFC notes the API will see all users arrive from the BFF’s addresses), and refresh concurrency across instances (Part V). <b>How to test:</b> assert that no response from <code>/bff/</code> ever contains <code>eyJ</code> or the refresh-token prefix; send a request without the header, with <code>Sec-Fetch-Site: cross-site</code>, and with a path outside the allowlist (including <code>../</code> and an absolute URL), and assert 403 or 404 with no upstream call; search the built JavaScript bundle for token-shaped strings.</p>
+
+<h3 id="nextjs">If the front end is Next.js</h3>
+<p>Frameworks that run code on the server make the BFF a folder in the same project. In Next.js’s App Router, a route handler can be the proxy and a Server Action can perform a mutation, both running on the server with access to the session and the sealed tokens. Two framework behaviors decide whether that stays safe.</p>
+<p><b>Environment variables.</b> Next.js inlines any variable prefixed <code>NEXT_PUBLIC_</code> into the JavaScript sent to the browser at build time. A secret with that prefix is published to every visitor, and it stays in every cached bundle after you rotate it.</p>
+<pre data-lang="ts" data-kind="flawed" data-title="app/integrations/orbit-connect.tsx">
+'use client';
+// ✗ NEXT_PUBLIC_ values are inlined into the browser bundle at build time
+const ORBIT_CLIENT_SECRET = process.env.NEXT_PUBLIC_ORBIT_CLIENT_SECRET;
+
+export function ConnectOrbit() {
+  return &lt;button onClick={() => startOrbitFlow({ clientSecret: ORBIT_CLIENT_SECRET })}&gt;Connect calendar&lt;/button&gt;;
+}
+</pre>
+<pre data-lang="ts" data-kind="fixed" data-title="app/bff/api/[...path]/route.ts and lib/tokens.ts">
+// lib/tokens.ts
+import 'server-only';                                         // ✓ build fails if a client component imports this
+export async function accessTokenFor(sessionCookie: string | undefined) { /* lookup, unseal, refresh */ }
+
+// app/bff/api/[...path]/route.ts
+import { cookies, headers } from 'next/headers';
+import { accessTokenFor } from '@/lib/tokens';
+
+export async function GET(_req: Request, ctx: { params: Promise&lt;{ path: string[] }&gt; }) {
+  const h = await headers();
+  if (h.get('x-ws-csrf') !== '1') return new Response(null, { status: 403 });
+  const target = allowlisted('GET', (await ctx.params).path); // same allowlist as the neutral version
+  if (!target) return new Response(null, { status: 404 });
+  const token = await accessTokenFor((await cookies()).get('__Host-ws_sid')?.value);
+  if (!token) return new Response(null, { status: 401 });
+  const upstream = await fetch(`https://api.worksphere.example${target}`, {
+    headers: { Authorization: `Bearer ${token}` }, cache: 'no-store',  // ✓ never cache per-user data
+  });
+  return new Response(upstream.body, { status: upstream.status, headers: { 'Content-Type': 'application/json' } });
+}
+// Secrets: ORBIT_CLIENT_SECRET (no prefix) is read only in server code. ✓
+</pre>
+<p><b>Server Actions are endpoints.</b> Next.js documents that it compares the <code>Origin</code> header of a Server Action request with the host and aborts on a mismatch, which is a useful CSRF control. It does not authenticate or authorize anything: every action must check the session and call the same authorization decision as any other route, because any client can POST to it. The same holds for data passed from server components to client components: whatever is serialized into the page is readable by page script, so pass a data transfer object, never a token or a session row.</p>
+
+<h2 id="decision">WorkSphere’s decision</h2>
+<p>The team ran the ten-step comparison for the board. The current state works: server-rendered pages, a first-party session, tokens sealed server-side. The new requirement is interactivity on one screen, not a new client type. The alternatives were Maya’s SPA, a token-mediating backend, a separate BFF service, and keeping the server-rendered app while turning the board into a React island that calls same-origin JSON routes.</p>
+<div class="dialogue">
+<p data-who="Leo">Does the island version feel as fast as Maya’s prototype?</p>
+<p data-who="Maya">In the test, yes. Drag and drop updates the board immediately and saves in the background. The extra hop through our server costs about the same as the CORS preflight my version needed.</p>
+<p data-who="Daniel">Then what would make us revisit it?</p>
+<p data-who="Nina">A front end hosted somewhere our server is not, or a requirement to call another company’s API from the browser. Until then, no token belongs in the page.</p>
+</div>
+<div class="note brief"><p><span class="label">ADR-WEB-1: The web front end stays server-rendered and is its own BFF.</span> Context: the board needs client-side interactivity; RFC 10017 recommends against browser-held tokens for business applications; Part I’s session code works and is tested. Decision: keep <code>ws-web</code> server-rendered; tokens obtained at login stay sealed in the session row, encrypted at rest and refreshed server-side; interactive screens are React islands calling same-origin JSON routes under <code>/bff/</code> authenticated by <code>__Host-ws_sid</code>, with a static <code>X-WS-CSRF</code> header and the Fetch Metadata check on every route; any proxying to the API uses an explicit allowlist. The session cookie stays <code>SameSite=Lax</code> rather than the RFC’s recommended Strict, because people reach WorkSphere by links in email and chat and Strict would make those first page loads appear logged out; the custom header and Fetch Metadata check make up for it on JSON routes. The <code>__Host-</code> prefix is kept until <code>__Host-Http-</code> is supported in the browsers WorkSphere serves. Consequences: no token ever reaches page script; XSS remains a full compromise of the open tab, so CSP and output encoding stay mandatory (<x-ch to="browser-attacks"></x-ch>); every board call adds a server hop. Revisit when: a front end must be hosted separately from the app server (then a dedicated BFF), the browser must call third-party APIs directly with user tokens (token-mediating backend or the third party’s own BFF), or offline use becomes a requirement.</p></div>
+<p><b>When the choice would differ.</b> A pure SPA is a reasonable choice for an application with no backend of its own and low-sensitivity data, accepting the XSS exposure and investing in CSP, short lifetimes and rotation. A token-mediating backend fits when the browser must call several APIs on other domains with low latency and a full proxy is impractical. A separate BFF service fits when the front end is deployed to a CDN or static host and the API is a separate team’s. None of these applies to WorkSphere’s web app today, and Part VIII revisits the question when the monolith splits.</p>
+
+<h2 id="guides">Decision guides for web front ends</h2>
+<p>Decision guides 1, 2 and 3: a traditional server-rendered app, a React SPA calling its own API, and a Next.js-style app with server-side capabilities. Each result states its assumptions, the alternatives, the disadvantages and what would change it.</p>
+<div class="dtree">
+<h4>Where should tokens live for this web front end?</h4>
+<script type="application/json">{"start":"a","nodes":{
+"a":{"q":"What kind of web front end is it?","opts":[["Server-rendered pages (guide 1)","s1"],["A React SPA calling its own API (guide 2)","b"],["Next.js or similar, with server-side code (guide 3)","n1"]]},
+"s1":{"q":"Does the app need OAuth tokens to call an API on behalf of the user?","opts":[["No, it reads its own database","r-ssr"],["Yes, an API it or a partner runs","r-ssr-bff"]]},
+"b":{"q":"Can a small server component run on the same site as the SPA?","opts":[["Yes","r-bff"],["No, static hosting only","c"]]},
+"c":{"q":"Is the data business, sensitive or personal?","opts":[["Yes","r-host-bff"],["No, low sensitivity","r-spa"]]},
+"n1":{"q":"Must the browser call APIs on other sites directly, with user tokens?","opts":[["No","r-next"],["Yes, for latency or because the API is external","r-tmb"]]},
+"r-ssr":{"r":"Server-side session, no tokens in the browser","body":"<p>Use OIDC to sign in if you have an identity provider, then an HttpOnly session cookie (RFC 10017 §7.1). <b>Assumptions:</b> pages and data are served by the same server. <b>Alternatives:</b> any token-based design adds complexity without a benefit here. <b>Disadvantages:</b> CSRF defenses on every state-changing route; sessions need a shared store. <b>Changes if:</b> a separately hosted front end or a native client appears.</p>"},
+"r-ssr-bff":{"r":"Server-rendered app as its own BFF (WorkSphere)","body":"<p>Keep the session; store the tokens from login server-side, sealed and tied to it; call the API from the server; add same-origin JSON routes for interactive islands. <b>Assumptions:</b> the app server can reach the API. <b>Alternatives:</b> a separate BFF service, a SPA. <b>Disadvantages:</b> every interactive call adds a hop; the server stores tokens and must protect them at rest. <b>Changes if:</b> the front end moves to a static host or must call third-party APIs from the browser.</p>"},
+"r-bff":{"r":"BFF on the same site","body":"<p>The BFF is a confidential client, keeps tokens in a session, proxies through an allowlist, and requires a custom header for CSRF. <b>Assumptions:</b> you can run and scale a server component. <b>Alternatives:</b> token-mediating backend (lighter, exposes access tokens), browser-based client (simplest, most exposed). <b>Disadvantages:</b> latency and load of the proxy; one more component. <b>Changes if:</b> the API is on another company’s domain and cannot be proxied.</p>"},
+"r-host-bff":{"r":"Add a server component anyway","body":"<p>For business or personal data, RFC 10017 does not recommend a browser-only client. Host a small BFF (serverless functions on the same site count). <b>Disadvantages:</b> you now operate a backend. <b>Changes if:</b> the identity provider and API offer sender-constrained tokens and you accept the silent-flow risk explicitly.</p>"},
+"r-spa":{"r":"Browser-based OAuth client, carefully","body":"<p>Authorization Code with PKCE in the browser; access token in memory; refresh token isolated in a Web Worker if issued, with rotation and a bounded lifetime (RFC 10017 MUSTs for the server); strict CSP. <b>Assumptions:</b> low-sensitivity data; you accept that XSS can mint new tokens. <b>Disadvantages:</b> renewal through iframes fails with cross-site identity providers in many browsers. <b>Changes if:</b> the data becomes sensitive.</p>"},
+"r-next":{"r":"Use the server side as the BFF","body":"<p>Route handlers and Server Actions hold tokens server-side, tied to an HttpOnly session; client components receive data only; secrets never use NEXT_PUBLIC_; token code imports server-only. <b>Assumptions:</b> the app runs with a server runtime, not as a static export. <b>Disadvantages:</b> Server Actions are public endpoints that need authentication and authorization like any route. <b>Changes if:</b> you deploy as a static export (then guide 2 applies).</p>"},
+"r-tmb":{"r":"Token-mediating backend, or proxy the hot paths","body":"<p>The server is the confidential client and keeps the refresh token; the browser receives short-lived, narrowly scoped access tokens (downscoped where possible). <b>Disadvantages:</b> XSS can steal access tokens and request new ones while the page runs. <b>Alternatives:</b> proxy only the calls that need user tokens through the server. <b>Changes if:</b> the latency need goes away; RFC 10017 says to prefer a full BFF when you can.</p>"}
+}}</script>
+<p class="dt-static">In short: a server-rendered app keeps its session and, if it needs API tokens, holds them server-side as its own BFF; a React SPA should have a same-site BFF, and only a low-sensitivity app should hold tokens in the browser; a Next.js app with a server runtime uses its server side as the BFF and keeps secrets out of NEXT_PUBLIC_ variables; a token-mediating backend is the fallback when the browser must call other sites directly.</p>
+</div>
+
+<div class="exercise" data-best="c">
+<h4>A second front end for Acme</h4>
+<p>Acme’s IT team wants a custom dashboard for its 3,000 employees showing WorkSphere project status beside data from Acme’s own systems. Acme will build it as a React app hosted on Acme’s static hosting at <code>dash.acme.example</code>, calling <code>api.worksphere.example</code>. Data is business-confidential. Acme’s employees sign in through Acme’s SAML identity provider via WorkSphere’s identity provider (Stage 4). Acme can run small serverless functions on the same site. What should WorkSphere recommend and register?</p>
+<ol class="ex-options">
+<li data-key="a">A public client for the SPA, tokens in localStorage so the dashboard survives reloads.<div class="ex-note">Simplest, and RFC 10017 explicitly does not recommend it for business applications: XSS on Acme’s dashboard yields 30-day refresh tokens for WorkSphere data.</div></li>
+<li data-key="b">A public client, access token in memory, refresh token in a Web Worker, silent renewal in an iframe.<div class="ex-note">Better storage, but XSS can still run a new flow for its own tokens, and the iframe renewal against <code>id.worksphere.example</code> is cross-site from <code>dash.acme.example</code>, so Safari and Firefox users fall back to full-page sign-in.</div></li>
+<li data-key="c">A BFF in Acme’s serverless functions on <code>dash.acme.example</code>, registered as a confidential client with <code>private_key_jwt</code>, holding tokens in its session and proxying an allowlist of WorkSphere API routes.<div class="ex-note">No tokens in the browser, first-party session cookie on Acme’s own site, unaffected by third-party cookie rules. Costs: Acme operates the BFF and its key; WorkSphere sees all requests from Acme’s function addresses, so rate limits must be per user and per client.</div></li>
+<li data-key="d">Give Acme a WorkSphere API key with read access to the workspace, embedded in the dashboard.<div class="ex-note">A static secret in a browser bundle, readable by every visitor, with workspace-wide authority and no per-user authorization. It breaks least privilege and auditing.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>It keeps WorkSphere tokens off the employees’ browsers, keeps per-user authorization at WorkSphere’s API, and makes Acme’s component a confidential client that WorkSphere can identify, scope (<code>projects:read</code> only) and revoke. The assumption is that Acme can operate a server component and protect its key.</p>
+<h5>When this changes</h5>
+<p>If the dashboard shows only data that is not sensitive and Acme cannot run any server code, B with strict CSP and rotating refresh tokens is the fallback, with the risk documented. If Acme’s dashboard only needs aggregate data with no user context, a machine client with Client Credentials and its own scope fits better (<x-ch to="machine-identity"></x-ch>).</p>
+<h5>Common interview mistakes</h5>
+<p>Treating “in memory” as solving XSS; forgetting that the iframe renewal is cross-site here; calling the BFF an authorization layer (the API still decides); proposing a shared API key.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “For a business SPA on its own domain I’d put a BFF on that domain: a confidential client that keeps tokens server-side, gives the browser an HttpOnly, SameSite cookie, requires a custom header for CSRF and proxies an allowlist of API routes. XSS can still act through the open page, so CSP matters, but nobody leaves with a refresh token, and third-party cookie rules don’t affect a first-party session.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="spa-bff-server-rendered-q3" data-answer="c">
+<p class="mcq-q">A developer adds <code>NEXT_PUBLIC_API_SIGNING_KEY</code> to the environment so a client component can sign requests. Rotating the key at the identity provider fixes the exposure, right?</p>
+<ol class="mcq-opts">
+<li data-key="a">Yes, rotation makes the old key useless and the new key is safe.<span class="why">If the new key also has the prefix, it is published in the next build. The design itself is the leak.</span></li>
+<li data-key="b">No, because Next.js encrypts public variables and rotation is unnecessary.<span class="why">Next.js inlines them as plain values into the JavaScript bundle.</span></li>
+<li data-key="c">Rotation is required, but not sufficient: the key must move to server-only code, because any NEXT_PUBLIC_ value is inlined into the browser bundle at build time.<span class="why">Right. Rotate the leaked key, purge cached bundles where possible, and move signing to a route handler or Server Action that imports a server-only module.</span></li>
+<li data-key="d">No, because the key is only exposed in development builds.<span class="why">Inlining happens in production builds too. That is the documented purpose of the prefix.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="http-browsers-and-trust"></x-ref>: cookies versus headers, HttpOnly versus JavaScript storage, and CSRF defenses, which this chapter applies per architecture.</li>
+<li><x-ref to="mobile-and-public-clients"></x-ref>: the other public client, and why the phone may hold tokens while the browser should not.</li>
+<li><x-ref to="callback-security"></x-ref>: the callback, PAR and the transaction cookie the BFF’s login uses.</li>
+<li><x-ref to="refresh-and-revocation"></x-ref>: rotation and lifetime bounds, which RFC 10017 requires for any refresh token held in a browser.</li>
+<li><x-ref to="browser-attacks"></x-ref>: XSS, CSP and Trusted Types, the controls that remain necessary in every architecture here.</li>
+<li><x-ref to="identity-propagation"></x-ref>: what changes when the server behind the BFF becomes several services.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>The architectures differ in where tokens live. That decides whether an attacker in the page leaves with credentials or can only act while the page is open.</li>
+<li>RFC 10017 (August 2026, BCP 212) ranks BFF, token-mediating backend and browser-based client in decreasing order of security, and recommends the BFF for business, sensitive and personal-data apps.</li>
+<li>No browser storage stops an injected script from running a new silent flow for a public client, or from proxying requests through the page.</li>
+<li>A BFF or server-rendered app does not make XSS harmless; it removes token theft. CSP and output encoding remain mandatory.</li>
+<li>BFF cookies MUST be Secure and HttpOnly, the BFF MUST defend against CSRF and MUST proxy only to an allowlist.</li>
+<li>Third-party cookie restrictions in Safari and Firefox broke iframe silent renewal with cross-site identity providers; Chrome still allows third-party cookies by default in ordinary profiles (checked October 2026). Do not design on iframe renewal.</li>
+<li>WorkSphere stays server-rendered and acts as its own BFF; interactive screens are React islands calling same-origin JSON routes.</li>
+<li>In Next.js, NEXT_PUBLIC_ values are published in the bundle; token code belongs in server-only modules, and Server Actions need authorization like any endpoint.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why is “we keep the access token in memory, not localStorage” a weaker defense than it sounds?</summary><p>It shortens exposure: nothing survives a reload or sits on disk. But an injected script runs in the same memory and can read the token through the same code paths the app uses, can ask whatever holds the refresh token for more, and, for a public client, can run a new silent flow and obtain a complete set of its own. It reduces single-execution theft, not the other scenarios.</p></details>
+<details><summary>The BFF validates the access token’s scopes before forwarding. Is that where WorkSphere’s authorization happens?</summary><p>No. The API validates the token and runs the authorization decision for every request, regardless of which client sent it. A BFF check can reject malformed calls early, but if it were the only check, any other client of the API would bypass it. Authorization belongs to the resource-owning service.</p></details>
+<details><summary>Why does a BFF need CSRF protection when a SPA calling the API with a bearer header does not?</summary><p>The BFF authenticates the browser with a cookie, which the browser attaches automatically to requests that other sites can trigger. A bearer header is added only by the app’s own code, so a cross-site page cannot make the browser send it. Moving tokens to the server trades token exfiltration risk for CSRF risk, which is the better trade because CSRF has reliable defenses.</p></details>
+<details><summary>WorkSphere keeps SameSite=Lax although RFC 10017 says the BFF SHOULD use Strict. Defend the deviation.</summary><p>Strict would drop the cookie on top-level navigations from other sites, so every link in an email or chat message would open WorkSphere looking logged out. Lax still keeps the cookie off cross-site POSTs and subresource requests. The RFC’s SHOULD allows deviations with a stated reason, and WorkSphere adds a custom header and the Fetch Metadata check on JSON routes, which cover what Strict would add there.</p></details>
+<details><summary>A malicious extension with access to app.worksphere.example is installed in Dana’s browser. Which architecture protects her best, and how well?</summary><p>None fully. The extension can read page data in all of them and can read HttpOnly cookies through the extension cookie API, so it can hijack a BFF or server-rendered session from elsewhere until the session is revoked or expires. In the SPA architectures it can also read the tokens. Server-side session revocation (sign out everywhere) and short idle timeouts limit the damage; preventing the install is outside the application’s control.</p></details>
+<details><summary>Why does a same-site identity provider (id.worksphere.example for app.worksphere.example) not rescue iframe silent renewal as a design?</summary><p>It does keep the identity provider’s cookies first-party in WorkSphere’s iframes, so renewal would work in more browsers. But renewal through an iframe is also the mechanism an injected script uses to mint its own tokens for a public client. The problem is the public client in the page, not only the cookie rules.</p></details>
+<details><summary>When would you choose a token-mediating backend over a BFF?</summary><p>When the browser must call one or more APIs on other domains directly, with latency or volume that a proxy cannot carry, and the data is sensitive enough that a browser-only client is unacceptable. The backend keeps the refresh token and can downscope access tokens, but XSS can still steal access tokens and ask for new ones while the page runs, so RFC 10017 asks you to rule out a full BFF first.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Aaron Parecki, Philippe De Ryck and David Waite, <a href="https://www.rfc-editor.org/rfc/rfc10017">RFC 10017: OAuth 2.0 for Browser-Based Applications</a> (BCP 212), August 2026. Attack scenarios (§5), BFF, token-mediating backend and browser-based client (§6), discouraged patterns (§7), token storage (§8). Published from <code>draft-ietf-oauth-browser-based-apps</code>; checked October 2026.</li>
+<li>Torsten Lodderstedt, John Bradley, Andrey Labunets and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025. Refresh token protection (§4.14) and the deprecation of the implicit grant.</li>
+<li>Anne van Kesteren and Johann Hofmann, <a href="https://datatracker.ietf.org/doc/draft-ietf-httpbis-layered-cookies/">Cookies: HTTP State Management Mechanism (layered cookies)</a>, Internet-Draft, work in progress. The <code>__Host-Http-</code> prefix cited by RFC 10017.</li>
+<li>Google, <a href="https://privacysandbox.google.com/blog/privacy-sandbox-next-steps">Next steps for Privacy Sandbox and tracking protections in Chrome</a>, April 22, 2025, and <a href="https://privacysandbox.google.com/blog/update-on-plans-for-privacy-sandbox-technologies">Update on plans for Privacy Sandbox technologies</a>, October 17, 2025. Checked October 2026.</li>
+<li>WebKit, <a href="https://webkit.org/blog/10218/full-third-party-cookie-blocking-and-more/">Full Third-Party Cookie Blocking and More</a>, March 2020.</li>
+<li>Mozilla, <a href="https://blog.mozilla.org/en/products/firefox/firefox-rolls-out-total-cookie-protection-by-default-to-all-users-worldwide/">Firefox rolls out Total Cookie Protection by default to all users worldwide</a>, June 2022.</li>
+<li>Vercel, Next.js documentation: <a href="https://nextjs.org/docs/app/guides/environment-variables">Environment variables</a> (NEXT_PUBLIC_ inlining) and <a href="https://nextjs.org/docs/app/guides/data-security">How to think about data security in Next.js</a> (server-only, Server Action origin check). Checked October 2026.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html">Cross-Site Request Forgery Prevention Cheat Sheet</a>, including custom request headers and Fetch Metadata.</li>
+</ol></section>

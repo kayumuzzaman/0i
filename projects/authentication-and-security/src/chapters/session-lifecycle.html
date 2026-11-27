@@ -1,0 +1,554 @@
+<!--meta
+{ "description": "How long a WorkSphere session lives and how it ends: SameSite Lax versus Strict, idle and absolute timeouts, stricter per-workspace policy enforced at access time, a logout that revokes on the server, which account events end which sessions, session hijacking, the Part I test plan and ADR-002.",
+  "lede": "Chapter 5 created a session; this chapter decides when it stops being trusted. Product wants month-long sessions, an enterprise prospect wants eight hours, and support wants “disable account” to mean something. We answer all three with one design: two timeouts, a per-workspace freshness check, logout and revocation that act on the server, and an honest account of what a stolen cookie can still do. Part I ends with its test plan and a cumulative review.",
+  "stage": "stage 1",
+  "updated": "2026-10-21" }
+-->
+
+<h2 id="why">Three requests on the same afternoon</h2>
+<p>The login works, sessions live in PostgreSQL, and every request checks the session row and the account status (<x-ref to="sessions"></x-ref>). Nobody has yet decided how long a session should last or what ends one, so the code holds placeholders: <code>POLICY.idleMs</code> and <code>POLICY.absoluteMs</code> are both 30 days, and logout clears the cookie. Then three messages arrive within an hour.</p>
+<div class="dialogue">
+<p data-who="Leo">People hate logging in. Can we keep them signed in for a month, like every other tool they use?</p>
+<p data-who="Nina">Acme’s security questionnaire says: sessions at most eight hours, thirty minutes idle, and an administrator must be able to end a user’s sessions at once.</p>
+<p data-who="Maya">And support asks what “disable account” does. Right now it sets a flag.</p>
+<p data-who="Daniel">Those are three views of one question: when does a session stop being trusted? Let’s answer them together, list the alternatives including keeping the 30-day placeholder, and then write the tests.</p>
+</div>
+<p>The limitation is plain once stated. A single global lifetime cannot satisfy Leo and Acme at the same time, because Dana belongs to both a small agency and to Acme with one browser session. A logout that only clears the browser’s copy of the cookie does not end anything a thief copied earlier. And without a decided list of events that end sessions, every incident becomes an argument. This chapter settles each in turn and records the result as ADR-002.</p>
+
+<h2 id="samesite">Lax or Strict for the session cookie</h2>
+<p><x-ref to="http-browsers-and-trust"></x-ref> set <code>SameSite=Lax</code> on <code>__Host-ws_sid</code> and promised a justification. The two values differ only when a request starts on another site. The case that matters for WorkSphere is a person clicking a project link in webmail, a chat tool or a calendar invitation:</p>
+<table>
+<thead><tr><th>What happens</th><th><code>Lax</code></th><th><code>Strict</code></th></tr></thead>
+<tbody>
+<tr><th>Dana clicks <code>https://app.worksphere.example/projects/p_19</code> in webmail</th><td>Cookie sent on the top-level GET; the project opens</td><td>Cookie not sent; she sees the login page although she is logged in, and a second click inside the site works</td></tr>
+<tr><th>An attacker’s page submits a form to WorkSphere (POST)</th><td>Cookie not sent</td><td>Cookie not sent</td></tr>
+<tr><th>An attacker’s page links to <code>GET /projects/p_19</code></th><td>Cookie sent: harmless, because GET changes no state</td><td>Cookie not sent</td></tr>
+<tr><th>A request from <code>worksphere-usercontent.example</code></th><td>Cross-site: not sent on subrequests or POST</td><td>Not sent</td></tr>
+<tr><th>A request from <code>www.worksphere.example</code></th><td>Same site: sent</td><td>Same site: sent</td></tr>
+</tbody>
+</table>
+<p><span class="claim trade">Trade-off</span> <code>Strict</code> blocks a little more, mainly cross-site top-level GETs that could leak information through timing, at a visible cost on every inbound link. Some applications use two cookies: a <code>Lax</code> one that allows reading and a <code>Strict</code> one required for state changes. WorkSphere keeps a single <code>Lax</code> cookie plus the explicit CSRF defenses from <x-ch to="http-browsers-and-trust"></x-ch> (no state change on GET, Fetch Metadata with an Origin fallback, form tokens). OWASP says session cookies must set <code>Strict</code> (preferred) or <code>Lax</code>, and treats either as defense in depth rather than a replacement for CSRF tokens, so this is a documented choice for usability, not an oversight. The last row of the table shows why SameSite alone is never the whole defense: it works by site, and a compromised sibling host on the same site is inside it.</p>
+
+<div class="mcq" data-qid="session-lifecycle-q1" data-answer="c">
+<p class="mcq-q">Leo proposes switching the session cookie to <code>SameSite=Strict</code> and removing the CSRF form tokens, “since Strict blocks cross-site requests”. What is the strongest objection?</p>
+<ol class="mcq-opts">
+<li data-key="a">Strict cookies are not sent on POST requests at all.<span class="why">They are sent on same-site POSTs. Only cross-site requests lose the cookie.</span></li>
+<li data-key="b">Browsers ignore <code>Strict</code> when <code>HttpOnly</code> is set.<span class="why">The attributes are independent.</span></li>
+<li data-key="c">SameSite is decided by site, so a request from a compromised or careless host on the same site still carries the cookie; and every inbound link would now land on a login page.<span class="why">Right. SameSite is defense in depth. The origin check and tokens cover same-site attackers, and Strict adds a usability cost that WorkSphere decided not to pay.</span></li>
+<li data-key="d">Strict breaks the <code>__Host-</code> prefix.<span class="why">The prefix constrains Domain, Path and Secure; it says nothing about SameSite.</span></li>
+</ol>
+</div>
+
+<h2 id="lifetime">When does a session end?</h2>
+<h3 id="browser-cookies">A browser “session cookie” is not a server session</h3>
+<p>A cookie without <code>Expires</code> or <code>Max-Age</code> is what browsers call a session cookie: it is meant to disappear when the browser session ends. In practice, browsers that “continue where you left off” restore such cookies after a restart, and many people never close the browser. <span class="claim impl">Implementation-specific</span> The browser therefore cannot be relied on to end anything. The server-side record is the only authority on whether a session is alive; the cookie’s own lifetime is a convenience at most, which is why <code>__Host-ws_sid</code> carries none.</p>
+
+<h3 id="idle-absolute">Idle and absolute timeouts</h3>
+<p>An <dfn>idle timeout</dfn> ends a session after a period with no requests; each request slides the window forward, which is why it is also called sliding expiration. An <dfn>absolute timeout</dfn> ends a session a fixed time after authentication, however active it has been. Each closes a gap the other leaves open. Step through the three scenes, drawn with Acme’s numbers.</p>
+
+<figure class="fig wide swap" id="fig-timeouts">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 262" role="img" aria-labelledby="fig-timeouts-t fig-timeouts-d">
+<title id="fig-timeouts-t">Idle and absolute timeouts on one working day</title>
+<desc id="fig-timeouts-d">A timeline from 09:00 to 19:00 with rows for Dana, for Eve and for the session, under a policy of 30 minutes idle and 8 hours absolute. In the first scene Dana stops at 11:15 and the session ends at 11:45 when the idle window lapses. In the second scene Dana works all day, the idle window keeps sliding, and the session still ends at 17:00 at the absolute cap. In the third scene an infostealer copies the cookie at 10:00 and Eve sends a request every 20 minutes, so the idle window never lapses and only the absolute cap ends her access at 17:00.</desc>
+<text class="tb" x="10" y="22">Policy: 30 min idle, 8 h absolute</text>
+<text class="tb" x="10" y="59">Dana</text>
+<text class="tb" x="10" y="109">Eve</text>
+<text class="tb" x="10" y="159">Session</text>
+<line class="axis" x1="110" y1="200" x2="690" y2="200"/>
+<text class="ts mid" x="110" y="218">09:00</text><text class="ts mid" x="226" y="218">11:00</text><text class="ts mid" x="342" y="218">13:00</text><text class="ts mid" x="458" y="218">15:00</text><text class="ts mid" x="574" y="218">17:00</text><text class="ts mid" x="690" y="218">19:00</text>
+<line class="grp" x1="574" y1="34" x2="574" y2="196"/>
+<text class="ts mid" x="574" y="246">absolute cap: 8 h after login</text>
+<g data-scene="away">
+<g data-s="1" data-packet="none"><rect class="bar store" x="110" y="48" width="130" height="14"/><text class="ts" x="110" y="78">requests until 11:15</text><rect class="bar" x="110" y="148" width="130" height="14"/></g>
+<g data-s="2" data-packet="none"><rect class="bar async" x="240" y="148" width="29" height="14"/><text class="ts" x="200" y="182">30 min idle window</text></g>
+<g data-s="3" data-packet="none"><line class="x" x1="270" y1="140" x2="270" y2="170"/><text class="ts" x="278" y="159">ends 11:45: idle timeout</text></g>
+<g data-s="4"><rect class="bar store" x="342" y="48" width="4" height="14"/><path class="e fault" d="M344 64V140"/><text class="ts" x="352" y="104">13:00 request: 303 to /login</text></g>
+</g>
+<g data-scene="active" class="alt">
+<g data-s="1" data-packet="none"><rect class="bar store" x="110" y="48" width="522" height="14"/><text class="ts" x="120" y="80">a request at least every 20 minutes, 09:00 to 18:00</text></g>
+<g data-s="2" data-packet="none"><rect class="bar" x="110" y="148" width="464" height="14"/><rect class="bar async" x="226" y="148" width="29" height="14"/><rect class="bar async" x="342" y="148" width="29" height="14"/><rect class="bar async" x="458" y="148" width="29" height="14"/><text class="ts" x="120" y="182">the idle window slides with every request</text></g>
+<g data-s="3" data-packet="none"><line class="x" x1="574" y1="140" x2="574" y2="170"/><text class="ts end" x="566" y="136">ends 17:00: absolute timeout</text></g>
+<g data-s="4"><rect class="bar store" x="580" y="148" width="52" height="14"/><text class="ts" x="584" y="184">17:01: new ID</text></g>
+</g>
+<g data-scene="stolen" class="alt">
+<g data-s="1"><rect class="bar store" x="110" y="48" width="130" height="14"/><circle class="fill-fault" cx="168" cy="55" r="5"/><path class="e fault" d="M168 62V96"/><text class="ts" x="176" y="86">10:00 an infostealer copies the cookie</text></g>
+<g data-s="2" data-packet="none"><rect class="bar fault" x="170" y="100" width="404" height="14"/><text class="ts" x="180" y="130">Eve sends a request every 20 minutes</text></g>
+<g data-s="3" data-packet="none"><rect class="bar" x="110" y="148" width="464" height="14"/><line class="x" x1="574" y1="140" x2="574" y2="170"/><text class="ts end" x="566" y="184">idle never lapses; only the cap ends it</text></g>
+<g data-s="4"><path class="e fault" d="M592 92V140"/><text class="ts" x="600" y="86">17:10: 303</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="away" data-label="Dana walks away">
+  <li data-state="Session: alive; Last request: 11:15">Dana logs in at 09:00 and works until 11:15, then goes to a meeting and leaves her laptop unlocked.</li>
+  <li>From her last request, the session has 30 minutes. Nothing happens on the server during that time; the window is a timestamp in her row.</li>
+  <li data-state="Session: ended by idle timeout; Last request: 11:15">At 11:45 the window lapses. The next lookup will find <code>idleExpiresAt</code> in the past, whoever sends it.</li>
+  <li data-msg="GET /projects" data-state="Session: ended by idle timeout; Laptop: sent to login">Whoever sits down at the laptop at 13:00 is sent to the login page. The idle timeout protected the unattended device.</li>
+</ol>
+<ol class="steps" data-scene="active" data-label="Dana stays active">
+  <li data-state="Session: alive; Activity: continuous">Dana works all day, with a request at least every 20 minutes, until 18:00.</li>
+  <li>Each request moves the idle deadline forward, so the idle timeout never fires for an active user. On its own it would let the session live forever.</li>
+  <li data-state="Session: ended by absolute timeout; Activity: continuous">At 17:00, eight hours after login, the absolute timeout ends the session although Dana is in the middle of her work.</li>
+  <li data-msg="POST /login" data-state="Session: new, new ID; Activity: continuous">She signs in again and gets a new session with a new identifier. This is the usability cost Leo is worried about, paid once a day here.</li>
+</ol>
+<ol class="steps" data-scene="stolen" data-label="A stolen cookie kept warm">
+  <li data-msg="copied cookie" data-state="Dana holds: S2; Eve holds: S2">At 10:00 malware on Dana’s laptop copies the browser’s cookie store and sends it to Eve. Both now hold the same identifier.</li>
+  <li data-state="Dana holds: S2 (left at 11:15); Eve holds: S2, in use">Dana leaves at 11:15, but Eve sends a request every 20 minutes. To the server, any request with S2 is activity.</li>
+  <li data-state="Session: ended by absolute timeout; Eve: had 7 hours">The idle window never lapses, because Eve keeps it warm. Only the absolute cap ends her access, at 17:00.</li>
+  <li data-msg="Cookie: S2">Eve’s 17:10 request is refused. With WorkSphere’s 30-day global cap instead of Acme’s 8 hours, she would have had a month.</li>
+</ol>
+<figcaption>Idle timeouts end abandoned sessions; absolute timeouts bound how long a session that someone keeps using can live, including one that someone else is using. Neither ends a theft quickly on its own, which is what revocation and detection are for.</figcaption>
+</figure>
+
+<table>
+<thead><tr><th></th><th>Idle (sliding) timeout</th><th>Absolute timeout</th></tr></thead>
+<tbody>
+<tr><th>Ends a session when</th><td>No request for a period</td><td>A fixed time has passed since authentication</td></tr>
+<tr><th>Protects against</th><td>Unattended devices, shared computers left logged in</td><td>Stolen cookies kept in use; sessions outliving changed circumstances</td></tr>
+<tr><th>Weakness on its own</th><td>Anyone using the session keeps it alive indefinitely</td><td>An unattended device stays logged in until the cap</td></tr>
+<tr><th>Stored as</th><td><code>idleExpiresAt</code>, rewritten on activity</td><td><code>absoluteExpiresAt</code>, written once at login</td></tr>
+<tr><th>Cost</th><td>A write to extend the window, throttled to once a minute per session (<x-ch to="sessions"></x-ch>)</td><td>None after creation</td></tr>
+<tr><th>User-visible cost</th><td>Re-login after breaks</td><td>Periodic re-login even while active</td></tr>
+<tr><th>Relationship</th><td colspan="2">Complements, not alternatives: every session should have both, and the session ends at whichever comes first</td></tr>
+</tbody>
+</table>
+<p>Reference points, checked October 2026. NIST SP 800-63B-4 says reauthentication SHOULD occur at least every 30 days at AAL1; at AAL2, at most 24 hours overall and 1 hour of inactivity (both SHOULD); at AAL3 the overall limit is a SHALL of 12 hours and inactivity SHOULD be at most 15 minutes. OWASP gives common idle timeouts of 2 to 5 minutes for high-value applications and 15 to 30 minutes for low-risk ones, and an absolute timeout of 4 to 8 hours for an office working day. <span class="claim ctx">Context-dependent</span> These describe different threat models, not one right answer. WorkSphere’s password-plus-optional-TOTP login sits at AAL1 for most accounts, which makes a 30-day absolute cap defensible as a default, and Acme’s numbers stricter than NIST’s AAL2 guidance.</p>
+
+<div class="mcq predict" data-qid="session-lifecycle-p1" data-answer="b">
+<p class="mcq-q">Suppose WorkSphere had only a 30-minute idle timeout and no absolute timeout. Eve copies Dana’s cookie and replays it every ten minutes. When does her access end, if nobody intervenes?</p>
+<ol class="mcq-opts">
+<li data-key="a">Thirty minutes after Dana’s last request.<span class="why">The server cannot tell Dana’s requests from Eve’s. Eve’s requests are activity too.</span></li>
+<li data-key="b">Never: every replay slides the window forward.<span class="why">Right. An idle timeout only ends sessions nobody uses. Bounding a stolen session needs an absolute timeout, revocation or detection.</span></li>
+<li data-key="c">When Dana closes her browser.<span class="why">Closing the browser removes Dana’s copy at most. Eve’s copy is unaffected, and the server record is still valid.</span></li>
+<li data-key="d">When Dana logs in again on another device.<span class="why">A new login creates a new session. It does not end the old one unless the code revokes it.</span></li>
+</ol>
+</div>
+
+<h3 id="lab">Try your own settings</h3>
+<p>The lab simulates four weeks of a person’s activity against an idle and an absolute timeout, then adds a theft. It shows when the session ends, how often the person logs in, and how long a stolen copy of the cookie works. It starts with WorkSphere’s proposed global defaults and Dana’s office hours; try Acme’s 0.5 and 8, and switch the attacker between “keeps it warm” and “uses it once”.</p>
+
+<div class="widget" data-widget="session-lifetime">
+<h4>Session lifetime and a stolen cookie</h4>
+<p>No credential is involved: the lab works on simulated timestamps only. Times are counted from a login on Monday at 09:00.</p>
+<div class="controls">
+  <label>Idle timeout, hours<input type="number" name="idle" value="168" min="0.1" max="2000" step="0.1"></label>
+  <label>Absolute timeout, hours<input type="number" name="absolute" value="720" min="0.5" max="8760" step="0.5"></label>
+  <label>Theft, hours after login<input type="number" name="theft" value="2" min="0" max="8760" step="0.5"></label>
+  <label>Dana’s activity
+    <select name="pattern"><option value="workday" selected>Office hours, Monday to Friday</option><option value="always">A request every 30 minutes, day and night</option><option value="weekly">A short visit once a week</option><option value="once">One visit, then nothing</option></select>
+  </label>
+  <label>What the attacker does
+    <select name="attacker"><option value="warm" selected>Keeps it warm, every 10 min</option><option value="once">Uses it once, then waits</option></select>
+  </label>
+</div>
+<svg class="dg" viewBox="0 0 640 206" role="img" aria-label="A timeline of Dana’s requests, the life of her session and the period in which a stolen copy of the cookie works, for the settings above."><text x="10" y="38" class="ts">Dana’s requests</text><text x="10" y="84" class="ts">Session alive</text><text x="10" y="140" class="ts">Stolen copy works</text><rect x="130" y="27" width="4.8" height="14" class="bar store"></rect><rect x="144.8" y="27" width="4.8" height="14" class="bar store"></rect><rect x="159.7" y="27" width="4.8" height="14" class="bar store"></rect><rect x="174.5" y="27" width="4.8" height="14" class="bar store"></rect><rect x="189.4" y="27" width="4.8" height="14" class="bar store"></rect><rect x="233.9" y="27" width="4.8" height="14" class="bar store"></rect><rect x="248.8" y="27" width="4.8" height="14" class="bar store"></rect><rect x="263.6" y="27" width="4.8" height="14" class="bar store"></rect><rect x="278.5" y="27" width="4.8" height="14" class="bar store"></rect><rect x="293.3" y="27" width="4.8" height="14" class="bar store"></rect><rect x="337.9" y="27" width="4.8" height="14" class="bar store"></rect><rect x="352.7" y="27" width="4.8" height="14" class="bar store"></rect><rect x="367.6" y="27" width="4.8" height="14" class="bar store"></rect><rect x="382.4" y="27" width="4.8" height="14" class="bar store"></rect><rect x="397.3" y="27" width="4.8" height="14" class="bar store"></rect><rect x="441.8" y="27" width="4.8" height="14" class="bar store"></rect><rect x="456.7" y="27" width="4.8" height="14" class="bar store"></rect><rect x="471.5" y="27" width="4.8" height="14" class="bar store"></rect><rect x="486.4" y="27" width="4.8" height="14" class="bar store"></rect><rect x="501.2" y="27" width="4.8" height="14" class="bar store"></rect><rect x="545.8" y="27" width="4.8" height="14" class="bar store"></rect><rect x="560.6" y="27" width="4.8" height="14" class="bar store"></rect><rect x="575.5" y="27" width="4.7" height="14" class="bar store"></rect><rect x="590.3" y="27" width="4.8" height="14" class="bar store"></rect><rect x="605.2" y="27" width="4.7" height="14" class="bar store"></rect><rect x="130" y="73" width="445.5" height="14" class="bar"></rect><line x1="575.5" x2="575.5" y1="66" y2="94" class="x"></line><text x="569.5" y="106" class="ts end">ends after 30 days: absolute timeout</text><rect x="131.2" y="129" width="444.3" height="14" class="bar fault"></rect><circle cx="131.2" cy="136" r="5" class="fill-fault"></circle><text x="569.5" y="162" class="ts end">kept warm: 29.9 days of access</text><line x1="130" x2="620" y1="180" y2="180" class="axis"></line><line x1="130" x2="130" y1="176" y2="184" class="axis"></line><text x="130" y="198" class="ts mid">login</text><line x1="233.9" x2="233.9" y1="176" y2="184" class="axis"></line><text x="233.9" y="198" class="ts mid">7 d</text><line x1="337.9" x2="337.9" y1="176" y2="184" class="axis"></line><text x="337.9" y="198" class="ts mid">14 d</text><line x1="441.8" x2="441.8" y1="176" y2="184" class="axis"></line><text x="441.8" y="198" class="ts mid">21 d</text><line x1="545.8" x2="545.8" y1="176" y2="184" class="axis"></line><text x="545.8" y="198" class="ts mid">28 d</text></svg>
+<dl class="results">
+  <div><dt>Dana’s session ends</dt><dd data-out="user">after 30 days (absolute timeout)</dd></div>
+  <div><dt>Logins in four weeks</dt><dd data-out="logins">1</dd></div>
+  <div><dt>The stolen copy works for</dt><dd data-out="stolen">29.9 days</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">An attacker who keeps using the cookie keeps the idle timer from ever firing, so only the absolute timeout ends their access: 29.9 days here. Shorten the absolute timeout, or rely on revocation and detection to end it sooner. Dana logs in once in four weeks with these settings.</p>
+</div>
+
+<p>Two results surprise most people. First, the idle timeout barely matters against a determined thief, because the thief chooses their own activity. Second, the victim’s own activity keeps a stolen session alive even when the thief uses it once: with “uses it once” and office hours, the copy works for as long as Dana keeps working. Timeouts bound the damage; they do not end a theft on their own. That is the job of revocation and detection, later in this chapter.</p>
+
+<h2 id="policy">One user, several workspaces, different policies</h2>
+<p><x-ch to="identity-and-access"></x-ch> made users global with per-workspace memberships, so Dana has one account, one browser and one session, and two workspaces with different requirements: Studio North wants long sessions, Acme wants 8 hours and 30 minutes idle. Whose policy applies to her session?</p>
+<table>
+<thead><tr><th>Option</th><th>How it works</th><th>Problem</th></tr></thead>
+<tbody>
+<tr><th>A. Keep one global policy</th><td>30 days for everyone, as today</td><td>Fails Acme’s contract</td></tr>
+<tr><th>B. Strictest policy of any membership</th><td>Dana’s whole session uses Acme’s limits</td><td>Punishes her Studio North work for Acme’s requirement; her session length changes whenever she joins or leaves a workspace</td></tr>
+<tr><th>C. One session per workspace</th><td>Separate cookies or sessions per tenant</td><td>Splits identity, multiplies logins, and breaks the global-user decision from <x-ch to="identity-and-access"></x-ch></td></tr>
+<tr><th>D. Global session, policy checked at access time</th><td>The session keeps global limits; each workspace route also checks how fresh the authentication is for that workspace</td><td>One more check and a per-workspace activity record</td></tr>
+</tbody>
+</table>
+<p>WorkSphere chooses D. The session keeps global defaults (7 days idle, 30 days absolute) and records <code>authTime</code>, the moment the user last proved who they are. When a request touches a workspace with its own policy, the check compares <code>now − authTime</code> with the workspace’s maximum authentication age, and the time since Dana’s last request <em>in that workspace</em> with its idle limit. If either is exceeded, Dana re-authenticates; that refreshes <code>authTime</code>, rotates the session identifier (fixation, <x-ch to="sessions"></x-ch>) and the request continues. Her other workspaces never notice. Play both scenes at 18:05, nine hours after her morning login.</p>
+
+<figure class="fig wide swap" id="fig-freshness">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-labelledby="fig-freshness-t fig-freshness-d">
+<title id="fig-freshness-t">The same session checked against two workspace policies</title>
+<desc id="fig-freshness-d">Four boxes in a row: Dana’s browser, the authenticate middleware with the global limits, the requireFreshEnough check with the workspace’s policy, and the workspace route. Below them a running log. In the Studio North scene the session is valid globally, the workspace has no policy, and the projects page is served. In the Acme scene the same session passes authenticate, but authTime is nine hours old against Acme’s eight-hour limit, so Dana is sent to re-authenticate, receives a new session identifier and a fresh authTime, and is then served Acme’s projects, while Studio North is unaffected.</desc>
+<rect class="n" x="20" y="60" width="130" height="56" rx="6"/><text class="tb mid" x="85" y="84">Dana’s browser</text><text class="ts mid" x="85" y="101">one session cookie</text>
+<rect class="n sig" x="190" y="60" width="140" height="56" rx="6"/><text class="tb mid" x="260" y="84">authenticate</text><text class="ts mid" x="260" y="101">global: 7 d idle, 30 d</text>
+<rect class="n sig" x="370" y="60" width="160" height="56" rx="6"/><text class="tb mid" x="450" y="84">requireFreshEnough</text><text class="ts mid" x="450" y="101">workspace policy</text>
+<rect class="n store" x="570" y="60" width="130" height="56" rx="6"/><text class="tb mid" x="635" y="84">workspace route</text><text class="ts mid" x="635" y="101">projects page</text>
+<text class="ts" x="20" y="160">Session: logged in 09:00 (authTime), now 18:05</text>
+<g data-scene="studio">
+<g data-s="1"><path class="e sig" d="M150 88H190"/><text class="ts" x="20" y="188">1. GET /w/studio-north/projects</text></g>
+<g data-s="2"><path class="e sig" d="M330 88H370"/><text class="ts" x="20" y="206">2. session valid: 9 h old, global limits not reached</text></g>
+<g data-s="3"><path class="e sig" d="M530 88H570"/><rect class="n store" x="380" y="124" width="140" height="20" rx="5"/><text class="ts mid" x="450" y="138">no policy: pass</text><text class="ts" x="20" y="224">3. Studio North sets no limits, so freshness passes</text></g>
+<g data-s="4"><path class="e store" d="M635 60V40H85V58"/><text class="ts" x="20" y="242">4. 200: Studio North projects</text></g>
+</g>
+<g data-scene="acme" class="alt">
+<g data-s="1"><path class="e sig" d="M150 88H190"/><text class="ts" x="20" y="188">1. GET /w/acme/projects</text></g>
+<g data-s="2"><path class="e sig" d="M330 88H370"/><text class="ts" x="20" y="206">2. the same session: valid under the global limits</text></g>
+<g data-s="3" data-packet="none"><rect class="n fault" x="380" y="124" width="140" height="20" rx="5"/><text class="ts mid" x="450" y="138">9 h &gt; 8 h: re-auth</text><text class="ts" x="20" y="224">3. Acme: maxAuthAge 8 h exceeded, ReauthRequired</text></g>
+<g data-s="4"><path class="e fault" d="M450 60V40H85V58"/><text class="ts" x="20" y="242">4. 303 /login?reauth=acme&amp;returnTo=/w/acme/projects</text></g>
+<g data-s="5" data-packet="none"><rect class="n store" x="35" y="124" width="100" height="20" rx="5"/><text class="ts mid" x="85" y="138">new ID, 18:06</text><text class="ts" x="20" y="260">5. password (and TOTP) again: new session ID, authTime 18:06</text></g>
+<g data-s="6"><path class="e sig" d="M150 96H190"/><path class="e sig" d="M330 96H370"/><path class="e sig" d="M530 96H570"/><text class="ts" x="20" y="278">6. 200: Acme projects. Studio North was never interrupted</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="studio" data-label="Studio North (no policy)">
+  <li data-msg="GET" data-state="authTime: 09:00; Studio North: requested">Dana opens a Studio North project at 18:05, nine hours after she logged in.</li>
+  <li data-msg="principal">The authenticate middleware finds the session valid: it is far inside the global 7-day idle and 30-day absolute limits.</li>
+  <li data-msg="allowed" data-state="authTime: 09:00; Studio North: allowed">Studio North sets no limits of its own, so the freshness check passes, and authorization proceeds as usual.</li>
+  <li data-msg="200">The page is served. For Studio North, nothing about Acme’s contract changes Dana’s day.</li>
+</ol>
+<ol class="steps" data-scene="acme" data-label="Acme (8 h, 30 min idle)">
+  <li data-msg="GET /w/acme" data-state="authTime: 09:00; Acme: requested">A minute later Dana opens an Acme project with the same browser and the same session.</li>
+  <li data-msg="principal">The global check passes exactly as before. Authentication alone has no reason to refuse.</li>
+  <li data-state="authTime: 09:00; Acme: re-authentication required">Acme’s policy allows 8 hours since authentication. Nine hours have passed, so the check throws <code>ReauthRequired</code> for this workspace only.</li>
+  <li data-msg="303 /login?reauth">Dana is redirected to the login page with a reason and a same-origin <code>returnTo</code>, as <x-ch to="sessions"></x-ch> requires.</li>
+  <li data-state="authTime: 18:06; Session ID: rotated">She enters her password, and her TOTP code if enrolled. The session gets a new identifier and a fresh <code>authTime</code>.</li>
+  <li data-msg="GET /w/acme" data-state="authTime: 18:06; Acme: allowed; Studio North: unaffected">Back at the Acme project, every check passes. Her Studio North tabs keep working throughout.</li>
+</ol>
+<figcaption>One identity, one session, two policies. The stricter rule is enforced at the moment a request reaches the workspace that asked for it, from a timestamp the session already holds.</figcaption>
+</figure>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="authz/freshness.ts: tenant session policy enforced at access time">
+interface WorkspacePolicy { maxAuthAgeMs?: number; maxIdleMs?: number }
+
+export async function requireFreshEnough(p: Principal, ws: { id: string; policy: WorkspacePolicy }) {
+  const now = Date.now();                                            // one clock source: see the test plan
+  if (ws.policy.maxAuthAgeMs &amp;&amp; now - p.authTime > ws.policy.maxAuthAgeMs) {
+    throw new ReauthRequired({ workspaceId: ws.id, reason: 'max-auth-age' });  // ✓ this workspace only
+  }
+  if (ws.policy.maxIdleMs) {
+    const last = await activity.lastSeen(p.sessionKey, ws.id);        // per session, per workspace
+    if (last !== null &amp;&amp; now - last > ws.policy.maxIdleMs) {
+      throw new ReauthRequired({ workspaceId: ws.id, reason: 'idle' });
+    }
+    await activity.touch(p.sessionKey, ws.id, now);                   // throttled like session.touch
+  }
+}
+// Runs after authenticate and before the authorization check, on every route under /w/:workspaceId.
+// ReauthRequired renders a 303 to /login?reauth=<ws>&returnTo=<path>; JSON routes get 401 with a challenge.
+</pre>
+<p><span class="claim trade">Trade-off</span> The cost is a small table of per-session, per-workspace timestamps and one more check on workspace routes. The benefit is that each tenant gets the policy it contracted for without degrading other tenants. The same <code>authTime</code> comparison becomes step-up authentication in Stage 9 (<x-ref to="mfa-passkeys-step-up"></x-ref>), where an export or a billing change asks for a recent, stronger login. <b>How to test:</b> a session with <code>authTime</code> nine hours old must be refused by a workspace with an 8-hour limit and accepted by one with none, and the refused request must leave the other workspace’s activity record untouched.</p>
+
+<div class="exercise" data-best="c">
+<h4>Session lifetime policy for WorkSphere</h4>
+<p>Requirements: Leo wants long sessions for small teams. Enterprise customers need configurable maximums, typically 8 hours absolute and 30 minutes idle. Support must be able to end a user’s sessions immediately. Users belong to several workspaces with one account.</p>
+<ol class="ex-options">
+<li data-key="a">30 minutes idle and 8 hours absolute for everyone.<div class="ex-note">Meets the enterprise checklist and fails the product: small teams log in several times a day for a threat model they do not have. Expect complaints and, worse, passwords written down or reused to make logins easier.</div></li>
+<li data-key="b">30-day sessions for everyone, with a “sign out everywhere” button.<div class="ex-note">Good experience, but it fails contractual requirements, and a stolen cookie stays useful for a month unless someone notices.</div></li>
+<li data-key="c">Global defaults (7 days idle, 30 days absolute), stricter per-workspace limits enforced at access time from <code>authTime</code>, and immediate server-side revocation for users and admins.<div class="ex-note">Meets all three requirements and keeps one identity. Costs a per-workspace check and an activity record, and introduces the freshness idea that step-up reuses.</div></li>
+<li data-key="d">No expiry: users log out when they want.<div class="ex-note">Forgotten and stolen sessions live forever. Fails every reference standard and the questionnaire.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>It treats lifetime as a policy that varies by tenant rather than a constant, and it keeps the single global identity decided in <x-ch to="identity-and-access"></x-ch>. The assumption is that the per-workspace check runs on every workspace route; a route that forgets it silently falls back to the global limits, so the check belongs in the route group’s middleware, not in each handler.</p>
+<h5>When this changes</h5>
+<p>If WorkSphere were single-tenant, or all customers had the same requirement, one global policy would be simpler and enough. If every workspace held sensitive data, as in a healthcare product, strict global defaults would be justified regardless of convenience. If customers needed limits on the whole session rather than on access to their data, for example to bound a shared kiosk, option B would come back for those accounts.</p>
+<h5>Common interview mistakes</h5>
+<p>Relying on cookie <code>Max-Age</code> or browser close to end sessions; offering only an idle timeout; making the strictest tenant’s policy everyone’s policy.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I’d combine idle and absolute timeouts, since each covers the other’s gap. Because users belong to several tenants, I’d keep generous global defaults and enforce stricter tenant policies at access time, from how long ago the user authenticated and how long they’ve been idle in that tenant, prompting re-authentication only there. Lifetimes live in the server-side record; the cookie’s lifetime is irrelevant to security.”</p></div>
+</div>
+</div>
+
+<h2 id="logout">Logout that logs out</h2>
+<p>The placeholder logout clears the cookie and redirects. To Dana it looks finished. Before playing the figure, decide what it means for a copy of the cookie that malware took yesterday.</p>
+
+<div class="mcq predict" data-qid="session-lifecycle-p2" data-answer="c">
+<p class="mcq-q">Dana logs out. The server clears her cookie but leaves the session row untouched. Malware copied that cookie yesterday. What is true?</p>
+<ol class="mcq-opts">
+<li data-key="a">The attacker is locked out, because the cookie was cleared.<span class="why">Clearing acts on Dana’s browser only. The attacker’s copy is a separate string the server has not been told to reject.</span></li>
+<li data-key="b">The attacker is locked out, because the cookie is <code>HttpOnly</code>.<span class="why"><code>HttpOnly</code> stops page scripts from reading the cookie. It does not stop malware reading the cookie store, and has no effect on replay.</span></li>
+<li data-key="c">The attacker keeps access until the session’s idle or absolute timeout, because the server still considers the session valid.<span class="why">Right. A logout must revoke the server-side record; clearing the cookie is the courtesy that follows.</span></li>
+<li data-key="d">The attacker keeps access forever.<span class="why">The timeouts still apply. They are the only thing that does in this design.</span></li>
+</ol>
+</div>
+
+<script type="text/x-seq" data-id="fig-logout" data-title="Logout with server-side revocation, and the cookie-only version" data-caption="Both scenes look the same to Dana. Only the first ends the session; the second ends her browser’s copy and leaves every other copy working until the timeouts." data-scenes="srv=Server-side revocation|cookie=Cookie-only logout">
+actors: Dana’s browser | WorkSphere app | PostgreSQL* | Eve (copied cookie)
+Dana’s browser -> WorkSphere app : POST /logout + Cookie + CSRF token @ POST /logout || POST with a form token, never GET: a GET logout can be triggered by any page through an image tag or by link prefetching. ## Dana’s cookie: S2; Session row S2: active; Eve holds: S2
+[srv] WorkSphere app -> PostgreSQL : UPDATE sessions SET revoked_at = now() @ revoke S2 || The authoritative step. From this moment the identifier is worthless on every server and in every copy. ## Dana’s cookie: S2; Session row S2: revoked (user-logout); Eve holds: S2
+[srv] WorkSphere app --> Dana’s browser : 303 /login + cleared cookie {ok} @ Set-Cookie: Max-Age=0 || Same name, path and attributes as when it was set, or the browser keeps the old cookie. <code>Clear-Site-Data: "storage"</code> also empties local storage. ## Dana’s cookie: none; Session row S2: revoked (user-logout); Eve holds: S2
+[srv] Eve (copied cookie) -> WorkSphere app : GET /projects + Cookie: S2 @ Cookie: S2 || Eve replays the copy from her own machine, minutes later.
+[srv] WorkSphere app -> PostgreSQL : lookup hash of S2 @ lookup S2 || The usual per-request lookup from Chapter 5 finds the row with <code>revoked_at</code> set.
+[srv] WorkSphere app --> Eve (copied cookie) : 303 /login {ok} @ 303 /login || Access ends at the next request. The attempt is logged with the session’s hash prefix, never the value.
+[cookie] WorkSphere app --> Dana’s browser : 303 /login + cleared cookie {err} @ Set-Cookie: Max-Age=0 || The browser forgets its cookie. The server forgets nothing: the row is still active. ## Dana’s cookie: none; Session row S2: active; Eve holds: S2
+[cookie] Eve (copied cookie) -> WorkSphere app : GET /projects + Cookie: S2 {err} @ Cookie: S2 || Eve replays the copy.
+[cookie] WorkSphere app -> PostgreSQL : lookup hash of S2 @ lookup S2 || The row is found, unrevoked and inside both timeouts.
+[cookie] WorkSphere app --> Eve (copied cookie) : 200 Dana’s projects {err} @ 200 Dana’s data || Dana believes she logged out. Eve keeps access until the timeouts, and her requests keep the idle window open.
+</script>
+
+<pre data-lang="http" data-kind="trace" data-title="Logout, then a replay of the old cookie (fictional values)">
+POST /logout HTTP/1.1
+Host: app.worksphere.example
+Origin: https://app.worksphere.example
+Sec-Fetch-Site: same-origin
+Cookie: __Host-ws_sid=EXAMPLE-r8Jv2nQ0x-NOT-REAL
+Content-Type: application/x-www-form-urlencoded
+
+csrf=EXAMPLE-form-token-NOT-REAL
+
+HTTP/1.1 303 See Other
+Location: /login
+Set-Cookie: __Host-ws_sid=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0
+Clear-Site-Data: "storage"
+Cache-Control: no-store
+
+GET /projects/p_19 HTTP/1.1
+Host: app.worksphere.example
+Cookie: __Host-ws_sid=EXAMPLE-r8Jv2nQ0x-NOT-REAL
+
+HTTP/1.1 303 See Other
+Location: /login?returnTo=%2Fprojects%2Fp_19
+Set-Cookie: __Host-ws_sid=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0
+Cache-Control: no-store
+</pre>
+
+<pre data-lang="ts" data-kind="flawed" data-title="routes/auth.ts: logout, first draft">
+app.get('/logout', (req, res) => {                       // ✗ GET: triggerable cross-site, by prefetch, by &lt;img&gt;
+  res.setHeader('Set-Cookie', 'sid=; Max-Age=0');        // ✗ wrong name and attributes; ✗ server row untouched
+  res.redirect('/login');
+});
+</pre>
+<pre data-lang="ts" data-kind="fixed" data-title="routes/auth.ts: logout and the revocation helpers">
+app.post('/logout', authenticate, rejectCrossSite, verifyFormToken, async (req, res) => {
+  await sessions.revoke(req.principal.sessionKey, 'user-logout');      // ✓ server side, effective on the next request
+  audit('session.logout', { userId: req.principal.userId, session: req.principal.sessionKey.slice(0, 8) });
+  res.setHeader('Set-Cookie', clearedSessionCookie());                 // ✓ same name and attributes, Max-Age=0
+  res.setHeader('Clear-Site-Data', '"storage"');                       // optional; see the note on directives
+  res.setHeader('Cache-Control', 'no-store');
+  res.redirect(303, '/login');
+});
+
+export const clearedSessionCookie = () =>
+  '__Host-ws_sid=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0';
+
+// Used by "sign out everywhere", password changes, admin actions and incident response.
+export async function revokeAllSessions(userId: string, reason: string, opts: { except?: string } = {}) {
+  const n = await db.sessions.revokeWhere({ userId, exceptIdHash: opts.except, reason });
+  audit('session.revoke_all', { userId, reason, count: n, keptCurrent: Boolean(opts.except) });
+  return n;
+}
+</pre>
+<p><span class="claim impl">Implementation-specific</span> <code>Clear-Site-Data</code> is supported by current Chrome, Edge, Firefox and Safari (Safari since 17) and only over HTTPS, but its directives differ (checked October 2026). <code>"cookies"</code> clears cookies for the whole registrable domain, so on <code>app.worksphere.example</code> it would also clear the marketing site’s cookies, and from Stage 3 the identity provider’s at <code>id.worksphere.example</code>. Chromium marks <code>"cache"</code> as partial support with known multi-second hangs. WorkSphere therefore sends only <code>"storage"</code>, relies on <code>Cache-Control: no-store</code> for authenticated pages, and never treats the header as the logout: the revoked row is the logout.</p>
+<p><b>How to test.</b> Log in, copy the cookie value, log out, then replay the copied value with a separate HTTP client: it must be refused. This one test catches the most common logout bug. Add a second: log in twice in two browsers, log out in one, and confirm the other session still works, because logout ends this session, not every session.</p>
+
+<h2 id="revocation">Which events end which sessions</h2>
+<p><dfn>Revocation</dfn> is ending a credential’s validity before its natural expiry, by changing state that the verifier consults on every use. For server-side sessions it is one column, <code>revoked_at</code>, read on every request, so it takes effect at the next request. Revocation is only useful if the triggers are decided before the incident. WorkSphere’s matrix, agreed with support and Nina:</p>
+<table>
+<thead><tr><th>Event</th><th>Sessions affected</th><th>Why</th></tr></thead>
+<tbody>
+<tr><th>User logs out</th><td>This session</td><td>Explicit intent for this device</td></tr>
+<tr><th>“Sign out everywhere”</th><td>All of the user’s sessions, this one included</td><td>The user suspects a lost or shared device</td></tr>
+<tr><th>Password changed while logged in</th><td>All <em>other</em> sessions; the current one continues under a new identifier</td><td>A change often means the user suspects compromise; keeping them in avoids friction, and the new ID removes any copy of the old one</td></tr>
+<tr><th>Password reset by email link</th><td>All sessions</td><td>The user could not log in, so any existing session is suspect</td></tr>
+<tr><th>Second factor enrolled or removed</th><td>Current session rotated; others revoked on removal</td><td>A change to how the account is protected is a privilege change</td></tr>
+<tr><th>Password found in a breach corpus (<x-ch to="passwords"></x-ch>)</th><td>All sessions at the forced change</td><td>Evidence of compromise</td></tr>
+<tr><th>Account disabled by an admin or support</th><td>All sessions, plus the status check on every request</td><td>Both, so that a missed revocation is still caught by <code>authenticate</code></td></tr>
+<tr><th>Removed from a workspace</th><td>None</td><td>Not an authentication event. Authorization reads current membership (<x-ch to="identity-and-access"></x-ch>), so that workspace’s data is denied on the next request and the others keep working</td></tr>
+<tr><th>Suspected compromise</th><td>All sessions, forced password change, second-factor review</td><td>Containment first; the audit trail drives the investigation</td></tr>
+</tbody>
+</table>
+<p>This answers Nina’s question from <x-ch to="meet-worksphere"></x-ch>. When support disables Dana at 14:02, her next request, at whatever time, is refused: the status check catches it even if the revocation write failed. The honest qualification is “her next request”: a page already rendered on her screen stays on her screen, and a download already in progress finishes. Nothing in a request-response system can recall bytes already sent.</p>
+
+<h3 id="invalidation-vs-expiry">Session invalidation versus token expiration</h3>
+<p>This comparison returns in Part V, when WorkSphere has tokens it cannot recall. Here is its first form:</p>
+<table>
+<thead><tr><th></th><th>Server-side session invalidation</th><th>Waiting for a self-contained token to expire</th></tr></thead>
+<tbody>
+<tr><th>Takes effect</th><td>On the next request</td><td>At the token’s expiry time</td></tr>
+<tr><th>Per-request state</th><td>Yes: that is how it works</td><td>None, unless you add a deny list or status check, which is per-request state again</td></tr>
+<tr><th>When the store is down</th><td>Nobody is authenticated: fails closed</td><td>Validation continues; revocation is impossible within the lifetime</td></tr>
+<tr><th>What you can promise an auditor</th><td>“Access ends at the next request”</td><td>“Access ends within N minutes”, N being the lifetime</td></tr>
+<tr><th>Where WorkSphere uses it</th><td>Web sessions, from Stage 1 on</td><td>Mobile API access tokens, from Stage 3 (<x-ref to="refresh-and-revocation"></x-ref>)</td></tr>
+</tbody>
+</table>
+<p>Neither column is wrong. They are different promises, and an architecture should know which one it makes before someone asks.</p>
+
+<div class="mcq" data-qid="session-lifecycle-q2" data-answer="d">
+<p class="mcq-q">Dana changes her password from her laptop while also logged in on her phone. According to the matrix, what happens to each session?</p>
+<ol class="mcq-opts">
+<li data-key="a">Both sessions continue; a password change is not a session event.<span class="why">A change often signals suspected compromise, and a session on a lost phone would survive it.</span></li>
+<li data-key="b">Both sessions are revoked and she must log in on the laptop too.<span class="why">That is the reset-by-email row. A change made while logged in keeps the current session, to avoid pointless friction.</span></li>
+<li data-key="c">The laptop session keeps its identifier and the phone session is revoked.<span class="why">Close, but the current session also gets a new identifier, so that any copy of the old one stops working.</span></li>
+<li data-key="d">The laptop session continues under a new identifier, and the phone session is revoked.<span class="why">Right: <code>revokeAllSessions(userId, 'password-change', { except: current })</code>, then rotate the current one.</span></li>
+</ol>
+</div>
+
+<h2 id="hijacking">Attack walkthrough: session hijacking</h2>
+<p><dfn>Session hijacking</dfn> is using a stolen or leaked session identifier to act as its user without ever authenticating. It sidesteps everything <x-ch to="passwords"></x-ch> built: the password, the throttling and the second factor protected the login, and the attacker never logs in. The most common route today is infostealer malware that reads the browser’s cookie store on the victim’s computer. Play both scenes.</p>
+
+<script type="text/x-seq" data-id="fig-hijack" data-title="Session hijacking by infostealer, with and without detection" data-caption="Prevention ends at the victim’s device: no cookie attribute stops malware that runs as the user. What WorkSphere controls is how long the copy works, whether its use looks different, and how fast it can be revoked." data-scenes="quiet=No detection|caught=Detected and contained">
+actors: Dana’s laptop | Eve’s browser | WorkSphere app | PostgreSQL*
+note Dana’s laptop : infostealer reads the cookie store {err} || A pirated tool Dana installed runs as her user. HttpOnly does not apply: the malware reads the browser’s files, not the page. ## Dana holds: S2; Eve holds: nothing
+Dana’s laptop -> Eve’s browser : exfiltrated cookies {err} @ __Host-ws_sid=S2 || The malware sends every cookie it found, with saved passwords. Eve imports them into her own browser. ## Dana holds: S2; Eve holds: S2 (and maybe the password)
+Eve’s browser -> WorkSphere app : GET /projects + Cookie: S2 @ Cookie: S2 || From a different network and a different browser. The cookie is identical, so the request looks like Dana’s.
+WorkSphere app -> PostgreSQL : lookup S2, user status @ lookup S2 || The session is valid, unrevoked, inside both timeouts. The second factor Dana used at 09:00 is not asked again.
+[quiet] WorkSphere app --> Eve’s browser : 200 Dana’s projects {err} @ 200 Dana’s data || Eve reads everything Dana can read, in every workspace she belongs to.
+[quiet] Eve’s browser -> WorkSphere app : POST /w/studio-north/invites {err} @ invite eve@mallory.example || Eve invites her own address as a guest, a foothold that survives the end of this session.
+[quiet] note WorkSphere app : session lives until its absolute cap {err} || With Eve keeping it warm, 30 days under the global defaults, or 8 hours for Acme’s workspace data.
+[caught] note WorkSphere app : risk: new network and user agent {ok} || The session’s recent requests came from Dana’s office network and browser. The new pair within minutes is a signal, not proof.
+[caught] WorkSphere app --> Eve’s browser : 303 re-authenticate {ok} || The session is held until its user re-authenticates. Eve has the cookie but must now pass the password and the second factor.
+[caught] WorkSphere app -> PostgreSQL : revoke Dana’s sessions {async} || Triggered when Dana answers the alert, or by support after triage. Every copy of S2 dies at its next request.
+[caught] WorkSphere app --> Dana’s laptop : new sign-in alert, reset link {async} @ alert + reset || Dana is told, changes her password from a clean device and reviews recent activity and invitations. ## Dana holds: new session after reset; Eve holds: S2 (revoked)
+</script>
+
+<ol>
+  <li><b>Vulnerable assumption.</b> “HTTPS and <code>HttpOnly</code> make our session cookie impossible to steal.” They close two routes, the network and page scripts, and leave the rest.</li>
+  <li><b>Preconditions and attacker capability.</b> Any one of: infostealer malware on the victim’s computer; an identifier leaked into logs, error reports or URLs; a network path without TLS (prevented by <code>Secure</code> and HSTS); physical access to an unlocked device. Eve needs no WorkSphere credentials.</li>
+  <li><b>Demonstration (fictional, in staging).</b> Log in as a test user, export the cookie from the browser profile, import it into a second browser on another network, and open WorkSphere: same session, no password, no second factor.</li>
+  <li><b>Impact.</b> Full use of the account for the session’s remaining life, including footholds such as invitations and connected integrations that outlive the session.</li>
+  <li><b>How to detect or test.</b> Replay a captured cookie from a different client in staging and confirm the risk signal fires. In production, look for one session used from a new network and user agent shortly after normal use, or from two distant places at once.</li>
+  <li><b>Preventive controls.</b> <code>Secure</code>, HSTS and <code>HttpOnly</code>; identifiers never in URLs or logs; short absolute lifetimes where the data justifies them; re-authentication before sensitive actions (Stage 9). The victim’s device security is outside WorkSphere’s control.</li>
+  <li><b>Detection and response.</b> Treat network and device changes as risk signals that trigger re-authentication or an alert, not as hard bindings: binding a session to an IP address logs mobile users out every time their network changes, and an attacker using a residential proxy near the victim may pass anyway. OWASP describes such properties as useful indicators that cannot be trusted as a defense on their own. On a confirmed hijack: revoke all sessions, force a password change, review invitations and integrations created in the window, and notify the user.</li>
+  <li><b>Residual risk.</b> A copied bearer credential works until it is revoked or expires, and infostealers often take saved passwords with the cookies, so re-authentication by password alone may not stop the attacker; a second factor or a passkey is what makes the step-up meaningful. <span class="claim emerging">Emerging</span> Device Bound Session Credentials bind a session to a private key held in the device’s TPM or Secure Enclave, so a copied cookie stops working elsewhere within minutes. Chrome 146 made it publicly available on Windows in 2026, with macOS announced for a later release; the W3C specification is an Editor’s Draft in the Web Application Security Working Group, and no other browser has announced support (checked October 2026). WorkSphere records it as a revisit item, not a control. Part V covers the token equivalents, DPoP and mutual TLS.</li>
+</ol>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="sessions/risk.ts: a network change is a signal, not a binding">
+export async function sessionRisk(s: SessionRecord, req: Req): Promise&lt;'ok' | 'step-up'&gt; {
+  const seen = await recentContext(s.idHash);               // last few (network /24 or /56, UA family) pairs
+  const now = { net: networkOf(req.ip), ua: uaFamily(req.headers['user-agent']) };
+  const known = seen.some((c) => c.net === now.net || c.ua === now.ua);
+  if (!known &amp;&amp; Date.now() - s.lastSeenAt &lt; 30 * 60_000) {
+    audit('session.risk', { userId: s.userId, session: s.idHash.slice(0, 8), reason: 'new-net-and-ua' });
+    return 'step-up';                                        // ✓ hold the session; do not silently log out
+  }
+  await rememberContext(s.idHash, now);
+  return 'ok';
+}
+</pre>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Logging credentials. Request-logging middleware that records full headers records <code>Cookie</code>, and error trackers that capture request context do the same. Redact <code>Cookie</code>, <code>Set-Cookie</code> and <code>Authorization</code> at the logging layer, and log the first eight characters of the session’s hash when you need to correlate. A log aggregator full of live session cookies is a hijacking kit; Stage 11 tells that story with a refresh token.</p></div>
+
+<h2 id="tests">Part I as a test plan</h2>
+<p>Every row is a test WorkSphere runs in CI against a real database and a fake clock. Together they are the executable form of Part I.</p>
+<table>
+<thead><tr><th>Case</th><th>Setup</th><th>Expected</th></tr></thead>
+<tbody>
+<tr><th>Missing credential</th><td>Request a page with no cookie</td><td>303 to <code>/login?returnTo=…</code>; JSON routes return 401 with <code>WWW-Authenticate</code></td></tr>
+<tr><th>Garbage credential</th><td>Cookie value of 5,000 characters, or random bytes</td><td>Rejected before any database query; no 500</td></tr>
+<tr><th>Idle boundary</th><td>Advance the fake clock to the idle limit minus 1 s, then plus 1 s</td><td>Accepted, then rejected</td></tr>
+<tr><th>Absolute boundary</th><td>Keep the session active; advance past the absolute limit</td><td>Rejected despite activity</td></tr>
+<tr><th>Workspace policy</th><td>Session 9 h old; one workspace with an 8 h limit, another with none</td><td>Re-authentication for the first; access to the second</td></tr>
+<tr><th>Workspace idle</th><td>40 minutes without Acme requests while using Studio North</td><td>Acme asks for re-authentication; Studio North unaffected</td></tr>
+<tr><th>Logout replay</th><td>Copy the cookie, log out, replay it</td><td>Rejected</td></tr>
+<tr><th>Concurrent logout</th><td>Two tabs; log out in one; act in the other</td><td>The other tab’s next request goes to login</td></tr>
+<tr><th>Logout by GET</th><td>Cross-site <code>&lt;img src="/logout"&gt;</code></td><td>405; session unchanged</td></tr>
+<tr><th>Disabled account</th><td>Disable the user while a session is active, with revocation stubbed to fail</td><td>Next request rejected by the status check</td></tr>
+<tr><th>Password change</th><td>Two sessions; change the password in one</td><td>The other rejected; the current one works under a new ID</td></tr>
+<tr><th>Fixation</th><td>Record the pre-login cookie, if any; log in</td><td>New ID issued; old one rejected</td></tr>
+<tr><th>CSRF</th><td>Cross-site form POST to each state-changing route; same-site variant from a test subdomain</td><td>403 for both</td></tr>
+<tr><th>Login throttling</th><td>Failures from one network against many accounts; many against one account</td><td>Delays and challenges trigger; alert emitted</td></tr>
+<tr><th>Enumeration</th><td>Compare login, reset and sign-up responses and timing for known and unknown emails</td><td>Same message; timing within noise</td></tr>
+<tr><th>Breach screening</th><td>Set a password whose SHA-1 suffix is in the stubbed range; then stub a timeout</td><td>Refused; then accepted against the local list and flagged for recheck</td></tr>
+<tr><th>Legacy hash</th><td>Log in with a wrapped row</td><td>Success; row now <code>argon2id</code></td></tr>
+<tr><th>Cross-tenant read</th><td>User B requests user A’s project ID</td><td>404, and an audit event</td></tr>
+<tr><th>Clock source</th><td>App server clocks skewed by 2 minutes</td><td>No change: expiry is computed from one source (database time, or NTP-synchronized hosts that are monitored)</td></tr>
+<tr><th>Store outage</th><td>Session store unavailable</td><td>Requests fail closed with a clear error page; no anonymous access</td></tr>
+<tr><th>Log hygiene</th><td>Search request logs and error reports after the suite</td><td>No session IDs, passwords or CSRF tokens appear</td></tr>
+</tbody>
+</table>
+
+<h2 id="adr">ADR-002: session lifecycle</h2>
+<div class="note brief"><p><span class="label">ADR-002: Session lifecycle.</span> <b>Context.</b> Product wants long sessions; enterprise customers need strict, configurable limits and immediate termination; support needs “disable” to mean something; one global user may belong to workspaces with different requirements. <b>Options considered.</b> Keep the 30-day placeholder; one strict global policy; the strictest membership’s policy; one session per workspace; a global session with per-workspace freshness checked at access time. <b>Decision.</b> Server-side sessions in PostgreSQL as in ADR-001 and <x-ch to="sessions"></x-ch>. <code>__Host-ws_sid</code> with <code>SameSite=Lax</code> plus the <x-ch to="http-browsers-and-trust"></x-ch> CSRF defenses. Global defaults of 7 days idle and 30 days absolute. Stricter per-workspace limits enforced at access time from <code>authTime</code> by <code>requireFreshEnough</code>, which Stage 9 extends into step-up. POST-only logout that revokes the row and clears the cookie with matching attributes. The revocation matrix above. Account status checked on every request. Network and device changes treated as risk signals that hold the session for re-authentication. <b>Consequences.</b> Revocation takes effect at the next request for every event in the matrix. Each request costs one indexed lookup, plus one activity check on workspace routes with a policy. The session store fails closed. A stolen cookie still works until revocation, detection or the absolute cap. <b>Revisit when.</b> A non-browser client appears (Stage 3); lookup latency shows in p99; enterprise customers require assurance beyond passwords and TOTP (Stage 9); Device Bound Session Credentials reach the browsers most WorkSphere users run.</p></div>
+
+<h2 id="review">Part I cumulative review</h2>
+<p>Six questions that cross the six chapters of Part I. Each one has a tempting wrong answer that a working system has made somewhere.</p>
+
+<div class="mcq" data-qid="session-lifecycle-r1" data-answer="a">
+<p class="mcq-q">Which pairing of threat and primary control is correct?</p>
+<ol class="mcq-opts">
+<li data-key="a">Session fixation: issue a new identifier at login.<span class="why">Right. Any identifier the attacker knew before login becomes worthless at the moment it would have become valuable.</span></li>
+<li data-key="b">Credential stuffing: Argon2id.<span class="why">Stuffing uses correct passwords from other breaches, so hashing does not help. Second factors, screening and throttling across accounts do.</span></li>
+<li data-key="c">CSRF: <code>HttpOnly</code>.<span class="why">CSRF never reads the cookie; it relies on the browser attaching it. SameSite, Fetch Metadata and tokens defend against it.</span></li>
+<li data-key="d">XSS: CORS.<span class="why">CORS governs reading cross-origin responses. It has no effect on script running in your own origin.</span></li>
+</ol>
+</div>
+
+<div class="mcq" data-qid="session-lifecycle-r2" data-answer="d">
+<p class="mcq-q">An Acme admin removes Dana from the Acme workspace. Her session stays valid. Is that a bug?</p>
+<ol class="mcq-opts">
+<li data-key="a">Yes: all sessions must be revoked when a membership changes.<span class="why">That would log her out of Studio North for no reason, and it confuses authentication with authorization.</span></li>
+<li data-key="b">Yes: removal should disable her account.<span class="why">Her account is hers, not Acme’s. Acme controls only its membership.</span></li>
+<li data-key="c">No, as long as her role was cached in the session at login.<span class="why">A role cached at login is exactly the bug: it would keep granting Acme access after removal.</span></li>
+<li data-key="d">No: authentication is unchanged, and authorization reads current membership, so Acme’s data is denied on her next request.<span class="why">Right. Keep authentication and authorization separate, and evaluate authorization against current data.</span></li>
+</ol>
+</div>
+
+<div class="mcq" data-qid="session-lifecycle-r3" data-answer="b">
+<p class="mcq-q">Why is <code>SameSite=Lax</code> alone not enough as WorkSphere’s CSRF defense?</p>
+<ol class="mcq-opts">
+<li data-key="a">Lax cookies are never sent on POST.<span class="why">Not sending them on cross-site POST is the property that helps. The gap is elsewhere.</span></li>
+<li data-key="b">SameSite works by site, so a compromised or careless host on the same site is inside it, and older browsers and edge cases add gaps.<span class="why">Right. Layer Fetch Metadata or Origin checks and form tokens.</span></li>
+<li data-key="c">Lax is ignored when <code>HttpOnly</code> is set.<span class="why">They are independent attributes.</span></li>
+<li data-key="d">Lax applies only to GET requests.<span class="why">Lax allows cross-site top-level GET navigations and withholds the cookie from other cross-site requests.</span></li>
+</ol>
+</div>
+
+<div class="mcq" data-qid="session-lifecycle-r4" data-answer="c">
+<p class="mcq-q">A colleague proposes binding every session to the client’s IP address to stop hijacking. What is the strongest objection?</p>
+<ol class="mcq-opts">
+<li data-key="a">IP addresses cannot be read behind a load balancer.<span class="why">They can, from a trusted proxy header configured correctly.</span></li>
+<li data-key="b">NIST forbids it.<span class="why">It does not. The objection is practical.</span></li>
+<li data-key="c">Legitimate users change addresses constantly (mobile networks, VPNs, office failover), so a hard binding logs them out, while attackers on residential proxies near the victim may pass anyway.<span class="why">Right. Use network changes as risk signals that trigger re-authentication or alerts, not as rules.</span></li>
+<li data-key="d">It would make sessions stateless.<span class="why">Unrelated: the binding would be one more field in the server-side record.</span></li>
+</ol>
+</div>
+
+<div class="mcq" data-qid="session-lifecycle-r5" data-answer="d">
+<p class="mcq-q">Support disables an account, but a bug skips the call to <code>revokeAllSessions</code>. When does the user’s access end?</p>
+<ol class="mcq-opts">
+<li data-key="a">At the idle timeout.<span class="why">That would be true if the lookup ignored account status. WorkSphere’s does not.</span></li>
+<li data-key="b">At the absolute timeout.<span class="why">The cap still exists, but something ends access sooner.</span></li>
+<li data-key="c">Never, until support notices the bug.<span class="why">Defense in depth catches it without anyone noticing.</span></li>
+<li data-key="d">At the next request, because <code>authenticate</code> reads the account status with the session row.<span class="why">Right. This is why the matrix says “all sessions, plus the status check”: two mechanisms, so one failure is not an incident.</span></li>
+</ol>
+</div>
+
+<div class="mcq" data-qid="session-lifecycle-r6" data-answer="a">
+<p class="mcq-q">Which statement best summarizes why WorkSphere did not start with JWTs?</p>
+<ol class="mcq-opts">
+<li data-key="a">Its only client was a same-origin, server-rendered web app, and immediate revocation was a requirement; server-side sessions met both at small cost, while tokens would have added key management and slower revocation with no benefit yet.<span class="why">Right. A decision driven by requirements, with recorded revisit triggers, not a judgment that JWTs are bad.</span></li>
+<li data-key="b">JWTs are insecure.<span class="why">A JWT is a format. Its security depends on how it is issued, validated, stored and revoked.</span></li>
+<li data-key="c">JWTs cannot be carried in cookies.<span class="why">They can; that was option B in ADR-001.</span></li>
+<li data-key="d">Sessions are always faster.<span class="why">A local signature check is usually faster than a lookup. The trade was latency for revocability.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="sessions"></x-ref>: the session record, the lookup on every request and identifier rotation, which this chapter builds on.</li>
+<li><x-ref to="http-browsers-and-trust"></x-ref>: cookie attributes, SameSite and the CSRF defenses behind the Lax decision.</li>
+<li><x-ref to="passwords"></x-ref>: the login that re-authentication repeats, and the breach screening that forces password changes.</li>
+<li><x-ref to="refresh-and-revocation"></x-ref>: what revocation becomes when credentials are tokens the server cannot recall.</li>
+<li><x-ref to="mfa-passkeys-step-up"></x-ref>: the freshness check grows into step-up authentication.</li>
+<li><x-ref to="browser-attacks"></x-ref>: session hijacking alongside XSS and CSRF, in depth.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>The server-side record decides when a session ends. Browser cookie lifetimes and browser restarts decide nothing.</li>
+<li>Use both timeouts: idle ends abandoned sessions, absolute bounds sessions someone keeps using, including a thief.</li>
+<li>With global users in many tenants, keep generous global defaults and enforce stricter tenant policy at access time from <code>authTime</code>.</li>
+<li>Logout is a POST that revokes the server-side row; clearing the cookie and <code>Clear-Site-Data</code> are courtesies that follow.</li>
+<li>Decide the revocation matrix in advance, and pair revocation with a per-request status check so one failure is not an incident.</li>
+<li>Session hijacking skips the login entirely. Timeouts bound it, detection and revocation end it, and device-bound sessions are emerging, not yet a control.</li>
+<li>Part I is testable: every decision above has a CI test with a fake clock.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why can an idle timeout not end a stolen session that the attacker keeps using?</summary><p>The server sees only the identifier. Any request that carries it counts as activity and slides the window forward, whoever sends it. Only an absolute timeout, revocation, or a detection rule that holds the session for re-authentication ends it.</p></details>
+<details><summary>Acme asks for 30 minutes idle. Why does WorkSphere track idleness per workspace instead of using the session’s <code>lastSeenAt</code>?</summary><p>Because Dana’s Studio North activity would otherwise keep her Acme access fresh. Acme’s requirement is about access to Acme’s data, so the clock that matters is time since her last Acme request, stored per session and per workspace.</p></details>
+<details><summary>The logout handler revokes the row, but the cleared cookie uses <code>Path=/app</code> while the original used <code>Path=/</code>. What does the user see, and is it a security problem?</summary><p>The browser treats the cleared cookie as a different cookie and keeps the original, so the user keeps sending a revoked identifier and is redirected to login on the next request. Access is still ended, because revocation happened on the server, but the user may see a confusing loop. Clearing must match name, path and attributes.</p></details>
+<details><summary>Why does WorkSphere send <code>Clear-Site-Data: "storage"</code> but not <code>"cookies"</code> on logout?</summary><p>The <code>"cookies"</code> directive clears cookies for the whole registrable domain, which would also log users out of the marketing site and, from Stage 3, the identity provider at <code>id.worksphere.example</code>. The session cookie is cleared precisely with a matching <code>Set-Cookie</code>, and the row is revoked, so nothing is lost.</p></details>
+<details><summary>When support disables an account at 14:02, when does access end, and what can still happen after that moment?</summary><p>At the user’s next request, through revocation and, as a backstop, the status check. Pages already rendered stay on screen and downloads already in progress complete, because responses already sent cannot be recalled. That is the honest form of the promise.</p></details>
+<details><summary>Why does a password change keep the current session but give it a new identifier?</summary><p>Keeping the session avoids logging out the person who has proved they know the new password. Rotating its identifier means that any copy of the old value, for example one taken by the malware that prompted the change, stops working along with the other sessions.</p></details>
+<details><summary>A risk rule holds a session for re-authentication when the network and browser change within minutes. Why might that still not stop an infostealer’s operator?</summary><p>Infostealers often take saved passwords along with cookies, so a password prompt alone may be passable. The step-up is meaningful when it requires a second factor the malware did not take, or a passkey. That residual risk is part of why Stage 9 introduces passkeys and step-up.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html">Session Management Cheat Sheet</a>. Idle and absolute timeout ranges, SameSite, server-side invalidation on logout, Clear-Site-Data and detecting hijacking. Checked October 2026.</li>
+<li>NIST, <a href="https://pages.nist.gov/800-63-4/sp800-63b.html">SP 800-63B-4: Authentication and Authenticator Management</a>, July 2025. Reauthentication timeouts by assurance level. Checked October 2026.</li>
+<li>W3C, <a href="https://www.w3.org/TR/clear-site-data/">Clear Site Data</a>.</li>
+<li>MDN, <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Clear-Site-Data">Clear-Site-Data header</a> and its browser compatibility data. Checked October 2026.</li>
+<li>W3C Web Application Security Working Group, <a href="https://w3c.github.io/webappsec-dbsc/">Device Bound Session Credentials</a>, Editor’s Draft. Checked October 2026.</li>
+<li>Google, <a href="https://blog.google/security/protecting-cookies-with-device-bound-session-credentials/">Protecting cookies with Device Bound Session Credentials</a>, 2026. Availability in Chrome 146 on Windows.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html">Logging Cheat Sheet</a>. Data that must not be logged.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html">Cross-Site Request Forgery Prevention Cheat Sheet</a>. SameSite as defense in depth.</li>
+</ol></section>

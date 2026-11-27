@@ -1,0 +1,107 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { ProductScopingSuite, runDemo } from "./product_scoping.ts";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const run = (args: string[]) =>
+  execFileSync(process.execPath, ["node_modules/tsx/dist/cli.mjs", ...args], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+
+describe("Chapter 36 Example: Building AI Products & Human Handover", () => {
+  it("matches its recording and the Python track", () => {
+    const expected = readFileSync(
+      new URL("product_scoping.txt", import.meta.url),
+      "utf8",
+    );
+    expect(run(["examples/36/product_scoping.ts"])).toBe(expected);
+    expect(expected).toBe(
+      readFileSync(
+        new URL("../../../py/examples/36/product_scoping.txt", import.meta.url),
+        "utf8",
+      ),
+    );
+  });
+  it("calculates realistic ROI economics and payback period", () => {
+    const suite = new ProductScopingSuite();
+    const eco = suite.calculateEconomics(10000, 12, 45, 1200, 350);
+    expect(eco.monthlyHumanCost).toBe(90000);
+    expect(eco.monthlyAiCost).toBe(315);
+    expect(eco.monthlySavings).toBe(89685);
+    expect(eco.roiPercentage).toBeGreaterThan(7000);
+    expect(eco.paybackMonths).toBeLessThan(1.0);
+  });
+
+  it("validates AI feature design doc against mandatory guardrails", () => {
+    const suite = new ProductScopingSuite();
+    const validDoc = {
+      featureName: "Copilot",
+      targetEvalScore: 0.9,
+      nonAiBaselineScore: 0.7,
+      tokenCostPerQuery: 0.01,
+      p95LatencyMs: 1200,
+      harmsIdentified: ["Hallucinated answers"],
+      humanFallbackPlan: "Handoff to support tier",
+      rolloutStrategy: "CANARY" as const,
+    };
+    const res = suite.validateDesignDoc(validDoc);
+    expect(res.isValid).toBe(true);
+    expect(res.missingItems).toHaveLength(0);
+
+    const invalidDoc = { ...validDoc, targetEvalScore: 0.65 };
+    const invalidRes = suite.validateDesignDoc(invalidDoc);
+    expect(invalidRes.isValid).toBe(false);
+    expect(invalidRes.missingItems).toContain(
+      "targetEvalScore_must_exceed_nonAiBaseline",
+    );
+  });
+
+  it("triggers confidence-gated and explicit human handover", () => {
+    const suite = new ProductScopingSuite();
+    // Low confidence trigger
+    const lowConf = suite.evaluateTurnHandoff(
+      "s1",
+      "u1",
+      "Explain cluster topology",
+      0.45,
+      "Topology is...",
+    );
+    expect(lowConf.needsHandoff).toBe(true);
+    expect(lowConf.envelope?.reason).toBe("LOW_CONFIDENCE");
+
+    // Explicit human request trigger
+    const explicit = suite.evaluateTurnHandoff(
+      "s1",
+      "u1",
+      "I want to speak with a human representative please",
+      0.95,
+      "Routing now...",
+    );
+    expect(explicit.needsHandoff).toBe(true);
+    expect(explicit.envelope?.reason).toBe("EXPLICIT_USER_REQUEST");
+
+    // Normal query with high confidence
+    const normal = suite.evaluateTurnHandoff(
+      "s1",
+      "u1",
+      "What is the system uptime?",
+      0.92,
+      "Current uptime is 99.98%.",
+    );
+    expect(normal.needsHandoff).toBe(false);
+  });
+
+  it("produces deterministic output matching snapshot", () => {
+    const output = runDemo();
+    expect(output).toContain(
+      "=== Chapter 36: Building AI Products & Human Handover ===",
+    );
+    expect(output).toContain(
+      "Status: Product economics verified, design doc passed, and handover protocol active.",
+    );
+  });
+});

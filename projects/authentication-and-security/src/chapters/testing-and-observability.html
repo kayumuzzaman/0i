@@ -1,0 +1,477 @@
+<!--meta
+{ "description": "How to test, observe and troubleshoot an identity system: the full list of authentication and authorization test cases with TypeScript examples, 401 versus 403 and their limits, correlation IDs and audit events, safe logging and redaction, fail-open versus fail-closed drills, and playbooks for the failures engineers meet most often.",
+  "lede": "The Stage 11 incident showed that WorkSphere could revoke a credential in minutes but needed days to notice it had leaked, and hours to join four kinds of logs. This chapter is the operating manual that came out of the review: what to test, what each status code promises, how to follow one failed login across every system it touched, what must never be logged, and where to look first when sign-in breaks.",
+  "stage": "stage 11",
+  "updated": "2026-10-27" }
+-->
+
+<h2 id="why">One failed login, four systems, no shared key</h2>
+<p>During the incident in <x-ref to="credential-compromise"></x-ref>, containment took 27 minutes. The investigation took most of a day, and most of that day went into joining records: the identity provider logged its own request IDs, the gateway logged another kind, the projects service logged a third, and the mobile app logged none. The query that finally answered “did anyone else use this token?” worked only because the API happened to log each token’s <code>jti</code>.</p>
+<p>Two weeks later a quieter problem arrived. Dana reported that about one sign-in in three to the web app ended on “We couldn’t sign you in”, and a second attempt usually worked. Support could see the failure. Nobody could say why.</p>
+<div class="dialogue">
+<p data-who="Maya">The identity provider shows a successful token exchange for every one of her attempts. So the login worked?</p>
+<p data-who="Nina">The login is not one system. Which request failed, on which host, and with which token? If we cannot answer that from one ID, we cannot answer it during an incident either.</p>
+<p data-who="Daniel">And before we add logging, decide what must never be in it. The last incident started in a log line.</p>
+</div>
+<p>The review produced four commitments: a test suite that covers every way authentication and authorization can fail, status codes that mean the same thing everywhere, one identifier that follows a request through every system plus safe join keys between them, and logs that cannot leak credentials. This chapter builds each, then uses them on Dana’s problem.</p>
+
+<h2 id="tests">The test cases every identity system needs</h2>
+<p>Most authentication bugs are missing negative tests. The happy path is exercised by every user on every request; the paths that must refuse are exercised only by attackers. The table is WorkSphere’s checklist, run in CI against the API and the web app, with the expected answer fixed in advance so that a change in behavior fails a build instead of surprising support.</p>
+<table>
+<thead><tr><th>Case</th><th>What the test sends</th><th>Expected result</th><th>Layer</th></tr></thead>
+<tbody>
+<tr><th>Missing credentials</th><td>No <code>Authorization</code> header; no session cookie</td><td>API: 401, <code>WWW-Authenticate: Bearer realm="api"</code> without an error code. Web: 303 to login</td><td>Integration</td></tr>
+<tr><th>Malformed token</th><td>Not three segments; bad Base64URL; a JSON body that is not an object</td><td>401 <code>invalid_token</code>; no stack trace; parser never throws past the middleware</td><td>Unit</td></tr>
+<tr><th>Expired token</th><td><code>exp</code> 31 s in the past; and 29 s in the past</td><td>First 401, second accepted (30 s tolerance)</td><td>Unit</td></tr>
+<tr><th>Invalid signature</th><td>Token signed by a different key with the real <code>kid</code>; one byte of the signature changed; <code>alg: none</code></td><td>401 <code>invalid_token</code></td><td>Unit</td></tr>
+<tr><th>Wrong issuer or audience</th><td><code>iss</code> of a staging issuer; <code>aud</code> of another service; an ID token instead of an access token</td><td>401 <code>invalid_token</code></td><td>Unit</td></tr>
+<tr><th>Missing required claims</th><td>No <code>sub</code>, no <code>exp</code>, no <code>typ: at+jwt</code></td><td>401 <code>invalid_token</code></td><td>Unit</td></tr>
+<tr><th>Invalid login state or callback parameters</th><td>Callback with missing or wrong <code>state</code>, wrong <code>iss</code>, a reused code, no transaction cookie</td><td>400 generic sign-in failure, transaction discarded, no session</td><td>Integration</td></tr>
+<tr><th>Invalid redirect URI</th><td>Authorization request with a redirect URI that differs by a path segment, a port or a trailing slash</td><td>Identity provider shows an error page and does not redirect</td><td>End to end</td></tr>
+<tr><th>Insufficient scopes or permissions</th><td>Write with a <code>projects:read</code> token; a member calling an admin action</td><td>403 <code>insufficient_scope</code>; 403 for a visible resource the user may not change</td><td>Integration</td></tr>
+<tr><th>Ownership failure</th><td>Dana requests Priya’s private <code>p_12</code></td><td>404, decision logged as deny</td><td>Integration (generated matrix)</td></tr>
+<tr><th>Cross-tenant attempt</th><td>A Studio North member requests an Acme project ID</td><td>404; cross-tenant deny counted for the alert</td><td>Integration (generated matrix)</td></tr>
+<tr><th>Disabled account</th><td>Disable, then use the existing session, access token and refresh token</td><td>Session: next request refused. Refresh: <code>invalid_grant</code>. Access token: high-risk routes refuse within 60 s, others at expiry</td><td>End to end</td></tr>
+<tr><th>Revoked session or refresh token</th><td>Logout, then replay the old cookie; revoke a family, then refresh</td><td>Cookie refused; <code>invalid_grant</code></td><td>Integration</td></tr>
+<tr><th>Refresh-token reuse</th><td>Refresh with token A (get B), then present A again</td><td><code>invalid_grant</code>, family revoked, B also refused, <code>authn_token_reuse</code> event</td><td>Integration</td></tr>
+<tr><th>Signing-key rotation</th><td>Token signed with the next key <code>ws-2027-01</code> before and after it appears in the JWKS</td><td>Unknown <code>kid</code> triggers one rate-limited JWKS refetch; accepted once published</td><td>Integration</td></tr>
+<tr><th>Clock skew and expiry boundaries</th><td>API clock 25 s and 35 s ahead of the issuer; <code>nbf</code> in the future; token expiring during a long request</td><td>Within tolerance accepted, beyond refused; the decision uses one <code>now</code> per request</td><td>Unit</td></tr>
+<tr><th>Policy service or IdP outage</th><td>Membership lookups time out; JWKS unreachable; token endpoint down</td><td>503 with <code>Retry-After</code> (indeterminate); cached keys still validate; unknown <code>kid</code> refused</td><td>Drill (staging)</td></tr>
+<tr><th>Concurrent login and logout</th><td>Logout racing a refresh; two tabs logging in at once; logout during a request</td><td>No session or family survives a completed logout; the losing refresh gets <code>invalid_grant</code></td><td>Integration</td></tr>
+<tr><th>Error handling</th><td>Every case above</td><td>Same generic body per status; reason only in the log; no token, code or cookie echoed back</td><td>Integration</td></tr>
+</tbody>
+</table>
+<p>The examples below are for the cases where a mistake is both common and expensive. They mint test tokens with <code>jose</code> from a key pair created for the test run and serve it as the test JWKS, so the API’s real validation code runs unchanged. Never use production keys in tests, and never hand-write a verifier to make tests easier.</p>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="test/helpers/tokens.ts: real validation, test keys">
+import { generateKeyPair, exportJWK, SignJWT, type JWTPayload } from 'jose';
+
+export const ISS = 'https://id.worksphere.example';
+export const AUD = 'https://api.worksphere.example';
+const current = await generateKeyPair('ES256');
+const next = await generateKeyPair('ES256');
+const stranger = await generateKeyPair('ES256');                    // a key the API has never published
+
+export async function jwks(includeNext = false) {
+  const keys = [{ ...(await exportJWK(current.publicKey)), kid: 'ws-2026-10', alg: 'ES256' }];
+  if (includeNext) keys.push({ ...(await exportJWK(next.publicKey)), kid: 'ws-2027-01', alg: 'ES256' });
+  return { keys };
+}
+
+export async function token(claims: JWTPayload = {}, o: { kid?: string; key?: 'current' | 'next' | 'stranger'; now?: number } = {}) {
+  const now = Math.floor((o.now ?? Date.now()) / 1000);
+  const key = { current, next, stranger }[o.key ?? 'current'].privateKey;
+  return new SignJWT({ scope: 'projects:read projects:write', ...claims })
+    .setProtectedHeader({ alg: 'ES256', typ: 'at+jwt', kid: o.kid ?? 'ws-2026-10' })
+    .setIssuer(ISS).setAudience(AUD).setSubject('u_42')
+    .setIssuedAt(now).setExpirationTime(now + 300).setJti(crypto.randomUUID())
+    .sign(key);
+}
+</pre>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="test/api-authn.test.ts: the cases that break most often">
+import { describe, it, expect, beforeEach } from 'vitest';
+import { token, jwks } from './helpers/tokens';
+import { api, clock, idp } from './helpers/harness';   // in-process API, fake clock, fake JWKS endpoint
+
+const get = (path: string, t?: string) => api.get(path, t ? { authorization: `Bearer ${t}` } : {});
+
+describe('authentication at the API', () => {
+  beforeEach(async () => { clock.set('2026-10-27T09:00:00Z'); idp.serveJwks(await jwks()); });
+
+  it('answers a request with no credentials with a bare challenge', async () => {
+    const r = await get('/v1/projects');
+    expect(r.status).toBe(401);
+    expect(r.headers['www-authenticate']).toBe('Bearer realm="api"');            // ✓ no error code (RFC 6750)
+  });
+
+  it('honors exactly 30 seconds of clock tolerance at exp', async () => {
+    const t = await token({}, { now: clock.now() - 300_000 - 29_000 });           // expired 29 s ago
+    const u = await token({}, { now: clock.now() - 300_000 - 31_000 });           // expired 31 s ago
+    expect((await get('/v1/projects', t)).status).toBe(200);
+    expect((await get('/v1/projects', u)).status).toBe(401);
+  });
+
+  it('rejects a valid signature from a key the issuer never published', async () => {
+    const t = await token({}, { key: 'stranger' });                                 // real kid, wrong key
+    const r = await get('/v1/projects', t);
+    expect(r.status).toBe(401);
+    expect(r.headers['www-authenticate']).toContain('error="invalid_token"');
+  });
+
+  it('rejects a token for another audience, and an ID token', async () => {
+    expect((await get('/v1/projects', await token({ aud: 'https://search.worksphere.example' }))).status).toBe(401);
+    expect((await get('/v1/projects', await idp.idTokenFor('u_42'))).status).toBe(401);    // ✓ typ is not at+jwt
+  });
+
+  it('refetches the JWKS once for an unknown kid, then accepts the rotated key', async () => {
+    const t = await token({}, { kid: 'ws-2027-01', key: 'next' });
+    expect((await get('/v1/projects', t)).status).toBe(401);                       // not yet published
+    idp.serveJwks(await jwks(true));
+    clock.advance(31_000);                                                          // past the refetch cooldown
+    expect((await get('/v1/projects', t)).status).toBe(200);
+    expect(idp.jwksFetches()).toBeLessThanOrEqual(3);                              // ✓ no fetch storm
+  });
+});
+
+describe('authorization at the API', () => {
+  it('hides another tenant’s project and another user’s private project', async () => {
+    const dana = await token({ sub: 'u_42' });
+    expect((await get('/v1/projects/p_12', dana)).status).toBe(404);              // Acme private, owner Priya
+    expect((await get('/v1/projects/p_77', dana)).status).toBe(404);              // a workspace Dana is not in
+  });
+
+  it('returns 403 insufficient_scope for a write with a read-only token', async () => {
+    const t = await token({ scope: 'projects:read' });
+    const r = await api.patch('/v1/projects/p_31', { name: 'x' }, { authorization: `Bearer ${t}` });
+    expect(r.status).toBe(403);
+    expect(r.headers['www-authenticate']).toContain('error="insufficient_scope"');
+  });
+});
+
+describe('refresh at the identity provider (contract test against the staging tenant)', () => {
+  it('revokes the whole family on reuse', async () => {
+    const a = await idp.loginAs('test-user-1');
+    const b = await idp.refresh(a.refresh_token);
+    const reuse = await idp.refreshRaw(a.refresh_token);
+    expect(reuse.status).toBe(400);
+    expect(reuse.body.error).toBe('invalid_grant');
+    expect((await idp.refreshRaw(b.refresh_token)).body.error).toBe('invalid_grant'); // ✓ B dies with the family
+  });
+
+  it('lets no session or family survive a logout that races a refresh', async () => {
+    const a = await idp.loginAs('test-user-2');
+    const [, refreshed] = await Promise.allSettled([idp.logout(a), idp.refresh(a.refresh_token)]);
+    const later = refreshed.status === 'fulfilled' ? refreshed.value.refresh_token : a.refresh_token;
+    expect((await idp.refreshRaw(later)).body.error).toBe('invalid_grant');
+  });
+});
+</pre>
+<p><b>Assumptions:</b> the harness runs the API in process with an injectable clock and JWKS URL, and the authorization matrix from <x-ref to="bola-incident"></x-ref> generates the tenant and role cases for every route. <b>Left out:</b> DPoP proof cases (<x-ref to="sender-constrained-tokens"></x-ref>), the web app’s callback tests (<x-ref to="callback-security"></x-ref>), and browser tests of cookies. The identity provider is a product WorkSphere operates, not code it writes, so its behavior is pinned with contract tests against a staging tenant: if an upgrade changes reuse handling, CI says so before production does.</p>
+
+<h2 id="status">401, 403 and 404: what they promise and where they stop</h2>
+<p>Status codes are part of the contract with clients: they decide whether a client refreshes, asks the user to sign in again, gives up, or retries later. <span class="claim req">Requirement</span> RFC 9110 defines 401 as “lacks valid authentication credentials” and requires the response to carry a <code>WWW-Authenticate</code> challenge. 403 means the server understood the request and refuses it; if credentials were sent, they are insufficient, and the client should not retry with the same ones. A server that wants to hide that a forbidden resource exists may answer 404 instead. RFC 6750 adds the Bearer error codes: <code>invalid_request</code> (400), <code>invalid_token</code> (401) and <code>insufficient_scope</code> (403), each a SHOULD, and when a request carries no credentials at all, the server SHOULD NOT include an error code. RFC 9470 adds <code>insufficient_user_authentication</code> for step-up.</p>
+
+<script type="text/x-seq" data-id="fig-status" data-title="Five refusals from the API and what each tells the mobile app to do" data-caption="Each status answers a different question: are you anyone, is this credential still good, may this credential do this, does this exist for you, and was the sign-in recent enough. The client’s next move follows from the answer." data-scenes="none=No token|expired=Expired token|scope=Missing scope|tenant=Not yours|step=Needs step-up">
+actors: Mobile app | API
+[none] Mobile app -> API : GET /v1/projects (no Authorization) @ no credentials || The app lost its tokens after a reinstall and calls anyway. There is nothing to validate.
+[none] API --> Mobile app : 401 + Bearer challenge {err} @ 401 bare challenge || A challenge without an error code: credentials are needed. The app starts sign-in in the system browser. ## App does next: sign in
+[expired] Mobile app -> API : GET /v1/projects + expired token @ expired token || The token’s exp passed more than 30 seconds ago, for example after the phone slept.
+[expired] API --> Mobile app : 401 invalid_token {err} @ 401 invalid_token || Every token failure looks the same to the client: expired, bad signature, wrong audience. The reason goes to the log. ## App does next: refresh once, then retry once
+[scope] Mobile app -> API : PATCH /v1/projects/p_31 + read-only token @ PATCH, read scope || A token issued with projects:read only, used for a write.
+[scope] API --> Mobile app : 403 insufficient_scope {err} @ 403 insufficient_scope || The credential is valid but cannot do this. Refreshing will not help; asking for the scope might. ## App does next: request projects:write or hide the action
+[tenant] Mobile app -> API : GET /v1/projects/p_12 as Dana @ GET p_12 || Dana is an Acme member, but p_12 is Priya’s private project. Authentication succeeded; authorization denies.
+[tenant] note API : deny, hide: true {ok} || The decision module returns deny with the hide flag, because telling Dana that p_12 exists is itself information.
+[tenant] API --> Mobile app : 404 Not Found {err} @ 404 || The same answer as for an ID that does not exist. The deny goes to the decision log with the request ID. ## App does next: show “not found”
+[step] Mobile app -> API : POST /v1/workspaces/acme/export @ POST export || Priya’s token is valid, but her last authentication was hours ago and exports need one within 15 minutes.
+[step] API --> Mobile app : 401 insufficient_user_authentication {err} @ 401 step-up || RFC 9470: the challenge carries max_age so the app can send Priya back to the identity provider to authenticate again. ## App does next: step-up sign-in, then retry
+</script>
+
+<p>The rules are conventions with limits, and a senior engineer should know where each one stops:</p>
+<ul>
+<li><b>Browsers are not API clients.</b> A server-rendered page answers a missing session with a redirect to login, not a 401, because a browser has no use for a Bearer challenge. The web app returns 401 only on its JSON routes.</li>
+<li><b>The token endpoint is different.</b> RFC 6749 returns most token errors, including <code>invalid_grant</code>, as 400. It requires 401 for <code>invalid_client</code> only when the client authenticated with the <code>Authorization</code> header. Treating every 400 from <code>/token</code> as a validation bug hides revoked and reused refresh tokens.</li>
+<li><b>404 versus 403 is a policy choice.</b> WorkSphere hides existence across tenants and for private projects, and answers 403 when the user can see a resource but may not change it, because a Studio North editor who sees a project and its disabled button learns nothing new from 403.</li>
+<li><b>Outages are not denials.</b> When the decision cannot be made, the answer is 503 with <code>Retry-After</code>, never 403, so clients retry and dashboards count an outage instead of a wave of refusals (<x-ref to="authorization-decisions"></x-ref>).</li>
+<li><b>Gateways and libraries have opinions.</b> Some gateways answer every failure with 403, some frameworks turn a thrown authorization error into 500. The contract tests above pin the status at the edge the client sees, not inside the service.</li>
+</ul>
+
+<div class="mcq" data-qid="testing-and-observability-q1" data-answer="b">
+<p class="mcq-q">The mobile app treats every 401 as “refresh, then retry”. Which refusal makes that loop harmful?</p>
+<ol class="mcq-opts">
+<li data-key="a">401 <code>invalid_token</code> for an expired access token.<span class="why">That is the case the loop exists for: one refresh fixes it.</span></li>
+<li data-key="b">401 <code>insufficient_<wbr>user_<wbr>authentication</code> for an export.<span class="why">Right. A refreshed token keeps the old <code>auth_time</code>, so the retry fails again. The app must send the user to authenticate, and an unbounded loop burns refresh tokens and floods the token endpoint.</span></li>
+<li data-key="c">403 <code>insufficient_<wbr>scope</code>.<span class="why">That is a 403, so the loop does not run. Refreshing would not add the scope anyway.</span></li>
+<li data-key="d">404 for another tenant’s project.<span class="why">Not a 401, and correctly not retried.</span></li>
+</ol>
+</div>
+
+<h2 id="evidence">Following one request through every system</h2>
+<p>A <dfn>correlation ID</dfn> is an identifier assigned to one unit of work at the first system that sees it and carried, unchanged, through every system that work touches, so that their records can be joined. At WorkSphere the edge assigns <code>x-request-id</code> to each browser or app request, and the services pass W3C Trace Context along with it. <span class="claim req">Requirement</span> Trace Context Level 1, a W3C Recommendation since November 2021, defines the <code>traceparent</code> header as a version, a 16-byte trace ID, an 8-byte parent ID and flags, in hex (<code>00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01</code>). OpenTelemetry SDKs propagate it by default (their default propagator setting is <code>tracecontext,baggage</code>; checked October 2026). The OWASP Logging Cheat Sheet calls the same idea an interaction identifier.</p>
+<p>A request ID joins the systems on one request path. It does not join records across paths: the identity provider issues a token in one request and the API receives it in another. For that, WorkSphere logs safe join keys: the token’s <code>jti</code>, the refresh-token family ID, the session’s ID hash prefix, the subject and the client ID. Each identifies a credential or a principal without being a credential.</p>
+<p>An <dfn>audit event</dfn> is a durable, structured record of a security-relevant or business-relevant action, stating who did what to which resource, when, from where and with what outcome, kept so that the organization and its customers can reconstruct and prove what happened. It differs from a log line in three ways: it is part of the product, so customers can ask for it; it has a schema that changes only with a migration; and it is retained for a defined period, independently of debug logs. “Priya added Omar to Acme as member” is an audit event. “Token rejected: expired” is an operational log line. A deny from the decision module is a decision log entry that may raise an audit event if it crosses a tenant boundary.</p>
+
+<table>
+<thead><tr><th>Source</th><th>Answers</th><th>Join keys</th><th>Never contains</th></tr></thead>
+<tbody>
+<tr><th>HTTP status and headers</th><td>Which layer refused, and its stated reason</td><td><code>x-request-id</code>, <code>traceparent</code></td><td>Reasons that help an attacker</td></tr>
+<tr><th>Structured service logs</th><td>Why this request failed on this host</td><td>Request ID, trace ID, host, <code>jti</code></td><td>Tokens, cookies, codes, bodies</td></tr>
+<tr><th>Audit events</th><td>Who changed what, provably</td><td>Actor, subject, resource, workspace, request ID</td><td>Credentials, content of the resource</td></tr>
+<tr><th>Identity provider logs</th><td>Sign-ins, token issuance, refresh, reuse, revocation</td><td><code>sub</code>, client ID, <code>jti</code>, family ID</td><td>Passwords, codes, refresh-token values</td></tr>
+<tr><th>Decision logs</th><td>Why access was allowed or denied, by which rule and policy version</td><td>Request ID, subject, resource</td><td>Session IDs, request bodies</td></tr>
+<tr><th>Metrics</th><td>How often, where, since when</td><td>Labels: route, reason, host, client</td><td>User IDs as labels (cardinality and privacy)</td></tr>
+<tr><th>Alerts</th><td>What needs a human now</td><td>A link to the query that fired</td><td>Raw values from the request</td></tr>
+</tbody>
+</table>
+
+<p>Now Dana’s failed sign-ins. Commit to a cause before stepping through the evidence.</p>
+
+<div class="mcq predict" data-qid="testing-and-observability-p1" data-answer="c">
+<p class="mcq-q">About one web sign-in in three fails right after the callback. The identity provider logs a successful token exchange every time. The web app shows “We couldn’t sign you in” when its first API call, <code>GET /v1/me</code>, fails. The API runs on three instances. What is the most likely cause?</p>
+<ol class="mcq-opts">
+<li data-key="a">The identity provider is intermittently down.<span class="why">Its logs show every exchange succeeding, and an outage would fail the exchange, not the API call after it.</span></li>
+<li data-key="b">The web app has the wrong API audience configured.<span class="why">That would fail every sign-in, not one in three.</span></li>
+<li data-key="c">One of the three API instances rejects valid tokens, for example because its clock is wrong.<span class="why">Right. One failure in three with round-robin balancing points at one instance in three. A clock far enough ahead makes every fresh 5-minute token look expired on that host only.</span></li>
+<li data-key="d">A CORS misconfiguration on the API.<span class="why">The web app calls the API server-side. No browser is involved in that call, so CORS cannot apply.</span></li>
+</ol>
+</div>
+
+<figure class="fig wide" id="fig-correlation">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 314" role="img" aria-labelledby="fig-correlation-t fig-correlation-d">
+<title id="fig-correlation-t">One failed sign-in traced through browser, gateway, API, identity provider and metrics</title>
+<desc id="fig-correlation-d">Five stacked panels of log lines. The browser panel shows the callback ending in a redirect to the sign-in error page, with request ID req_51b0e2 and a trace ID. The gateway panel, found by that request ID, shows GET /v1/me forwarded to host api-3 and answered with 401. The API panel, found by the trace ID, shows api-3 rejecting token at_9f2c as expired, with a timestamp seven minutes ahead of the gateway’s. The identity provider panel, found by the token’s jti, shows the token issued at 09:14:02 with expiry 09:19:02. The metrics panel shows that all expired-token rejections come from api-3 and that its clock is 421 seconds ahead.</desc>
+<rect class="n" x="10" y="8" width="702" height="52" rx="6"/><rect class="n" x="10" y="68" width="702" height="52" rx="6"/><rect class="n" x="10" y="128" width="702" height="52" rx="6"/><rect class="n" x="10" y="188" width="702" height="52" rx="6"/><rect class="n sunk" x="10" y="248" width="702" height="58" rx="6"/>
+<g data-s="1" data-packet="none"><rect class="n sig" x="124" y="12" width="584" height="44" rx="4"/></g>
+<g data-s="2" data-packet="none"><rect class="n sig" x="124" y="72" width="584" height="44" rx="4"/></g>
+<g data-s="3" data-packet="none"><rect class="n fault" x="124" y="132" width="584" height="44" rx="4"/></g>
+<g data-s="4" data-packet="none"><rect class="n sig" x="124" y="192" width="584" height="44" rx="4"/></g>
+<g data-s="5" data-packet="none"><rect class="n fault" x="124" y="252" width="584" height="50" rx="4"/></g>
+<text class="tb" x="20" y="30">Browser</text><text class="ts" x="20" y="47">network panel</text>
+<text class="tb" x="20" y="90">Gateway</text><text class="ts" x="20" y="107">by request ID</text>
+<text class="tb" x="20" y="150">API</text><text class="ts" x="20" y="167">by trace ID</text>
+<text class="tb" x="20" y="210">Identity provider</text><text class="ts" x="20" y="227">by jti</text>
+<text class="tb" x="20" y="270">Metrics</text><text class="ts" x="20" y="287">by host</text>
+<text class="mono" x="132" y="30">GET /auth/callback?code=[redacted]&amp;state=[redacted]  303 /login?error=signin_failed</text>
+<text class="mono" x="132" y="47">x-request-id: req_51b0e2   traceparent: 00-4bf92f35…0e4736-00f067aa…-01</text>
+<text class="mono" x="132" y="90">09:14:03.041Z req=req_51b0e2 trace=4bf92f35… GET /v1/me upstream=api-3 401 4ms</text>
+<text class="mono" x="132" y="107">client=ws-web sub=u_42 jti=at_9f2c</text>
+<text class="mono" x="132" y="150">09:21:04.046Z host=api-3 trace=4bf92f35… evt=authn_token_rejected reason=expired</text>
+<text class="mono" x="132" y="167">jti=at_9f2c exp=09:19:02Z tolerance=30s</text>
+<text class="mono" x="132" y="210">09:14:02.958Z evt=token.issued client=ws-web sub=u_42 jti=at_9f2c</text>
+<text class="mono" x="132" y="227">iat=09:14:02Z exp=09:19:02Z kid=ws-2026-10</text>
+<text class="mono" x="132" y="270">authn_token_rejected{reason=expired}: api-3 100%, api-1 0%, api-2 0%</text>
+<text class="mono" x="132" y="287">clock_offset_seconds{host=api-3} = +421</text>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="none" data-state="Known: sign-in failed; Join key in hand: req_51b0e2">Start where the user is. The browser’s network panel shows the callback ending in a redirect to the error page, and the response carries the request ID and the trace.</li>
+  <li data-msg="none" data-state="Known: GET /v1/me got 401 on api-3; Join key in hand: trace 4bf92f35…, jti at_9f2c">Search the gateway by request ID. The web app’s server-side call to <code>/v1/me</code> went to <code>api-3</code> and came back 401 in 4 ms.</li>
+  <li data-msg="none" data-state="Known: api-3 says expired; Odd: its timestamp is 7 min ahead">Search the API by trace ID. <code>api-3</code> rejected the token as expired. Its log time is seven minutes after the gateway’s for the same request.</li>
+  <li data-msg="none" data-state="Known: token valid until 09:19:02; Odd: api-3 thinks it is 09:21">Search the identity provider by <code>jti</code>, the join key between issuance and use. The token was issued one second before the call and valid for five minutes.</li>
+  <li data-msg="none" data-state="Cause: api-3 clock 421 s fast; Fix: restore time sync, alert on offset">Metrics confirm it: every expired-token rejection comes from <code>api-3</code>, whose clock is 421 seconds fast. One host in three, one sign-in in three.</li>
+</ol>
+<figcaption>Every panel was found with a key taken from the panel before it: request ID, then trace ID, then <code>jti</code>, then host. None of the keys is a credential, and no panel needed one.</figcaption>
+</figure>
+
+<p>The fix was to restore time synchronization on <code>api-3</code>, whose time daemon had stopped after an image change. Two alerts came out of it: clock offset above 5 seconds on any host that validates tokens, and token rejections concentrated on one host. Raising the tolerance would have hidden the symptom and widened the window for every expired token on every host.</p>
+
+<h2 id="logging">Safe logging and redaction</h2>
+<p>Logs are read by more people, kept longer, and copied to more places than any credential store. <span class="claim bp">Best practice</span> The OWASP Logging Cheat Sheet lists data that should not be recorded directly, including session identifiers (hash them if session events must be tracked), access tokens, authentication passwords, connection strings, and encryption keys and other primary secrets. WorkSphere’s rule is stricter and simpler: no credential of any kind, raw or partial, in any log, trace, metric label, crash report or analytics event. That covers passwords, session IDs, CSRF secrets, authorization codes, PKCE verifiers, access, ID and refresh tokens, DPoP proofs, client secrets, private keys, recovery codes and reset links.</p>
+<p>Stage 11 showed why a denylist fails: it names what to hide, and the leak is always the field nobody named. The HTTP client and server loggers now use an allowlist of fields, and a second layer scrubs any string that matches a credential pattern, wherever it appears. The second layer is a net, not the design.</p>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="logging/redact.ts: allowlist first, pattern scrub second">
+const SAFE_FIELDS = new Set([
+  'ts', 'level', 'evt', 'requestId', 'traceId', 'spanId', 'host', 'service', 'route', 'method', 'status',
+  'durationMs', 'reason', 'sub', 'clientId', 'workspace', 'jti', 'familyId', 'sidHashPrefix', 'kid', 'outcome', 'rule',
+]);
+
+const PATTERNS: [RegExp, string][] = [
+  [/\bwsrt_[A-Za-z0-9_-]{20,}/g, '[refresh_token]'],                               // WorkSphere refresh tokens
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g, '[jwt]'],          // any JWS compact token
+  [/\b(Bearer|DPoP)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [token]'],
+  [/\b(password|refresh_token|access_token|id_token|code|code_verifier|client_secret|state|nonce)=[^&amp;\s"]+/gi, '$1=[redacted]'],
+  [/__Host-ws_(sid|txn)=[^;\s"]+/g, '__Host-ws_$1=[redacted]'],
+];
+
+export function scrub(s: string): string {
+  let out = s.replace(/[\r\n]+/g, ' ');                                             // ✓ no forged log lines
+  for (const [re, to] of PATTERNS) out = out.replace(re, to);
+  return out.length > 512 ? out.slice(0, 512) + '…' : out;
+}
+
+export function redact(event: Record&lt;string, unknown&gt;): Record&lt;string, unknown&gt; {
+  const safe: Record&lt;string, unknown&gt; = {};
+  for (const [k, v] of Object.entries(event)) {
+    if (!SAFE_FIELDS.has(k)) { safe[k] = '[dropped]'; continue; }                 // ✓ unknown fields never pass
+    safe[k] = typeof v === 'string' ? scrub(v) : typeof v === 'number' || typeof v === 'boolean' ? v : '[dropped]';
+  }
+  return safe;
+}
+</pre>
+<pre data-lang="ts" data-kind="illustrative" data-title="logging/redact.test.ts">
+import { describe, it, expect } from 'vitest';
+import { redact, scrub } from './redact';
+
+describe('redact', () => {
+  it('drops fields that are not on the allowlist, whatever they contain', () => {
+    expect(redact({ route: '/token', body: 'grant_type=refresh_token&amp;refresh_token=abc' }))
+      .toEqual({ route: '/token', body: '[dropped]' });                               // ✓ the Stage 11 line
+  });
+  it('drops nested objects instead of walking them', () => {
+    expect(redact({ status: 401, headers: { authorization: 'Bearer x' } })).toEqual({ status: 401, headers: '[dropped]' });
+  });
+  it('scrubs credentials that hide inside allowed strings', () => {
+    expect(scrub('reason=bad route /cb?code=EXAMPLE123&amp;state=EXAMPLE9')).toBe('reason=bad route /cb?code=[redacted]&amp;state=[redacted]');
+    expect(scrub('got wsrt_EXAMPLEaaaaaaaaaaaaaaaaaaaaaaaa')).toBe('got [refresh_token]');
+    expect(scrub('auth Bearer eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1XzQyIn0.EXAMPLE')).toBe('auth Bearer [jwt]');
+  });
+  it('neutralizes line breaks so a value cannot forge a log line', () => {
+    expect(scrub('ok\n2026-10-27 evt=authn_login_success sub=u_7')).not.toContain('\n');
+  });
+  it('keeps the join keys investigators need', () => {
+    expect(redact({ jti: 'at_9f2c', familyId: 'F-7Q', sub: 'u_7' })).toEqual({ jti: 'at_9f2c', familyId: 'F-7Q', sub: 'u_7' });
+  });
+});
+</pre>
+<p><b>Assumptions:</b> every logger in every service goes through <code>redact</code>; the mobile app uses the same allowlist in its HTTP client. <b>Configuration:</b> new fields need a code change and review, which is the point. <b>Left out:</b> structured nesting for a few known-safe objects, and the hourly secret scanning of exported logs from <x-ref to="credential-compromise"></x-ref>, which catches what both layers miss. <b>Limits:</b> pattern scrubbing cannot recognize an opaque credential without a prefix, which is why WorkSphere’s refresh tokens got one; it also cannot fix a leak through a crash report that captures memory, so crash reporters run with their own scrubbing and never in verbose modes on identity traffic.</p>
+<p>For event names, WorkSphere adopted the OWASP Logging Vocabulary’s style, for example <code>authn_login_fail</code>, <code>authn_token_revoked</code>, <code>authn_token_reuse</code>, <code>authz_fail</code> and <code>session_expired</code>, so that alerts and dashboards can be written once and read by anyone who knows the vocabulary. Events the vocabulary does not define, such as <code>authn_token_rejected</code>, follow its naming pattern.</p>
+
+<div class="mcq" data-qid="testing-and-observability-q2" data-answer="a">
+<p class="mcq-q">Which log field can an investigator safely use to connect an API request to the identity provider’s issuance record?</p>
+<ol class="mcq-opts">
+<li data-key="a">The access token’s <code>jti</code>.<span class="why">Right. It identifies the token uniquely and cannot be used to authenticate. It is the join key that made both investigations in Part IX possible.</span></li>
+<li data-key="b">The last eight characters of the access token.<span class="why">A partial credential is still part of a credential, and for a JWT the tail is part of the signature. It is also not unique enough to join reliably.</span></li>
+<li data-key="c">A SHA-256 of the whole access token.<span class="why">Safe enough, but the identity provider does not log that hash, so it joins nothing. Use the identifier both sides already have.</span></li>
+<li data-key="d">The <code>Authorization</code> header, encrypted.<span class="why">Encrypted credentials in logs move the problem to the key, and anyone who can decrypt can replay. Logs should not need it.</span></li>
+</ol>
+</div>
+
+<h2 id="failing">Fail open or fail closed: drills, not opinions</h2>
+<p>Every authentication and authorization check depends on something that can be slow or absent. <x-ref to="key-rotation"></x-ref> and <x-ref to="authorization-decisions"></x-ref> decided the behavior; this section is about proving it, because an untested fallback is a guess. WorkSphere runs an outage drill in staging every quarter, removing one dependency at a time, and checks each row of the table against reality.</p>
+<table>
+<thead><tr><th>Dependency</th><th>If it fails, WorkSphere</th><th>Why that side</th><th>Drill checks</th></tr></thead>
+<tbody>
+<tr><th>JWKS endpoint</th><td>Keeps validating with cached keys; refuses a token whose <code>kid</code> is not cached</td><td>A cached public key is still correct; an unknown key cannot be verified</td><td>No 401 spike for known keys; unknown <code>kid</code> refused and alerted</td></tr>
+<tr><th>Token endpoint (refresh, login)</th><td>Existing access tokens keep working to expiry; new logins and refreshes fail with a clear message</td><td>No way to mint credentials safely without it</td><td>Apps back off, no retry storm when it returns</td></tr>
+<tr><th>Revoked-subjects feed</th><td>High-risk routes fail closed when their copy is more than 2 minutes old; ordinary routes unaffected</td><td>Those routes promised a 60-second revocation</td><td>503 on high-risk routes after 2 minutes, not before</td></tr>
+<tr><th>Membership service</th><td>Indeterminate: 503 with <code>Retry-After</code> after the 250 ms budget</td><td>Authorization facts cannot be guessed</td><td>No 200 and no 403 during the outage</td></tr>
+<tr><th>Introspection (billing)</th><td>Billing operations fail closed</td><td>High-value, low-volume calls</td><td>Billing returns 503; projects unaffected</td></tr>
+<tr><th>Audit event store</th><td>Buffers locally with a bound; rejects admin changes when the buffer is full</td><td>An unrecorded admin change breaks the audit promise</td><td>Ordinary traffic flows; admin writes stop at the bound</td></tr>
+</tbody>
+</table>
+
+<script type="text/x-seq" data-id="fig-outage" data-title="Outage drill: three dependencies removed, one at a time" data-caption="Each dependency fails in the direction that keeps the promise it supports: cached keys keep verifying, an unverifiable key is refused, and authorization without facts answers 503, never allow and never deny." data-scenes="idp=IdP unreachable|kid=Unknown kid|member=Membership down">
+actors: Mobile app | API | JWKS cache* | Identity provider | Membership service*
+boundary: Mobile app
+[idp kid] note Identity provider : drill: unreachable {err} || The drill blocks the identity provider in staging: token endpoint and JWKS endpoint both time out. ## IdP: down; JWKS cache: ws-2026-10
+[idp] Mobile app -> API : GET /v1/projects + token (ws-2026-10) @ token, known kid || A token issued before the outage, signed with the current key.
+[idp] API -> JWKS cache : key ws-2026-10 @ lookup kid || The key is in the cache, so no network call is needed.
+[idp] API --> Mobile app : 200 projects {ok} @ 200 || Validation is local. Users with live tokens keep working until expiry; nobody can sign in or refresh. ## App: works until its token expires
+[kid] Mobile app -> API : GET /v1/projects + token (ws-2027-01) @ token, new kid || A token signed with a key published shortly before the outage, which this instance has not fetched yet.
+[kid] API -> Identity provider : fetch JWKS {err} @ refetch JWKS || One rate-limited refetch for the unknown kid. It times out.
+[kid] API --> Mobile app : 401 invalid_token {ok} @ 401 || Fail closed: a signature that cannot be checked is not accepted. An alert fires on JWKS fetch failures with unknown kids. ## App: refresh fails too, shows offline
+[member] Mobile app -> API : GET /v1/projects/p_31 + valid token @ GET p_31 || Authentication succeeds. Authorization needs Omar’s grant on p_31 from the membership service.
+[member] API -> Membership service : grants for u_88 on p_31 {err} @ facts lookup || The drill makes the service hang. The 250 ms budget runs out.
+[member] note API : indeterminate {ok} || No decision was made, so the API neither allows nor denies. The decision log records indeterminate.
+[member] API --> Mobile app : 503, Retry-After: 5 {ok} @ 503 Retry-After || A retryable outage, counted separately from denies, so the dashboard shows an outage and not a wave of refusals. ## App: retries later
+</script>
+
+<div class="exercise" data-best="b">
+<h4>The revoked-subjects feed goes quiet</h4>
+<p>During a drill, the push channel that carries the revoked-subjects list from the identity provider to the API stops delivering. Ordinary routes are unaffected. The high-risk routes (member management, role changes, workspace settings) promised that a disabled user loses access to them within 60 seconds. Leo asks that the drill not cause an outage for admins. What should those routes do as their copy of the list ages?</p>
+<ol class="ex-options">
+<li data-key="a">Keep serving with the last list they have, and alert.<div class="ex-note">Fails open. No admin notices anything, and the 60-second promise silently becomes “until the feed is fixed”. A user disabled during the outage keeps changing roles.</div></li>
+<li data-key="b">Serve normally while the copy is under 2 minutes old; beyond that, fail closed on high-risk routes only, with 503 and an alert, unless the identity provider’s introspection endpoint answers for that token.<div class="ex-note">Keeps the promise within a stated bound, limits the outage to the few routes that made it, and uses a second path when one exists. Costs admins an interruption during long feed outages, and the fallback adds load to introspection.</div></li>
+<li data-key="c">Fail closed on every route as soon as one push is missed.<div class="ex-note">Turns a delayed message into a full outage for every user, for a promise that only the high-risk routes made.</div></li>
+<li data-key="d">Remove the list check and shorten access tokens to 1 minute.<div class="ex-note">Meets the bound everywhere, at five times the refresh load on the identity provider, and makes the identity provider’s availability the API’s on every request.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>A guarantee with a dependency needs a stated behavior when the dependency fails, and it should fail in proportion to the promise. The 2-minute bound (twice the cache lifetime) tolerates a missed push without false alarms. The drill confirms that admins see 503 after 2 minutes and not before, and that ordinary routes never notice.</p>
+<h5>When this changes</h5>
+<p>If the high-risk routes carried billing or exports, fail closed sooner. If the feed misses pushes often, fix the feed; a fallback that runs every day is the primary path.</p>
+<h5>Common interview mistakes</h5>
+<p>Answering “fail closed” or “fail open” without naming which routes and after how long; treating availability and security as opposites rather than stating the bound; forgetting to test the fallback.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “The list exists to keep a 60-second promise on a few routes, so only those routes should pay when it’s stale. I’d tolerate two cache lifetimes, then fail closed on high-risk routes with a 503 and an alert, falling back to introspection if it’s up. Everything else keeps relying on expiry, which never depended on the feed. And we prove it in a quarterly drill.”</p></div>
+</div>
+</div>
+
+<h2 id="playbooks">Troubleshooting playbooks</h2>
+<p>Most sign-in tickets come from six symptoms. Each has an order in which to look, because the first check rules out the most causes for the least effort, and because several of them are not authentication problems at all.</p>
+<table>
+<thead><tr><th>Symptom</th><th>Look first</th><th>Usual causes</th><th>Not the cause, usually</th></tr></thead>
+<tbody>
+<tr><th>401 with <code>invalid_token</code></th><td>The API log for that request ID: the reason</td><td>Expired (clock skew, sleeping device), wrong <code>aud</code> or <code>iss</code>, ID token sent instead of access token, unknown <code>kid</code></td><td>Permissions: those are 403 or 404</td></tr>
+<tr><th><code>invalid_grant</code> at refresh</th><td>Identity provider events for the family</td><td>Rotated token reused (two tabs or a retry), family revoked or expired, user disabled, code reused or redirect URI changed at code exchange</td><td>A bad client secret: that is <code>invalid_client</code></td></tr>
+<tr><th><code>kid</code> not found</th><td>The token header’s <code>kid</code> against the JWKS the service last fetched</td><td>Key rotated and cache not refreshed, refetch rate limit too strict, token from another environment</td><td>A forged token, unless the <code>kid</code> was never published anywhere</td></tr>
+<tr><th><code>redirect_uri</code> mismatch</th><td>The exact string sent against the registered one</td><td>Trailing slash, <code>http</code> versus <code>https</code>, port, a new environment’s host, a proxy rewriting the scheme</td><td>The identity provider being down: it shows an error page because it must not redirect</td></tr>
+<tr><th>CORS error in the console</th><td>The network panel: is there a response at all, and its status</td><td>A 401 or 500 without CORS headers, a preflight the server does not answer, a credentialed request to a wildcard origin</td><td>Authentication itself: CORS only decides whether page script may read the response</td></tr>
+<tr><th>Cookie missing on the request</th><td>The cookie’s attributes in the browser and the request’s site context</td><td><code>SameSite</code> on a cross-site request, third-party cookie blocking in an iframe, <code>Secure</code> on http, <code>__Host-</code> with a <code>Domain</code></td><td>The server forgetting the session: check the request before the store</td></tr>
+</tbody>
+</table>
+
+<div class="widget" data-widget="diagnose">
+<h4>Diagnose this failure</h4>
+<p>Pick a symptom and walk through the evidence in order. Each check says what to look at, what you might see, and what it means. No credential is involved: the lab shows guidance only and sends nothing anywhere.</p>
+<div class="controls">
+  <label>Symptom
+    <select name="symptom"><option value="invalid_token" selected>401 with invalid_token from the API</option><option value="invalid_grant">invalid_grant at refresh</option><option value="kid">kid not found</option><option value="redirect">redirect_uri mismatch</option><option value="cors">CORS error in the console</option><option value="cookie">Cookie missing on the request</option></select>
+  </label>
+</div>
+<div class="picture">
+<p data-out="progress"><b>4 checks.</b> All shown; use the buttons to go one at a time.</p>
+<ol data-out="checks">
+<li><b>Find the API’s log line for the request ID.</b> Look for the rejection reason. If it says <code>expired</code>, <code>audience</code>, <code>issuer</code>, <code>signature</code> or <code>kid</code>, go to the matching check; the client only ever sees <code>invalid_token</code>.</li>
+<li><b>Expired: compare times.</b> Compare the token’s <code>iat</code> and <code>exp</code> from the identity provider’s issuance record (by <code>jti</code>) with the API host’s clock. A fresh token rejected as expired means clock skew on that host; check the clock-offset metric and time sync. An old token means the client did not refresh before use.</li>
+<li><b>Audience or issuer: compare configuration.</b> Compare the token’s <code>aud</code> and <code>iss</code> with the service’s configured values. A staging issuer, another service’s audience, or an ID token (no <code>typ: at+jwt</code>) sent to the API are the usual findings.</li>
+<li><b>Signature or kid: compare keys.</b> Check the token’s <code>kid</code> against the JWKS the service fetched. Unknown <code>kid</code> after a rotation means a stale cache or a too-strict refetch limit; a <code>kid</code> never published anywhere means a forged or foreign token, which is a security event.</li>
+</ol>
+</div>
+<p class="verdict" data-out="verdict">Most likely: clock skew on one host, a token for the wrong audience, or a key rotation the service has not caught up with. Raising clock tolerance hides skew instead of fixing it.</p>
+</div>
+
+<h3 id="cors-cookies">Two failures that look like authentication and are not</h3>
+<p><b>CORS errors.</b> A browser reports a CORS error when page script cannot read a cross-origin response, and that happens most often when the server answered with an error that lacks the CORS headers its success responses have. The real problem is the 401 or 500 behind it, visible in the network panel and in the server log by request ID. CORS is not authentication: it never stopped the request from reaching the server, which is why CSRF defenses exist (<x-ref to="http-browsers-and-trust"></x-ref>). WorkSphere’s web app avoids the whole class by calling the API server-side.</p>
+<p><b>Cookies not sent.</b> The browser decides whether to attach a cookie from its attributes and the request’s context. <code>SameSite=Lax</code> withholds the session cookie on cross-site subrequests and cross-site POSTs, by design. A cookie inside a third-party iframe is subject to the browser’s third-party cookie policy: Safari and Firefox block or partition them by default, and Chrome, after dropping its deprecation plan in 2025, still allows them by default while letting users block them (checked October 2026). Silent renew through a hidden iframe at the identity provider breaks under those policies, which is one reason WorkSphere renews tokens server-side (<x-ref to="spa-bff-server-rendered"></x-ref>). The test: open the request in the network panel; if the cookie is absent from the request headers, the server never had a chance.</p>
+
+<div class="mcq" data-qid="testing-and-observability-q3" data-answer="d">
+<p class="mcq-q">A developer’s new admin page on <code>https://admin.worksphere.example</code> calls the API with <code>fetch(…, { credentials: 'include' })</code> and the console shows a CORS error. The API log shows a 401 for that request ID. What is the best first conclusion?</p>
+<ol class="mcq-opts">
+<li data-key="a">The API’s CORS allowlist is missing the admin origin; adding it fixes sign-in.<span class="why">It may also be missing, but the request reached the API and was refused as unauthenticated. Adding the origin would only let the page read the 401.</span></li>
+<li data-key="b">CORS blocked the request, so the API never saw the credentials.<span class="why">The API logged the request, so it arrived. CORS limits what script may read, not what reaches the server.</span></li>
+<li data-key="c">The user lacks permission for the admin page.<span class="why">That would be 403 or 404. A 401 means no valid credentials arrived.</span></li>
+<li data-key="d">The request arrived without a valid credential; the CORS error is the browser hiding a 401 that lacks CORS headers. Check whether a cookie or token was sent at all.<span class="why">Right. Start from the 401: the cookie may be withheld by its attributes, or the page may not have a token. Then fix the error responses to carry the same CORS headers, so the next failure is readable.</span></li>
+</ol>
+</div>
+
+<h2 id="alerts">Metrics, alerts and the observability decision</h2>
+<p>Logs explain one request; metrics show patterns no single request reveals. WorkSphere’s identity dashboard has a small fixed set, each labeled by reason, client, route and host but never by user:</p>
+<ul>
+<li>Sign-in success rate per client and per customer identity provider, with an alert on a drop of more than 20% against the same hour last week. A federated customer’s outage looks like WorkSphere’s.</li>
+<li>Token rejections by reason and by host. Concentration on one host means configuration or clock, not attack.</li>
+<li>Token endpoint errors by error code: <code>invalid_grant</code> by cause, <code>invalid_client</code>, and <code>authn_token_reuse</code>, which pages security on every occurrence for admin accounts.</li>
+<li>JWKS refetches and failures, clock offset per host, revoked-subjects list age.</li>
+<li>Authorization outcomes: denies, indeterminates and cross-tenant denies (the five-IDs-an-hour alert from Part II).</li>
+<li>Secret-scanner hits on log pipelines: any hit pages security.</li>
+</ul>
+<div class="note brief"><p><span class="label">ADR-OBS-1: Observability for authentication and authorization.</span> Context: the Stage 11 investigation spent hours joining records; a skewed host caused intermittent sign-in failures nobody could explain. Decision: <code>x-request-id</code> at the edge and W3C Trace Context through every service, returned to clients on every error; safe join keys (<code>jti</code>, family ID, subject, client ID, session hash prefix) in every authentication log line; allowlist redaction for all loggers; the OWASP Logging Vocabulary for event names; the test table in CI; quarterly outage drills; the alert set above. Consequences: one shared logging library to maintain; less detail in debug logs. Revisit when: an investigation needs a field the allowlist drops, which is a review, not a bypass.</p></div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="credential-compromise"></x-ref>: the incident that motivated the redaction rules, the join keys and the scanning.</li>
+<li><x-ref to="authorization-decisions"></x-ref>: decision logs, indeterminate outcomes and the 503 they produce.</li>
+<li><x-ref to="key-rotation"></x-ref>: the JWKS caching and fail-open or fail-closed choices this chapter drills.</li>
+<li><x-ref to="bola-incident"></x-ref>: the generated authorization matrix behind the ownership and cross-tenant tests.</li>
+<li><x-ref to="http-browsers-and-trust"></x-ref>: CORS, SameSite and the cookie rules behind two of the playbooks.</li>
+<li><x-ref to="architecture-review"></x-ref>: where these tests and alerts are reviewed as controls.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>Write the negative tests: missing, malformed, expired, mis-signed, mis-addressed tokens, cross-tenant and ownership failures, revocation, reuse, rotation, skew, outages and races. Pin the identity provider’s behavior with contract tests.</li>
+<li>401 means “no valid credentials” and must carry a challenge; 403 means “valid but not allowed”; 404 hides existence; 503 means no decision was made. The token endpoint and browsers follow their own conventions.</li>
+<li>A correlation ID joins one request path; safe join keys such as <code>jti</code> join paths. Neither is a credential.</li>
+<li>Audit events are product records with a schema and a retention period; logs are for operators. Do not let one stand in for the other.</li>
+<li>Log through an allowlist and scrub patterns as a net. Give credentials recognizable prefixes so scanners can find leaks.</li>
+<li>Decide fail-open or fail-closed per dependency and per promise, with a time bound, and prove it in drills.</li>
+<li>CORS errors and missing cookies are usually something else: read the network panel and the server log before changing authentication.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why does the API answer every token failure with the same generic <code>invalid_token</code>, and how do engineers still find the cause?</summary><p>Distinct client-visible reasons tell an attacker which forgery got closest. The client’s action is the same for all of them: refresh once or sign in. The specific reason is logged server-side with the request ID, so anyone with the ID can find it in seconds.</p></details>
+<details><summary>A token test passes with <code>exp</code> 29 seconds in the past and fails at 31. Why test both sides of the boundary rather than only “expired tokens fail”?</summary><p>Because the tolerance is configuration that can drift. A change to 5 minutes, or to zero, would pass a test that only uses a token expired an hour ago, and either change has consequences: a wider window for stolen tokens, or failures from ordinary skew.</p></details>
+<details><summary>Why is raising the API’s clock tolerance the wrong fix for the <code>api-3</code> failures?</summary><p>It treats one host’s broken clock as everyone’s problem and lets every expired token live longer on every host. The fix is time synchronization on the host and an alert on clock offset.</p></details>
+<details><summary>What is the difference between an audit event and a decision log entry for the same denied request?</summary><p>The decision log records why the code refused (rule, policy version, facts) for operators. An audit event records a business fact for customers and investigators, with a stable schema and retention. A routine deny needs only the decision log; a cross-tenant attempt also raises an audit event.</p></details>
+<details><summary>Why is the denylist redaction that failed in Stage 11 not fixed by adding <code>refresh_token</code> to the list?</summary><p>Because the next leak is the field nobody named yet: a new parameter, a renamed header, a body logged by a new library. An allowlist fails safe: an unknown field is dropped. The pattern scrub and the scanner catch credentials hiding inside allowed strings.</p></details>
+<details><summary>During an identity provider outage, mobile users with live tokens keep working while nobody can sign in. Is that fail-open?</summary><p>No. The tokens were validly issued and are checked against cached, correct keys, so every check still runs. Fail-open would be accepting tokens whose signature cannot be verified, or allowing access when authorization facts are missing.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Roy Fielding, Mark Nottingham and Julian Reschke, <a href="https://www.rfc-editor.org/rfc/rfc9110">RFC 9110: HTTP Semantics</a>, June 2022. 401, 403 and 404, and <code>WWW-Authenticate</code>.</li>
+<li>Michael Jones and Dick Hardt, <a href="https://www.rfc-editor.org/rfc/rfc6750">RFC 6750: The OAuth 2.0 Authorization Framework: Bearer Token Usage</a>, October 2012. Section 3.1 error codes.</li>
+<li>Dick Hardt (ed.), <a href="https://www.rfc-editor.org/rfc/rfc6749">RFC 6749: The OAuth 2.0 Authorization Framework</a>, October 2012. Sections 4.1.2.1 and 5.2: redirect URI errors and token endpoint errors.</li>
+<li>Vittorio Bertocci and Brian Campbell, <a href="https://www.rfc-editor.org/rfc/rfc9470">RFC 9470: OAuth 2.0 Step Up Authentication Challenge Protocol</a>, September 2023.</li>
+<li>Michael Jones, John Bradley and Nat Sakimura, <a href="https://www.rfc-editor.org/rfc/rfc7519">RFC 7519: JSON Web Token (JWT)</a>, May 2015. Leeway for clock skew on <code>exp</code> and <code>nbf</code>.</li>
+<li>W3C, <a href="https://www.w3.org/TR/trace-context-1/">Trace Context Level 1</a>, W3C Recommendation, 23 November 2021. Checked October 2026.</li>
+<li>OpenTelemetry, <a href="https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/">SDK environment variables</a>: <code>OTEL_PROPAGATORS</code> defaults to <code>tracecontext,baggage</code>. Checked October 2026.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html">Logging Cheat Sheet</a> and <a href="https://cheatsheetseries.owasp.org/cheatsheets/Logging_Vocabulary_Cheat_Sheet.html">Logging Vocabulary Cheat Sheet</a>. Data to exclude, event attributes, log injection, event names. Checked October 2026.</li>
+</ol></section>

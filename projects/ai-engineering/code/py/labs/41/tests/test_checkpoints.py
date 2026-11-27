@@ -1,0 +1,124 @@
+"""Tests for Lab 41: Lore Continuous Evals, Tracing Diagnostics & Drift Monitor."""
+
+import pytest
+
+from bookrun.target import load
+
+lab = load("lore_eval_monitor")
+
+
+def test_checkpoint_1_computes_recall_and_faithfulness() -> None:
+    monitor = lab.LoreEvalMonitor()
+
+    # 1. Recall@k
+    retrieved = [
+        ["doc_auth", "doc_rbac", "doc_oauth"],
+        ["doc_sql", "doc_mongo", "doc_redis"],
+    ]
+    relevant = [
+        ["doc_auth", "doc_saml"],
+        ["doc_redis", "doc_cache"],
+    ]
+    recall_at_3 = monitor.compute_recall_at_k(retrieved, relevant, 3)
+    assert pytest.approx(recall_at_3, 0.01) == 0.5
+
+    # 2. Faithfulness
+    context = (
+        "Lore encrypts all database backups using AES-256-GCM. "
+        "Backups are stored in eu-west-1."
+    )
+    faithful_claims = ["Lore encrypts database backups with AES-256-GCM."]
+    report1 = monitor.evaluate_faithfulness(faithful_claims, context)
+    assert report1.score == 1.0
+    assert len(report1.ungrounded_claims) == 0
+
+    hallucinated_claims = [
+        "Lore encrypts database backups with AES-256-GCM.",
+        "Backups are stored unencrypted in us-east-2.",
+    ]
+    report2 = monitor.evaluate_faithfulness(hallucinated_claims, context)
+    assert report2.score == 0.5
+    assert len(report2.ungrounded_claims) == 1
+    assert "us-east-2" in report2.ungrounded_claims[0]
+
+
+def test_checkpoint_2_diagnoses_bad_answers() -> None:
+    monitor = lab.LoreEvalMonitor()
+
+    # 1. Retrieval Miss
+    res_miss = monitor.diagnose_failure(
+        lab.TraceRecord(
+            query="How to rotate Redis credentials?",
+            response="Unknown service.",
+            claims=["Unknown service."],
+            prompt_context="Empty context.",
+            retrieved_docs=[
+                lab.RetrievedDoc(
+                    id="doc_kafka",
+                    similarity=0.42,
+                    text="Kafka broker configuration",
+                )
+            ],
+        )
+    )
+    assert res_miss.root_cause == "RETRIEVAL_MISS"
+    assert "cutoff threshold" in res_miss.explanation
+
+    # 2. Context Excision
+    res_excision = monitor.diagnose_failure(
+        lab.TraceRecord(
+            query="How to rotate Redis credentials?",
+            response="Restart the node.",
+            claims=["Restart the node."],
+            prompt_context="Kafka broker configuration and cluster topology.",
+            retrieved_docs=[
+                lab.RetrievedDoc(
+                    id="doc_redis_auth",
+                    similarity=0.94,
+                    text="Rotate Redis passwords using vault secret write redis/creds.",
+                )
+            ],
+        )
+    )
+    assert res_excision.root_cause == "CONTEXT_EXCISION"
+    assert "truncated during prompt context" in res_excision.explanation
+
+    # 3. Generation Hallucination
+    res_hallucination = monitor.diagnose_failure(
+        lab.TraceRecord(
+            query="What port does Redis run on?",
+            response="Redis runs on port 9092 without TLS.",
+            claims=["Redis runs on port 9092 without TLS."],
+            prompt_context="Redis cluster runs on port 6379 with TLS encryption enabled.",
+            retrieved_docs=[
+                lab.RetrievedDoc(
+                    id="doc_redis_spec",
+                    similarity=0.96,
+                    text="Redis cluster runs on port 6379 with TLS encryption enabled.",
+                )
+            ],
+        )
+    )
+    assert res_hallucination.root_cause == "GENERATION_HALLUCINATION"
+    assert "ungrounded assertions" in res_hallucination.explanation
+
+
+def test_checkpoint_3_detects_metric_drift() -> None:
+    monitor = lab.LoreEvalMonitor()
+
+    # Record stable metrics (no drift)
+    for _ in range(20):
+        monitor.record_metric("faithfulness_p95", 0.94)
+    stable = monitor.check_metric_drift("faithfulness_p95", 0.95, 0.15)
+    assert stable.has_drift is False
+    assert stable.alert_message is None
+
+    # Simulate metric drop
+    monitor_drift = lab.LoreEvalMonitor()
+    for _ in range(20):
+        monitor_drift.record_metric("faithfulness_p95", 0.72)
+    drifted = monitor_drift.check_metric_drift("faithfulness_p95", 0.95, 0.15)
+    assert drifted.has_drift is True
+    assert drifted.drift_percentage > 0.2
+    assert "[CRITICAL]" in (drifted.alert_message or "")
+    assert "drifted 24.2% below baseline" in (drifted.alert_message or "")

@@ -1,0 +1,392 @@
+<!--meta
+{ "description": "OpenID Connect as the identity layer on OAuth 2.0: the ID token and its claims, discovery, the UserInfo endpoint, full ID token validation (signature, then iss, aud, exp, iat, nonce, azp, auth_time and acr), and WorkSphere's web login traced over HTTP, ending in the web app's own server-side session. Includes a first comparison of OAuth, OIDC and SAML.",
+  "lede": "OAuth gives a client access; it does not tell the client who logged in. OpenID Connect adds that missing statement: a signed ID token, addressed to the client, describing one authentication. This chapter reads an ID token claim by claim, validates it in the order the specification sets, and traces WorkSphere’s web login from the first redirect to the moment the web app creates the same kind of server-side session it has had since Chapter 5.",
+  "stage": "stage 3",
+  "updated": "2026-10-22" }
+-->
+
+<h2 id="why">The web app needs to know who signed in</h2>
+<p>ADR-003 in <x-ref to="oauth2"></x-ref> moved password verification out of the web app and into <code>id.worksphere.example</code>. That leaves the web app with a gap. Its login handler used to end with a fact it had established itself: “the claimant typed the password for account 42 at 09:14.” Now the password is checked somewhere else. The web app needs that same fact delivered to it, in a form it can verify, and an OAuth access token cannot do the job: its audience is the API, and, as the last chapter showed, accepting it as proof of identity is a vulnerability.</p>
+<div class="dialogue">
+<p data-who="Maya">So the IdP checks the password, then tells our app who it was. How do we know the message is from the IdP and about this login, not a replay of yesterday’s?</p>
+<p data-who="Daniel">That is the whole specification in one question. Signed by the IdP, addressed to our client ID, bound to a value we generated for this login, and fresh.</p>
+<p data-who="Nina">And once we have checked it, we throw it away and create our own session. I do not want an ID token living in a cookie.</p>
+</div>
+<p><dfn>OpenID Connect</dfn> (OIDC) is, in its own abstract’s words, “a simple identity layer on top of the OAuth 2.0 protocol.” It reuses OAuth’s redirects, endpoints and authorization code grant, and adds three things: the <code>openid</code> scope that turns an OAuth request into an authentication request, an ID token that states who authenticated, and a standard way to discover the provider’s configuration. Two role names come with it. The <dfn>OpenID Provider</dfn> (OP) is an OAuth authorization server that also authenticates users and issues ID tokens: <code>id.worksphere.example</code>. The <dfn>relying party</dfn> (RP) is an OAuth client that relies on the OP for authentication: the web app <code>ws-web</code> and the mobile app <code>ws-mobile</code>.</p>
+<p>The rule that keeps the two layers straight: <span class="claim req">Requirement</span> OIDC Core says “OpenID Connect requests MUST contain the <code>openid</code> scope value.” A request without it is plain OAuth, and an OP will not return an ID token for it.</p>
+
+<h2 id="id-token">The ID token</h2>
+<p>An <dfn>ID token</dfn> is a JWT, signed by the OpenID Provider, that contains claims about one authentication of an end user, for one client. OIDC Core calls it “the primary extension that OpenID Connect makes to OAuth 2.0 to enable End-Users to be Authenticated.” It is a statement to the client, not a credential for an API. The format is the JWT from <x-ref to="jwt-jws-jwe"></x-ref>; what is new is the set of claims and the rules for checking them.</p>
+<pre data-lang="js" data-kind="illustrative" data-title="Decoded ID token from Dana’s web login (example, not a real token)">
+{ "alg": "ES256", "typ": "JWT", "kid": "ws-2026-10" }
+
+{
+  "iss": "https://id.worksphere.example",
+  "sub": "u_42",
+  "aud": "ws-web",
+  "iat": 1792486800,
+  "exp": 1792487100,
+  "auth_time": 1792486780,
+  "nonce": "EXAMPLE-n-4t9Qe2LxW0",
+  "amr": ["pwd", "otp"],
+  "acr": "urn:worksphere:acr:mfa"
+}
+</pre>
+<table>
+<thead><tr><th>Claim</th><th>Status in OIDC Core §2</th><th>What it tells the RP</th></tr></thead>
+<tbody>
+<tr><th><code>iss</code></th><td>REQUIRED</td><td>Which OP made the statement: an https URL with no query or fragment</td></tr>
+<tr><th><code>sub</code></th><td>REQUIRED</td><td>Who: an identifier that is “locally unique and never reassigned within the Issuer”, at most 255 ASCII characters</td></tr>
+<tr><th><code>aud</code></th><td>REQUIRED</td><td>For whom: MUST contain the RP’s <code>client_id</code></td></tr>
+<tr><th><code>exp</code>, <code>iat</code></th><td>REQUIRED</td><td>When it was issued and until when the RP may accept it for authentication</td></tr>
+<tr><th><code>auth_time</code></th><td>REQUIRED when <code>max_age</code> is sent or it is requested as essential; otherwise OPTIONAL</td><td>When the user last authenticated at the OP, which may be earlier than <code>iat</code> when the OP reused its own session</td></tr>
+<tr><th><code>nonce</code></th><td>MUST be present and echoed when the RP sent one</td><td>That this token belongs to the login this RP started</td></tr>
+<tr><th><code>acr</code>, <code>amr</code></th><td>OPTIONAL</td><td>How strongly and by which methods the user authenticated (<x-ref to="mfa-passkeys-step-up"></x-ref>)</td></tr>
+<tr><th><code>azp</code></th><td>OPTIONAL</td><td>The party the token was issued to; in practice only present with extensions</td></tr>
+</tbody>
+</table>
+<p>Three of these deserve a sentence each. <b><code>iss</code> plus <code>sub</code> is the identity.</b> OIDC Core §5.7 says the pair is “the only Claims that an RP can rely upon as a stable identifier for the End-User.” An email address can change hands; a <code>sub</code> cannot be reassigned. WorkSphere links accounts by <code>(iss, sub)</code> and treats <code>email</code> as profile data, a rule that becomes critical in <x-ref to="provisioning-and-linking"></x-ref>. <b><code>exp</code> is not the session length.</b> The specification notes that the ID token expiration “is unrelated” to the lifetime of the session between the RP and the OP. WorkSphere’s ID tokens live five minutes because they are consumed once at the callback; the web session lasts as long as ADR-002 says. <b><code>auth_time</code> and <code>amr</code> fill the session record.</b> Part I’s session already had <code>authTime</code> and <code>amr</code> fields; they now come from here, which is what lets <x-ref to="mfa-passkeys-step-up"></x-ref> enforce freshness later.</p>
+
+<div class="mcq" data-qid="openid-connect-q1" data-answer="a">
+<p class="mcq-q">Globex will later send users through its own OP. Dana’s ID token from WorkSphere’s OP and a Globex user’s token could carry the same <code>email</code>. Which value should WorkSphere use as the key to its <code>users</code> row?</p>
+<ol class="mcq-opts">
+<li data-key="a">The pair <code>(iss, sub)</code>.<span class="why">Right. <code>sub</code> is unique and never reassigned only within one issuer, so the issuer is part of the key. OIDC Core names this pair as the only stable identifier.</span></li>
+<li data-key="b"><code>email</code>, because it is human-readable and the same across providers.<span class="why">Emails change, can be reassigned, and are asserted by each OP independently. Keying on them is the account-takeover path <x-ch to="provisioning-and-linking"></x-ch> describes.</span></li>
+<li data-key="c"><code>sub</code> alone, because it is unique.<span class="why">Unique within its issuer only. Two OPs can issue the same <code>sub</code> to different people.</span></li>
+<li data-key="d">The <code>jti</code> of the first ID token.<span class="why">That identifies one token, not a person. The next login has a different one.</span></li>
+</ol>
+</div>
+
+<h2 id="discovery">Discovery: where the provider says what it is</h2>
+<p>An RP needs the OP’s endpoints, its signing keys and what it supports. OIDC Discovery publishes these at a well-known path under the issuer URL, and RFC 8414 defines the same idea for plain OAuth authorization servers at <code>/.well-known/oauth-authorization-server</code>. WorkSphere reads the document at deployment and caches it, rather than hard-coding five URLs.</p>
+<pre data-lang="http" data-kind="trace" data-title="Discovery document for id.worksphere.example (abridged, fictional)">
+GET /.well-known/openid-configuration HTTP/1.1
+Host: id.worksphere.example
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: max-age=3600
+
+{
+  "issuer": "https://id.worksphere.example",
+  "authorization_endpoint": "https://id.worksphere.example/authorize",
+  "token_endpoint": "https://id.worksphere.example/token",
+  "userinfo_endpoint": "https://id.worksphere.example/userinfo",
+  "jwks_uri": "https://id.worksphere.example/.well-known/jwks.json",
+  "response_types_supported": ["code"],
+  "subject_types_supported": ["public"],
+  "id_token_signing_alg_values_supported": ["ES256"],
+  "code_challenge_methods_supported": ["S256"],
+  "token_endpoint_auth_methods_supported": ["private_key_jwt"],
+  "scopes_supported": ["openid", "profile", "email", "offline_access", "projects:read", "projects:write"]
+}
+</pre>
+<p><span class="claim req">Requirement</span> Discovery §4.3: the <code>issuer</code> returned “MUST be identical to the Issuer URL that was used as the prefix to <code>/.well-known/openid-configuration</code>,” and identical to the <code>iss</code> in ID tokens. The RP therefore pins the issuer in its own configuration and checks the document against it, never the other way round. Reading the issuer <em>from</em> a document or a token and then trusting whatever it says is how mix-up attacks start (<x-ref to="callback-security"></x-ref>).</p>
+<p>One registration detail follows from the document. OIDC Core says the ID token’s <code>alg</code> “SHOULD be the default of RS256 or the algorithm sent by the Client in the <code>id_token_signed_response_alg</code> parameter during Registration.” Because WorkSphere’s keys are ES256 (<x-ref to="keys-and-jwks"></x-ref>), both clients are registered with <code>id_token_signed_response_alg=ES256</code>, and their verifiers pin ES256.</p>
+
+<h2 id="web-login">The web login, message by message</h2>
+<p>Here is what changed in Dana’s login, end to end. The web app is a confidential client: its back end authenticates to the token endpoint with <code>private_key_jwt</code>, a signed assertion made with a key only the web app’s servers hold (<x-ref to="machine-identity"></x-ref> covers client authentication methods). It uses PKCE as well, as RFC 9700 recommends for confidential clients. The parameters of each request are traced exhaustively in <x-ref to="authorization-code-pkce"></x-ref>, and <code>state</code>, <code>nonce</code> and redirect-URI matching get their own chapter in <x-ref to="callback-security"></x-ref>. This walkthrough is about the ID token and the session at the end. Play the three scenes: a normal login, a callback whose ID token belongs to a different login, and an ID token addressed to another client.</p>
+
+<script type="text/x-seq" data-id="fig-oidc-web" data-title="OpenID Connect login for the web app, ending in its own session" data-caption="The ID token is checked once, at the callback, and then discarded in favor of the web app’s own session. The two failure scenes are stopped by different checks: the nonce ties the token to this login, the audience ties it to this client." data-scenes="ok=Normal login|nonce=Nonce mismatch|aud=Wrong audience">
+actors: Browser | app.worksphere.example | id.worksphere.example
+boundary: Browser
+Browser -> app.worksphere.example : GET /login?returnTo=/projects/p_19 @ GET /login || Dana clicks Sign in. The web app has no session for her yet and will not ask for a password itself. ## Browser holds: no session cookie; App holds: nothing for Dana
+note app.worksphere.example : store txn: state, nonce, verifier || The app records a pending login transaction server-side with fresh random <code>state</code>, <code>nonce</code> and PKCE verifier, keyed by a short-lived cookie. ## App holds: pending txn (state, nonce, verifier)
+app.worksphere.example --> Browser : 302 to /authorize + Set-Cookie txn @ 302 /authorize || The redirect carries <code>client_id=ws-web</code>, <code>scope=openid …</code>, <code>state</code>, <code>nonce</code> and the code challenge. ## Browser holds: __Host-ws_txn
+Browser -> id.worksphere.example : GET /authorize?… @ GET /authorize || The OP shows its own login page. Dana’s password, and her TOTP code, go to the OP and nowhere else.
+id.worksphere.example --> Browser : 302 /auth/callback?code, state @ code + state || After authentication the OP redirects back with a one-time code and the same <code>state</code>.
+Browser -> app.worksphere.example : GET /auth/callback?code, state @ GET /callback || The app loads its pending transaction by the cookie and checks that <code>state</code> matches before doing anything else.
+app.worksphere.example -> id.worksphere.example : POST /token (code, verifier, client assertion) @ POST /token || A direct back-channel call: the code, the PKCE verifier and a signed client assertion proving this is <code>ws-web</code>.
+id.worksphere.example --> app.worksphere.example : id_token, access_token, refresh_token @ tokens || The token response. The ID token is the statement about Dana; the other two are for calling the API server-side.
+[ok] note app.worksphere.example : validate ID token {ok} || Signature with the OP’s keys, then <code>iss</code>, <code>aud</code> = <code>ws-web</code>, <code>exp</code>, <code>iat</code>, <code>nonce</code> equal to the stored one, <code>auth_time</code>.
+[ok] note app.worksphere.example : new session for (iss, sub) {ok} || Find the user by <code>(iss, sub)</code>, create a session with a new identifier, copy <code>auth_time</code> and <code>amr</code> into it, store the tokens server-side with it. ## App holds: session (u_42, authTime, amr) + tokens server-side
+[ok] app.worksphere.example --> Browser : 303 /projects/p_19 + Set-Cookie ws_sid {ok} @ Set-Cookie ws_sid || The same <code>__Host-ws_sid</code> cookie as Part I. The transaction cookie is cleared; no token reaches the browser. ## Browser holds: __Host-ws_sid only
+[nonce] note app.worksphere.example : nonce ≠ stored nonce {err} || The token is genuine and addressed to <code>ws-web</code>, but its nonce belongs to another login transaction. Something injected a code from elsewhere into this callback.
+[nonce] app.worksphere.example --> Browser : 400 login failed, try again {err} @ 400 login failed || No session is created and the pending transaction is deleted, so it cannot be retried. The event is logged with the transaction ID. ## Browser holds: no session cookie
+[aud] note app.worksphere.example : aud is ws-mobile, not ws-web {err} || A correctly signed, unexpired token addressed to a different client. OIDC Core requires rejecting a token that does not list this client as an audience.
+[aud] app.worksphere.example --> Browser : 400 login failed, try again {err} @ 400 login failed || Same generic answer to the user; the specific reason goes to the log and to an alert, since a wrong-audience token at the callback points at a misconfiguration or an attack.
+</script>
+
+<p>The same login on the wire, with fictional values. Long parameters are shortened with <code>…</code>.</p>
+<pre data-lang="http" data-kind="trace" data-title="OIDC login for ws-web: redirect, callback, token exchange, session">
+GET /login?returnTo=%2Fprojects%2Fp_19 HTTP/1.1
+Host: app.worksphere.example
+
+HTTP/1.1 302 Found
+Location: https://id.worksphere.example/authorize?response_type=code&amp;client_id=ws-web
+  &amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Fauth%2Fcallback
+  &amp;scope=openid%20profile%20email%20offline_access%20projects%3Aread%20projects%3Awrite
+  &amp;state=EXAMPLE-s-Jw1xQ&amp;nonce=EXAMPLE-n-4t9Qe2LxW0
+  &amp;code_challenge=EXAMPLE-c-E9Melhoa2Owv&amp;code_challenge_method=S256
+Set-Cookie: __Host-ws_txn=EXAMPLE-t-7Hc2; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600
+Cache-Control: no-store
+
+(Dana signs in at id.worksphere.example)
+
+GET /auth/callback?code=EXAMPLE-code-SplxlOBe&amp;state=EXAMPLE-s-Jw1xQ HTTP/1.1
+Host: app.worksphere.example
+Cookie: __Host-ws_txn=EXAMPLE-t-7Hc2
+
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&amp;code=EXAMPLE-code-SplxlOBe
+&amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Fauth%2Fcallback
+&amp;code_verifier=EXAMPLE-v-dBjftJeZ4CVP
+&amp;client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer
+&amp;client_assertion=eyJhbGciOiJFUzI1NiJ9.EXAMPLE.EXAMPLE
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{ "id_token": "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.EXAMPLE.EXAMPLE",
+  "access_token": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.EXAMPLE.EXAMPLE",
+  "token_type": "Bearer", "expires_in": 900,
+  "refresh_token": "EXAMPLE-opaque-refresh-not-real",
+  "scope": "openid profile email offline_access projects:read projects:write" }
+
+HTTP/1.1 303 See Other
+Location: /projects/p_19
+Set-Cookie: __Host-ws_txn=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0
+Set-Cookie: __Host-ws_sid=EXAMPLE-r8Jv2nQ0x-NOT-REAL; Path=/; Secure; HttpOnly; SameSite=Lax
+Cache-Control: no-store
+</pre>
+<p>Compare the last response with the login trace in <x-ref to="sessions"></x-ref>: it is the same 303 and the same cookie. Everything before it is new, and everything after it is unchanged. That is ADR-003’s promise kept: the web app’s authenticate middleware, CSRF defenses, logout and revocation matrix do not know that the password moved.</p>
+<ul>
+  <li><b>The transaction cookie is <code>SameSite=Lax</code>, not Strict.</b> The callback is a top-level navigation arriving from <code>id.worksphere.example</code>, which is the same site as <code>app.worksphere.example</code>, so for a password login a Strict cookie would arrive. It would not once sign-in passes through a customer’s identity provider on another site (Stage 4): the redirect chain is then cross-site, the browser withholds a Strict cookie, and the login would fail. <x-ref to="http-browsers-and-trust"></x-ref> explains the rule.</li>
+  <li><b><code>redirect_uri</code> appears in the token request.</b> RFC 6749 requires it there when it was in the authorization request; the OAuth 2.1 draft drops it because PKCE covers the same attack.</li>
+  <li><b>No token reaches the browser.</b> The access and refresh tokens are stored server-side, tied to the session, for the web app’s own calls to the API. <x-ref to="spa-bff-server-rendered"></x-ref> defends this.</li>
+</ul>
+
+<div class="mcq predict" data-qid="openid-connect-p1" data-answer="b">
+<p class="mcq-q">OIDC Core says that when the ID token comes straight from the token endpoint over TLS, as in the trace, “the TLS server validation MAY be used to validate the issuer in place of checking the token signature.” Before reading on: should <code>ws-web</code> skip signature validation?</p>
+<ol class="mcq-opts">
+<li data-key="a">Yes: the specification allows it, and it saves a JWKS fetch.<span class="why">Allowed, yes. But the saving is negligible with a cached key set, and the exception only holds while every ID token the code ever sees arrives that way.</span></li>
+<li data-key="b">No: validate it anyway, because the cost is small and the guarantee no longer depends on how the token arrived.<span class="why">Right. A library validates the signature with cached keys in microseconds. Validating always means the code stays correct if a token later arrives by another path, for example a front-channel response, a test fixture, or a refactor that passes ID tokens around.</span></li>
+<li data-key="c">Yes, and also skip the <code>aud</code> check, since TLS proves who sent it.<span class="why">TLS authenticates the sender. It does not say whom the token was issued for; the audience check is still required.</span></li>
+<li data-key="d">No, because the specification forbids skipping it.<span class="why">It does not forbid it in this flow. It forbids skipping it for all other ID tokens.</span></li>
+</ol>
+</div>
+
+<h2 id="validation">Validating an ID token</h2>
+<p>OIDC Core §3.1.3.7 lists how a client validates the ID token in the token response. The steps below follow it with one change: the signature is checked first, as for any JWT, while the specification lists it after <code>iss</code>, <code>aud</code> and <code>azp</code>. Step through it; each line is labelled with the strength the specification gives it.</p>
+
+<figure class="fig wide" id="fig-idt-validate">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 352" role="img" aria-labelledby="fig-idt-validate-t fig-idt-validate-d">
+<title id="fig-idt-validate-t">ID token validation checklist from OpenID Connect Core</title>
+<desc id="fig-idt-validate-d">A checklist of nine rows, each with its strength in the specification on the right. Decrypt if encrypted, which does not apply here. Verify the signature with the provider’s keys, which may be replaced by TLS for tokens from the token endpoint. Issuer must exactly match. Audience must contain the client ID and no untrusted audiences. Authorized party, if present with extensions, should be validated. Current time must be before expiry. Issued-at may limit how old a token can be. Nonce must match if one was sent. Authentication context and auth time should be checked if requested. A final box says that only after every check does the web app create its own session.</desc>
+<g data-s="1" data-packet="none"><rect class="n sunk" x="20" y="12" width="560" height="26" rx="5"/><text class="ts" x="32" y="30">1. If encrypted, decrypt with the key registered for this client</text><text class="ts" x="596" y="30">n/a here</text></g>
+<g data-s="2" data-packet="none"><rect class="n sig" x="20" y="44" width="560" height="26" rx="5"/><text class="ts" x="32" y="62">2. Signature with the OP’s published keys; alg as registered (ES256)</text><text class="ts" x="596" y="62">MUST, or TLS</text></g>
+<g data-s="3" data-packet="none"><rect class="n sig" x="20" y="84" width="560" height="26" rx="5"/><text class="ts" x="32" y="102">3. iss exactly equals the configured issuer</text><text class="ts" x="596" y="102">MUST</text></g>
+<g data-s="4" data-packet="none"><rect class="n sig" x="20" y="116" width="560" height="26" rx="5"/><text class="ts" x="32" y="134">4. aud contains ws-web, and no audience the client does not trust</text><text class="ts" x="596" y="134">MUST</text></g>
+<g data-s="5" data-packet="none"><rect class="n sunk" x="20" y="148" width="560" height="26" rx="5"/><text class="ts" x="32" y="166">5. azp, if an extension puts it there, equals ws-web</text><text class="ts" x="596" y="166">SHOULD</text></g>
+<g data-s="6" data-packet="none"><rect class="n sig" x="20" y="180" width="560" height="26" rx="5"/><text class="ts" x="32" y="198">6. now is before exp (small clock tolerance)</text><text class="ts" x="596" y="198">MUST</text></g>
+<g data-s="7" data-packet="none"><rect class="n sunk" x="20" y="212" width="560" height="26" rx="5"/><text class="ts" x="32" y="230">7. iat not too far from now: bounds how long nonces must be remembered</text><text class="ts" x="596" y="230">client choice</text></g>
+<g data-s="8" data-packet="none"><rect class="n sig" x="20" y="244" width="560" height="26" rx="5"/><text class="ts" x="32" y="262">8. nonce equals the one stored for this login transaction</text><text class="ts" x="596" y="262">MUST if sent</text></g>
+<g data-s="9" data-packet="none"><rect class="n sunk" x="20" y="276" width="560" height="26" rx="5"/><text class="ts" x="32" y="294">9. acr appropriate; auth_time recent enough, if requested or max_age sent</text><text class="ts" x="596" y="294">SHOULD</text></g>
+<g data-s="10" data-packet="none"><rect class="n store" x="20" y="314" width="560" height="30" rx="5"/><text class="tb" x="32" y="334">Then: map (iss, sub) to a user and create the web app’s own session</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li>WorkSphere does not encrypt ID tokens, so this step does not apply. If encryption had been negotiated and a token arrived unencrypted, the RP should reject it.</li>
+  <li>Verify the JWS with keys from the OP’s <code>jwks_uri</code>, pinned to the registered algorithm. WorkSphere always does this, even though the code flow permits relying on TLS.</li>
+  <li>The issuer comparison is exact string equality with the value in configuration, which Discovery also required to match the discovery document.</li>
+  <li>The token must list <code>ws-web</code>. A token with extra audiences the client does not trust must be rejected; WorkSphere requires exactly one audience.</li>
+  <li>The 2023 errata narrowed <code>azp</code> to extensions. WorkSphere uses none, but rejects a present <code>azp</code> that is not its own client ID.</li>
+  <li>Expired tokens fail. WorkSphere’s ID tokens live five minutes and are used within seconds, so a 30-second tolerance is plenty.</li>
+  <li>The specification leaves the acceptable age to the client. WorkSphere rejects ID tokens issued more than ten minutes ago, the lifetime of a pending login transaction.</li>
+  <li>The nonce sent in this login’s authorization request must come back unchanged. This binds the token to the transaction and stops a token from elsewhere being injected.</li>
+  <li>The web app records <code>auth_time</code> and <code>amr</code> in the session. In Stage 9 sensitive actions request a recent <code>auth_time</code> and a stronger <code>acr</code>.</li>
+  <li>Only after every check passes is the ID token’s content trusted. The web app creates its session with a new identifier and keeps nothing from the token but the facts it needs.</li>
+</ol>
+<figcaption>Signature first, then claims, as for any JWT. What makes an ID token different is the audience (the client, not an API) and the nonce, which ties the token to one login the client started.</figcaption>
+</figure>
+
+<p>In code, with the same library as <x-ref to="jwt-jws-jwe"></x-ref>. A Maya-style first draft and the corrected version:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="web/auth/callback.ts: first draft">
+const tokens = await exchangeCode(code, txn.verifier);
+const claims = decodeJwt(tokens.id_token);                  // ✗ decoded, not verified
+const user = await db.users.findByEmail(claims.email);      // ✗ email as identity; issuer ignored
+await startSession(res, user.id, ['pwd']);                  // ✗ amr and auth_time invented locally
+</pre>
+<pre data-lang="ts" data-kind="fixed" data-title="web/auth/verify-id-token.ts">
+import { createRemoteJWKSet, jwtVerify, type JWTPayload } from 'jose';
+
+const ISSUER = 'https://id.worksphere.example';   // pinned in configuration
+const CLIENT_ID = 'ws-web';
+const keys = createRemoteJWKSet(new URL(`${ISSUER}/.well-known/jwks.json`));
+
+export interface IdClaims extends JWTPayload { sub: string; nonce: string; auth_time: number; amr?: string[]; acr?: string }
+
+export async function verifyIdToken(idToken: string, expectedNonce: string): Promise&lt;IdClaims&gt; {
+  const { payload } = await jwtVerify(idToken, keys, {
+    issuer: ISSUER,                  // ✓ step 3: exact match
+    audience: CLIENT_ID,             // ✓ step 4: must contain ws-web
+    algorithms: ['ES256'],           // ✓ step 2: registered id_token_signed_response_alg
+    clockTolerance: 30,              // ✓ step 6
+    maxTokenAge: '10 minutes',       // ✓ step 7: also makes iat required
+    requiredClaims: ['sub', 'nonce', 'auth_time'],
+  });
+  const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  if (aud.length !== 1) throw new Error('id_token: untrusted extra audience');           // ✓ step 4, strict
+  if (payload.azp !== undefined &amp;&amp; payload.azp !== CLIENT_ID) throw new Error('id_token: azp'); // ✓ step 5
+  if (payload.nonce !== expectedNonce) throw new Error('id_token: nonce');                // ✓ step 8
+  return payload as IdClaims;
+}
+</pre>
+<pre data-lang="ts" data-kind="fixed" data-title="web/auth/callback.ts">
+export async function callback(req: Req, res: Res) {
+  const txn = await loginTxns.take(req.cookies['__Host-ws_txn']);   // single use: deleted as it is read
+  if (!txn || req.query.state !== txn.state) return loginFailed(res, 'state');
+  const tokens = await exchangeCode(String(req.query.code), txn.verifier);  // PKCE + private_key_jwt
+  let claims: IdClaims;
+  try { claims = await verifyIdToken(tokens.id_token, txn.nonce); }
+  catch (err) { return loginFailed(res, (err as Error).message); }
+
+  const user = await db.users.findByIssuerSubject(claims.iss!, claims.sub);    // ✓ (iss, sub), never email
+  if (!user || user.status !== 'active') return loginFailed(res, 'no active account');
+  const { id } = await createSession(user.id, claims.amr ?? [], req.get('user-agent') ?? '', {
+    authTime: claims.auth_time * 1000,                                        // ✓ seconds to ms, from the OP
+    tokens: await sealTokens(tokens),                                         // server-side only, encrypted at rest
+  });
+  res.setHeader('Set-Cookie', [clearedTxnCookie(), sessionCookie(id)]);       // new identifier: no fixation
+  return res.redirect(303, safeReturnTo(txn.returnTo));
+}
+</pre>
+<p><b>Assumptions.</b> One OP, one client ID, ES256, synchronized clocks; <code>createSession</code>, <code>sessionCookie</code> and <code>safeReturnTo</code> are the Part I functions, extended to accept <code>authTime</code> and the sealed tokens. <b>Left out on purpose:</b> the code-exchange and client-assertion details (<x-ref to="authorization-code-pkce"></x-ref>), the error page, metrics, and the first-login account linking rules (<x-ref to="provisioning-and-linking"></x-ref>). <span class="claim bp">Best practice</span> In production, use a maintained OpenID Connect relying-party library, ideally one certified by the OpenID Foundation, which performs these checks and the code exchange together. The code above shows what such a library must do, so that you can review its configuration; it is illustrative, not a replacement.</p>
+<p><b>How to test.</b> A test OP with its own keys issues a valid ID token and variants: wrong <code>iss</code> (including a trailing slash), <code>aud</code> of <code>ws-mobile</code>, an extra audience, a foreign <code>azp</code>, expired by 31 seconds, <code>iat</code> eleven minutes old, missing and wrong <code>nonce</code>, an access token in place of the ID token, and a reused transaction cookie. Each must end in the generic failure page with no session cookie set, and the log must name the reason.</p>
+
+<h2 id="userinfo">The UserInfo endpoint</h2>
+<p>The <dfn>UserInfo endpoint</dfn> is an OAuth-protected resource at the OP that returns claims about the authenticated user when called with an access token that includes the <code>openid</code> scope. It exists so that ID tokens can stay small, and so that a client can fetch profile claims later. Two rules matter.</p>
+<ul>
+  <li><span class="claim req">Requirement</span> OIDC Core §5.3.2: the <code>sub</code> in the UserInfo response “MUST be verified to exactly match the sub Claim in the ID Token; if they do not match, the UserInfo Response values MUST NOT be used.” Because of token substitution, the response is not guaranteed to be about the user in the ID token.</li>
+  <li><b>UserInfo is not authentication.</b> Calling it with an access token is exactly the pitfall in <x-ref to="oauth2#not-auth"><x-ch to="oauth2"></x-ch>’s access-token-as-login figure</x-ref>: it tells you whose token you hold, not who logged in to you. Authentication comes from the validated ID token; UserInfo only adds profile data to a login already established.</li>
+</ul>
+<p>The web app calls UserInfo once at first login to fill the display name and email in its profile cache, and otherwise does not. The profile claims it needs are few, and a call per login would make the OP a dependency for something the web app can cache.</p>
+
+<div class="mcq" data-qid="openid-connect-q2" data-answer="c">
+<p class="mcq-q">The web app’s UserInfo call returns <code>sub: usr_77</code>, while the ID token it validated a moment ago says <code>sub: u_42</code>. What should it do?</p>
+<ol class="mcq-opts">
+<li data-key="a">Trust UserInfo, because it is fresher.<span class="why">Freshness is not the issue. A mismatch means the access token used is not about the user who logged in.</span></li>
+<li data-key="b">Log in as <code>usr_77</code>, because the access token was valid.<span class="why">That turns a token substitution into an account takeover.</span></li>
+<li data-key="c">Discard the UserInfo response, keep the login based on the ID token, and log the mismatch as a security event.<span class="why">Right. The specification says the response values MUST NOT be used. The ID token remains the authentication statement.</span></li>
+<li data-key="d">Merge both profiles.<span class="why">Never combine claims about two different subjects.</span></li>
+</ol>
+</div>
+
+<h2 id="choices">Redirect-based login versus a password-based login API</h2>
+<p>The mobile team’s first instinct in <x-ch to="oauth2"></x-ch> and a login form that posts to the web app look alike. They are not, and the difference is where the password goes. Play both scenes for the mobile app.</p>
+
+<script type="text/x-seq" data-id="fig-login-options" data-title="Password-based API login and redirect-based login, for the same app" data-caption="In the first scene the app is a place where passwords are typed, so every protection must be rebuilt in the app. In the second, the app never sees a credential; MFA, passkeys and enterprise SSO arrive at the OP without an app release." data-scenes="password=Password to an API|redirect=Redirect to the OP">
+actors: Dana | Mobile app | Login endpoint | id.worksphere.example
+[password] Dana -> Mobile app : types email + password {err} @ password in app || The app shows its own login screen. Any app can draw one like it, which is what makes phishing users easy.
+[password] Mobile app -> Login endpoint : POST /api/login (password) {err} @ POST password || The password now passes through the app’s code, its HTTP client and anything that logs them.
+[password] note Login endpoint : MFA? SSO? passkeys? {err} || Each needs new app screens and endpoints. Acme’s staff, who sign in at Acme’s IdP, have no WorkSphere password to type at all.
+[password] Login endpoint --> Mobile app : long-lived token {err} @ long-lived token || A token with no standard refresh, rotation or revocation story, invented locally.
+[redirect] Mobile app -> id.worksphere.example : open /authorize in system browser @ open /authorize || The app hands the login to the OP’s own page in the system browser, with PKCE.
+[redirect] Dana -> id.worksphere.example : signs in at the OP @ sign in at OP || Password, TOTP, later a passkey or a redirect onward to Acme: whatever the OP supports. The app is not involved.
+[redirect] id.worksphere.example --> Mobile app : code, then ID + access tokens {ok} @ code → tokens || The app learns who signed in from the ID token and calls the API with the access token.
+[redirect] note Mobile app : no credential ever in the app {ok} || New sign-in methods and SSO arrive at the OP without an app release, and the password has one place to leak from instead of many.
+</script>
+
+<table>
+<thead><tr><th></th><th>Custom username and password session (Part I)</th><th>OIDC login with the app’s own session (Stage 3 web)</th><th>Password-based login API for a native app</th><th>Redirect-based OIDC login for a native app (Stage 3 mobile)</th></tr></thead>
+<tbody>
+<tr><th>Who checks the password</th><td>The app</td><td>The OP</td><td>The API’s login endpoint, after the app collected it</td><td>The OP</td></tr>
+<tr><th>What the app receives</th><td>Its own verification result</td><td>An ID token, then it creates a session</td><td>A token of local design</td><td>ID token, access token, refresh token</td></tr>
+<tr><th>MFA, passkeys, federation</th><td>Built into the app, one by one</td><td>At the OP, for every client</td><td>New screens and endpoints for each</td><td>At the OP, for every client</td></tr>
+<tr><th>Phishing exposure</th><td>One login page users learn</td><td>One login page users learn</td><td>Users learn to type passwords into app screens</td><td>One login page, in the system browser</td></tr>
+<tr><th>Moving parts</th><td>Fewest: one app, one database</td><td>An OP, redirects, a callback, key validation</td><td>Few, but all custom</td><td>An OP, PKCE, claimed HTTPS links, token storage</td></tr>
+<tr><th>When it is the right choice</th><td>One web app, no SSO, no second client: Stage 1</td><td>Several clients or enterprise SSO</td><td>Rarely; RFC 9700 forbids the standard form (ROPC)</td><td>Native apps (RFC 8252)</td></tr>
+</tbody>
+</table>
+<p>The first column is not wrong. It was the right design for Stage 1, and a product with one web app and no SSO on the horizon should keep it: an OP adds an operational dependency, a redirect dance and a key-validation path that only pay off once there is more than one client or an external identity provider. WorkSphere moved because both of those arrived together, not because sessions went out of fashion.</p>
+
+<h2 id="compare">OAuth, OpenID Connect and SAML: a first comparison</h2>
+<p>These three are compared at length in <x-ref to="enterprise-sso"></x-ref>, where Acme’s SAML identity provider arrives. The short version, so that the terms stop sounding interchangeable:</p>
+<table>
+<thead><tr><th></th><th>OAuth 2.0</th><th>OpenID Connect</th><th>SAML 2.0</th></tr></thead>
+<tbody>
+<tr><th>Problem solved</th><td>Delegated access to an API</td><td>Telling a client who authenticated</td><td>Telling a service provider who authenticated, across organizations</td></tr>
+<tr><th>Relationship</th><td>The base framework</td><td>An identity layer on top of OAuth 2.0</td><td>Independent; an OASIS standard from 2005</td></tr>
+<tr><th>Main artifact</th><td>Access token (any format)</td><td>ID token (always a JWT)</td><td>Assertion (signed XML)</td></tr>
+<tr><th>Addressed to</th><td>The resource server</td><td>The client (relying party)</td><td>The service provider</td></tr>
+<tr><th>Typical clients</th><td>Apps calling APIs</td><td>Web, mobile and SPA logins</td><td>Browser-based enterprise web apps</td></tr>
+<tr><th>Native app fit</th><td>Good (RFC 8252)</td><td>Good</td><td>Poor: designed around browser POSTs</td></tr>
+<tr><th>Discovery</th><td>RFC 8414 metadata</td><td>OIDC Discovery</td><td>XML metadata documents</td></tr>
+<tr><th>Common misconception</th><td>“OAuth logs users in.”</td><td>“OIDC replaces OAuth.” It uses it.</td><td>“SAML is obsolete.” Many enterprises run it and will keep it.</td></tr>
+</tbody>
+</table>
+<p>They operate at partly different layers. OAuth and OIDC are complementary: every OIDC login is an OAuth flow, and WorkSphere uses one login for both purposes. SAML and OIDC are alternatives for the same job, federated authentication, and Stage 4 will have WorkSphere’s OP speak SAML to Acme on one side while its own apps keep speaking OIDC to the OP on the other.</p>
+
+<div class="exercise" data-best="b">
+<h4>What does the web app keep after login?</h4>
+<p>After the callback validates the ID token, the web app holds an ID token, an access token and a refresh token. Constraints: server-rendered app on two instances, a PostgreSQL sessions table, “sign out everywhere” and admin revocation must stay immediate (ADR-002), and the web app calls the API server-side.</p>
+<ol class="ex-options">
+<li data-key="a">Put the ID token in an HttpOnly cookie and validate it on every request instead of using a session.<div class="ex-note">Removes the session lookup but loses immediate revocation: a revoked user stays logged in until <code>exp</code>, and extending the token’s life to cover a real session makes that worse. ID tokens are not meant to be session credentials, and the Part I revocation matrix stops working.</div></li>
+<li data-key="b">Create the Part I server-side session, copy <code>sub</code>, <code>auth_time</code> and <code>amr</code> into it, and keep the access and refresh tokens server-side, encrypted, tied to the session.<div class="ex-note">Revocation stays immediate, no token reaches the browser, and the Part I middleware is unchanged. Cost: tokens at rest need encryption and a key, and session revocation must also revoke the refresh token at the OP (Part V).</div></li>
+<li data-key="c">Send the access token to the browser and let page scripts call the API directly.<div class="ex-note">Turns the server-rendered app into a token-holding browser client for no stated reason, exposing the token to any XSS. <x-ch to="spa-bff-server-rendered"></x-ch> compares this properly; nothing in the constraints asks for it.</div></li>
+<li data-key="d">Keep nothing; call the OP’s UserInfo endpoint on every request to check who the user is.<div class="ex-note">Puts the OP on every request’s critical path, adds latency, and still is not authentication (UserInfo tells you whose token you hold, not who is at the browser).</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>The ID token’s job ends at the callback. The session the web app already has is the right credential for a server-rendered app, and everything ADR-002 promised about logout and revocation depends on it. Tokens stay server-side because only the server uses them.</p>
+<h5>When this changes</h5>
+<p>A single-page app without a server of its own cannot keep a server-side session and has to hold tokens in the browser, with the risks <x-ref to="spa-bff-server-rendered"></x-ref> weighs against a backend-for-frontend. An edge-rendered app in many regions might accept short-lived signed session tokens plus a revocation channel, which is Part V’s trade-off.</p>
+<h5>Common interview mistakes</h5>
+<p>Using the ID token as a long-lived session cookie; storing access tokens in <code>localStorage</code> “because the app uses OIDC now”; assuming moving to an IdP means abandoning sessions.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “The ID token is a one-time statement to my app about a login. I validate it at the callback, map <code>iss</code> and <code>sub</code> to a user, and create my normal server-side session with <code>auth_time</code> and <code>amr</code> copied in. API tokens stay on the server, tied to that session. Logout and revocation keep working exactly as before.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="openid-connect-q3" data-answer="d">
+<p class="mcq-q">Which statement about the ID token’s <code>exp</code> and the web session is correct?</p>
+<ol class="mcq-opts">
+<li data-key="a">The web session must end when the ID token expires.<span class="why">OIDC Core notes that ID token expiry is unrelated to the session between the RP and the OP. The RP’s own session policy decides.</span></li>
+<li data-key="b">The web app should refresh the ID token every five minutes to keep the session alive.<span class="why">The session is server-side and has its own lifetimes; nothing needs to refresh an ID token to keep it.</span></li>
+<li data-key="c">A longer ID token lifetime makes sessions more secure.<span class="why">A longer lifetime only widens the window in which a leaked ID token would pass validation.</span></li>
+<li data-key="d">The ID token only needs to be valid when the callback checks it; afterwards the session’s idle and absolute timeouts apply.<span class="why">Right. The token is consumed once. ADR-002’s policy, enforced on the session record, decides how long Dana stays signed in.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="oauth2"></x-ref>: the framework OIDC is layered on, and why an access token is not a login.</li>
+<li><x-ref to="jwt-jws-jwe"></x-ref>: the format and the generic validation steps an ID token shares with every JWT.</li>
+<li><x-ref to="sessions"></x-ref>: the session the web app still creates at the end of the login.</li>
+<li><x-ref to="authorization-code-pkce"></x-ref>: every parameter of the authorization request and the code exchange.</li>
+<li><x-ref to="callback-security"></x-ref>: <code>state</code>, <code>nonce</code>, redirect-URI matching and mix-up attacks, in depth.</li>
+<li><x-ref to="enterprise-sso"></x-ref>: SAML in detail, and federation to Acme and Globex.</li>
+<li><x-ref to="access-id-refresh-tokens"></x-ref>: the three tokens compared, and the misuse of each.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>OpenID Connect is an identity layer on OAuth 2.0. An OIDC request contains the <code>openid</code> scope and returns an ID token.</li>
+<li>An ID token is a signed statement to one client about one authentication: <code>iss</code>, <code>sub</code>, <code>aud</code> (the client), <code>exp</code>, <code>iat</code>, and <code>nonce</code>, <code>auth_time</code>, <code>acr</code>, <code>amr</code> when relevant.</li>
+<li><code>(iss, sub)</code> is the only stable identifier for a user. Email is profile data.</li>
+<li>Validate in order: signature with the OP’s keys, then exact issuer, audience with no untrusted extras, expiry, age, nonce, and <code>acr</code> or <code>auth_time</code> when requested. Distinguish the MUSTs from the SHOULDs, and validate the signature even where TLS would allow skipping it.</li>
+<li>Pin the issuer in configuration; discovery must confirm it, never define it.</li>
+<li>UserInfo adds profile data to a login; its <code>sub</code> must match the ID token’s, and calling it is not authentication.</li>
+<li>WorkSphere’s web app consumes the ID token once and creates its Part I session, with tokens kept server-side. Moving login to an OP did not retire sessions.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why can an RP not use an access token instead of an ID token to learn who logged in, even if the access token contains <code>sub</code>?</summary><p>The access token is addressed to a resource server, not to the RP, and nothing in it binds it to a login the RP started. Any party holding a token for the user could present it. The ID token names the RP as its audience and echoes the RP’s nonce, so the RP can check that it is the intended recipient of a statement about this login.</p></details>
+<details><summary>An ID token’s <code>aud</code> is an array: <code>["ws-web", "reports-tool"]</code>. Should <code>ws-web</code> accept it?</summary><p>Only if it trusts <code>reports-tool</code> as a co-audience. OIDC Core requires rejecting a token that contains audiences the client does not trust. WorkSphere’s web app requires exactly one audience, so it rejects this token and logs it.</p></details>
+<details><summary>What does the nonce protect against that <code>state</code> does not, in this flow?</summary><p><code>state</code> ties the callback request to a login this browser started, which defends the redirect itself. The nonce ties the ID token to that transaction, so a token issued for a different login cannot be substituted. <x-ch to="callback-security"></x-ch> separates the two, and PKCE, in full.</p></details>
+<details><summary>Why does the transaction cookie use <code>SameSite=Lax</code> and not <code>Strict</code>?</summary><p>The callback is a top-level navigation from <code>id.worksphere.example</code>, which shares the site worksphere.example with the app, so a plain WorkSphere login would work even with Strict. Once sign-in passes through another site, such as Acme’s identity provider in Stage 4, the navigation counts as cross-site, a Strict cookie is withheld, and the app would find no transaction. Lax is sent on cross-site top-level GET navigations, so it works in both cases.</p></details>
+<details><summary>The web app is moved to OIDC. Which Part I components change, and which stay?</summary><p>The password check, throttling and TOTP move to the OP. The login handler becomes the callback. The session record, the cookie, the authenticate middleware, CSRF defenses, logout and the revocation matrix stay, with <code>authTime</code> and <code>amr</code> now copied from the ID token.</p></details>
+<details><summary>Discovery returns an <code>issuer</code> with a trailing slash that your configuration lacks. What should the RP do?</summary><p>Treat it as a validation failure and stop. Discovery requires the issuer to be identical to the URL used to fetch the document, and ID token <code>iss</code> values must match it exactly. Fix the configuration deliberately; do not normalize the strings.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Nat Sakimura, John Bradley, Michael Jones, Breno de Medeiros and Chuck Mortimore, <a href="https://openid.net/specs/openid-connect-core-1_0.html">OpenID Connect Core 1.0 incorporating errata set 2</a>, December 2023. ID token (§2), ID token validation (§3.1.3.7), UserInfo (§5.3), claim stability (§5.7).</li>
+<li>Nat Sakimura, John Bradley, Michael Jones and Edmund Jay, <a href="https://openid.net/specs/openid-connect-discovery-1_0.html">OpenID Connect Discovery 1.0 incorporating errata set 2</a>, December 2023. Provider metadata and issuer validation (§4.3).</li>
+<li>Michael Jones, Nat Sakimura and John Bradley, <a href="https://www.rfc-editor.org/rfc/rfc8414">RFC 8414: OAuth 2.0 Authorization Server Metadata</a>, June 2018.</li>
+<li>Dick Hardt (ed.), <a href="https://www.rfc-editor.org/rfc/rfc6749">RFC 6749: The OAuth 2.0 Authorization Framework</a>, October 2012.</li>
+<li>Torsten Lodderstedt, John Bradley, Andrey Labunets and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025. PKCE for confidential clients and nonce as an alternative (§2.1.1).</li>
+<li>William Denniss and John Bradley, <a href="https://www.rfc-editor.org/rfc/rfc8252">RFC 8252: OAuth 2.0 for Native Apps</a>, October 2017.</li>
+<li>OpenID Foundation, <a href="https://openid.net/certification/">OpenID Certification</a>, the list of certified relying-party and provider implementations. Checked October 2026.</li>
+</ol></section>

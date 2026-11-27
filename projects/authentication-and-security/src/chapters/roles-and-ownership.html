@@ -1,0 +1,507 @@
+<!--meta
+{ "description": "Roles, permissions, scopes and claims compared; role checks versus ownership checks; coarse-grained versus resource-level authorization; tenant isolation in a shared database; project grants, guests and sharing links with expiry, on WorkSphere’s project model.",
+  "lede": "Chapter 7 gave WorkSphere one place to decide. This chapter fills it with the right facts. A role says what kind of thing someone may do in a workspace, ownership and grants say to which projects, and the workspace itself is a wall that no role crosses. We separate the four words people use interchangeably (role, permission, scope, claim), make the tenant part of every query, and design sharing links as a grant that expires.",
+  "stage": "stage 2",
+  "updated": "2026-10-21" }
+-->
+
+<h2 id="three-facts">Three facts the guest bug mixed together</h2>
+<p>The fixed <code>decide()</code> in <x-ref to="authorization-decisions"></x-ref> asks three different questions, and Omar’s leak came from answering one of them with the facts of another.</p>
+<ol>
+<li><b>Is this principal inside the tenant at all?</b> A membership in the project’s workspace. Omar had one.</li>
+<li><b>What may this kind of member do in this workspace?</b> The role. A guest may do almost nothing workspace-wide.</li>
+<li><b>What may this principal do to this particular project?</b> Ownership and grants. Omar had a grant on <code>p_31</code> and nothing on <code>p_27</code>.</li>
+</ol>
+<p>Stage 1 answered question 3 with the answer to question 1: “in the workspace” meant “may read its projects”. That was true while every member was an employee, and stopped being true the day guests arrived. The rest of this chapter gives each question its own data, its own code and its own tests.</p>
+<div class="dialogue">
+<p data-who="Maya">So I should check <code>role === 'admin'</code> less and <code>ownerId === userId</code> more?</p>
+<p data-who="Daniel">You should check neither in a handler. Check permissions. Roles and ownership are two ways to get one.</p>
+<p data-who="Nina">And neither crosses a workspace. Dana is an admin somewhere. That tells us nothing about Acme, where she started as a guest and Priya has since made her a member.</p>
+</div>
+
+<h2 id="roles-permissions">Roles and permissions</h2>
+<p>A <dfn>permission</dfn> is the right to perform one action on one kind of resource, such as <code>project:delete</code> or <code>workspace:invite_guest</code>. It is the unit a decision checks. A <dfn>role</dfn> is a named set of permissions that is assigned to a principal within a scope, in WorkSphere always one workspace. Dana is <code>admin</code> in Studio North and <code>member</code> in Acme. She is not “an admin”.</p>
+<p>Roles exist because assigning permissions one by one to every person does not scale and cannot be reviewed. Twenty permissions times two thousand people is forty thousand decisions to get right. Four roles is four lists to review and one choice per person. The price is coarseness: everyone with a role gets all of it.</p>
+<table>
+<thead><tr><th>Workspace permission</th><th>owner</th><th>admin</th><th>member</th><th>guest</th></tr></thead>
+<tbody>
+<tr><th><code>workspace:manage_billing</code></th><td>yes</td><td>no</td><td>no</td><td>no</td></tr>
+<tr><th><code>workspace:manage_members</code></th><td>yes</td><td>yes, except owners</td><td>no</td><td>no</td></tr>
+<tr><th><code>workspace:settings</code> (SSO later, share links, guest policy)</th><td>yes</td><td>yes</td><td>no</td><td>no</td></tr>
+<tr><th><code>workspace:invite_guest</code></th><td>yes</td><td>yes</td><td>if the workspace allows it</td><td>no</td></tr>
+<tr><th><code>workspace:export</code></th><td>yes</td><td>yes (fresh MFA from Stage 9)</td><td>no</td><td>no</td></tr>
+<tr><th><code>project:create</code></th><td>yes</td><td>yes</td><td>yes</td><td>no</td></tr>
+<tr><th><code>project:*</code> on every project, private ones included</th><td>yes</td><td>yes</td><td>no</td><td>no</td></tr>
+<tr><th><code>project:read</code>, <code>project:comment</code> on workspace-visible projects</th><td>yes</td><td>yes</td><td>yes</td><td>no</td></tr>
+</tbody>
+</table>
+<p>Everything a member or guest may do to a <em>particular</em> project comes from a relationship with it, not from the role:</p>
+<table>
+<thead><tr><th>Relationship to the project</th><th>read</th><th>comment</th><th>edit</th><th>share</th><th>delete</th></tr></thead>
+<tbody>
+<tr><th>owner (<code>projects.owner_id</code>)</th><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td></tr>
+<tr><th>editor (grant)</th><td>yes</td><td>yes</td><td>yes</td><td>no</td><td>no</td></tr>
+<tr><th>viewer (grant, or redeemed share link)</th><td>yes</td><td>yes</td><td>no</td><td>no</td><td>no</td></tr>
+</tbody>
+</table>
+<p>Code asks for permissions and never names a role. The day Acme asks for a “billing contact” role, that is one new row in a table, not a search through thirty files for <code>role === 'admin'</code>.</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="authz/permissions.ts: roles and relationships both resolve to permissions">
+export type Role = 'owner' | 'admin' | 'member' | 'guest';
+export type Relation = 'owner' | 'editor' | 'viewer';
+
+const ROLE: Record&lt;Role, readonly string[]&gt; = {
+  owner:  ['workspace:manage_billing', 'workspace:manage_members', 'workspace:settings',
+           'workspace:invite_guest', 'workspace:export', 'project:create', 'project:any'],
+  admin:  ['workspace:manage_members', 'workspace:settings', 'workspace:invite_guest',
+           'workspace:export', 'project:create', 'project:any'],
+  member: ['project:create', 'project:read_workspace_visible'],
+  guest:  [],                                                      // ✓ nothing workspace-wide
+};
+
+const RELATION: Record&lt;Relation, readonly Action[]&gt; = {
+  owner:  ['project:read', 'project:comment', 'project:edit', 'project:share', 'project:delete'],
+  editor: ['project:read', 'project:comment', 'project:edit'],
+  viewer: ['project:read', 'project:comment'],
+};
+
+export const roleAllows = (r: Role | null, p: string) => r !== null &amp;&amp; ROLE[r].includes(p);
+export const relationAllows = (rel: Relation | null, a: Action) => rel !== null &amp;&amp; RELATION[rel].includes(a);
+</pre>
+<p><span class="claim ctx">Context-dependent</span> WorkSphere’s roles are fixed by the product. Some products let customers define custom roles from the permission catalog. That is a reasonable feature for large enterprises and a large testing surface: every customer can construct a role nobody tested. WorkSphere will add it only when a customer’s request cannot be met with grants. <x-ref to="rbac-abac-rebac"></x-ref> shows what happens when roles are asked to carry too much.</p>
+
+<h2 id="vocabulary">Roles, permissions, scopes and claims</h2>
+<p>Four words appear in every authorization discussion, often as if they were one. They live at different layers. Two of them, scopes and claims, belong to tokens, which arrive in Part III, so this section explains them only as far as needed to keep them apart.</p>
+<table>
+<thead><tr><th></th><th>Role</th><th>Permission</th><th>Scope</th><th>Claim</th></tr></thead>
+<tbody>
+<tr><th>What it is</th><td>A named bundle of permissions, assigned to a principal in a workspace</td><td>The right to do one action on one kind of resource</td><td>A limit on what a client application may do on the user’s behalf, granted by the user</td><td>A statement inside a token, made by its issuer</td></tr>
+<tr><th>Problem it solves</th><td>Assigning and reviewing access for many people</td><td>Naming the unit a decision checks</td><td>Not giving every app the user’s full power</td><td>Carrying facts from the issuer to whoever validates the token</td></tr>
+<tr><th>Who decides it</th><td>Workspace admins</td><td>WorkSphere’s engineers, in code</td><td>The user, at consent (or policy, for first-party apps)</td><td>The token issuer</td></tr>
+<tr><th>Lives in</th><td><code>memberships.role</code></td><td>The authorization module</td><td>An access token’s <code>scope</code></td><td>Any token: <code>sub</code>, <code>iss</code>, <code>aud</code>, <code>exp</code></td></tr>
+<tr><th>Changes</th><td>When an admin edits membership; takes effect on the next request</td><td>When code is deployed</td><td>At the next authorization, or never within a token’s life</td><td>Never, within a token’s life</td></tr>
+<tr><th>WorkSphere example</th><td>Priya is <code>admin</code> in Acme</td><td><code>project:share</code></td><td>The mobile app’s token carries <code>projects:read</code> (Stage 3)</td><td><code>sub</code> identifies Omar in a mobile access token</td></tr>
+<tr><th>Misconception</th><td>“A role is a permission.” It is a set of them, and only within one workspace.</td><td>“Permissions belong to users.” They belong to roles and relationships.</td><td>“A scope grants access to data.” It only limits what the client may ask for.</td><td>“Put the roles in the token as a claim and skip the lookup.” Then they are stale until the token expires.</td></tr>
+</tbody>
+</table>
+<p>The consequential difference is between scopes and everything else. A <b>scope</b> answers a question about the <em>client application</em>: has the user allowed the mobile app to read projects on their behalf? It says nothing about which projects the user may read. <x-ref to="oauth2"></x-ref> defines scopes properly. A <b>claim</b> is a statement by a token issuer, and <x-ref to="jwt-jws-jwe"></x-ref> covers its validation. A role is a fact WorkSphere owns and can change at any moment, which is why WorkSphere reads it from <code>memberships</code> on every request rather than copying it into a token.</p>
+<p>Here is the case the brief asks for, as a preview of Stage 3. Omar uses the mobile app. Its access token carries the scope <code>projects:read</code>, valid, unexpired, issued to him. He requests <code>p_27</code>. The scope check passes: the app is allowed to read projects for Omar. The resource check then denies: Omar is a guest without a grant on <code>p_27</code>. A scope narrows a client’s power. It never widens a user’s. Both checks run, in that order, and the resource check is the one that knows about projects.</p>
+
+<figure class="fig wide swap" id="fig-gates">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-labelledby="fig-gates-t fig-gates-d">
+<title id="fig-gates-t">Four requests and the check that stops each one</title>
+<desc id="fig-gates-d">A request on the left passes, from left to right, five checks: the token scope (only for API clients), the tenant membership in the project’s workspace, whether the principal can see the project, whether the action is allowed by role or relationship, and the workspace’s own settings. Four scenes show four requests. Dana, a member, tries to delete a project she does not own and is stopped at the action check with 403. Dana, the owner of a project, tries to create a share link in a workspace that disabled links and is stopped by the workspace settings with 403. Eve, who has no membership in Acme, asks for an Acme project and is stopped at the tenant check with 404. Omar, through the mobile app with a valid read scope, asks for a project not shared with him and is stopped at the visibility check with 404.</desc>
+<rect class="n" x="10" y="60" width="96" height="60" rx="6"/>
+<rect class="n sig" x="118" y="60" width="110" height="60" rx="6"/>
+<text class="tb mid" x="173" y="85">Token scope</text>
+<text class="ts mid" x="173" y="102">API clients only</text>
+<rect class="n sig" x="240" y="60" width="110" height="60" rx="6"/>
+<text class="tb mid" x="295" y="85">Tenant</text>
+<text class="ts mid" x="295" y="102">member of its ws?</text>
+<rect class="n sig" x="362" y="60" width="110" height="60" rx="6"/>
+<text class="tb mid" x="417" y="85">Can see it</text>
+<text class="ts mid" x="417" y="102">owner, grant, visible</text>
+<rect class="n sig" x="484" y="60" width="110" height="60" rx="6"/>
+<text class="tb mid" x="539" y="85">Action</text>
+<text class="ts mid" x="539" y="102">role or relation</text>
+<rect class="n sig" x="606" y="60" width="104" height="60" rx="6"/>
+<text class="tb mid" x="658" y="85">Settings</text>
+<text class="ts mid" x="658" y="102">workspace rules</text>
+<g data-scene="notowner">
+<text class="tb mid" x="58" y="85">Dana</text><text class="ts mid" x="58" y="102">delete p_15</text>
+<g data-s="1"><path class="e dash" d="M106 90H118"/><text class="ts mid" x="173" y="146">skip: web session</text></g>
+<g data-s="2"><path class="e sig" d="M228 90H240"/><text class="ts mid" x="295" y="146">pass: member</text></g>
+<g data-s="3"><path class="e sig" d="M350 90H362"/><text class="ts mid" x="417" y="146">pass: visible</text></g>
+<g data-s="4"><path class="e fault" d="M472 90H484"/><text class="ts mid" x="539" y="146">stop: not owner</text><path class="e fault" d="M539 120V180"/><rect class="n fault" x="484" y="180" width="110" height="40" rx="6"/><text class="tb mid" x="539" y="205">403</text></g>
+</g>
+<g data-scene="noperm" class="alt">
+<text class="tb mid" x="58" y="85">Dana</text><text class="ts mid" x="58" y="102">link for p_14</text>
+<g data-s="1"><path class="e dash" d="M106 90H118"/><text class="ts mid" x="173" y="146">skip: web session</text></g>
+<g data-s="2"><path class="e sig" d="M228 90H240"/><text class="ts mid" x="295" y="146">pass: member</text></g>
+<g data-s="3"><path class="e sig" d="M350 90H362"/><text class="ts mid" x="417" y="146">pass: owner</text></g>
+<g data-s="4"><path class="e sig" d="M472 90H484"/><text class="ts mid" x="539" y="146">pass: owner shares</text></g>
+<g data-s="5"><path class="e fault" d="M594 90H606"/><text class="ts mid" x="658" y="146">stop: links off</text><path class="e fault" d="M658 120V180"/><rect class="n fault" x="606" y="180" width="104" height="40" rx="6"/><text class="tb mid" x="658" y="205">403</text></g>
+</g>
+<g data-scene="tenant" class="alt">
+<text class="tb mid" x="58" y="85">Eve</text><text class="ts mid" x="58" y="102">read p_12</text>
+<g data-s="1"><path class="e dash" d="M106 90H118"/><text class="ts mid" x="173" y="146">skip: web session</text></g>
+<g data-s="2"><path class="e fault" d="M228 90H240"/><text class="ts mid" x="295" y="146">stop: no membership</text><path class="e fault" d="M295 120V180"/><rect class="n fault" x="240" y="180" width="110" height="40" rx="6"/><text class="tb mid" x="295" y="205">404</text></g>
+</g>
+<g data-scene="scope" class="alt">
+<text class="tb mid" x="58" y="85">Omar</text><text class="ts mid" x="58" y="102">app: read p_27</text>
+<g data-s="1"><path class="e sig" d="M106 90H118"/><text class="ts mid" x="173" y="146">pass: projects:read</text></g>
+<g data-s="2"><path class="e sig" d="M228 90H240"/><text class="ts mid" x="295" y="146">pass: guest</text></g>
+<g data-s="3"><path class="e fault" d="M350 90H362"/><text class="ts mid" x="417" y="146">stop: no grant</text><path class="e fault" d="M417 120V180"/><rect class="n fault" x="362" y="180" width="110" height="40" rx="6"/><text class="tb mid" x="417" y="205">404</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="notowner" data-label="Role, not owner">
+  <li data-msg="none" data-state="Dana in Acme: member; p_15: owned by another member, workspace-visible">Dana, a member in Acme, tries to delete a colleague’s project. She uses the web app, so there is no token scope to check.</li>
+  <li data-msg="none">She has a membership in Acme, the workspace that owns <code>p_15</code>. The tenant check passes.</li>
+  <li data-msg="none">Members may read workspace-visible projects, so she can see it. That decides the status code later.</li>
+  <li data-msg="none" data-state="Dana in Acme: member; Decision: deny, rule no-rule-allows">Her role gives no delete right and she is not the owner. Refused with 403, because she already knows the project exists.</li>
+</ol>
+<ol class="steps" data-scene="noperm" data-label="Owner, no permission">
+  <li data-msg="none" data-state="Dana in Acme: member, owner of p_14; Acme settings: share links off">Dana owns <code>p_14</code> in Acme and asks for a share link to send to a contractor.</li>
+  <li data-msg="none">She is a member of Acme, so the tenant check passes.</li>
+  <li data-msg="none">She is the owner, so she can see the project.</li>
+  <li data-msg="none">Owners hold <code>project:share</code>. On a project in Studio North, this request would now succeed.</li>
+  <li data-msg="none" data-state="Dana in Acme: member, owner of p_14; Decision: deny, rule workspace-links-disabled">Acme’s admins turned share links off for the whole workspace. Ownership does not override the tenant’s own policy. Refused with 403.</li>
+</ol>
+<ol class="steps" data-scene="tenant" data-label="Other tenant">
+  <li data-msg="none" data-state="Eve: owner of her own workspace, no Acme membership; p_12: Acme, private">Eve, signed in to her own workspace, requests an Acme project whose ID she found in a screenshot.</li>
+  <li data-msg="none" data-state="Eve: no Acme membership; Decision: deny, rule not-a-member, hide">She has no membership in Acme. The scoped query returns no row, and the answer is the same 404 as for an ID that does not exist.</li>
+</ol>
+<ol class="steps" data-scene="scope" data-label="Scope present, policy denies">
+  <li data-msg="none" data-state="Omar’s token: scope projects:read; Omar in Studio North: guest, grant on p_31 only">Omar uses the mobile app (Stage 3). His token carries the scope <code>projects:read</code>, so the app may read projects on his behalf.</li>
+  <li data-msg="none">He is a guest in Studio North, which owns <code>p_27</code>, so the tenant check passes.</li>
+  <li data-msg="none" data-state="Omar’s token: scope projects:read; Decision: deny, rule guest-needs-grant, hide">A guest sees only projects with a grant naming him. The scope did not change that. Refused with 404.</li>
+</ol>
+<figcaption>Each check answers a different question, and each scene is stopped by a different one. No check can stand in for another: a valid scope, a membership and an ownership all passed somewhere above and still ended in a refusal.</figcaption>
+</figure>
+
+<h2 id="ownership-vs-roles">Ownership checks and role checks</h2>
+<p>An ownership check asks “is this principal the owner of this object?” A role check asks “does this principal’s role in this workspace include this permission?” They fail in opposite directions, and the first two scenes of <x-fig to="fig-gates"></x-fig> show both.</p>
+<p><b>The correct role, but not the owner.</b> Dana is a member of Acme. Members may read and comment on workspace-visible projects. Deleting <code>p_15</code> needs either a role that covers every project (owner, admin) or ownership of this one. A handler that checks only <code>role !== 'guest'</code> lets every member delete every visible project. That was Stage 1’s <code>project:update</code> rule, which <x-ch to="authorization-decisions"></x-ch> rewrote.</p>
+<p><b>The owner, but without the permission.</b> Dana owns <code>p_14</code>, and owners may share. But the workspace has its own rules, set by people with more authority over it than any project owner: Acme’s admins disabled share links and restricted guest invitations to admins. Ownership is a relationship with one object. It does not override the policy of the tenant the object lives in. A handler that checks only <code>project.ownerId === userId</code> lets owners do anything to their projects, including things the customer’s administrators forbade.</p>
+<table>
+<thead><tr><th></th><th>Role check</th><th>Ownership check</th></tr></thead>
+<tbody>
+<tr><th>Question</th><td>What may this kind of member do in this workspace?</td><td>Does this principal own this particular object?</td></tr>
+<tr><th>Data</th><td><code>memberships.role</code>, one row per user per workspace</td><td><code>projects.owner_id</code>, one column per object</td></tr>
+<tr><th>Granularity</th><td>Every object of a type, across the workspace</td><td>One object</td></tr>
+<tr><th>Fails open when</th><td>Used alone for object actions: every member can act on every object</td><td>Used alone for governed actions: the owner can bypass workspace policy</td></tr>
+<tr><th>Fails closed when</th><td>The role is too small: an admin is needed for an everyday task</td><td>Ownership moves: the owner leaves and nobody can manage the project</td></tr>
+<tr><th>Operational question</th><td>Who reviews admin assignments?</td><td>What happens to owned projects when an owner is removed?</td></tr>
+<tr><th>WorkSphere uses it for</th><td>Workspace functions, and workspace-wide project rights for owners and admins</td><td>Per-project share and delete, combined with workspace settings</td></tr>
+</tbody>
+</table>
+<p>The two are complements. A correct rule for a governed action on an object usually needs both, plus the tenant: <code>delete</code> is allowed if the role covers every project <em>or</em> the principal owns this one, and in both cases only inside the project’s workspace. When an owner is removed from a workspace, WorkSphere reassigns their projects to the workspace owner rather than leaving them ownerless, and records an audit event. A system where ownership can dangle eventually grows an admin override that nobody reviews.</p>
+
+<div class="mcq" data-qid="roles-and-ownership-q1" data-answer="c">
+<p class="mcq-q">Priya, an admin in Acme, asks why Dana could not create a share link for her own project <code>p_14</code>. Which explanation is correct?</p>
+<ol class="mcq-opts">
+<li data-key="a">Members cannot share; only admins can.<span class="why">Project owners can share in WorkSphere, whatever their role. Dana would succeed in a workspace with links enabled.</span></li>
+<li data-key="b">Dana is a freelancer, and freelancers are guests.<span class="why">Dana is a member of Acme, not a guest. Her employment status is not a fact the policy reads.</span></li>
+<li data-key="c">Ownership allows sharing, but Acme’s workspace settings disable share links, and workspace policy applies to every project in it.<span class="why">Right. The owner had the permission the relationship gives; the tenant’s own rule denied it. Both facts appear in the decision, which names the rule <code>workspace-links-disabled</code>.</span></li>
+<li data-key="d">Share links need fresh MFA.<span class="why">Not in WorkSphere’s policy. Fresh authentication is reserved for the Stage 9 operations such as export.</span></li>
+</ol>
+</div>
+
+<h2 id="coarse-vs-resource">Coarse-grained and resource-level authorization</h2>
+<p>A coarse-grained check decides from the principal and the kind of operation: “members may call <code>DELETE /projects/:id</code>.” It can run before anything is loaded, often as route middleware. <dfn>Resource-level authorization</dfn> decides from the principal, the action <em>and the specific object</em>: “Dana may delete <code>p_14</code> because she owns it and it is in a workspace where she is a member.” It needs the object, so it runs where the object is loaded.</p>
+<p>OWASP’s API Security Top 10 (2023) names what goes wrong at each level. API5, broken function level authorization, is a missing or wrong coarse check: a guest reaches an admin function. API1, broken object level authorization, is a missing resource-level check: a member reaches someone else’s object through a function they were allowed to call. API3, broken object property level authorization, goes one level further down: the caller may read the object but not every field of it (a guest should not receive <code>projects.billing_code</code>), or may update it but not every field (an editor must not be able to set <code>owner_id</code>).</p>
+<table>
+<thead><tr><th></th><th>Coarse-grained (function level)</th><th>Resource-level (object level)</th><th>Property level</th></tr></thead>
+<tbody>
+<tr><th>Inputs</th><td>Principal, role, route or operation</td><td>Principal, action, the loaded object and its tenant</td><td>As object level, plus the field</td></tr>
+<tr><th>Where it runs</th><td>Middleware, gateway, before loading</td><td>In the handler or repository, after or while loading</td><td>In serializers and input binding</td></tr>
+<tr><th>Cost</th><td>Negligible</td><td>One lookup of facts per object, a join per list</td><td>A field allowlist per role</td></tr>
+<tr><th>Catches</th><td>Guests calling admin functions</td><td>Members reaching other people’s objects, other tenants’ objects</td><td>Hidden fields leaking, mass assignment</td></tr>
+<tr><th>Misses</th><td>Everything about which object</td><td>Which fields are returned or written</td><td>Nothing at its level, everything above it</td></tr>
+<tr><th>OWASP API Top 10 (2023)</th><td>API5</td><td>API1</td><td>API3</td></tr>
+</tbody>
+</table>
+<p>They are layers, not alternatives. The coarse check is cheap and stops whole classes of request early, so keep it. It is never sufficient for anything that takes an object ID, which is almost every route in WorkSphere. <x-ref to="enforcement-boundaries"></x-ref> places each layer in middleware, handlers and the database.</p>
+<h3 id="lists">Lists, search and counts</h3>
+<p>Resource-level checks are easy for one object and easy to forget for many. A list endpoint cannot call <code>decide()</code> for every project in the workspace and filter afterwards: that loads other people’s data into memory, breaks pagination, and is slow. The policy has to be expressed as a query.</p>
+<pre data-lang="sql" data-kind="fixed" data-title="repositories/projects.sql: the list a principal may see, as one query">
+-- $1 = user id, $2 = workspace id. Mirrors decide() for project:read.
+SELECT p.id, p.name, p.visibility, p.owner_id           -- named columns: no billing_code for anyone here
+FROM projects p
+JOIN memberships m
+  ON m.workspace_id = p.workspace_id AND m.user_id = $1  -- tenant: no membership, no rows
+LEFT JOIN project_grants g
+  ON g.project_id = p.id AND g.workspace_id = p.workspace_id AND g.user_id = $1
+ AND (g.expires_at IS NULL OR g.expires_at > now())
+WHERE p.workspace_id = $2
+  AND (   m.role IN ('owner', 'admin')
+       OR p.owner_id = $1
+       OR g.relation IS NOT NULL                          -- guests get here or nowhere
+       OR (m.role = 'member' AND p.visibility = 'workspace'))
+ORDER BY p.updated_at DESC
+LIMIT 50;
+</pre>
+<p>The query and <code>decide()</code> now state the same rule twice, in two languages, and they can drift. WorkSphere tests them against each other: for a generated set of users, roles, grants and projects, every row the query returns must be allowed by <code>decide()</code>, and every project it omits must be denied. Search and counts follow the same rule. A search index that returns titles of projects the user cannot open, or a badge that says “14 projects” to a guest who can see one, leaks the same facts the list now hides.</p>
+
+<h2 id="tenant-isolation">Tenant isolation</h2>
+<p><dfn>Tenant isolation</dfn> is the guarantee that one customer’s data and actions cannot reach another customer’s, whatever roles, IDs or requests are involved. In WorkSphere the tenant is the workspace. Isolation is not a feature of one check. It is a property the whole system has to keep: every query, cache key, file path, background job and log search.</p>
+<p>Dana belongs to two tenants, which is exactly what the global-user design from <x-ch to="identity-and-access"></x-ch> allows. That makes her the best test of isolation, because every fact about her is true in one workspace and false in the other. The bug below was found in code review, before it shipped: the project page took Dana’s role from her session’s “current workspace”, the selector the UI uses to choose which sidebar to show.</p>
+
+<div class="mcq predict" data-qid="roles-and-ownership-p1" data-answer="b">
+<p class="mcq-q">Dana’s session says her current workspace is Studio North, where she is an admin. She sends a delete for <code>p_12</code>, Priya’s private project in Acme, where Dana is a member. The handler reads the role from the session. What happens?</p>
+<ol class="mcq-opts">
+<li data-key="a">404, because the scoped query sees that she is not in Acme.<span class="why">She is in Acme, as a member, so the scoped query returns the row. The tenant check passes; the bug is in which role is used.</span></li>
+<li data-key="b">The project is deleted, because the admin role from Studio North is applied to an Acme project.<span class="why">Right. The check is real but answers for the wrong tenant. Play the first scene to see it.</span></li>
+<li data-key="c">403, because members cannot delete.<span class="why">That is what should happen with her Acme role, and even then the answer would be 404 because the project is private. The handler never looks at her Acme role.</span></li>
+<li data-key="d">The browser switches her to Acme first.<span class="why">Nothing in the request names Acme. The session selector only changes what the UI shows.</span></li>
+</ol>
+</div>
+
+<figure class="fig wide swap" id="fig-tenant">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="fig-tenant-t fig-tenant-d">
+<title id="fig-tenant-t">Dana in two workspaces: a role from the wrong tenant</title>
+<desc id="fig-tenant-d">Two workspaces drawn as outlined areas: Studio North on the left with projects p_19 and p_31, and Acme on the right with Priya’s private project p_12 and Dana’s project p_14. Dana stands between them: admin in Studio North and member in Acme, with her session’s current workspace set to Studio North. In the first scene she sends a delete request for p_12, the handler takes her role from the session, sees admin, and deletes Acme’s private project. In the second scene the handler takes the workspace from the project row, looks up her membership in Acme, finds member, and because p_12 is private and not hers, answers 404.</desc>
+<rect class="grp" x="14" y="30" width="230" height="200" rx="10"/>
+<text class="tb" x="28" y="52">Studio North</text>
+<rect class="n" x="34" y="70" width="190" height="44" rx="6"/><text class="tb mid" x="129" y="89">p_19 website</text><text class="ts mid" x="129" y="105">workspace-visible</text>
+<rect class="n" x="34" y="130" width="190" height="44" rx="6"/><text class="tb mid" x="129" y="149">p_31 Globex launch</text><text class="ts mid" x="129" y="165">shared with Omar</text>
+<rect class="grp" x="476" y="30" width="230" height="200" rx="10"/>
+<text class="tb" x="490" y="52">Acme</text>
+<rect class="n" x="496" y="130" width="190" height="44" rx="6"/><text class="tb mid" x="591" y="149">p_14 intranet</text><text class="ts mid" x="591" y="165">owner: Dana</text>
+<rect class="n sig" x="290" y="70" width="140" height="62" rx="6"/>
+<text class="tb mid" x="360" y="92">Dana</text>
+<text class="ts mid" x="360" y="108">admin in Studio North</text>
+<text class="ts mid" x="360" y="123">member in Acme</text>
+<rect class="n sunk" x="290" y="160" width="140" height="44" rx="6"/>
+<text class="ts mid" x="360" y="179">session: current</text>
+<text class="ts mid" x="360" y="194">workspace = SN</text>
+<g data-scene="bug">
+<rect class="n" x="496" y="70" width="190" height="44" rx="6"/><text class="tb mid" x="591" y="89">p_12 Q3 roadmap</text><text class="ts mid" x="591" y="105">private, owner: Priya</text>
+<g data-s="1" data-packet="none"><path class="e dash" d="M360 132V160"/><text class="ts" x="250" y="250">1. The handler reads the role from the session’s current workspace.</text></g>
+<g data-s="2"><path class="e fault" d="M430 92H496"/><text class="ts mid" x="463" y="64">2. DELETE</text></g>
+<g data-s="3" data-packet="none"><text class="ts" x="250" y="268">3. Studio North role: admin, so project:any is allowed.</text></g>
+<g data-s="4" data-packet="none"><path class="x" d="M500 74L682 110M682 74L500 110"/><text class="ts" x="250" y="286">4. Acme’s private project is deleted by an Acme member.</text></g>
+</g>
+<g data-scene="fixed" class="alt">
+<rect class="n" x="496" y="70" width="190" height="44" rx="6"/><text class="tb mid" x="591" y="89">p_12 Q3 roadmap</text><text class="ts mid" x="591" y="105">private, owner: Priya</text>
+<g data-s="1" data-packet="none"><text class="ts" x="250" y="250">1. The session’s current workspace is ignored for decisions.</text></g>
+<g data-s="2"><path class="e sig" d="M430 92H496"/><text class="ts mid" x="463" y="64">2. DELETE</text></g>
+<g data-s="3"><path class="e store" d="M591 114V130"/><text class="ts" x="250" y="268">3. Row says workspace Acme; Dana’s Acme role is member.</text></g>
+<g data-s="4"><path class="e" d="M496 104H430"/><text class="ts" x="250" y="286">4. Private and not hers: deny and hide. The answer is 404.</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="bug" data-label="Role from the session">
+  <li data-state="Dana’s session: current workspace Studio North; Role used: admin (Studio North)">Dana is working in Studio North. The handler reads her role from the session’s current workspace, as the sidebar does.</li>
+  <li data-msg="DELETE p_12">She sends a delete for <code>p_12</code>, an ID she saw in an Acme meeting. Nothing in the request mentions Acme.</li>
+  <li>The handler finds the project and checks her role: admin, which includes <code>project:any</code>. The check is real but answers for the wrong tenant.</li>
+  <li data-state="Dana’s session: current workspace Studio North; Result: Acme’s p_12 deleted">Priya’s private roadmap is gone. A member of Acme used privileges that exist only in Studio North.</li>
+</ol>
+<ol class="steps" data-scene="fixed" data-label="Role from the resource">
+  <li data-state="Dana’s session: current workspace Studio North; Role used: none yet">The current workspace still chooses what the UI shows. The authorization module never reads it.</li>
+  <li data-msg="DELETE p_12">The same delete request arrives with the same session.</li>
+  <li data-msg="membership in Acme" data-state="Dana’s session: current workspace Studio North; Role used: member (Acme)">The project row says Acme. The facts query looks up Dana’s membership in Acme, not in Studio North, and finds member.</li>
+  <li data-msg="404" data-state="Dana’s session: current workspace Studio North; Result: deny, rule private-project, hide">The project is private and not hers, so she cannot even see it. The answer is 404, and the deny is logged.</li>
+</ol>
+<figcaption>A role is a fact about a principal in one tenant. The only safe source of that tenant is the resource being acted on. Anything the client or the session says about the current workspace is a selector for the interface.</figcaption>
+</figure>
+
+<p>OWASP’s Multi-Tenant Security Cheat Sheet puts the rule in one line: treat client-supplied tenant identifiers as selectors only, and bind tenant context to server-verified identity and current membership. WorkSphere turns that into four structural rules.</p>
+<ol>
+<li><b>Tenant data is loaded only through scoped repositories.</b> Every repository method that returns tenant data takes the principal and joins <code>memberships</code> on the row’s <code>workspace_id</code>. No membership, no row. This is Stage 1’s rule, kept.</li>
+<li><b>The tenant of a decision is the resource’s tenant.</b> <code>loadFacts()</code> queries membership for <code>resource.workspaceId</code>. The session’s current workspace never reaches the authorization module.</li>
+<li><b>The schema refuses cross-tenant relationships.</b> Every table that links tenant objects carries <code>workspace_id</code> and uses composite foreign keys, so a grant cannot point at a project in one workspace and a membership in another, whatever the application code does.</li>
+<li><b>Everything keyed by an object ID is also keyed by the tenant.</b> Cache keys, file storage paths, search index documents and background job payloads carry <code>workspace_id</code>, and the consumer checks it.</li>
+</ol>
+<pre data-lang="sql" data-kind="config" data-title="migrations/0042_project_grants.sql: the schema keeps grants inside one tenant">
+ALTER TABLE projects    ADD CONSTRAINT projects_id_ws_key    UNIQUE (id, workspace_id);
+ALTER TABLE memberships ADD CONSTRAINT memberships_user_ws_key UNIQUE (user_id, workspace_id);
+
+CREATE TABLE share_links (
+  id text PRIMARY KEY, workspace_id text NOT NULL, project_id text NOT NULL,
+  token_hash bytea NOT NULL UNIQUE,                       -- SHA-256 of the 256-bit token, never the token
+  created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL CHECK (expires_at &lt;= created_at + interval '30 days'),
+  revoked_at timestamptz NULL,
+  FOREIGN KEY (project_id, workspace_id) REFERENCES projects (id, workspace_id) ON DELETE CASCADE
+);
+
+CREATE TABLE project_grants (
+  workspace_id  text NOT NULL,
+  project_id    text NOT NULL,
+  user_id       text NOT NULL,
+  relation      text NOT NULL CHECK (relation IN ('viewer', 'editor')),
+  granted_by    text NOT NULL,
+  via_link_id   text NULL REFERENCES share_links(id) ON DELETE CASCADE,
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  expires_at    timestamptz NULL,
+  PRIMARY KEY (project_id, user_id),
+  -- the project and the grantee's membership must be in the same workspace as the grant
+  FOREIGN KEY (project_id, workspace_id) REFERENCES projects (id, workspace_id) ON DELETE CASCADE,
+  FOREIGN KEY (user_id, workspace_id) REFERENCES memberships (user_id, workspace_id) ON DELETE CASCADE
+);
+</pre>
+<p>The last foreign key does two jobs. A grant cannot exist without a membership in the same workspace, and removing someone from a workspace deletes their grants in it. Removal from Acme now ends Dana’s access to everything in Acme on her next request, which is the authorization half of the revocation matrix in <x-ref to="session-lifecycle"></x-ref>: authentication is untouched, her other workspaces are untouched.</p>
+<p>The same attempt from outside, on the wire. Eve has a valid session in her own workspace and an Acme project ID:</p>
+<pre data-lang="http" data-kind="trace" data-title="A cross-tenant read with a valid session (fictional values)">
+GET /projects/p_12 HTTP/1.1
+Host: app.worksphere.example
+Cookie: __Host-ws_sid=EXAMPLE-eve-session-NOT-REAL
+X-Workspace-Id: w_acme
+Sec-Fetch-Site: same-origin
+
+HTTP/1.1 404 Not Found
+Content-Type: text/html; charset=utf-8
+Cache-Control: no-store
+X-Request-Id: req_51d0a3
+</pre>
+<p>The <code>X-Workspace-Id</code> header is Eve’s addition. Some apps honor such a header to pick the tenant, and if the app then trusted it for decisions, she would have chosen her own tenant. WorkSphere ignores it for authorization. The scoped query finds no membership for Eve in the project’s workspace and returns nothing. The decision log records <code>not-a-member</code> with the requested ID, and an alert fires when one subject produces cross-tenant denies on more than five distinct IDs in an hour. Detection matters because prevention here has a known residual risk: any new code path that loads tenant data without the scoped repository reintroduces the hole. That is precisely what happens in Stage 8, in <x-ref to="bola-incident"></x-ref>.</p>
+
+<h3 id="isolation-models">How much to separate tenants</h3>
+<p>WorkSphere keeps every tenant in the same tables, separated by <code>workspace_id</code>. That is one point on a spectrum.</p>
+<table>
+<thead><tr><th></th><th>Shared tables, tenant column</th><th>Schema per tenant</th><th>Database per tenant</th></tr></thead>
+<tbody>
+<tr><th>Isolation enforced by</th><td>Application queries, composite keys, optionally row-level security</td><td>Connection or <code>search_path</code> selection, plus grants per schema</td><td>Separate credentials, network paths and backups</td></tr>
+<tr><th>Blast radius of one missing check</th><td>Every tenant</td><td>Every tenant, if the wrong schema is selected</td><td>One tenant, if credentials are separate</td></tr>
+<tr><th>Cost per tenant</th><td>Near zero</td><td>Migrations run per schema</td><td>A database to provision, patch, back up and monitor</td></tr>
+<tr><th>Cross-tenant features (Dana in two workspaces, sharing)</th><td>Natural</td><td>Awkward</td><td>Hard: global users live elsewhere</td></tr>
+<tr><th>Fits</th><td>Many small tenants, a small team</td><td>Tens to hundreds of tenants with customization</td><td>Few large tenants with contractual or regulatory separation</td></tr>
+</tbody>
+</table>
+<p><span class="claim trade">Trade-off</span> Shared tables put the whole burden on code, which is why WorkSphere invests in structural guards rather than discipline. A large enterprise contract can still change the answer for one customer: a hybrid with dedicated databases for a few tenants is common. OWASP’s cheat sheet makes a point worth repeating: whatever the model, document it per data class and test it through the same database role and connection pooling the application uses, because pooled connections can carry one tenant’s settings into another’s request. Row-level security as an extra layer is the subject of <x-ref to="enforcement-boundaries"></x-ref>.</p>
+
+<div class="dtree">
+<h4>Decision guide: multi-tenant SaaS with strict tenant isolation</h4>
+<script type="application/json">{"start":"a","nodes":{
+"a":{"q":"Does any contract or regulation require that a tenant’s data be physically or administratively separate (own database, own keys, own backups)?","opts":[["Yes, for some tenants","r1"],["No","b"]]},
+"b":{"q":"Can one person belong to several tenants, or can objects be shared across tenants?","opts":[["Yes","c"],["No, every user belongs to exactly one tenant","d"]]},
+"c":{"q":"Is every query for tenant data written by your team in one codebase, with code review?","opts":[["Yes","r2"],["No: several services, generated queries or third-party code touch tenant tables","r3"]]},
+"d":{"q":"Do you expect fewer than a few hundred tenants, each with heavy customization?","opts":[["Yes","r4"],["No, many small tenants","r2"]]},
+"r1":{"r":"Hybrid: dedicated databases for the tenants that need them","body":"<p>Keep shared tables for most tenants and provision a separate database, credentials and backups for the ones whose contracts require it. Route by tenant at the connection level. Authorization still runs inside each database exactly as in the shared case: separation limits the blast radius of a bug, it does not replace the checks. Cost: per-tenant operations, migrations and monitoring. Revisit if the number of dedicated tenants grows past what the team can operate.</p>" },
+"r2":{"r":"Shared tables with structural guards","body":"<p>A <code>workspace_id</code> on every tenant table, scoped repositories as the only way to load tenant data, composite foreign keys so relationships cannot cross tenants, tenant in every cache key and storage path, and a cross-tenant test for every route. This is WorkSphere’s choice. Assumes one codebase with review. Weakest point: a new code path that skips the repository, so add detection (cross-tenant deny alerts) and consider row-level security as a second layer.</p>" },
+"r3":{"r":"Shared tables plus database-enforced row-level security","body":"<p>When code you do not fully control reaches tenant tables, put the boundary in the database: row-level security policies keyed on a transaction-local tenant setting, a database role for request paths that cannot bypass them, and failure to an empty result if the setting is missing. Keep application checks for everything inside the tenant. Costs: policy coverage for every table, connection-pool hygiene, harder debugging. See Chapter 29.</p>" },
+"r4":{"r":"Schema per tenant can be reasonable","body":"<p>With few tenants, no cross-tenant users and per-tenant customization, a schema per tenant gives cheap separation and per-tenant changes. The danger moves to schema selection: the wrong <code>search_path</code> on a pooled connection is a cross-tenant leak. Migrations multiply with tenants. If cross-tenant users or sharing ever arrive, this model becomes painful, so weigh that before choosing it.</p>" }
+}}</script>
+<p class="dt-static">If contracts require separation for some tenants, give them dedicated databases and keep the rest shared. Otherwise, with users or sharing across tenants and one reviewed codebase, use shared tables with scoped repositories, composite keys and cross-tenant tests (WorkSphere’s choice); add row-level security when other code reaches the tables; consider schema per tenant only for few, heavily customized tenants with no cross-tenant users.</p>
+</div>
+
+<h2 id="sharing">Sharing, guests and links</h2>
+<p>Sharing is the requirement that started Part II, and it needs two grant types with different security properties.</p>
+<p><b>Direct grants</b> name a person. Dana shares <code>p_31</code> with <code>omar@globex.example</code>. If Omar has no membership in Studio North, WorkSphere creates a <code>guest</code> membership, subject to the workspace’s guest policy, and a <code>project_grants</code> row with relation <code>viewer</code>. A guest’s membership confers no permissions at all; it exists so that the tenant check and the composite keys work, and so that removing the guest is one action. Every project a guest sees comes from a grant.</p>
+<p><b>Sharing links</b> name nobody. A link is a URL with a random token, and whoever opens it, signed in to any WorkSphere account, gets viewer access to one project. That makes the link a bearer credential, with the properties of every bearer credential in this book: possession is enough, it can be forwarded, and it leaks through anything that records URLs. WorkSphere’s design accepts that a link is a bearer credential and bounds it:</p>
+<ul>
+<li><b>Separate table, separate type.</b> <code>share_links</code> holds the SHA-256 of a 256-bit random token, the project, the workspace, the creator, <code>expires_at</code> (required, default 7 days, at most 30) and <code>revoked_at</code>. A link is never a <code>project_grants</code> row with a null user.</li>
+<li><b>Viewer only.</b> A link cannot grant edit. Editing requires a named person.</li>
+<li><b>Sign-in required.</b> Opening a link with no session sends the user to log in first, so every use has a principal for the decision log and the audit trail, and link-preview bots that fetch URLs pasted in chat get nothing.</li>
+<li><b>Redemption creates a grant with the link’s expiry.</b> The grant records <code>via_link_id</code>. Deleting the link deletes every grant made through it, by the foreign key’s cascade; revoking it sets <code>revoked_at</code> and deletes those grants in the same transaction.</li>
+<li><b>The workspace decides.</b> Admins can disable links for the workspace, which also stops existing ones from being redeemed and expires grants made through them.</li>
+<li><b>The owner sees who used it.</b> Each redemption is an audit event and appears on the link’s page, with a one-click revoke.</li>
+</ul>
+
+<script type="text/x-seq" data-id="fig-share-link" data-title="A sharing link: created, redeemed, expired and forwarded" data-caption="A link is a bearer credential with a deadline. Expiry and revocation bound how long a forwarded link works, sign-in makes every use attributable, and the owner can see and end each use. None of these stops a recipient from forwarding it." data-scenes="ok=Redeemed in time|expired=After expiry|leaked=Forwarded to Eve">
+actors: Dana’s browser | Link holder | WorkSphere app | PostgreSQL*
+Dana’s browser -> WorkSphere app : POST /projects/p_31/links @ create link || Dana, the project’s owner, asks for a view-only link that expires in 7 days. <code>decide()</code> checks <code>project:share</code> and the workspace setting.
+WorkSphere app -> PostgreSQL : INSERT share_links (hash) @ INSERT link || The app generates 256 random bits, stores only their SHA-256 with <code>expires_at</code>, and never logs the token. ## Link: valid until 28 Oct; Grants via link: none
+WorkSphere app --> Dana’s browser : 201 link, shown once @ 201 link || Dana copies the URL into an email to a Globex colleague. The page shows it once, like an API key.
+Link holder -> WorkSphere app : GET /s/… (signed in) @ GET /s/… || The recipient opens the link while signed in to their own WorkSphere account.
+WorkSphere app -> PostgreSQL : SELECT link by hash @ find link || Look up by hash, then check <code>revoked_at</code>, <code>expires_at</code> and the workspace’s link setting together.
+[ok] WorkSphere app -> PostgreSQL : INSERT guest + viewer grant @ INSERT grant || A guest membership if needed, and a viewer grant expiring with the link, recording <code>via_link_id</code>. ## Link: valid until 28 Oct; Grants via link: Globex colleague (viewer, until 28 Oct)
+[ok] WorkSphere app --> Link holder : 303 /projects/p_31 {ok} @ 303 to project || The redirect removes the token from the address bar. Dana’s link page now lists this redemption.
+[expired] WorkSphere app --> Link holder : 404 link not valid {ok} @ 404 || Ten days later the same URL fails, with the same answer as a token that never existed. ## Link: expired 28 Oct; Grants via link: expired with the link
+[leaked] WorkSphere app -> PostgreSQL : INSERT viewer grant for Eve {err} @ INSERT grant (Eve) || The colleague forwarded the email. Eve, signed in as <code>eve@mallory.example</code>, opens it. The link is valid, so she gets what any holder gets. ## Link: valid until 28 Oct; Grants via link: colleague, Eve
+[leaked] WorkSphere app --> Link holder : 303 /projects/p_31 {err} @ 303 to project || Eve can read one project, view only. This is the designed behavior of a bearer link, which is why it is bounded.
+[leaked] Dana’s browser -> WorkSphere app : POST …/links/revoke @ revoke link || Dana sees an unknown address in the redemption list and revokes the link.
+[leaked] WorkSphere app -> PostgreSQL : UPDATE link, DELETE grants {ok} @ revoke + cascade || Revoking deletes every grant created through the link. Eve’s next request finds no grant and gets 404. ## Link: revoked; Grants via link: none
+</script>
+
+<p>The redemption request, with the headers that keep the token out of places it should not go:</p>
+<pre data-lang="http" data-kind="trace" data-title="Redeeming a sharing link (fictional values)">
+GET /s/EXAMPLE-k3Vq9-share-token-NOT-REAL HTTP/1.1
+Host: app.worksphere.example
+Cookie: __Host-ws_sid=EXAMPLE-colleague-session-NOT-REAL
+Sec-Fetch-Site: none
+
+HTTP/1.1 303 See Other
+Location: /projects/p_31
+Referrer-Policy: no-referrer
+Cache-Control: no-store
+X-Request-Id: req_9a17c2
+</pre>
+<p>The response redirects at once, so the token does not stay in the address bar or in the next page’s <code>Referer</code>. The access log and the error tracker are configured to replace any path under <code>/s/</code> with <code>/s/[redacted]</code>, because a token in a log is a working link for anyone who can read the log. The link’s expiry is enforced at redemption <em>and</em> on every later request, through the grant’s <code>expires_at</code> in the facts query.</p>
+<p>Walk through the attack the scene shows, in the book’s standard form:</p>
+<ol>
+<li><b>Vulnerable assumption.</b> “The people I send the link to are the people who will open it.”</li>
+<li><b>Preconditions.</b> A valid, unexpired link and any WorkSphere account. No skill needed: forwarding an email is enough.</li>
+<li><b>Demonstration.</b> The third scene, with fictional users.</li>
+<li><b>Impact.</b> Read access to one project until the link expires or is revoked. Not edit, not other projects, not the workspace.</li>
+<li><b>How to test.</b> Redeem a link from a second account and assert viewer-only access to one project; advance the clock past <code>expires_at</code> and assert 404 on the next page load; revoke and assert the grant is gone; disable links for the workspace and assert existing links fail.</li>
+<li><b>Prevention.</b> Use direct grants for anything sensitive. Short expiry. View only. Workspace switch to disable links. Optional restriction to the workspace’s verified email domains when Stage 4 adds them.</li>
+<li><b>Detection and response.</b> Redemptions are visible to the owner and in audit events; revocation is immediate and cascades.</li>
+<li><b>Residual risk.</b> Anyone who can read the project can copy its contents before revocation. No access control unshares what was already seen.</li>
+</ol>
+
+<div class="mcq" data-qid="roles-and-ownership-q2" data-answer="a">
+<p class="mcq-q">Why does WorkSphere store sharing links in their own <code>share_links</code> table instead of as <code>project_grants</code> rows with a null <code>user_id</code>?</p>
+<ol class="mcq-opts">
+<li data-key="a">A link is a bearer credential with different rules: it must be hashed, must expire, can only grant view, and must be revocable as one unit with all its redemptions.<span class="why">Right. Mixing the two types would make every grant query handle a principal-less row and every policy rule ask “is this a link?”. A separate type keeps each rule simple and lets the foreign key cascade revoke all redemptions.</span></li>
+<li data-key="b">PostgreSQL does not allow nulls in foreign key columns.<span class="why">It does. The reason is the different security properties, not a database limitation.</span></li>
+<li data-key="c">Links are faster to look up in their own table.<span class="why">Performance is similar either way. The design is about keeping the rules for named grants and bearer links apart.</span></li>
+<li data-key="d">Links are not authorization, so they belong somewhere else.<span class="why">A link is authorization: it grants access. That is exactly why it needs its own constraints.</span></li>
+</ol>
+</div>
+
+<h2 id="decision">The decisions</h2>
+<div class="note brief"><p><span class="label">ADR-AUTHZ-2: Roles, ownership, grants and tenant isolation.</span> <b>Context:</b> guests and sharing require per-project access; Dana-style users belong to several tenants; Stage 1 mixed membership with permission. <b>Decision:</b> four fixed roles resolve to workspace permissions; owner, editor and viewer relationships resolve to project permissions; code checks permissions, never role names; workspace settings can restrict what owners may do; the tenant of every decision is the resource’s <code>workspace_id</code>; tenant data loads only through scoped repositories; grants live in <code>project_grants</code> with composite foreign keys to the project and the grantee’s membership; guests have no workspace permissions; sharing links are a separate, hashed, view-only grant type with required expiry (default 7 days, maximum 30) and cascading revocation; list queries mirror <code>decide()</code> and are tested against it. <b>Consequences:</b> removal from a workspace ends access to it on the next request; a link’s worst case is bounded by its expiry; two encodings of the read rule must be kept in step by tests. <b>Revisit when:</b> customers need custom roles, a tenant needs dedicated storage, or sharing must cross workspaces.</p></div>
+
+<div class="exercise" data-best="b">
+<h4>An agency wants client access without guests</h4>
+<p>Studio North has 30 staff and runs projects for 12 clients. Each client has two to ten people who should see their own projects and nothing else, comment on them, and occasionally upload files (edit). Clients rotate people often; Studio North wants removing a client contact to take one action. Acme, as a client of Studio North, also wants the contacts it sends to be reviewable by Acme’s own admin. What should WorkSphere offer?</p>
+<ol class="ex-options">
+<li data-key="a">A new workspace role per client, such as <code>acme-client</code>, that grants access to that client’s projects.<div class="ex-note">Works for 12 clients and breaks at the thirteenth: every client is a new role, and the role encodes which projects, which is the role explosion <x-ch to="rbac-abac-rebac"></x-ch> measures. Roles would also need code changes, since roles are fixed.</div></li>
+<li data-key="b">Guests with per-project grants, plus a “client group” object inside the workspace that holds grants, so adding a person to the group grants all its projects.<div class="ex-note">Guests stay least-privilege, removal is one action (remove from the group, or remove the guest), and the group is a relationship, not a role. It adds one indirection to the facts query and a group-management screen. Acme’s admin still cannot see Studio North’s workspace; that needs a report Studio North shares, not shared administration.</div></li>
+<li data-key="c">A separate workspace per client, with Studio North staff added as members of each.<div class="ex-note">Strong isolation between clients, but staff juggle 12 workspaces, projects cannot be moved between them easily, and every staff change touches 12 memberships. Reasonable for a client that demands contractual separation.</div></li>
+<li data-key="d">Sharing links per project, sent to each client contact.<div class="ex-note">Links cannot grant edit, expire by design, and are forwardable. Removing a person means revoking a link that other people also use.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>The requirement is per-object access for changing sets of people, which is a relationship problem. Grants express “these people may see these projects”, and a group of grants keeps removal to one action. The composite keys already force every grant and group into Studio North’s workspace, so a group cannot leak across tenants.</p>
+<h5>When this changes</h5>
+<p>If a client requires that its data be isolated from other clients by contract, C is the answer for that client. If clients need to administer their own people, that is cross-tenant administration, a much larger feature that WorkSphere has not designed.</p>
+<h5>Common interview mistakes</h5>
+<p>Reaching for a role per customer; forgetting what removal costs; and assuming a group is a role. A role says what someone may do everywhere in a workspace; a group says which objects some people relate to.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “Per-client access is per-object, so I’d model it as relationships, not roles: guests with no workspace permissions, grants on projects, and a group that holds grants so membership changes are one action. Roles stay few and mean the same thing in every workspace. If a client needs contractual separation, they get their own workspace.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="roles-and-ownership-q3" data-answer="d">
+<p class="mcq-q">Which change makes it impossible, at the database level, to create a grant that gives a Studio North guest access to an Acme project?</p>
+<ol class="mcq-opts">
+<li data-key="a">An index on <code>project_grants(user_id)</code>.<span class="why">An index speeds up lookups. It constrains nothing.</span></li>
+<li data-key="b">A check in <code>decide()</code> that the grant’s workspace matches.<span class="why">A good check, but in application code. The question asks what the database itself refuses.</span></li>
+<li data-key="c">Random UUIDs for project IDs.<span class="why">They make IDs hard to guess. They do not stop a grant row from pointing at any project whose ID is known.</span></li>
+<li data-key="d">Composite foreign keys from <code>(project_id, workspace_id)</code> to projects and from <code>(user_id, workspace_id)</code> to memberships.<span class="why">Right. Both the project and the grantee’s membership must be in the grant’s workspace, so a cross-tenant grant violates a constraint and the insert fails.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="authorization-decisions"></x-ref>: the decision and enforcement points these facts feed.</li>
+<li><x-ref to="rbac-abac-rebac"></x-ref>: the same roles, ownership and grants described as RBAC, ABAC and ReBAC.</li>
+<li><x-ref to="identity-and-access"></x-ref>: global users and per-workspace memberships, the data model this chapter builds on.</li>
+<li><x-ref to="oauth2"></x-ref> and <x-ref to="jwt-jws-jwe"></x-ref>: scopes and claims, defined properly.</li>
+<li><x-ref to="bola-incident"></x-ref>: a route that skipped the scoped repository.</li>
+<li><x-ref to="enforcement-boundaries"></x-ref>: row-level security and other structural guards.</li>
+<li><x-ref to="provisioning-and-linking"></x-ref>: memberships created and removed by an enterprise’s directory.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A permission is the unit a decision checks; a role is a bundle of permissions within one workspace. Code asks for permissions, never role names.</li>
+<li>Scopes limit what a client may do for a user and claims are statements in tokens. Neither replaces a resource-level check, and a valid scope never widens a user’s access.</li>
+<li>Role checks and ownership checks fail in opposite directions. Governed actions need both, plus the tenant, plus the workspace’s own settings.</li>
+<li>Coarse checks stop whole classes of request cheaply; resource-level checks are required for anything that takes an object ID; property-level checks govern fields.</li>
+<li>The tenant of a decision is the resource’s tenant. Client headers and session selectors are for the interface.</li>
+<li>Make cross-tenant states unrepresentable where you can: scoped repositories, composite foreign keys, tenant in every key and path.</li>
+<li>Guests get nothing from their role and everything from grants.</li>
+<li>A sharing link is a bearer credential: hash it, make it view-only, make it expire, make every use attributable, and let revocation cascade.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Dana is an admin in Studio North and a member in Acme. What role does she have?</summary><p>The question has no answer without a workspace. Roles are assigned per workspace, so every decision must name the workspace whose role it uses, and the only safe source of that workspace is the resource being acted on.</p></details>
+<details><summary>A mobile request carries a valid token with scope <code>projects:write</code>. Why can it still be denied when editing a project?</summary><p>The scope says the user allowed the app to write projects on their behalf. It says nothing about which projects the user may write. The resource-level check still requires the user to own the project, hold an editor grant, or have a role that covers every project in its workspace.</p></details>
+<details><summary>Why does the list query need its own copy of the read rule, and how does WorkSphere keep the two copies consistent?</summary><p>Filtering after loading would read other people’s data into memory, break pagination and be slow, so the rule must run in SQL. The two copies are tested against each other on generated data: every returned row must be allowed by <code>decide()</code>, every omitted one denied.</p></details>
+<details><summary>What does removing Dana from Acme change, and what does it leave alone?</summary><p>Her membership row in Acme is deleted, and the foreign key cascade deletes her grants there, so on her next request she cannot see any Acme project. Her sessions, password and Studio North membership are untouched: removal is an authorization event, not an authentication one.</p></details>
+<details><summary>A sharing link expires in seven days. Name two places where its token could leak, and the control for each.</summary><p>The access log or error tracker, which record URLs: redact paths under <code>/s/</code>. The next page’s <code>Referer</code> header or the address bar: redirect immediately after redemption and send <code>Referrer-Policy: no-referrer</code>. Forwarded email is a third, and only expiry, revocation and the owner’s view of redemptions bound it.</p></details>
+<details><summary>Why is a client-specific role such as <code>acme-client</code> a warning sign?</summary><p>It encodes which objects into a role, which should only say what kind of thing someone may do. Each new client needs a new role, roles multiply with customers, and every role must be reviewed and tested. Per-object access belongs in grants or groups of grants.</p></details>
+<details><summary>When would database-per-tenant be the right isolation model for one WorkSphere customer?</summary><p>When a contract or regulation requires separate storage, keys or backups for that customer. It limits the blast radius of a bug to one tenant but does not replace authorization inside the database, and it makes cross-tenant features such as Dana’s two memberships harder.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Multi_Tenant_Security_Cheat_Sheet.html">Multi Tenant Security Cheat Sheet</a>. Client-supplied tenant identifiers as selectors only, tenant context bound to server-verified identity and membership, tenant in cache keys, testing isolation through the application’s own database role and pooling. Checked October 2026.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html">Authorization Cheat Sheet</a>. Horizontal and vertical least privilege; access to one object of a type does not imply access to all of them. Checked October 2026.</li>
+<li>OWASP, <a href="https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/">API1:2023 Broken Object Level Authorization</a>, <a href="https://owasp.org/API-Security/editions/2023/en/0xa3-broken-object-property-level-authorization/">API3:2023 Broken Object Property Level Authorization</a> and <a href="https://owasp.org/API-Security/editions/2023/en/0xa5-broken-function-level-authorization/">API5:2023 Broken Function Level Authorization</a>, OWASP API Security Top 10, 2023.</li>
+<li>NIST, <a href="https://csrc.nist.gov/projects/role-based-access-control">Role Based Access Control project</a>. History of the NIST RBAC model (Sandhu, Ferraiolo and Kuhn, 2000), adopted as ANSI/INCITS 359-2004 and revised as INCITS 359-2012. Checked October 2026.</li>
+<li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/ddl-constraints.html">Constraints: foreign keys</a>, PostgreSQL documentation. Multicolumn foreign keys and <code>ON DELETE CASCADE</code>.</li>
+<li>W3C Web Application Security Working Group, <a href="https://www.w3.org/TR/referrer-policy/">Referrer Policy</a>. The <code>no-referrer</code> policy used on link redemption.</li>
+</ol></section>

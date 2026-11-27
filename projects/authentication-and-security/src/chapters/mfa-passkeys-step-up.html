@@ -1,0 +1,564 @@
+<!--meta
+{ "description": "Stage 9: phishing-resistant sign-in with passkeys and step-up authentication for sensitive operations. MFA versus step-up, WebAuthn registration and authentication ceremonies, origin binding, attestation, synced and device-bound passkeys, acr, amr, auth_time, max_age and acr_values, the RFC 9470 step-up challenge, and how recovery interacts with all of it.",
+  "lede": "Enterprise customers want proof that the person exporting their data or changing their SSO settings signed in recently, with a method a fake login page cannot capture. This chapter adds passkeys to WorkSphere’s identity provider, follows both WebAuthn ceremonies field by field, explains why origin binding makes them phishing-resistant, and builds step-up: a per-operation policy enforced from acr, amr and auth_time, with the RFC 9470 challenge telling the mobile app when to ask again.",
+  "stage": "stage 9",
+  "updated": "2026-10-27" }
+-->
+
+<h2 id="why">Four operations that need more than a session</h2>
+<p>At the start of Stage 9, WorkSphere’s authentication looks like this. Users sign in at <code>id.worksphere.example</code> with a password, and optionally a TOTP code (<x-ref to="passwords"></x-ref>); Acme and Globex users are federated to their own identity providers (<x-ref to="enterprise-sso"></x-ref>). The web app keeps a server-side session whose record carries <code>authTime</code> and <code>amr</code> from the ID token. The mobile app holds a five-minute DPoP-bound access token and a rotating refresh token. <x-ch to="session-lifecycle"></x-ch>’s <code>requireFreshEnough</code> already refuses a few settings pages when <code>authTime</code> is older than the workspace allows.</p>
+<p>Two things change the picture. First, the security questionnaire from Acme’s renewal asks for step-up on four operations: changing billing details, exporting workspace data, changing SSO settings, and granting the admin role. Part II wrote rule R6 (“exports only for admins with MFA in the last 15 minutes”) and deferred it to this stage. Second, a phishing campaign against Studio North used the look-alike domain <code>worksphere-signin.example</code>. A proxying page relayed one user’s password and TOTP code to the real login within seconds, and the attacker held a valid session until Nina’s alert on an unfamiliar network revoked it. One-time codes did their job against password reuse and did nothing against a relay.</p>
+<div class="dialogue">
+<p data-who="Leo">Acme’s questionnaire says “MFA for sensitive operations”. We have MFA. Can we tick the box?</p>
+<p data-who="Nina">The Studio North user had MFA. The relay page asked for the code and passed it on. I want a factor that a fake page cannot pass on.</p>
+<p data-who="Daniel">And a rule that says how recent, for which operations, checked by the service that performs them. A login three days ago with two factors is not what Acme is asking about.</p>
+</div>
+<p>The limitation is precise. WorkSphere can tell <em>whether</em> a user authenticated, and roughly how. It cannot yet demand a specific strength and freshness for one operation, the mobile API has no way to ask the app for it, and the only second factor on offer can be relayed. The rest of the chapter adds three things: passkeys (a phishing-resistant authenticator), a per-operation step-up policy enforced from standard claims, and a protocol for the API to request step-up. Alternatives, including “keep TOTP and add a freshness check”, are weighed in the last section.</p>
+
+<h2 id="compare">Authentication, MFA and step-up are different questions</h2>
+<p>The three terms are used interchangeably in questionnaires, and the confusion produces real bugs. They answer different questions and live at different points in time.</p>
+<p><dfn>Step-up authentication</dfn> is a fresh or stronger authentication demanded for a specific operation, when the session’s existing authentication is too old or too weak for that operation, after which the operation proceeds without starting a new session. It is a property of the operation and the moment, not of the account.</p>
+<table>
+<thead><tr><th></th><th>Authentication</th><th>Multi-factor authentication</th><th>Step-up authentication</th><th>Authorization</th></tr></thead>
+<tbody>
+<tr><th>Question</th><td>Who is this?</td><td>How many independent factors proved it?</td><td>Is the proof recent and strong enough for this operation?</td><td>May this principal do this to this object?</td></tr>
+<tr><th>When</th><td>At sign-in</td><td>At sign-in (or at step-up)</td><td>At the moment of a sensitive operation</td><td>On every request</td></tr>
+<tr><th>Scope</th><td>The session</td><td>The session</td><td>One operation, for a short window</td><td>One request and one object</td></tr>
+<tr><th>Evidence in WorkSphere</th><td>Session record, ID token <code>sub</code></td><td><code>amr</code>, <code>acr</code></td><td><code>acr</code>, <code>amr</code>, <code>auth_time</code> against a per-action policy</td><td>Memberships, grants, <code>decide()</code></td></tr>
+<tr><th>Fails as</th><td>303 to login or 401</td><td>Sign-in refused</td><td>401 <code>insufficient_user_authentication</code> or a redirect to re-authenticate</td><td>403 or 404</td></tr>
+<tr><th>Common misconception</th><td>“Logged in means allowed”</td><td>“MFA means phishing-resistant”</td><td>“Stepped up means permitted”</td><td>“The role check covers the object”</td></tr>
+</tbody>
+</table>
+<p>The last column is in the table on purpose. Step-up raises confidence that the person at the keyboard is the account holder. It says nothing about whether that account holder may export Acme’s data. A member of Acme who completes a perfect passkey ceremony is still a member, and the export is still refused. <span class="claim bp">Best practice</span> WorkSphere evaluates authorization first and step-up second, so a user is never asked to prove themselves for an operation they could not perform anyway, and the prompt never confirms which operations exist for a principal who lacks them.</p>
+<p>Re-authentication and step-up overlap. Re-authentication repeats the same strength (a password prompt after an hour); step-up may demand a different method (a passkey when the session began with a password). NIST SP 800-63B-4 uses “step-up” for raising a session to a higher assurance level and requires periodic reauthentication with level-specific timeouts (for AAL2, an overall timeout of 24 hours and an inactivity timeout of one hour are recommended). WorkSphere’s operations need something shorter and narrower than either: fifteen minutes, for four operations.</p>
+
+<div class="mcq" data-qid="mfa-passkeys-step-up-q1" data-answer="c">
+<p class="mcq-q">Priya signed in to the web app this morning with a password and a TOTP code. Three hours later she opens the SSO settings. Which statement is right?</p>
+<ol class="mcq-opts">
+<li data-key="a">She used MFA, so the operation is allowed.<span class="why">MFA describes how she signed in, three hours ago. The SSO rule is about the last fifteen minutes, and about the kind of factor.</span></li>
+<li data-key="b">She must sign out and sign in again with a passkey.<span class="why">Step-up does not end the session. It re-authenticates within it and then continues.</span></li>
+<li data-key="c">She is authorized as an Acme admin, but her authentication is too old and of the wrong kind for this operation, so step-up is required.<span class="why">Right. Authorization passes; the step-up policy for <code>sso:configure</code> fails on both freshness and method.</span></li>
+<li data-key="d">Her session is invalid because it is older than fifteen minutes.<span class="why">The session is valid for ordinary work until its idle or absolute timeout. Only this operation has a fifteen-minute rule.</span></li>
+</ol>
+</div>
+
+<h2 id="webauthn">WebAuthn and passkeys</h2>
+<p><dfn>WebAuthn</dfn> is the W3C browser API, and the protocol behind it, with which a web application asks an authenticator to create a public-key credential scoped to that application and later to sign a challenge with it. The private key never leaves the authenticator; the server stores only the public key. The current version is Web Authentication Level 3, a W3C Recommendation since 25 August 2026 (checked October 2026). WebAuthn is the web half of FIDO2; the other half, CTAP, is how the browser talks to an external authenticator such as a security key or a phone.</p>
+<p>A <dfn>passkey</dfn> is a WebAuthn credential that can be used for sign-in on its own, without a username or password: a discoverable credential (the authenticator stores the account handle with it) unlocked by user verification such as a fingerprint, a face or a device PIN. A passkey on a phone with a biometric unlock is two factors in one gesture: something you have (the device holding the key) and something you are or know (the unlock).</p>
+<p>Three parties take part, and WebAuthn names them precisely. The <b>relying party</b> is the service that registers and verifies credentials, in WorkSphere’s case the identity provider (the same role that <x-ref to="openid-connect"></x-ref> gives the word in OIDC, here applied to WebAuthn). The <b>client</b> is the browser or operating system, which enforces the origin rules. The <b>authenticator</b> holds the keys: a platform authenticator built into the device, or a roaming one such as a security key.</p>
+
+<h3 id="rpid">The relying party ID</h3>
+<p>The <dfn>relying party ID</dfn> is the domain a WebAuthn credential is scoped to: the browser lets a page use a credential only when the RP ID equals the page origin’s domain or is a registrable domain suffix of it, and the authenticator stores the RP ID with the key. For a page on <code>https://id.worksphere.example</code>, both <code>id.worksphere.example</code> and <code>worksphere.example</code> are valid RP IDs; <code>evil.example</code> and <code>worksphere-signin.example</code> are not, and neither is <code>example</code> alone, because it is a public suffix.</p>
+<p>Choosing it is a decision WorkSphere cannot easily reverse, because every credential is bound to the RP ID it was created under.</p>
+<ul>
+<li><b><code>worksphere.example</code></b> would let any WorkSphere subdomain run ceremonies for the same credentials, including <code>app.</code>, <code>api.</code> and the marketing site <code>www.</code>, which is a separate static host not trusted with sessions. The server still checks the origin in every response, so <code>www.</code> could not complete a sign-in, but a compromised subdomain could prompt users for their WorkSphere passkey under the real name.</li>
+<li><b><code>id.worksphere.example</code></b> confines credentials to the identity provider, which is the only component that verifies authentication since Stage 3. The web app and the mobile app reach it through OIDC; the mobile app opens it in the system browser (<x-ref to="mobile-and-public-clients"></x-ref>), where passkeys work as on any website.</li>
+</ul>
+<p><span class="claim ctx">Context-dependent</span> WorkSphere chooses <code>id.worksphere.example</code>. If it ever needs the same credentials on another origin (a rebrand, a second sign-in domain), WebAuthn Level 3’s related origin requests allow an RP to list additional origins at <code>https://id.worksphere.example/.well-known/webauthn</code>, which browsers check before allowing a ceremony from a listed origin; support varies by browser and must be checked before relying on it.</p>
+
+<h3 id="register">Registration: the create ceremony</h3>
+<p>Registration binds a new credential to an account that is already authenticated. WorkSphere offers it after sign-in, and requires the session to have authenticated within the last five minutes, because adding an authenticator is itself a sensitive operation: an attacker with a stolen session who could add their own passkey would own the account. Step through it.</p>
+
+<script type="text/x-seq" data-id="fig-webauthn-register" data-title="WebAuthn registration of Dana’s passkey" data-caption="The server checks three bindings in what comes back: its own single-use challenge, the origin the browser reports, and the hash of its RP ID inside the signed authenticator data. A replayed response or a look-alike origin fails one of them." data-scenes="ok=Registration|replay=Replayed response|lookalike=Look-alike origin">
+actors: Authenticator | Dana’s browser | id.worksphere.example | Credentials*
+[ok replay] Dana’s browser -> id.worksphere.example : POST options @ get options || Dana, signed in two minutes ago, chooses “Add a passkey”. The request carries her session and passes the CSRF checks. ## Challenge: none; Credentials for u_42: TOTP only
+[ok replay] id.worksphere.example --> Dana’s browser : creation options @ creation options || A 32-byte random challenge stored server-side for five minutes, <code>rp.id</code> <code>id.worksphere.example</code>, an opaque user handle, allowed algorithms, and existing credentials to exclude. ## Challenge: C1, unused, 5 min
+[ok replay] Dana’s browser -> Authenticator : create() @ create credential || The browser checks that the RP ID fits the page origin, builds <code>clientDataJSON</code> with type, challenge and origin, and hashes it.
+[ok replay] note Authenticator : user verification, new key pair || Dana unlocks with her fingerprint. The authenticator creates a key pair for this RP ID and user handle, and keeps the private key.
+[ok replay] Authenticator --> Dana’s browser : attestationObject @ public key + authData || The authenticator data holds the RP ID hash, the flags (UP, UV, BE, BS, AT), the counter, the credential ID and the public key.
+[ok replay] Dana’s browser -> id.worksphere.example : registration response @ registration response || The browser returns both. Nothing in them is secret: they contain a public key and signed facts.
+[ok] note id.worksphere.example : every check passes {ok} || Type <code>webauthn.create</code>, challenge C1 and unused, origin <code>https://id.worksphere.example</code>, RP ID hash, UP and UV set, algorithm allowed, credential ID new. ## Challenge: C1, consumed
+[ok] id.worksphere.example -> Credentials : store public key, flags @ store credential || Credential ID, public key, counter, transports, BE and BS, AAGUID and a nickname. Dana gets an email that a passkey was added. ## Credentials for u_42: TOTP, passkey (synced)
+[replay] Dana’s browser -> id.worksphere.example : same response again {err} @ replayed response || A captured copy of the registration response is sent a second time, after C1 has been used.
+[replay] note id.worksphere.example : challenge C1 already used {ok} || Challenges are single use and expire. The server deletes C1 on first use, so the second copy matches nothing.
+[replay] id.worksphere.example --> Dana’s browser : 400 registration failed {ok} @ 400 || No credential is stored. The failure is logged with the session and the request ID. ## Credentials for u_42: unchanged
+[lookalike] note Dana’s browser : look-alike page asks to register {err} || A look-alike site tries to start a registration naming <code>id.worksphere.example</code> as its RP ID.
+[lookalike] note Dana’s browser : RP ID not a suffix of origin {ok} || The browser refuses before any authenticator is involved. A page can only name its own domain or a registrable suffix of it.
+[lookalike] note id.worksphere.example : would also reject origin {ok} || Even if a client were broken, the server compares the origin in <code>clientDataJSON</code> with its own and the RP ID hash with its own. Both differ. ## Credentials for u_42: unchanged
+</script>
+
+<p>The server side, with a maintained library. WorkSphere’s identity provider is an off-the-shelf product and runs its own WebAuthn code; this is what any TypeScript relying party would write, shown with <code>@simplewebauthn/server</code> version 14 (checked October 2026).</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="webauthn/register.ts: options and verification">
+import { generateRegistrationOptions, verifyRegistrationResponse } from '@simplewebauthn/server';
+
+const RP_ID = 'id.worksphere.example';
+const ORIGIN = 'https://id.worksphere.example';
+
+export async function registrationOptions(session: IdpSession) {
+  requireRecentAuth(session, 5 * 60);                                  // ✓ adding a factor is itself sensitive
+  const user = await users.get(session.userId);
+  const options = await generateRegistrationOptions({
+    rpName: 'WorkSphere', rpID: RP_ID,
+    userName: user.email, userDisplayName: user.displayName,
+    userID: user.webauthnHandle,                                       // ✓ 32 random bytes, not the email or u_42
+    attestationType: 'none',                                           // see "Attestation" below
+    excludeCredentials: (await creds.forUser(user.id)).map((c) =&gt; ({ id: c.id, transports: c.transports })),
+    authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+  });
+  await challenges.put(session.id, options.challenge, { ttlSeconds: 300, purpose: 'register' }); // ✓ server-side, single use
+  return options;
+}
+
+export async function finishRegistration(session: IdpSession, response: RegistrationResponseJSON) {
+  const expected = await challenges.take(session.id, 'register');      // ✓ deleted on read: a replay finds nothing
+  if (!expected) throw new BadRequest('no pending registration');
+  const v = await verifyRegistrationResponse({
+    response, expectedChallenge: expected,
+    expectedOrigin: ORIGIN, expectedRPID: RP_ID,                       // ✓ the two bindings that defeat look-alikes
+    requireUserVerification: true,
+  });
+  if (!v.verified) throw new BadRequest('registration failed');
+  const { credential, credentialDeviceType, credentialBackedUp, aaguid } = v.registrationInfo;
+  await creds.insert({
+    id: credential.id, userId: session.userId, publicKey: credential.publicKey,
+    counter: credential.counter, transports: credential.transports ?? [],
+    deviceType: credentialDeviceType, backedUp: credentialBackedUp, aaguid, createdAt: Date.now(),
+  });
+  await notify(session.userId, 'passkey_added');                       // ✓ every new factor is announced
+}
+</pre>
+<p><b>Assumptions.</b> The challenge store is per session and deletes on read. <b>Left out:</b> the browser side (<code>navigator.credentials.create()</code>, or the library’s browser package), passkey management (list, rename, remove, each removal announced), and rate limits on the options endpoint.</p>
+
+<h3 id="authdata">What the authenticator signs</h3>
+<p>The authenticator data is a compact binary structure, and the server’s decisions read it field by field. Step through the layout.</p>
+
+<figure class="fig wide" id="fig-authdata">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-labelledby="fig-authdata-t fig-authdata-d">
+<title id="fig-authdata-t">Layout of WebAuthn authenticator data and its flags byte</title>
+<desc id="fig-authdata-d">A bar divided into four fields: a 32-byte SHA-256 hash of the RP ID, a one-byte flags field, a four-byte signature counter, and variable-length attested credential data and extensions. Below, the flags byte is expanded into eight bits numbered 0 to 7: bit 0 user present, bit 1 reserved, bit 2 user verified, bit 3 backup eligible, bit 4 backup state, bit 5 reserved, bit 6 attested credential data included, bit 7 extension data included.</desc>
+<rect class="n store" x="20" y="40" width="300" height="50" rx="4"/>
+<text class="tb mid" x="170" y="62">rpIdHash</text><text class="ts mid" x="170" y="79">32 bytes, SHA-256 of the RP ID</text>
+<rect class="n sig" x="320" y="40" width="70" height="50" rx="4"/>
+<text class="tb mid" x="355" y="62">flags</text><text class="ts mid" x="355" y="79">1 byte</text>
+<rect class="n store" x="390" y="40" width="110" height="50" rx="4"/>
+<text class="tb mid" x="445" y="62">signCount</text><text class="ts mid" x="445" y="79">4 bytes</text>
+<rect class="n ghost" x="500" y="40" width="200" height="50" rx="4"/>
+<text class="tb mid" x="600" y="62">credential data, ext.</text><text class="ts mid" x="600" y="79">variable, if AT or ED</text>
+<path class="e dash none" d="M320 90L60 150"/><path class="e dash none" d="M390 90L700 150"/>
+<rect class="n" x="60" y="150" width="80" height="44" rx="4"/><text class="tb mid" x="100" y="170">ED</text><text class="ts mid" x="100" y="186">bit 7</text>
+<rect class="n" x="140" y="150" width="80" height="44" rx="4"/><text class="tb mid" x="180" y="170">AT</text><text class="ts mid" x="180" y="186">bit 6</text>
+<rect class="n ghost" x="220" y="150" width="80" height="44" rx="4"/><text class="ts mid" x="260" y="176">bit 5</text>
+<rect class="n" x="300" y="150" width="80" height="44" rx="4"/><text class="tb mid" x="340" y="170">BS</text><text class="ts mid" x="340" y="186">bit 4</text>
+<rect class="n" x="380" y="150" width="80" height="44" rx="4"/><text class="tb mid" x="420" y="170">BE</text><text class="ts mid" x="420" y="186">bit 3</text>
+<rect class="n" x="460" y="150" width="80" height="44" rx="4"/><text class="tb mid" x="500" y="170">UV</text><text class="ts mid" x="500" y="186">bit 2</text>
+<rect class="n ghost" x="540" y="150" width="80" height="44" rx="4"/><text class="ts mid" x="580" y="176">bit 1</text>
+<rect class="n" x="620" y="150" width="80" height="44" rx="4"/><text class="tb mid" x="660" y="170">UP</text><text class="ts mid" x="660" y="186">bit 0</text>
+<g data-s="1" data-packet="none"><rect class="n sig" x="20" y="16" width="300" height="20" rx="4"/><text class="ts mid" x="170" y="30">1. must equal SHA-256 of id.worksphere.example</text></g>
+<g data-s="2" data-packet="none"><rect class="n sig" x="620" y="198" width="80" height="20" rx="4"/><rect class="n sig" x="460" y="198" width="80" height="20" rx="4"/><text class="ts mid" x="580" y="236">2. UP and UV set</text></g>
+<g data-s="3" data-packet="none"><rect class="n sig" x="300" y="198" width="160" height="20" rx="4"/><text class="ts mid" x="380" y="236">3. synced or not</text></g>
+<g data-s="4" data-packet="none"><rect class="n sig" x="390" y="16" width="110" height="20" rx="4"/><text class="ts mid" x="445" y="30">4. counter</text></g>
+<g data-s="5" data-packet="none"><rect class="n sig" x="140" y="198" width="80" height="20" rx="4"/><text class="ts mid" x="180" y="236">5. key at creation</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-state="Checked: RP ID hash">The first 32 bytes are the SHA-256 of the RP ID the authenticator used. The server compares them with the hash of its own RP ID, so a credential for another domain cannot be presented here.</li>
+  <li data-state="Checked: RP ID hash, UP, UV">UP (bit 0) says a person interacted, for example a touch. UV (bit 2) says the authenticator verified that person with a biometric or PIN. WorkSphere requires both for sign-in and step-up.</li>
+  <li data-state="Recorded: BE, BS">BE (bit 3) says the credential may be synced to other devices and never changes; BS (bit 4) says it currently is backed up. BS set without BE is invalid and rejected.</li>
+  <li data-state="Recorded: signature counter">The signature counter, if the authenticator keeps one, should increase with every use. Many synced passkeys always report zero, so a zero counter is not suspicious by itself.</li>
+  <li data-state="Present at registration: credential ID, public key">AT (bit 6) means attested credential data follows: the AAGUID, the credential ID and the public key. It is set at registration. ED (bit 7) means extension data follows.</li>
+</ol>
+<figcaption>Everything the server relies on is inside the signed bytes or bound to them through the client data hash, so a relay or a modified client cannot change it without breaking the signature.</figcaption>
+</figure>
+
+<table>
+<thead><tr><th>Flag</th><th>Bit</th><th>Meaning</th><th>WorkSphere’s use</th></tr></thead>
+<tbody>
+<tr><th>UP, user present</th><td>0</td><td>A person interacted with the authenticator</td><td>Required on every ceremony</td></tr>
+<tr><th>UV, user verified</th><td>2</td><td>The authenticator verified the person (biometric, PIN)</td><td>Required; without it a passkey is one factor, and <code>amr</code> omits <code>mfa</code></td></tr>
+<tr><th>BE, backup eligible</th><td>3</td><td>The credential can be synced; fixed at creation</td><td>Recorded; device-bound only when BE is clear</td></tr>
+<tr><th>BS, backup state</th><td>4</td><td>The credential is currently backed up</td><td>Recorded; shown to the user (“synced”); invalid without BE</td></tr>
+<tr><th>AT, attested credential data</th><td>6</td><td>Credential ID and public key follow</td><td>Present at registration</td></tr>
+<tr><th>ED, extension data</th><td>7</td><td>Extension outputs follow</td><td>Ignored unless an extension was requested</td></tr>
+</tbody>
+</table>
+
+<h3 id="attestation">Attestation: who made the authenticator</h3>
+<p>At registration the relying party may ask for an attestation statement, a signature by the authenticator’s manufacturer key over the new credential, which identifies the authenticator model by its AAGUID. WebAuthn’s conveyance preferences are <code>none</code>, <code>indirect</code>, <code>direct</code> and <code>enterprise</code>. Attestation answers “what kind of device holds this key?”, which matters when policy depends on it (a regulated customer that allows only certain certified security keys). It costs privacy (a model identifier for every user), operations (trust roots to maintain, from the FIDO Metadata Service), and compatibility (many synced passkey providers return no attestation).</p>
+<p><span class="claim ctx">Context-dependent</span> WorkSphere requests <code>none</code> for everyone. A workspace that requires device-bound keys for its admins (an option Acme asked about) gets <code>direct</code> attestation for those registrations and an AAGUID allowlist; that is a per-workspace policy, not the default, because it would block most users’ phones.</p>
+
+<h2 id="authenticate">Authentication: the get ceremony</h2>
+<p>Signing in, or stepping up, is the same ceremony with a fresh challenge. The browser asks the authenticator to sign the authenticator data plus the hash of the client data, and the server verifies the signature with the stored public key.</p>
+
+<div class="mcq predict" data-qid="mfa-passkeys-step-up-p1" data-answer="b">
+<p class="mcq-q">Dana follows a link to <code>https://worksphere-signin.example</code>, a pixel-perfect copy of WorkSphere’s sign-in page, which relays everything she does to the real <code>id.worksphere.example</code>. She has a passkey and tries to use it. What happens?</p>
+<ol class="mcq-opts">
+<li data-key="a">The fake page forwards the passkey’s signature to the real site, which accepts it.<span class="why">There is no signature to forward. The browser never offers a credential scoped to <code>id.worksphere.example</code> on another domain, and even a signature made elsewhere would carry the wrong origin.</span></li>
+<li data-key="b">Her browser offers no WorkSphere passkey on that page, so nothing usable is produced.<span class="why">Right. The credential is bound to the RP ID <code>id.worksphere.example</code>, and the page’s origin is not that domain or a subdomain of it. The relay gets nothing it can replay.</span></li>
+<li data-key="c">The authenticator shows a warning, and Dana must decide whether to continue.<span class="why">The protection does not depend on Dana noticing anything. The browser enforces the scoping before the authenticator is asked.</span></li>
+<li data-key="d">The fake page captures her fingerprint.<span class="why">Biometrics are checked inside the authenticator and never leave it, on either site.</span></li>
+</ol>
+</div>
+
+<script type="text/x-seq" data-id="fig-webauthn-auth" data-title="Signing in with a passkey, and two cases that fail closed" data-caption="The signature covers the authenticator data and a hash of the client data, which contains the origin and the challenge. Change the site, the challenge or the verification and the server has nothing it can accept." data-scenes="ok=Sign-in with a passkey|phish=Look-alike site|nouv=No user verification">
+actors: Authenticator | Dana’s browser | id.worksphere.example | Credentials*
+[ok nouv] Dana’s browser -> id.worksphere.example : POST options @ get options || The sign-in page asks for options. No username is needed, because a passkey is discoverable. ## Challenge: none; Session: none
+[ok nouv] id.worksphere.example --> Dana’s browser : request options @ request options || A fresh 32-byte challenge, stored for five minutes with the login transaction, <code>rpId</code> <code>id.worksphere.example</code>, <code>userVerification: required</code>. ## Challenge: C2, unused
+[ok nouv] Dana’s browser -> Authenticator : get() @ get assertion || The browser builds <code>clientDataJSON</code> with type <code>webauthn.get</code>, the challenge and the origin, and offers only credentials for this RP ID.
+[ok] note Authenticator : fingerprint, then sign || Dana touches the sensor. The authenticator sets UP and UV and signs the authenticator data with the client data hash.
+[ok] Authenticator --> Dana’s browser : assertion @ assertion || The user handle tells the server which account this is. The signature proves possession of the private key.
+[ok] Dana’s browser -> id.worksphere.example : assertion response @ assertion response || Sent to the IdP’s sign-in endpoint, protected like any form post.
+[ok] id.worksphere.example -> Credentials : load credential @ load credential || The stored public key, counter and flags for this credential, and the user it belongs to.
+[ok] note id.worksphere.example : every check passes {ok} || All checks pass. The counter is updated. The IdP records <code>amr</code> <code>["pop","mfa"]</code> and <code>acr</code> <code>phr</code> for the authentication. ## Challenge: C2, consumed; Session: Dana, acr phr
+[ok] id.worksphere.example --> Dana’s browser : redirect with code @ redirect with code || The OIDC authorization flow resumes, and the client receives an ID token carrying the new <code>auth_time</code>, <code>acr</code> and <code>amr</code>.
+[phish] note Dana’s browser : look-alike page asks for a key {err} || A relaying look-alike page asks the browser for a credential for <code>id.worksphere.example</code>, or for its own domain.
+[phish] note Dana’s browser : no credential for this origin {ok} || The RP ID it names does not fit its origin, so the request fails; for its own domain, Dana has no WorkSphere passkey. ## Assertion produced: none
+[phish] note id.worksphere.example : no assertion arrives {ok} || The relay has a password field and nothing else. If Dana also has a password, that path is the remaining risk, which is why recovery and fallback matter.
+[nouv] note Authenticator : touch only, no PIN or biometric {err} || A security key without a PIN configured signs with UP set and UV clear.
+[nouv] Authenticator --> Dana’s browser : assertion, UV = 0 @ assertion, UV clear || The signature is valid. It proves possession of the key, but not who was holding it.
+[nouv] Dana’s browser -> id.worksphere.example : assertion response @ assertion response || The browser forwards it unchanged.
+[nouv] note id.worksphere.example : UV required, flag clear {ok} || The server required user verification and refuses. It suggests setting a PIN on the key. ## Session: none; Logged: uv_missing
+</script>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="webauthn/authenticate.ts: verifying an assertion">
+import { verifyAuthenticationResponse } from '@simplewebauthn/server';
+
+export async function finishAuthentication(txn: LoginTxn, response: AuthenticationResponseJSON) {
+  const expected = await challenges.take(txn.id, 'auth');              // ✓ single use, five minutes
+  const cred = await creds.get(response.id);
+  if (!expected || !cred) throw new AuthFailed();                      // same error for every failure
+  const v = await verifyAuthenticationResponse({
+    response, expectedChallenge: expected,
+    expectedOrigin: 'https://id.worksphere.example', expectedRPID: 'id.worksphere.example',
+    credential: { id: cred.id, publicKey: cred.publicKey, counter: cred.counter, transports: cred.transports },
+    requireUserVerification: true,                                     // ✓ UV clear means refused
+  });
+  if (!v.verified) throw new AuthFailed();
+  const { newCounter, credentialBackedUp, userVerified } = v.authenticationInfo;
+  if (cred.counter &gt; 0 &amp;&amp; newCounter &lt;= cred.counter) await flagPossibleClone(cred); // signal, see below
+  await creds.update(cred.id, { counter: newCounter, backedUp: credentialBackedUp, lastUsedAt: Date.now() });
+  return { userId: cred.userId, amr: userVerified ? ['pop', 'mfa'] : ['pop'], acr: 'phr', authTime: nowSeconds() };
+}
+</pre>
+<p><b>The signature counter.</b> WebAuthn lets an authenticator keep a counter that increases on each use. If a stored counter is nonzero and a new one is not larger, the specification treats it as a signal that the credential may have been cloned, and leaves the response to the relying party. WorkSphere logs it, notifies the user, and for device-bound credentials requires another factor before accepting that credential again. Synced passkeys usually report zero on every use, because several devices share the key, so the check is meaningful only for some authenticators.</p>
+<p>The <code>amr</code> values come from the IANA registry: <code>pop</code> (proof of possession of a key, without saying whether it is hardware- or software-protected), registered by the OpenID Connect EAP ACR Values specification, and <code>mfa</code> from RFC 8176. The <code>acr</code> value <code>phr</code> (phishing-resistant) is defined by the same EAP specification, final since June 2025, together with <code>phrh</code> for phishing-resistant and hardware-protected. WorkSphere emits <code>phrh</code> only for credentials registered with attestation from an allowlisted hardware authenticator.</p>
+
+<h2 id="phishing">Why origin binding makes passkeys phishing-resistant</h2>
+<p>NIST SP 800-63B-4 defines phishing resistance as the ability of the authentication protocol to prevent the disclosure of authentication secrets and valid authenticator outputs to an impostor verifier. The words that matter are “valid authenticator outputs”. A TOTP code is an output that is valid anywhere for thirty seconds: whoever receives it can type it into the real site. A WebAuthn signature is valid only for the origin and challenge it was made for. Three properties combine to give that:</p>
+<ol>
+<li><b>Scoping by RP ID.</b> The authenticator keeps each credential with its RP ID, and the browser offers it only to pages whose origin fits. A look-alike domain cannot ask for the real site’s credential.</li>
+<li><b>The origin is signed.</b> The browser, not the page, writes the origin into <code>clientDataJSON</code>, and the authenticator signs a hash of it. If a signature somehow reached the real server from another site, the origin inside would be the other site’s, and the server rejects it.</li>
+<li><b>The challenge is fresh.</b> The server’s single-use challenge is inside the signed data, so a captured response cannot be replayed later.</li>
+</ol>
+<p>NIST names two ways to achieve phishing resistance: channel binding and verifier name binding. WebAuthn as deployed achieves verifier name binding, through the origin and RP ID. <span class="claim req">Requirement</span> SP 800-63B-4 states that authenticators involving manual entry of an output, including OTP and out-of-band authenticators, shall not be considered phishing-resistant, because manual entry does not bind the output to the session. That is the formal version of what happened at Studio North.</p>
+<p>What origin binding does <em>not</em> do matters as much:</p>
+<ul>
+<li><b>It protects the ceremony, not the session after it.</b> A session cookie or token stolen by malware or an XSS bug works without any passkey (<x-ref to="browser-attacks"></x-ref>, <x-ref to="sender-constrained-tokens"></x-ref>).</li>
+<li><b>It cannot help if another method still works.</b> If a user with a passkey can also sign in with a password and TOTP, the relay page asks for those. The EAP specification’s security considerations say it directly: using a phishing-resistant method sometimes, while a phishable method is still sometimes accepted, may still let phishing succeed.</li>
+<li><b>It cannot stop consent or device-code deception.</b> If Dana is tricked into approving a real request on the real site, for a client or device the attacker controls, the ceremony is genuine (<x-ref to="machine-identity"></x-ref> discusses this for the device grant).</li>
+<li><b>It inherits the strength of enrollment and recovery.</b> If a passkey can be added or the account recovered with only a phishable factor, the attacker phishes that path instead.</li>
+</ul>
+
+<h2 id="synced">Synced and device-bound passkeys</h2>
+<p>A device-bound passkey lives in one authenticator, such as a security key or a phone’s secure hardware with sync turned off, and cannot be copied out. A synced passkey is backed up by a credential provider (a platform account or a password manager) and copied to the user’s other devices. The BE flag tells the relying party which kind it has; the BS flag tells it whether a backup currently exists.</p>
+<p>The trade is between availability and control. Synced passkeys fix the problem that made earlier security keys unpopular: lose the device and the credential is gone. With sync, a new phone signs in on day one. The cost is that the private key now exists wherever the provider puts it, protected by the provider’s account security, which the relying party does not control and cannot audit. <span class="claim req">Requirement</span> NIST SP 800-63B-4 allows syncable authenticators up to AAL2, and requires a non-exportable authentication key at AAL3, which excludes them there.</p>
+<p>The comparison with the factors WorkSphere already supports:</p>
+<table>
+<thead><tr><th></th><th>Password</th><th>TOTP</th><th>Synced passkey</th><th>Device-bound passkey</th></tr></thead>
+<tbody>
+<tr><th>User holds</th><td>A memorized secret</td><td>A shared seed in an app</td><td>A private key, copied across the user’s devices</td><td>A private key in one authenticator</td></tr>
+<tr><th>Server stores</th><td>An Argon2id hash</td><td>The seed, encrypted (it must compute codes)</td><td>A public key</td><td>A public key</td></tr>
+<tr><th>Phishing-resistant</th><td>No</td><td>No: a code can be relayed</td><td>Yes, by origin binding</td><td>Yes, by origin binding</td></tr>
+<tr><th>Server breach exposes</th><td>Hashes to crack offline</td><td>Seeds that generate valid codes</td><td>Nothing usable</td><td>Nothing usable</td></tr>
+<tr><th>Reuse across sites</th><td>Common, hence stuffing</td><td>Not applicable</td><td>Impossible: a key per RP ID</td><td>Impossible</td></tr>
+<tr><th>Factors in one step</th><td>One</td><td>One (adds to a password)</td><td>Two, with user verification</td><td>Two, with user verification</td></tr>
+<tr><th>Device loss</th><td>No effect</td><td>Lose the seed unless backed up</td><td>Other synced devices keep working</td><td>Credential gone; needs a second key</td></tr>
+<tr><th>Highest NIST AAL</th><td>AAL1 alone</td><td>AAL2 with a password</td><td>AAL2</td><td>AAL3 with UV and a non-exportable key</td></tr>
+<tr><th>Trust outside WorkSphere</th><td>None</td><td>The authenticator app</td><td>The sync provider’s account security</td><td>The authenticator’s manufacturer</td></tr>
+<tr><th>Limits</th><td>Phishing, stuffing, spraying</td><td>Relay phishing, seed theft</td><td>Provider account takeover copies the key; attestation usually absent</td><td>Cost, carrying a key, needs a backup key</td></tr>
+</tbody>
+</table>
+<p>The consequential differences are in two rows. “Server breach exposes”: a leaked credential table is worthless for passkeys, which removes a whole incident class. And “Trust outside WorkSphere”: for a synced passkey the strongest attacker target is no longer WorkSphere but the user’s sync account. For most customers that account is better protected than a WorkSphere password ever was. For a customer whose threat model includes targeted attacks on admin accounts, it is a reason to require device-bound keys for those admins.</p>
+<p><span class="claim trade">Trade-off</span> WorkSphere’s decision: accept synced and device-bound passkeys for everyone, as a sign-in method and as the step-up factor; keep passwords and TOTP for users who have not enrolled a passkey; let a workspace require device-bound keys for its owners and admins. Passwords are not removed in Stage 9. That would strand users without capable devices and push them into recovery, which is the weakest path.</p>
+
+<div class="mcq" data-qid="mfa-passkeys-step-up-q2" data-answer="a">
+<p class="mcq-q">A registration response has BE = 0 and BS = 1. What should the server do?</p>
+<ol class="mcq-opts">
+<li data-key="a">Reject it: a credential cannot be backed up if it is not eligible for backup.<span class="why">Right. The specification treats this combination as invalid, and a library will fail verification. It suggests a faulty or misbehaving authenticator.</span></li>
+<li data-key="b">Store it as a synced passkey, because BS is set.<span class="why">BS without BE is contradictory. Trusting either flag over the other would be a guess.</span></li>
+<li data-key="c">Store it as device-bound, because BE is clear.<span class="why">Same problem in the other direction. The response is malformed.</span></li>
+<li data-key="d">Ignore the flags; they do not affect security.<span class="why">They affect what the policy believes about the key, for example whether it can satisfy a device-bound requirement.</span></li>
+</ol>
+</div>
+
+<h2 id="claims">acr, amr, auth_time, max_age and acr_values</h2>
+<p>The identity provider knows how and when the user authenticated. Clients and the API need that information in a form they can check. OpenID Connect provides it in the ID token, and WorkSphere’s IdP adds the same claims to API access tokens.</p>
+<ul>
+<li><b><code>auth_time</code></b>: when the user last actively authenticated, in seconds since the epoch. <span class="claim req">Requirement</span> OIDC Core makes it required in the ID token when the request used <code>max_age</code>.</li>
+<li><b><code>amr</code></b>: the methods used, as an array of strings that should come from the IANA registry (<code>pwd</code>, <code>otp</code>, <code>pop</code>, <code>hwk</code>, <code>mfa</code>, …). Useful for audit and for rules like “a second factor was used”.</li>
+<li><b><code>acr</code></b>: the authentication context class satisfied, a single string whose meaning the IdP and its clients agree on. OIDC Core leaves the meaning out of scope, which is why standard values like <code>phr</code> help.</li>
+<li><b><code>max_age</code></b> (request parameter): the maximum allowed age of the last authentication, in seconds. If it is exceeded, the OP must attempt to re-authenticate the user. <code>max_age=0</code> is equivalent to <code>prompt=login</code>.</li>
+<li><b><code>acr_values</code></b> (request parameter): requested classes, space-separated, in order of preference. It requests <code>acr</code> as a voluntary claim, so the IdP may return something else. <span class="claim req">Requirement</span> The client should check that the returned <code>acr</code> is appropriate, and the returned <code>auth_time</code>.</li>
+</ul>
+<p>WorkSphere’s values: <code>phr</code> for a passkey ceremony, <code>urn:worksphere:acr:mfa</code> for a password plus TOTP, <code>urn:worksphere:acr:pwd</code> for a password alone. Federated users get the value their identity provider asserts, mapped per connection; an assertion that maps to nothing is <code>urn:worksphere:acr:pwd</code>, the weakest, so an unknown upstream method can never satisfy a rule by accident.</p>
+
+<h3 id="policy">The step-up policy</h3>
+<table>
+<thead><tr><th>Action</th><th>Authorized roles</th><th>Required <code>acr</code></th><th><code>amr</code> must include</th><th>Max age</th></tr></thead>
+<tbody>
+<tr><th><code>workspace:export</code></th><td>owner, admin</td><td><code>phr</code></td><td><code>mfa</code></td><td>900 s</td></tr>
+<tr><th><code>billing:update</code></th><td>owner</td><td><code>phr</code></td><td><code>mfa</code></td><td>900 s</td></tr>
+<tr><th><code>sso:configure</code></th><td>owner, admin</td><td><code>phr</code></td><td><code>mfa</code></td><td>900 s</td></tr>
+<tr><th><code>member:grant_admin</code></th><td>owner</td><td><code>phr</code></td><td><code>mfa</code></td><td>900 s</td></tr>
+<tr><th>Adding a passkey</th><td>the account holder</td><td>any</td><td>none</td><td>300 s</td></tr>
+</tbody>
+</table>
+<p>During a 90-day transition a workspace may also accept <code>urn:worksphere:acr:mfa</code> (password plus TOTP) for users with no passkey enrolled; Acme switched it off on the first day. The transition is a known downgrade path, stated as such.</p>
+
+<h3 id="stepup-code">Enforcing it</h3>
+<p>The first draft of the check was written by extending <x-ch to="session-lifecycle"></x-ch>’s helper.</p>
+<pre data-lang="ts" data-kind="flawed" data-title="api/middleware/require-mfa.ts: first draft">
+export const requireMfa = (req: Req, res: Res, next: Next) =&gt; {
+  if (req.session?.stepUpOk) return next();                          // ✗ a flag with no expiry: stepped up once, forever
+  if (!req.principal.amr.includes('otp') &amp;&amp; !req.principal.amr.includes('mfa'))
+    return res.status(403).end();                                    // ✗ 403: the client cannot tell it to re-authenticate
+  next();                                                            // ✗ no auth_time check; a login days ago passes
+};
+router.post('/v1/workspaces/:id/export', requireAccessToken(), requireMfa, exportHandler); // ✗ runs before authorization
+</pre>
+<p>Four flaws: freshness is never checked; a relayable OTP satisfies a rule that wants phishing resistance; the 403 tells a client nothing it can act on; and the check runs before authorization, so a member is prompted to step up for an export they can never perform. The corrected version reads the policy table, runs after <code>authorize()</code>, and answers with a challenge the client understands.</p>
+<pre data-lang="ts" data-kind="fixed" data-title="api/authz/step-up.ts: policy, then challenge">
+const MAX_AGE = 900;
+const POLICY: Partial&lt;Record&lt;Action, { acr: string[]; amr: string[] }&gt;&gt; = {
+  'workspace:export':   { acr: ['phr'], amr: ['mfa'] },
+  'billing:update':     { acr: ['phr'], amr: ['mfa'] },
+  'sso:configure':      { acr: ['phr'], amr: ['mfa'] },
+  'member:grant_admin': { acr: ['phr'], amr: ['mfa'] },
+};
+
+export function stepUp(action: Action, p: Principal, ws: Workspace, now = nowSeconds()): StepUpResult {
+  const rule = POLICY[action];
+  if (!rule) return { ok: true };
+  const accepted = ws.allowsMfaTransition &amp;&amp; !p.hasPasskey ? [...rule.acr, 'urn:worksphere:acr:mfa'] : rule.acr;
+  const strongEnough = accepted.includes(p.acr) &amp;&amp; (p.acr !== 'phr' || rule.amr.every((m) =&gt; p.amr.includes(m)));
+  const freshEnough = now - p.authTime &lt;= MAX_AGE;                    // ✓ auth_time from the token, not the session's age
+  if (strongEnough &amp;&amp; freshEnough) return { ok: true };
+  return { ok: false, acrValues: accepted.join(' '), maxAge: MAX_AGE,
+           reason: !strongEnough ? 'acr' : 'auth_time' };              // logged; not sent to the client
+}
+
+// Inside the route, after withWorkspace('workspace:export') has loaded and authorized the workspace:
+const s = stepUp('workspace:export', req.principal, res.locals.workspace);
+if (!s.ok) return res.status(401).set('WWW-Authenticate',
+  `DPoP error="insufficient_user_authentication", error_description="Recent phishing-resistant sign-in required", ` +
+  `acr_values="${s.acrValues}", max_age="${s.maxAge}", algs="ES256"`).end();     // ✓ RFC 9470 challenge
+</pre>
+<p><b>Assumptions.</b> The access token carries <code>acr</code>, <code>amr</code> and <code>auth_time</code> (RFC 9068 defines them as optional claims of JWT access tokens), and <code>hasPasskey</code> comes from a claim the IdP adds. A refreshed access token keeps the <code>auth_time</code> of the authentication that started the grant, so refreshing never satisfies step-up; only a new authorization request does. <b>The web app</b> runs the same <code>stepUp()</code> on the session’s <code>authTime</code>, <code>amr</code> and a new <code>acr</code> field. On failure it redirects through PAR to the IdP with <code>max_age=900</code> and <code>acr_values</code>, validates the returned ID token’s <code>auth_time</code> and <code>acr</code> against the policy (not only against what it asked for), updates the session, and issues a new session identifier, because a step-up is a privilege change and <x-ref to="sessions"></x-ref> requires rotation there.</p>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Checking only that the IdP returned an ID token after a step-up redirect. The client asked for <code>phr</code>; the IdP may have returned <code>urn:worksphere:acr:pwd</code> because the user chose another method, and <code>acr_values</code> is a request, not a guarantee. Compare the returned <code>acr</code> and <code>auth_time</code> with the policy every time.</p></div>
+
+<h2 id="challenge">The step-up challenge on the API</h2>
+<p>The web app can redirect. The mobile app calls a JSON API, which needs a way to say “your token is valid but its authentication is not good enough for this; get one that is”. RFC 9470, the OAuth 2.0 Step Up Authentication Challenge Protocol (September 2023), defines it: the resource server returns an error <code>insufficient_user_authentication</code> in <code>WWW-Authenticate</code>, with <code>acr_values</code> and/or <code>max_age</code> saying what it needs; the client sends those values in a new authorization request; the authorization server authenticates the user accordingly and issues a token carrying <code>acr</code> and <code>auth_time</code>; the client retries. If the authorization server cannot meet the requirement, it returns <code>unmet_authentication_requirements</code> (defined by an OpenID extension) rather than a token the API would reject, which stops the client from looping.</p>
+<p>Step through three scenes: a successful step-up, a user who is fully stepped up but not an admin, and a user who has no passkey yet.</p>
+
+<script type="text/x-seq" data-id="fig-stepup" data-title="Workspace export with the RFC 9470 step-up challenge" data-caption="Authorization runs first and is never skipped. Step-up only answers whether the authentication behind an authorized request is fresh and strong enough, and a fresh passkey never turns a member into an admin." data-scenes="ok=Step-up succeeds|notadmin=Fresh, but not an admin|unmet=No passkey enrolled">
+actors: WorkSphere app | api.worksphere.example | id.worksphere.example | Authenticator
+[ok unmet] WorkSphere app -> api.worksphere.example : POST w_acme/export @ export Acme || Priya, an Acme admin, taps Export. Her token says she signed in at 08:02 with a password and TOTP. It is now 11:10. ## Token: acr mfa, auth_time 08:02; Role in Acme: admin
+[ok unmet] note api.worksphere.example : authorize(): admin, allowed {ok} || The workspace is loaded through the scoped repository and <code>workspace:export</code> is allowed for admins. Only now is step-up consulted.
+[ok unmet] note api.worksphere.example : step-up: acr and age fail {err} || The policy needs <code>phr</code> with <code>mfa</code> within 900 seconds. The token has neither.
+[ok unmet] api.worksphere.example --> WorkSphere app : 401 step-up challenge @ 401 step-up || The challenge carries <code>acr_values="phr"</code> and <code>max_age="900"</code>. No export starts. ## Export: not started
+[ok unmet] WorkSphere app -> id.worksphere.example : /authorize + step-up @ authorize + step-up || In the system browser, a new authorization request with PKCE, <code>acr_values=phr</code> and <code>max_age=900</code>. The app keeps its current tokens until this succeeds.
+[ok] id.worksphere.example -> Authenticator : passkey ceremony @ passkey ceremony || The IdP runs the passkey ceremony from the previous section. Priya unlocks with her face.
+[ok] Authenticator --> id.worksphere.example : assertion, UV set @ assertion || Origin, challenge, RP ID hash and signature verify. The authentication is recorded with <code>acr</code> <code>phr</code>.
+[ok] id.worksphere.example --> WorkSphere app : code, then tokens @ new tokens || A new access token: <code>acr</code> <code>phr</code>, <code>amr</code> <code>["pop","mfa"]</code>, <code>auth_time</code> 11:11. ## Token: acr phr, auth_time 11:11
+[ok] WorkSphere app -> api.worksphere.example : retry, new token @ retry export || The same request with the new token and a new DPoP proof.
+[ok] api.worksphere.example --> WorkSphere app : 202 export job started {ok} @ 202 Accepted || Authorization passes again, step-up passes, and the export job starts. The audit event records the acr and auth_time. ## Export: running
+[notadmin] WorkSphere app -> api.worksphere.example : POST w_acme/export @ export Acme || Dana, a member in Acme, signed in with her passkey two minutes ago for Studio North work. ## Token: acr phr, auth_time 2 min ago; Role in Acme: member
+[notadmin] note api.worksphere.example : authorize(): member, denied {err} || <code>workspace:export</code> requires owner or admin in the workspace being exported. Dana is a member.
+[notadmin] note api.worksphere.example : step-up not consulted {ok} || Her authentication is as strong and fresh as the policy could ask, and it is irrelevant. No challenge is sent.
+[notadmin] api.worksphere.example --> WorkSphere app : 403 Forbidden {ok} @ 403 || She can see the workspace, so 403 rather than 404. The deny is logged with rule <code>export-needs-admin</code>. ## Export: not started
+[unmet] note id.worksphere.example : no passkey; policy: phr only {err} || Priya has not enrolled a passkey, and Acme turned off the TOTP transition. Nothing she can do here meets <code>phr</code>.
+[unmet] id.worksphere.example --> WorkSphere app : error: unmet requirements {ok} @ unmet requirements || Returned to the redirect URI instead of a weaker token, so the app does not retry in a loop.
+[unmet] note WorkSphere app : explain, offer passkey setup {ok} || The app tells Priya that exports need a passkey and links to enrollment, which itself requires a recent sign-in. ## Export: not started; Tokens: unchanged
+</script>
+
+<pre data-lang="http" data-kind="trace" data-title="Step-up on the mobile API (fictional values)">
+POST /v1/workspaces/w_acme/export HTTP/1.1
+Host: api.worksphere.example
+Authorization: DPoP eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.EXAMPLE.EXAMPLE
+DPoP: eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2In0.EXAMPLE.EXAMPLE
+
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: DPoP error="insufficient_user_authentication", error_description="Recent phishing-resistant sign-in required", acr_values="phr", max_age="900", algs="ES256"
+X-Request-Id: req_01J1EXAMPLE01
+Cache-Control: no-store
+
+GET /authorize?response_type=code&amp;client_id=ws-mobile&amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Foauth%2Fmobile-callback&amp;scope=openid%20offline_access%20projects%3Aread%20projects%3Awrite&amp;state=EXAMPLE-state&amp;nonce=EXAMPLE-nonce&amp;code_challenge=EXAMPLE-challenge&amp;code_challenge_method=S256&amp;acr_values=phr&amp;max_age=900 HTTP/1.1
+Host: id.worksphere.example
+
+HTTP/1.1 302 Found
+Location: https://app.worksphere.example/oauth/mobile-callback?code=EXAMPLE-code&amp;state=EXAMPLE-state&amp;iss=https%3A%2F%2Fid.worksphere.example
+
+# Access token payload after the code exchange (decoded, fictional):
+# { "iss": "https://id.worksphere.example", "aud": "https://api.worksphere.example", "sub": "u_7",
+#   "acr": "phr", "amr": ["pop","mfa"], "auth_time": 1793272260, "cnf": { "jkt": "EXAMPLE-thumbprint" } }
+
+POST /v1/workspaces/w_acme/export HTTP/1.1
+Host: api.worksphere.example
+Authorization: DPoP eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.EXAMPLE2.EXAMPLE2
+DPoP: eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2In0.EXAMPLE2.EXAMPLE2
+
+HTTP/1.1 202 Accepted
+Location: /v1/exports/exp_EXAMPLE
+X-Request-Id: req_01J1EXAMPLE02
+</pre>
+<p>The challenge uses the <code>DPoP</code> scheme because the mobile app’s tokens are DPoP-bound; RFC 9470’s examples use <code>Bearer</code>, and the client accepts either. <span class="claim impl">Implementation-specific</span> RFC 9470’s examples show 401, and WorkSphere follows them; the RFC does not mandate a status code. Its security considerations add two cautions WorkSphere adopts: <code>acr_values</code> can reveal something about the user or the policy, so the API sends the challenge only to requests with a valid token, and only after authorization has passed; and a resource server could abuse challenges to make users authenticate repeatedly, so the client never follows a challenge from an audience it does not know.</p>
+
+<h3 id="never-authz">Step-up never replaces authorization</h3>
+<p>The second scene is the rule in one picture. It is worth spelling out because the tempting shortcut appears in reviews: “exports are dangerous, so require a passkey within fifteen minutes and skip the role check, since only admins would go through that”. Step-up raises confidence about <em>who</em>; it cannot make anyone <em>allowed</em>. The decision matrix in <x-ref to="decision-matrix"></x-ref> lists “treating step-up as permission” among the principal risks for exactly this reason. The opposite shortcut is equally wrong: an authorized admin with a three-day-old password login should not export, which is why both checks run, in order, every time.</p>
+
+<h3 id="risk">Risk-based step-up</h3>
+<p>Some systems ask for step-up when signals look unusual: a new device, an unfamiliar network, a sudden change of country, a burst of sensitive actions. WorkSphere’s IdP uses such signals to require a passkey at sign-in or to shorten <code>max_age</code> for a session. <span class="claim ctx">Context-dependent</span> The rule that keeps this safe: risk signals may add step-up, never remove it. A “low-risk” score never exempts the four operations, because the signals are estimates an attacker can sometimes shape (a residential proxy in the right city), while the policy table is a contract with customers.</p>
+
+<div class="mcq" data-qid="mfa-passkeys-step-up-q3" data-answer="d">
+<p class="mcq-q">After a successful step-up the mobile app keeps using the new access token. Five minutes later it expires and the app refreshes. Twelve minutes after the step-up, Priya starts a second export. What happens?</p>
+<ol class="mcq-opts">
+<li data-key="a">A new challenge, because the refreshed token has a new <code>auth_time</code> of the refresh.<span class="why">Refreshing is not authentication. The refreshed token keeps the <code>auth_time</code> of the step-up.</span></li>
+<li data-key="b">A new challenge, because a step-up covers only one request.<span class="why">WorkSphere’s policy is a fifteen-minute window, not a single request.</span></li>
+<li data-key="c">A 403, because two exports in a row look risky.<span class="why">Risk signals could add a step-up, but they never turn into an authorization deny.</span></li>
+<li data-key="d">It succeeds: authorization passes and the step-up from twelve minutes ago is within 900 seconds.<span class="why">Right. The refreshed token carries the same <code>acr</code> and <code>auth_time</code>. At sixteen minutes the same request would get a challenge.</span></li>
+</ol>
+</div>
+
+<h2 id="recovery">Recovery, fallbacks and the weakest path</h2>
+<p>Passkeys move the attack from the sign-in page to whatever else can produce an authenticated session. <x-ref to="credential-compromise"></x-ref> redesigns account recovery after the Stage 11 incident; Stage 9 sets the constraints that redesign keeps:</p>
+<ul>
+<li><b>Adding an authenticator requires recent authentication</b> (five minutes), and every addition or removal is announced on every notification address. Otherwise a stolen session turns into a permanent second factor for the attacker.</li>
+<li><b>Recovery cannot satisfy step-up.</b> A session created through recovery is restricted for seven days: it cannot pass step-up with the new factor alone for exports, granting admin, or security settings.</li>
+<li><b>Support cannot remove a factor.</b> It can open a recovery case, with a hold and notices, as <x-ref to="credential-compromise"></x-ref> details.</li>
+<li><b>Users are encouraged to hold two passkeys</b> (a synced one plus a security key, or passkeys in two providers), so that losing a device is not a recovery event at all.</li>
+<li><b>Fallback is visible.</b> When a user with a passkey signs in with a password and TOTP instead, the session gets <code>urn:worksphere:acr:mfa</code>, which cannot pass step-up where the workspace requires <code>phr</code>, and the user is notified of the downgraded sign-in.</li>
+</ul>
+<p>The EAP specification states the principle that ties these together: provisioning of phishing-resistant credentials should use methods at least as strong as the credential being provisioned. A passkey that can be replaced with an emailed link is, for an attacker, an emailed link.</p>
+
+<h2 id="decision">The decision</h2>
+<p>The alternatives the team weighed, against Acme’s requirement and the Studio North incident:</p>
+<ul>
+<li><b>Keep TOTP and add a freshness check.</b> Cheapest, and it meets the letter of “MFA in the last 15 minutes”. It does not address relay phishing, which is the threat that happened. Kept as the transition path only.</li>
+<li><b>Push notifications to the mobile app.</b> Familiar to users, but out-of-band approval is not phishing-resistant under SP 800-63B-4, and approval fatigue is a known weakness.</li>
+<li><b>Passkeys plus a step-up policy in each service.</b> Phishing-resistant, standard, supported by the off-the-shelf IdP. Costs enrollment work, support for users without capable devices, and a recovery design that does not undo it.</li>
+<li><b>Device-bound security keys for everyone.</b> The strongest option and the one AAL3 would need. Hardware for every user, and a lost key is a recovery event. Offered per workspace for admins.</li>
+</ul>
+<div class="note brief"><p><span class="label">ADR-STEPUP-1: Passkeys and per-operation step-up.</span> <b>Context:</b> enterprise customers require step-up for billing changes, workspace export, SSO settings and granting admin; a relay phishing attack defeated password plus TOTP. <b>Decision:</b> the IdP supports passkeys (WebAuthn, RP ID <code>id.worksphere.example</code>, user verification required, attestation <code>none</code> by default) as a sign-in method and step-up factor, alongside passwords and TOTP; it emits <code>acr</code> (<code>phr</code>, <code>urn:worksphere:acr:mfa</code>, <code>urn:worksphere:acr:pwd</code>), <code>amr</code> and <code>auth_time</code> in ID tokens and API access tokens; the four operations require <code>acr</code> <code>phr</code> with <code>amr</code> containing <code>mfa</code> within 900 seconds, checked by the service that performs the operation, after authorization; the API answers with the RFC 9470 challenge, the web app redirects with <code>max_age</code> and <code>acr_values</code> and rotates the session identifier afterwards; the IdP returns <code>unmet_authentication_requirements</code> when it cannot comply; a 90-day per-workspace transition accepts password plus TOTP for users without passkeys; workspaces may require device-bound keys with attestation for admins. <b>Consequences:</b> enrollment campaigns and support scripts; federated customers must assert a method that maps to <code>phr</code> or their admins enroll a WorkSphere passkey for step-up; recovery must be redesigned so it cannot bypass passkeys. <b>Revisit when:</b> a customer requires AAL3 (device-bound keys only for affected users), browsers’ related-origin support changes the RP ID trade-off, the transition ends, or a regulator requires transaction signing (showing the amount or the export scope inside the ceremony), which step-up does not provide.</p></div>
+
+<div class="dtree">
+<h4>Decision guide 10: a system with sensitive operations requiring step-up</h4>
+<script type="application/json">{"start":"a","nodes":{
+"a":{"q":"What is the risk for the sensitive operation?","opts":[["Someone other than the account holder is driving the session","b"],["The account holder may do something they should not be allowed to do","rauthz"]]},
+"b":{"q":"Can your users enroll a phishing-resistant authenticator (passkeys on their devices, or security keys you provide)?","opts":[["Yes, most of them","c"],["Not yet, or not all","rtrans"]]},
+"c":{"q":"Who authenticates users?","opts":[["An OpenID Provider you control that returns acr, amr and auth_time and honors max_age and acr_values","rd"],["Customer identity providers through federation","rfed"],["The application itself","rlocal"]]},
+"rd":{"q":"Do API clients call the sensitive operations directly?","opts":[["Yes","rapi"],["No, only the server-rendered app","rweb"]]},
+"rapi":{"r":"Policy-driven step-up with the RFC 9470 challenge","body":"<p><b>Start with</b> a per-operation policy (acr, amr, maximum age) checked in the resource-owning service after authorization; a 401 with insufficient_user_authentication, acr_values and max_age; clients that run a new authorization request with those values and retry; acr and auth_time in access tokens; unmet_authentication_requirements from the IdP when it cannot comply.</p><p><b>Assumptions.</b> Refreshing never raises assurance; the client validates nothing about acr itself, the API does.</p><p><b>Disadvantages.</b> Client work in every app; enrollment and recovery support.</p><p><b>What changes it.</b> A need to show transaction details inside the ceremony (payment-style signing).</p>"},
+"rweb":{"r":"Redirect-based step-up in the web app","body":"<p><b>Start with</b> the same policy table; a redirect to the IdP with max_age and acr_values; checking the returned auth_time and acr against the policy, not against the request; a new session identifier afterwards; a short elevated window recorded in the session.</p><p><b>Assumptions.</b> The session stores authTime, amr and acr from the ID token.</p><p><b>Disadvantages.</b> Interrupts the user’s flow; forms must survive the round trip.</p><p><b>What changes it.</b> API clients appear: add the RFC 9470 challenge.</p>"},
+"rfed":{"r":"Step-up through the customer’s IdP, with a fallback factor","body":"<p><b>Start with</b> forcing re-authentication upstream (OIDC max_age and acr_values, or SAML ForceAuthn with a requested authentication context) and a per-connection mapping of what the customer asserts to your acr values. Unmapped methods count as the weakest class.</p><p><b>Assumptions.</b> The customer’s IdP reports the method truthfully.</p><p><b>Disadvantages.</b> You depend on each customer’s configuration.</p><p><b>What changes it.</b> If an IdP cannot assert phishing resistance, require a passkey registered with you as the step-up factor for that workspace’s admins.</p>"},
+"rlocal":{"r":"In-app re-authentication with WebAuthn","body":"<p><b>Start with</b> a WebAuthn ceremony with a fresh challenge and user verification at the moment of the operation, recorded as the session’s authTime and method, and a new session identifier.</p><p><b>Assumptions.</b> One application, no API clients.</p><p><b>Disadvantages.</b> Every application implements ceremonies and policy itself.</p><p><b>What changes it.</b> A second application or a mobile client: move authentication into an IdP.</p>"},
+"rtrans":{"r":"A time-boxed transition with a stated downgrade","body":"<p><b>Start with</b> freshness plus the strongest factor each user has, accept password plus TOTP only for users without a passkey, notify on downgraded sign-ins, and set an end date per workspace.</p><p><b>Assumptions.</b> Enrollment is actively promoted.</p><p><b>Disadvantages.</b> Relay phishing still works for users on the fallback.</p><p><b>What changes it.</b> A customer contract requiring phishing resistance now: turn the fallback off for that workspace.</p>"},
+"rauthz":{"r":"Step-up does not help: fix authorization","body":"<p><b>Start with</b> a role, ownership or approval rule enforced by the resource-owning service. Fresh proof of identity does not make an action permitted.</p><p><b>Assumptions.</b> The user is who they claim to be.</p><p><b>Disadvantages.</b> Policy work instead of a quick prompt.</p><p><b>What changes it.</b> If both risks apply, do both, authorization first.</p>"}
+}}</script>
+<p class="dt-static">If the risk is a session in the wrong hands, require fresh phishing-resistant authentication per operation: through your IdP with max_age and acr_values, the RFC 9470 challenge for APIs, or the customer’s IdP for federated users; use a time-boxed fallback where users cannot yet enroll. If the risk is a permitted user overreaching, step-up does not help; change the authorization rule.</p>
+</div>
+
+<p>Try the policy below with different combinations. It runs WorkSphere’s rules in the order the API does.</p>
+
+<div class="widget" data-widget="stepup-explorer">
+<h4>Step-up policy explorer</h4>
+<p>Pick an operation, a role and the authentication facts in the token. The lab applies authorization first, then the step-up policy, and shows the rule that decided. Fictional values only; it never asks for or handles a real credential.</p>
+<div class="controls">
+<label>Operation <select name="op">
+<option value="project_read">Read a project</option>
+<option value="workspace_export" selected>Export workspace data</option>
+<option value="billing_update">Change billing details</option>
+<option value="sso_configure">Change SSO settings</option>
+<option value="grant_admin">Grant the admin role</option>
+</select></label>
+<label>Role in the workspace <select name="role">
+<option value="owner">owner</option>
+<option value="admin" selected>admin</option>
+<option value="member">member</option>
+</select></label>
+<label>Minutes since authentication (auth_time age)<input type="number" name="age" value="180" min="0" max="100000" step="1"></label>
+<label>acr in the token <select name="acr">
+<option value="phr">phr</option>
+<option value="mfa" selected>urn:worksphere:acr:mfa</option>
+<option value="pwd">urn:worksphere:acr:pwd</option>
+</select></label>
+<label>amr in the token <select name="amr">
+<option value="pwd">["pwd"]</option>
+<option value="pwdotp" selected>["pwd","otp"]</option>
+<option value="popmfa">["pop","mfa"]</option>
+<option value="pop">["pop"]</option>
+</select></label>
+<label>Workspace policy <select name="policy">
+<option value="strict" selected>Phishing-resistant only</option>
+<option value="transition">Transition: TOTP accepted without a passkey</option>
+</select></label>
+</div>
+<dl class="results">
+<div><dt>Outcome</dt><dd data-out="outcome">Step-up required</dd></div>
+<div><dt>Rule that decided</dt><dd data-out="rule">step-up: acr urn:worksphere:acr:mfa is not accepted for workspace:export (needs phr)</dd></div>
+<div><dt>Response</dt><dd data-out="response"><code>401, WWW-Authenticate: error="insufficient_user_authentication", acr_values="phr", max_age="900"</code></dd></div>
+</dl>
+<p class="verdict" data-out="verdict">Authorization passed: admin may perform workspace:export. The authentication is not good enough: a password plus TOTP can be relayed by a look-alike page, and this workspace accepts only phishing-resistant sign-in. The client re-authenticates with acr_values and max_age, then retries.</p>
+</div>
+
+<div class="exercise" data-best="a">
+<h4>Step-up for Acme’s federated admins</h4>
+<p>Acme’s users sign in through Acme’s SAML identity provider, federated by <code>id.worksphere.example</code>. Acme turned off the TOTP transition. Priya needs to change Acme’s SSO settings, which requires <code>phr</code> within fifteen minutes. Acme’s IdP supports forced re-authentication and its admins use security keys, but Acme’s IdP team has never configured what it sends as the authentication context. Choose the design.</p>
+<ol class="ex-options">
+<li data-key="a">WorkSphere’s IdP sends Acme’s IdP a request with ForceAuthn and a requested authentication context agreed with Acme, maps the returned context class to <code>phr</code> only when it is the agreed one, and otherwise treats it as <code>urn:worksphere:acr:pwd</code>; until Acme configures it, Acme admins register a WorkSphere passkey that serves as the step-up factor.<div class="ex-note">Keeps Acme’s IdP as the authority for who Priya is, uses an explicit per-connection mapping (SAML has no single standard value meaning phishing-resistant), fails to the weakest class when unsure, and has a working fallback. Costs: coordination with Acme, and a second factor to manage during the gap.</div></li>
+<li data-key="b">Accept any SAML assertion less than fifteen minutes old as <code>phr</code>, because Acme’s admins use security keys.<div class="ex-note">Freshness is checked, but the method is assumed. The same admins can sign in to Acme’s IdP with a password on a bad day, and nothing would tell WorkSphere. A policy that trusts an unstated method is not a policy.</div></li>
+<li data-key="c">Ignore Acme’s IdP for step-up: require a WorkSphere passkey for every Acme admin, permanently.<div class="ex-note">Works and is simple to verify. But it splits Acme’s admins across two authentication systems, and Acme’s deprovisioning would not remove the WorkSphere passkey unless SCIM handling covers it. A reasonable fallback, a poor permanent design for a customer that requires SSO.</div></li>
+<li data-key="d">Send ForceAuthn only, and accept whatever method Acme’s IdP used.<div class="ex-note">Fresh, but not necessarily phishing-resistant. Meets the fifteen minutes and misses the reason Acme asked.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: A</h5>
+<p>It honors both halves of the policy (method and freshness) without making WorkSphere the identity authority for a customer that requires SSO, and it fails closed: an unconfigured or unknown context can never satisfy <code>phr</code>. Assumptions: Acme’s IdP reports its method truthfully, which is the trust WorkSphere already places in it for sign-in; and SCIM deprovisioning revokes any WorkSphere passkeys of departing Acme admins (<x-ref to="provisioning-and-linking"></x-ref>).</p>
+<h5>When this changes</h5>
+<p>Globex uses OIDC, so WorkSphere’s IdP forwards <code>acr_values</code> and <code>max_age</code> upstream and maps the returned <code>acr</code>; if Globex returns <code>phr</code> directly, no mapping is needed. If a customer’s IdP cannot report methods at all, option C becomes the design for that customer.</p>
+<h5>Common interview mistakes</h5>
+<p>Treating federation freshness as method strength; trusting <code>acr_values</code> to be honored without checking the response; forgetting that a fallback factor must be removed at deprovisioning.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I’d force re-authentication at the customer’s IdP and map what it asserts to my assurance values per connection, with unknown methods treated as the weakest class, so freshness and method are both checked and nothing passes by default. Until the customer configures it, their admins can register a passkey with us as the step-up factor, and deprovisioning removes it.”</p></div>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="passwords"></x-ref>: the password and TOTP baseline, and the authenticator comparison this chapter completes.</li>
+<li><x-ref to="session-lifecycle"></x-ref>: <code>requireFreshEnough</code>, which becomes the web app’s step-up check.</li>
+<li><x-ref to="openid-connect"></x-ref>: the ID token claims that carry <code>auth_time</code>, <code>acr</code> and <code>amr</code>.</li>
+<li><x-ref to="enforcement-boundaries"></x-ref>: where step-up sits in the request pipeline, after authorization.</li>
+<li><x-ref to="enterprise-sso"></x-ref>: federated customers whose IdPs must assert the method.</li>
+<li><x-ref to="credential-compromise"></x-ref>: account recovery designed so it cannot bypass passkeys or step-up.</li>
+<li><x-ref to="protocol-reference"></x-ref>: the parameter, claim and error reference for everything in the step-up trace.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>Authentication says who, MFA says how many factors, step-up says whether the proof is recent and strong enough for this operation. None of them says what is allowed.</li>
+<li>WebAuthn binds each credential to a relying party ID, and the browser signs the origin and a fresh challenge into every response. That is why a look-alike page gets nothing it can replay.</li>
+<li>OTP and out-of-band codes are not phishing-resistant, because a person can type them anywhere. A passkey is, as long as no phishable method can stand in for it.</li>
+<li>Choose the RP ID carefully: credentials cannot move. WorkSphere scopes them to its IdP, <code>id.worksphere.example</code>.</li>
+<li>Synced passkeys trade control of the key for availability; they reach AAL2, and AAL3 needs non-exportable keys. BE and BS tell you which kind you have.</li>
+<li>Enforce step-up from <code>acr</code>, <code>amr</code> and <code>auth_time</code> against a per-operation policy, after authorization, in the service that performs the operation. Check what the IdP returned, not what you asked for.</li>
+<li>On APIs, RFC 9470’s <code>insufficient_user_authentication</code> challenge with <code>acr_values</code> and <code>max_age</code> tells the client what to do. Refreshing never raises assurance.</li>
+<li>Enrollment, fallback and recovery decide the real strength. Each must be at least as strong as the passkey it could replace.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>A relaying phishing page can capture a password and a TOTP code and replay them within seconds. Explain precisely why it cannot do the same with a passkey.</summary><p>The browser offers a WebAuthn credential only to pages whose origin fits the credential’s RP ID, so the look-alike domain cannot request the real site’s credential. If a signature were produced anyway, it would cover a client data hash containing the look-alike origin and a challenge the real server never issued, and the server checks both. There is no reusable output for the relay to pass on.</p></details>
+<details><summary>Why does WorkSphere check authorization before step-up, and not the other way round?</summary><p>A user who is not allowed to perform the operation should not be asked to authenticate for it: the prompt wastes their time and confirms to an unauthorized caller which operations exist and what they require. And step-up cannot change the answer, since a stronger proof of identity does not grant permission. Authorization first, step-up second, both every time.</p></details>
+<details><summary>The web app redirected Priya with <code>acr_values=phr</code> and got back an ID token with <code>acr</code> <code>urn:worksphere:acr:mfa</code>. What should it do, and why might this happen?</summary><p>Refuse the operation and treat the step-up as not done. <code>acr_values</code> requests a voluntary claim, so the IdP may authenticate the user another way, for example when she chose “use another method” or has no passkey. The client must compare the returned <code>acr</code> and <code>auth_time</code> with its policy every time; if it needs a guarantee from the IdP, it can request <code>acr</code> as an essential claim, and the IdP should then return an error rather than a weaker token.</p></details>
+<details><summary>Why can a refreshed access token never satisfy step-up?</summary><p>A refresh is not an authentication event: no user is present, and the IdP copies the original <code>auth_time</code>, <code>acr</code> and <code>amr</code> into the new token. If refreshing updated <code>auth_time</code>, anyone holding a stolen refresh token would pass every freshness rule. That is why the Stage 11 token found in a log could not export data or change SSO settings.</p></details>
+<details><summary>A customer asks whether synced passkeys are “as secure as security keys”. What is a fair answer?</summary><p>Both are phishing-resistant and both leave nothing usable on the server. They differ in where the private key can exist: a synced passkey is copied by the user’s credential provider to their devices, so its security includes that provider’s account protection, and NIST therefore allows it up to AAL2 only. A device-bound key never leaves its authenticator and can reach AAL3, at the cost of hardware and of recovery when it is lost. For most users synced passkeys are a large improvement; for high-risk admins a workspace can require device-bound keys.</p></details>
+<details><summary>Why does adding a passkey require authentication within the last five minutes, and an email to the user?</summary><p>Binding a new authenticator gives whoever holds it permanent access. If a stolen session could add one, a brief session theft would become a lasting takeover that also passes step-up. Requiring recent authentication raises the bar to the strength of the existing factors, and the notification gives the real user a chance to notice and react.</p></details>
+<details><summary>What does the signature counter tell you, and why is it a weak signal for synced passkeys?</summary><p>For an authenticator that maintains a counter, a value that fails to increase suggests that two copies of the key exist, which for a device-bound key means cloning. Synced passkeys are copied on purpose across devices and usually report zero, so the counter carries no information for them. WorkSphere records it, flags regressions for credentials with nonzero counters, and does not rely on it as a control.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>W3C, <a href="https://www.w3.org/TR/webauthn-3/">Web Authentication: An API for accessing Public Key Credentials, Level 3</a>, W3C Recommendation, 25 August 2026. RP IDs, ceremonies, authenticator data flags, signature counter, attestation conveyance, backup eligibility and state, related origins. Checked October 2026.</li>
+<li>NIST, <a href="https://pages.nist.gov/800-63-4/sp800-63b.html">SP 800-63B-4: Authentication and Authenticator Management</a>, July 2025. Phishing resistance (OTP and out-of-band are not), AAL2 and AAL3 requirements, non-exportable keys at AAL3, syncable authenticators (Appendix B), reauthentication. Checked October 2026.</li>
+<li>Nat Sakimura, John Bradley, Michael Jones, Breno de Medeiros and Chuck Mortimore, <a href="https://openid.net/specs/openid-connect-core-1_0.html">OpenID Connect Core 1.0 incorporating errata set 2</a>, December 2023. <code>auth_time</code>, <code>acr</code>, <code>amr</code>, <code>max_age</code>, <code>acr_values</code>, and the client’s duty to check them.</li>
+<li>Michael B. Jones, <a href="https://openid.net/specs/openid-connect-eap-acr-values-1_0.html">OpenID Connect Extended Authentication Profile (EAP) ACR Values 1.0</a>, Final, 15 June 2025. The <code>phr</code> and <code>phrh</code> acr values, the <code>pop</code> amr value, and downgrade considerations.</li>
+<li>Michael Jones, Phil Hunt and Anthony Nadalin, <a href="https://www.rfc-editor.org/rfc/rfc8176">RFC 8176: Authentication Method Reference Values</a>, June 2017. The IANA amr registry (<code>pwd</code>, <code>otp</code>, <code>hwk</code>, <code>swk</code>, <code>mfa</code>, <code>user</code>, …).</li>
+<li>Vittorio Bertocci and Brian Campbell, <a href="https://www.rfc-editor.org/rfc/rfc9470">RFC 9470: OAuth 2.0 Step Up Authentication Challenge Protocol</a>, September 2023. <code>insufficient_user_authentication</code>, <code>acr_values</code> and <code>max_age</code> in the challenge, <code>acr</code> and <code>auth_time</code> in tokens and introspection, security considerations.</li>
+<li>OpenID Foundation, <a href="https://openid.net/specs/openid-connect-unmet-authentication-requirements-1_0.html">OpenID Connect Core Error Code unmet_authentication_requirements 1.0</a>. The authorization server’s error when it cannot meet requested authentication requirements.</li>
+<li>Vittorio Bertocci, <a href="https://www.rfc-editor.org/rfc/rfc9068">RFC 9068: JSON Web Token (JWT) Profile for OAuth 2.0 Access Tokens</a>, October 2021. Authentication information claims in access tokens.</li>
+<li>SimpleWebAuthn, <a href="https://simplewebauthn.dev/docs/packages/server">@simplewebauthn/server</a>, version 14. Registration and authentication verification options. Checked October 2026.</li>
+</ol></section>

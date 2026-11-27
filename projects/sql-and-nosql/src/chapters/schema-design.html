@@ -1,0 +1,466 @@
+<!--meta
+{ "description": "Why Jhuri has seven tables and not one big sheet: the update, insertion and deletion anomalies on real rows, one-to-many and many-to-many relationships, the first three normal forms, and when copying a value on purpose is the right design.",
+  "lede": "Putting everything in one table works until the first change, the first delete or the first product nobody has bought. This chapter builds that one big table from Jhuri’s data, shows exactly what breaks, and uses the breaks to explain relationships, the first three normal forms, and the few cases where you should copy a value on purpose.",
+  "level": "Intermediate",
+  "updated": "2026-11-17" }
+-->
+
+<h2 id="one-sheet">The one big sheet</h2>
+<p>Suppose Jhuri had never split anything. One row per order line, and on every row everything anyone might want to see: the order, the customer’s name and email, the product and its category. That is how most people start in a spreadsheet. The block below builds that sheet from the real data with <code>CREATE TABLE … AS</code>, which creates a table with the names and types of the query’s columns and fills it with the rows the query returns once. It does not keep the table in step with the tables it was copied from.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Build the one big sheet" data-max="3">
+CREATE TABLE order_sheet AS
+SELECT o.id AS order_id, o.placed_at,
+       c.id AS customer_id, c.name AS customer_name, c.email AS customer_email,
+       p.id AS product_id, p.name AS product_name, cat.name AS category_name,
+       oi.quantity, oi.unit_price
+FROM orders AS o
+JOIN customers   AS c   ON c.id = o.customer_id
+JOIN order_items AS oi  ON oi.order_id = o.id
+JOIN products    AS p   ON p.id = oi.product_id
+JOIN categories  AS cat ON cat.id = p.category_id;
+
+SELECT count(*) AS sheet_rows,
+       count(DISTINCT customer_id) AS customers,
+       count(DISTINCT product_id)  AS products
+FROM order_sheet;
+</pre>
+
+<p>47 rows for 30 orders, ten customers and 14 products. Look at one customer.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Everything the sheet says about Ayesha" data-max="9">
+SELECT order_id, product_id, customer_name, customer_email
+FROM order_sheet
+WHERE customer_id = 1
+ORDER BY order_id, product_id;
+</pre>
+
+<p>Ayesha’s name and email are written nine times, once for every line she ever bought. Each copy is a chance for the copies to disagree. A table that stores one fact in many places has three characteristic failures, called <em>anomalies</em>.</p>
+
+<h2 id="anomalies">Three things that go wrong</h2>
+<h3 id="update-anomaly">Changing a fact: the update anomaly</h3>
+<p>Ayesha changes her email address. She places a new order, the app updates the rows it knows about, and the older ones are missed.</p>
+
+<div class="mcq predict" data-qid="schema-design-p1" data-answer="c">
+<p class="mcq-q">The app updates the email only on the rows of order 1030, her newest. Afterwards you count how many different emails the sheet holds for customer 1. What is the number?</p>
+<ol class="mcq-opts">
+<li data-key="a">1, because the database knows it is one person.<span class="why">The database knows nothing of the kind. In this table “customer” is only a column of text; no rule links the nine copies.</span></li>
+<li data-key="b">An error, because the rows disagree.<span class="why">Nothing checks that the copies agree, so the update succeeds silently.</span></li>
+<li data-key="c">2.<span class="why">Right. The two lines of order 1030 have the new email, the other seven keep the old one. One person, two addresses, and no error.</span></li>
+<li data-key="d">9.<span class="why">Only the rows you updated change. The other rows keep their old value.</span></li>
+</ol>
+</div>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="A partial update (rolled back afterwards)">
+BEGIN;
+UPDATE order_sheet
+SET customer_email = 'ayesha.r@mail.example'   -- ✗ only the rows of one order
+WHERE order_id = 1030;
+
+SELECT customer_email, count(*) AS sheet_rows
+FROM order_sheet
+WHERE customer_id = 1
+GROUP BY customer_email
+ORDER BY customer_email;
+ROLLBACK;
+</pre>
+
+<p>An <dfn>update anomaly</dfn> is a change that must be made in many places and gets made in only some of them. The data now contradicts itself, and no query can say which copy is true. Change <code>WHERE order_id = 1030</code> to <code>WHERE customer_id = 1</code> and the copies agree again, but only because you remembered.</p>
+
+<h3 id="insertion-anomaly">A fact with nowhere to live: the insertion anomaly</h3>
+<p>Jhuri adds a desk lamp (product 13) to the catalog. Nobody has ordered it yet.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Where is the desk lamp?">
+SELECT count(*) AS sheet_rows_for_lamp
+FROM order_sheet
+WHERE product_id = 13;
+</pre>
+
+<p>In this sheet a product exists only as part of an order line. A product without an order has no row to sit in, and neither does a customer who has registered and not yet bought: Shirin and Joy are missing too (the sheet had ten customers, the shop has twelve). That is an <dfn>insertion anomaly</dfn>: you cannot record one fact until another, unrelated fact exists. The workaround, a row full of <code>NULL</code>s, breaks every count of lines.</p>
+
+<h3 id="deletion-anomaly">Losing a fact by deleting another: the deletion anomaly</h3>
+<p>Arif (customer 10) has exactly one order, 1022, and it is cancelled by mistake in the back office, which deletes its rows.</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="Delete Arif’s only order (rolled back afterwards)">
+BEGIN;
+DELETE FROM order_sheet WHERE order_id = 1022;   -- ✗ takes Arif with it
+
+SELECT count(*) AS sheet_rows_for_arif
+FROM order_sheet
+WHERE customer_id = 10;
+ROLLBACK;
+</pre>
+
+<p>Arif’s name and email were stored only on that order’s row, so they went with it. This is a <dfn>deletion anomaly</dfn>: removing one fact destroys another that you meant to keep. All three anomalies have one cause. The sheet mixes facts about several different things (customers, products, orders) in one table, so a change to one thing is tangled up with the others.</p>
+
+<h2 id="relationships">Things and the links between them</h2>
+<p>The cure starts with a question: what are the separate things in this data? Each kind of thing is an <dfn>entity</dfn>: something the shop keeps facts about, with its own identity. Jhuri has customers, products, categories, orders and payments. Each becomes a table, each row is one instance, and a fact about the thing lives in that thing’s row and nowhere else. A <dfn>relationship</dfn> is a link between two entities, and in SQL a link is a foreign key (<x-ref to="tables-keys-types"></x-ref>). The figure builds Jhuri’s seven tables one relationship at a time.</p>
+
+<figure class="fig wide" id="fig-jhuri-schema">
+<div class="frame">
+<svg class="dg" viewBox="0 0 760 630" role="img" aria-labelledby="fig-jhuri-schema-t fig-jhuri-schema-d">
+<title id="fig-jhuri-schema-t">Jhuri’s seven tables and the foreign keys between them</title>
+<desc id="fig-jhuri-schema-d">Seven boxes. Orders point at customers, payments point at orders, order_items points at both orders and products, products point at categories, reviews point at products and customers. Categories and customers each also point at themselves.</desc>
+<g data-s="1" data-packet="none">
+<g class="pill-tag"><rect x="53.5" y="356" width="83" height="20" rx="10"/><text class="tb mid" x="95" y="366" dominant-baseline="central">customers</text></g>
+<text class="ts mid" x="95" y="390">name, email</text>
+<text class="ts mid" x="95" y="406">city, joined_on</text>
+<g class="iso iso-db iso-role-data" transform="translate(95 300)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><ellipse cx="0" cy="-2" rx="13" ry="5.5"/><path d="M-13 -2v8c0 3 5.8 5.5 13 5.5S13 9 13 6v-8M-13 2c0 3 5.8 5.5 13 5.5S13 5 13 2"/></g></g>
+<g class="pill-tag"><rect x="249" y="356" width="72" height="20" rx="10"/><text class="tb mid" x="285" y="366" dominant-baseline="central">orders</text></g>
+<text class="ts mid" x="285" y="390">status, placed_at</text>
+<text class="ts mid" x="285" y="406">ship_city</text>
+<g class="iso iso-db iso-role-data" transform="translate(285 300)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><ellipse cx="0" cy="-2" rx="13" ry="5.5"/><path d="M-13 -2v8c0 3 5.8 5.5 13 5.5S13 9 13 6v-8M-13 2c0 3 5.8 5.5 13 5.5S13 5 13 2"/></g></g>
+<g class="pill-tag"><rect x="168" y="268" width="44" height="20" rx="10"/><text class="ts mid" x="190" y="278" dominant-baseline="central">N : 1</text></g>
+<path class="e flow-path sig" d="M125 300H255"/>
+</g>
+<g data-s="2" data-packet="none">
+<g class="pill-tag"><rect x="627" y="356" width="76" height="20" rx="10"/><text class="tb mid" x="665" y="366" dominant-baseline="central">products</text></g>
+<text class="ts mid" x="665" y="390">sku, name, price</text>
+<text class="ts mid" x="665" y="406">stock, active</text>
+<g class="iso iso-db iso-role-data" transform="translate(665 300)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><ellipse cx="0" cy="-2" rx="13" ry="5.5"/><path d="M-13 -2v8c0 3 5.8 5.5 13 5.5S13 9 13 6v-8M-13 2c0 3 5.8 5.5 13 5.5S13 5 13 2"/></g></g>
+</g>
+<g data-s="3" data-packet="none">
+<g class="pill-tag"><rect x="426.5" y="356" width="97" height="20" rx="10"/><text class="tb mid" x="475" y="366" dominant-baseline="central">order_items</text></g>
+<text class="ts mid" x="475" y="390">quantity</text>
+<text class="ts mid" x="475" y="406">unit_price</text>
+<g class="iso iso-server iso-role-service" transform="translate(475 300)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><path d="M-12 -9h24M-12 -3h24M-12 3h24"/><circle cx="-8" cy="-9" r="1"/><circle cx="-8" cy="-3" r="1"/><circle cx="-8" cy="3" r="1"/></g></g>
+<g class="pill-tag"><rect x="358" y="268" width="44" height="20" rx="10"/><text class="ts mid" x="380" y="278" dominant-baseline="central">N : 1</text></g>
+<g class="pill-tag"><rect x="548" y="268" width="44" height="20" rx="10"/><text class="ts mid" x="570" y="278" dominant-baseline="central">N : 1</text></g>
+<path class="e flow-path sig" d="M445 300H315"/>
+<path class="e flow-path sig" d="M505 300H635"/>
+</g>
+<g data-s="4" data-packet="none">
+<g class="pill-tag"><rect x="247" y="146" width="76" height="20" rx="10"/><text class="tb mid" x="285" y="156" dominant-baseline="central">payments</text></g>
+<text class="ts mid" x="285" y="180">method, amount</text>
+<text class="ts mid" x="285" y="196">status, paid_at</text>
+<g class="iso iso-db iso-role-data" transform="translate(285 90)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><ellipse cx="0" cy="-2" rx="13" ry="5.5"/><path d="M-13 -2v8c0 3 5.8 5.5 13 5.5S13 9 13 6v-8M-13 2c0 3 5.8 5.5 13 5.5S13 5 13 2"/></g></g>
+<g class="pill-tag"><rect x="153" y="215" width="44" height="20" rx="10"/><text class="ts" x="175" y="225" dominant-baseline="central">N : 1</text></g>
+<path class="e flow-path sig" d="M255 120C200 170 200 250 255 300"/>
+</g>
+<g data-s="5" data-packet="none">
+<g class="pill-tag"><rect x="620" y="146" width="90" height="20" rx="10"/><text class="tb mid" x="665" y="156" dominant-baseline="central">categories</text></g>
+<text class="ts mid" x="665" y="180">name</text>
+<text class="ts mid" x="665" y="196">parent_id (itself)</text>
+<g class="iso iso-db iso-role-data" transform="translate(665 90)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><ellipse cx="0" cy="-2" rx="13" ry="5.5"/><path d="M-13 -2v8c0 3 5.8 5.5 13 5.5S13 9 13 6v-8M-13 2c0 3 5.8 5.5 13 5.5S13 5 13 2"/></g></g>
+<g class="pill-tag"><rect x="693" y="215" width="44" height="20" rx="10"/><text class="ts" x="715" y="225" dominant-baseline="central">N : 1</text></g>
+<path class="e flow-path sig" d="M695 120C750 170 750 250 695 300"/>
+<path class="e flow-path sig" d="M695 72C745 62 745 118 695 108"/>
+</g>
+<g data-s="6" data-packet="none">
+<g class="pill-tag"><rect x="439" y="566" width="72" height="20" rx="10"/><text class="tb mid" x="475" y="576" dominant-baseline="central">reviews</text></g>
+<text class="ts mid" x="475" y="600">rating, body</text>
+<text class="ts mid" x="475" y="616">created_at</text>
+<g class="iso iso-db iso-role-data" transform="translate(475 510)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><ellipse cx="0" cy="-2" rx="13" ry="5.5"/><path d="M-13 -2v8c0 3 5.8 5.5 13 5.5S13 9 13 6v-8M-13 2c0 3 5.8 5.5 13 5.5S13 5 13 2"/></g></g>
+<g class="pill-tag"><rect x="668" y="430" width="44" height="20" rx="10"/><text class="ts mid" x="690" y="440" dominant-baseline="central">N : 1</text></g>
+<g class="pill-tag"><rect x="68" y="430" width="44" height="20" rx="10"/><text class="ts mid" x="90" y="440" dominant-baseline="central">N : 1</text></g>
+<path class="e flow-path sig" d="M505 492C620 470 740 420 695 330"/>
+<path class="e flow-path sig" d="M445 492C250 500 15 440 65 335"/>
+</g>
+<g data-s="7" data-packet="none">
+<path class="e flow-path async" d="M65 282C30 220 160 220 125 282"/>
+<text class="ts mid" x="95" y="255">referred_by</text>
+</g></svg>
+</div>
+<ol class="steps">
+<li data-msg="none" data-state="Tables: 2; Relationships: 1">An order belongs to one customer, and a customer has many orders. The key sits on the many side: orders.customer_id points at customers. “N : 1” reads “many to one”.</li>
+<li data-msg="none" data-state="Tables: 3; Relationships: 1">Products are their own entity. A product’s name and today’s price are facts about the product, so they live in one row here, whichever orders it appears in.</li>
+<li data-msg="none" data-state="Tables: 4; Relationships: 3">An order holds many products and a product is in many orders. order_items has one row per pair, and quantity and unit_price live there because they describe the pair, not either side.</li>
+<li data-msg="none" data-state="Tables: 5; Relationships: 4">An order can have several payments: order 1017 has a failed card and a captured wallet payment. Payments are another many-to-one child of orders.</li>
+<li data-msg="none" data-state="Tables: 6; Relationships: 6">Each product has one category. A category points at its own parent: a table can refer to itself, so a tree of any depth fits in one table.</li>
+<li data-msg="none" data-state="Tables: 7; Relationships: 8">A review links one customer to one product, so it points at both. A UNIQUE constraint on the pair allows one review per customer per product.</li>
+<li data-msg="none" data-state="Tables: 7; Relationships: 9">customers.referred_by points at another customer: the same self-reference, here used for the referral chain from <x-ref to="joins"></x-ref>.</li>
+</ol>
+<figcaption>Every arrow is a foreign key from the table that holds the pointer to the table it points at. The pointer always sits on the “many” side.</figcaption>
+</figure>
+
+<p>Relationships come in three counts. Learn to ask, for every pair of entities, “how many on each side?”</p>
+
+<table>
+<thead><tr><th>Kind</th><th>Plain meaning</th><th>How SQL stores it</th><th>In Jhuri</th></tr></thead>
+<tbody>
+<tr><td><dfn>One-to-many</dfn></td><td>One row on one side, any number on the other</td><td>A foreign key column on the many side</td><td>A customer and their orders; an order and its payments</td></tr>
+<tr><td><dfn>Many-to-many</dfn></td><td>Any number on both sides</td><td>A third table, one row per pair</td><td>Orders and products, through <code>order_items</code></td></tr>
+<tr><td><dfn>One-to-one</dfn></td><td>At most one row on each side</td><td>A foreign key that is also unique (often the primary key)</td><td>Not in the seven tables; see below</td></tr>
+</tbody>
+</table>
+
+<p>The third table of a many-to-many relationship is a <dfn>junction table</dfn>. Its primary key is the pair of ids, which is why the same product cannot appear twice in one order. It is more than glue: <code>quantity</code> and <code>unit_price</code> are facts about a pair (this product in this order), so they can only live there. Ask the question for any new feature: if a fact needs both ids to make sense, it belongs on the junction row.</p>
+<p>A one-to-one relationship is rare, because two entities that always match one to one usually belong in one table. A separate table pays off when a column is large and rarely read, or access to it must be restricted. If Jhuri stored identity documents, it would not widen <code>customers</code> for them.</p>
+
+<pre data-lang="sql" data-kind="illustrative" data-title="A one-to-one table: the key is also the foreign key">
+CREATE TABLE customer_documents (
+  customer_id integer PRIMARY KEY REFERENCES customers (id),  -- one row per customer at most
+  document_ref text NOT NULL
+);
+</pre>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Storing a many-to-many relationship in a single cell or in numbered columns: <code>products = '9,10,11'</code> or <code>product1, product2, product3</code>. You cannot join on it, cannot enforce that the ids exist, and the fourth product needs a schema change. If a relationship can have more than one on both sides, it needs a junction table.</p></div>
+
+<div class="mcq" data-qid="schema-design-q1" data-answer="d">
+<p class="mcq-q">Jhuri adds tags: a product can have several tags (“gift”, “eco”) and a tag labels several products. How do you store it?</p>
+<ol class="mcq-opts">
+<li data-key="a">A <code>tags</code> text column on <code>products</code> holding a comma-separated list.<span class="why">That is a list in a cell. “Which products have the tag gift?” becomes a text search that also matches “gift-wrap”.</span></li>
+<li data-key="b">A <code>product_id</code> column on <code>tags</code>.<span class="why">That makes each tag belong to one product, so “gift” would be stored again for every product that has it.</span></li>
+<li data-key="c">A <code>tag_id</code> column on <code>products</code>.<span class="why">That allows one tag per product, but the need is several.</span></li>
+<li data-key="d">A <code>tags</code> table and a <code>product_tags (product_id, tag_id)</code> junction table.<span class="why">Right. Many on both sides means a junction table, with a primary key on the pair so a tag cannot be attached twice.</span></li>
+</ol>
+</div>
+
+<h2 id="normal-forms">Functional dependencies and the normal forms</h2>
+<p>The anomalies have a precise cause. A <dfn>functional dependency</dfn> means that knowing one column (or set of columns) tells you exactly one value of another. Knowing <code>customer_id</code> tells you the email: <code>customer_id → customer_email</code>. Knowing <code>product_id</code> tells you the product’s name. Knowing <code>(order_id, product_id)</code> tells you <code>quantity</code>. In the sheet, the update anomaly is one dependency copied into every row where its left side appears. The fix is to keep each dependency in a table whose key is its left side.</p>
+<p><dfn>Normalization</dfn> is that fix applied systematically: arranging tables so that every fact is stored once, and the columns of each table depend on its key. The steps are called normal forms. We stop at the third, which is where nearly all practical design stops.</p>
+
+<h3 id="nf1">First normal form: one value per cell</h3>
+<p>A table is in <dfn>first normal form</dfn> (1NF) when every cell holds a single value and there are no repeating columns. Imagine each order stored with its products in one cell.</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="Product ids packed into one cell" data-max="4">
+WITH packed AS (
+  SELECT order_id, string_agg(product_id::text, ',' ORDER BY product_id) AS product_ids
+  FROM order_items
+  GROUP BY order_id
+)
+SELECT order_id, product_ids
+FROM packed
+WHERE order_id IN (1011, 1017, 1030)
+ORDER BY order_id;
+</pre>
+
+<p>It looks tidy. Now ask which orders contain product 1, the pocket router. A text search for <code>'1'</code> also finds 10, 11, 12, 14 and 15.</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="Orders with product 1, by text search and by the real table">
+WITH packed AS (
+  SELECT order_id, string_agg(product_id::text, ',' ORDER BY product_id) AS product_ids
+  FROM order_items
+  GROUP BY order_id
+)
+SELECT (SELECT count(*) FROM packed WHERE product_ids LIKE '%1%') AS by_text_search,   -- ✗ matches 10, 11, 12 …
+       (SELECT count(DISTINCT order_id) FROM order_items WHERE product_id = 1) AS really;
+</pre>
+
+<p>15 orders by text, 2 in fact. The database cannot check that the ids in the cell exist, and cannot count them without parsing text. <code>order_items</code> is Jhuri’s 1NF answer: one row per product in an order.</p>
+
+<h3 id="nf2">Second normal form: the whole key</h3>
+<p>The key of the sheet is <code>(order_id, product_id)</code>. A table is in <dfn>second normal form</dfn> (2NF) when it is in 1NF and every column depends on the <em>whole</em> key, not on part of it. <code>quantity</code> depends on both ids. <code>product_name</code> depends on <code>product_id</code> alone, so it is stored once for every order line of that product. Tea sits on six lines of the sheet.</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="Renaming a product on one line (rolled back afterwards)">
+BEGIN;
+UPDATE order_sheet
+SET product_name = 'Sylhet black tea 500 g'     -- ✗ one line of six
+WHERE product_id = 9 AND order_id = 1001;
+
+SELECT product_name, count(*) AS lines
+FROM order_sheet
+WHERE product_id = 9
+GROUP BY product_name
+ORDER BY product_name;
+ROLLBACK;
+</pre>
+
+<p>The same product now has two names, and the reports that group by name split it in two. The fix is the <code>products</code> table: the name lives there, keyed by <code>product_id</code>, and an order line keeps only the id.</p>
+
+<h3 id="nf3">Third normal form: nothing but the key</h3>
+<p>A table is in <dfn>third normal form</dfn> (3NF) when it is in 2NF and no column depends on another column that is not the key. A product’s category is a fact about the category, not about the product. Put the category’s name beside each product and the name depends on the key only through <code>category_id</code>: <code>id → category_id → category_name</code>. To remember all three: every column depends on <em>the key, the whole key, and nothing but the key</em>.</p>
+
+<pre data-lang="sql" data-run="shop" data-show="none" data-title="A flat copy of products with the category name">
+CREATE TABLE products_flat AS
+SELECT p.id, p.name, p.category_id, c.name AS category_name
+FROM products AS p
+JOIN categories AS c ON c.id = p.category_id;
+</pre>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="A category name stored on every product (rolled back afterwards)">
+BEGIN;
+UPDATE products_flat
+SET category_name = 'Pots and pans'             -- ✗ one product of three
+WHERE id = 5;
+
+SELECT category_id, category_name, count(*) AS products
+FROM products_flat
+WHERE category_id = 5
+GROUP BY category_id, category_name
+ORDER BY category_name;
+ROLLBACK;
+</pre>
+
+<p>Cookware is now also called “Pots and pans”, depending on which product you ask. With a <code>categories</code> table, renaming a category is one <code>UPDATE</code> on one row and every product follows.</p>
+
+<table>
+<thead><tr><th>Form</th><th>Rule</th><th>Without it, on Jhuri</th></tr></thead>
+<tbody>
+<tr><td>1NF</td><td>One value per cell, no repeating columns</td><td>A list of product ids in one cell: text search finds the wrong orders</td></tr>
+<tr><td>2NF</td><td>Every column depends on the whole key</td><td>A product name on every order line: two names for tea</td></tr>
+<tr><td>3NF</td><td>No column depends on a non-key column</td><td>A category name on every product: two names for Cookware</td></tr>
+</tbody>
+</table>
+
+<p>The figure splits the sheet the way the second and third forms ask. Watch what happens to the email.</p>
+
+<script type="text/x-rows" data-id="fig-split-sheet" data-title="Splitting the sheet: the customer is stored once" data-caption="Three sheet rows repeat Ayesha’s email; after the split it is written once and the lines hold only her id. A change to the email is now one row. The product columns would be split off the same way.">
+table sheet "One big sheet": order | cust | name | email | product
+1001 | 1 | Ayesha | ayesha@mail.example | 9
+1001 | 1 | Ayesha | ayesha@mail.example | 10
+1004 | 1 | Ayesha | ayesha@mail.example | 11
+1022 | 10 | Arif | arif@mail.example | 2
+
+result customers "customers": id | name | email
+1 | Ayesha | ayesha@mail.example
+10 | Arif | arif@mail.example
+
+result lines "order lines": order | cust | product
+1001 | 1 | 9
+1001 | 1 | 10
+1004 | 1 | 11
+1022 | 10 | 2
+
+layout: sheet / customers | lines
+step sheet.1 -> customers.1 lines.1 || The first row introduces Ayesha. Her name and email go into customers once, and the line keeps only her id. ## Copies of Ayesha’s email: 1
+step sheet.2 !sheet.2.email -> lines.2 || The same customer again. Her details are already stored, so only the line moves across and the repeated email is dropped. ## Copies of Ayesha’s email: 1
+step sheet.3 !sheet.3.email -> lines.3 || A third line, a third repeat avoided. In the sheet her email is written three times; here it is still written once. ## Copies of Ayesha’s email: 1
+step sheet.4 -> customers.2 lines.4 || Arif is new, so he gets a customers row. If his only order were deleted later, the customers row would stay. ## Copies of Arif’s email: 1
+</script>
+
+<p>The sheet and its scratch copy have done their job. Drop them so the real tables are all that is left.</p>
+
+<pre data-lang="sql" data-run="shop" data-show="none" data-title="Clean up">
+DROP TABLE order_sheet, products_flat;
+</pre>
+
+<div class="mcq" data-qid="schema-design-q2" data-answer="a">
+<p class="mcq-q">A table <code>order_lines (order_id, product_id, quantity, supplier_name)</code> has the key <code>(order_id, product_id)</code>, and <code>supplier_name</code> depends on <code>product_id</code> alone. Which form does it break?</p>
+<ol class="mcq-opts">
+<li data-key="a">Second normal form.<span class="why">Right. A column depends on part of a composite key. Move the supplier to a table keyed by product (or by a supplier id).</span></li>
+<li data-key="b">First normal form.<span class="why">Every cell holds one value, so 1NF is fine.</span></li>
+<li data-key="c">Third normal form.<span class="why">3NF is about dependence on a non-key column. Here the column depends on part of the key, which is the 2NF case.</span></li>
+<li data-key="d">None. It is a valid table.<span class="why">It is valid SQL, but the supplier name repeats on every line of the product and can be changed on one line only.</span></li>
+</ol>
+</div>
+
+<h2 id="copy">Copying on purpose</h2>
+<p>You now know to store each fact once. Jhuri breaks that rule in two columns, deliberately. Both appear in the real data.</p>
+<p>Tea was 350 taka until order 1011 and is 380 from order 1014. The price on <code>products</code> is today’s price; each order line keeps the price the customer paid.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Tea: the price paid and the price today" data-max="6">
+SELECT oi.order_id, oi.unit_price AS paid, p.price AS price_today
+FROM order_items AS oi
+JOIN products    AS p ON p.id = oi.product_id
+WHERE oi.product_id = 9
+ORDER BY oi.order_id;
+</pre>
+
+<p>Order 1011 is one of the older orders. Its total as paid, and the same lines priced at today’s prices, are different numbers.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Order 1011: what was paid, and what today’s prices would make it">
+SELECT sum(oi.quantity * oi.unit_price) AS total_paid,
+       sum(oi.quantity * p.price)       AS total_at_todays_prices
+FROM order_items AS oi
+JOIN products    AS p ON p.id = oi.product_id
+WHERE oi.order_id = 1011;
+</pre>
+
+<p>Order 1011 cost 1,870 taka. Recomputed from today’s prices it would be 1,960, and an invoice that changes whenever the price list does is wrong. So <code>unit_price</code> is not a duplicate of <code>products.price</code>. It is a different fact: the price at the moment of the sale. The same holds for <code>orders.ship_city</code>. Order 1016 is Tanvir’s, who lives in Chattogram, and it shipped to Dhaka. A join to <code>customers.city</code> would report the wrong address, and would report a new one if he moved. The address was agreed once, so it is stored once, on the order.</p>
+<p><dfn>Denormalization</dfn> is storing a value that could be derived or looked up, so that reads are simpler or faster or so that history stays fixed. Used well it is a decision about what you write down and when. Used by accident it is the update anomaly again.</p>
+
+<table>
+<thead><tr><th></th><th>Normalized: store a fact once, look it up</th><th>Denormalized: store a copy</th></tr></thead>
+<tbody>
+<tr><td>Read</td><td>Needs a join</td><td>One table, no join</td></tr>
+<tr><td>Write</td><td>Change one row</td><td>Change every copy, or choose not to</td></tr>
+<tr><td>Risk</td><td>Slower, more complex reads</td><td>Copies that disagree, or history that silently changes</td></tr>
+<tr><td>Right when</td><td>The fact describes the thing today and should change everywhere at once: a customer’s email, a product’s name</td><td>The fact records a moment and must not change: the price paid, the address an order shipped to. Or a summary is read far more than the data behind it changes</td></tr>
+<tr><td>Jhuri example</td><td><code>customers.email</code>, <code>products.name</code>, <code>categories.name</code></td><td><code>order_items.unit_price</code>, <code>orders.ship_city</code>, <code>payments.amount</code></td></tr>
+</tbody>
+</table>
+
+<p>A second kind of copy is a summary. Jhuri does not store an order’s total: it is <code>sum(quantity * unit_price)</code> over its lines. But <code>payments.amount</code> repeats that number, because it is what the card was charged, and a charge must not move if a line is edited later. A product’s average rating could likewise be a column updated when a review arrives, instead of an <code>avg()</code> over <code>reviews</code> on every page view. That buys faster reads and costs a rule: whoever writes a review must update the summary in the same transaction (<x-ref to="transactions"></x-ref>), or the two drift apart. Start normalized. Add a copy when you can name the read it speeds up or the moment it freezes, and who keeps it right.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> An invoice keeps the price, the tax rate and the postal address of the day it was issued. Reissue it a year later and it must read the same, even though the catalog and the customer’s address have changed. The invoice is a snapshot, so copying is correct.</p></div>
+
+<div class="note production"><p><span class="label">In real life.</span> A user renames their profile and the new name appears in comments, lists and the header at once, because every screen reads one row. Yet the receipt from last year still shows the old name, because the receipt copied it when it was issued. Both behaviors are good design, and one app often has both. The question for each column is “should this follow the thing, or remember the moment?”</p></div>
+
+<h2 id="keys">Choosing keys and letting constraints carry the rules</h2>
+<p>Every table needs a key that identifies a row and never changes. Jhuri uses a <em>surrogate key</em>, a generated <code>id</code>, for each table, and keeps the natural identifiers (<code>sku</code>, <code>email</code>) as <code>UNIQUE</code> columns (<x-ref to="tables-keys-types"></x-ref> explains both). The reason is the foreign key. An order line stores <code>product_id</code>, and if it stored the sku instead, renaming a sku would mean rewriting every line that mentions it. A key that is a fact about the world will eventually need correcting. A generated one does not.</p>
+<p>The next idea is the one that makes the design more than a diagram: the database should refuse what the design forbids. A foreign key guarantees that the values in a column match a row of another table. A <code>CHECK</code> restricts a column to what a Boolean expression allows, and <code>UNIQUE</code> rejects a second row with the same value. Try to put a line on order 1030 for a product that does not exist.</p>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-title="The foreign key refuses a product that does not exist">
+INSERT INTO order_items (order_id, product_id, quantity, unit_price)
+VALUES (1030, 99, 1, 1100);
+</pre>
+
+<p>Change <code>99</code> to <code>13</code> and the insert works: the desk lamp exists, even though no one has ordered it. Change <code>quantity</code> to 0 and the <code>CHECK (quantity > 0)</code> refuses it. In the sheet the rules lived in someone’s head. Here every program that writes to the schema must obey them. The default behavior also protects you from the deletion anomaly: PostgreSQL’s default for a foreign key is <code>NO ACTION</code>, so deleting a customer who still has orders is refused unless you chose otherwise (<x-ref to="changing-data"></x-ref> covers <code>CASCADE</code>).</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Using an email address or a phone number as the primary key because it is unique today. People change both. Every table that references the key must then change too, and any copy that you missed becomes an orphan.</p></div>
+
+<h2 id="design">A worked design: wishlists</h2>
+<p>Jhuri wants customers to save products they might buy. Ask the same questions. The entities, customers and products, exist. A customer saves many products and a product is saved by many customers, so a junction table. Its own fact: when it was saved. Its key: the pair, so a product cannot be saved twice. What the database must refuse: a wishlist for a customer or product that does not exist.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="A wishlist as a junction table">
+CREATE TABLE wishlist_items (
+  customer_id integer NOT NULL REFERENCES customers (id) ON DELETE CASCADE,
+  product_id  integer NOT NULL REFERENCES products (id),
+  added_on    date    NOT NULL DEFAULT '2026-10-29',
+  PRIMARY KEY (customer_id, product_id)
+);
+
+INSERT INTO wishlist_items (customer_id, product_id)
+VALUES (11, 13), (11, 16), (12, 13);
+
+SELECT c.name, p.name AS product, w.added_on
+FROM wishlist_items AS w
+JOIN customers AS c ON c.id = w.customer_id
+JOIN products  AS p ON p.id = w.product_id
+ORDER BY c.id, p.id;
+</pre>
+
+<p>Shirin and Joy have never ordered, and the lamp and scarf have never been bought, yet the data fits without a single <code>NULL</code>: the insertion anomaly is gone. <code>ON DELETE CASCADE</code> means deleting a customer deletes their wishlist rows as well, which is right for a list that is only theirs. There is no such rule for products: removing a product that people saved should be a deliberate step. Try inserting <code>(11, 13)</code> again and read the error.</p>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-title="The same product twice">
+INSERT INTO wishlist_items (customer_id, product_id)
+VALUES (11, 13);
+</pre>
+
+<div class="exercise" data-best="c">
+<h4>Adding coupons</h4>
+<p>Marketing wants coupon codes. A coupon has a code, a percentage and an expiry date. A customer can use at most one coupon on an order, many orders can use the same coupon, and the discount on a delivered order must never change when marketing later edits or ends the coupon. Which design do you ship?</p>
+<ol class="ex-options">
+<li data-key="a">Add <code>coupon_code</code>, <code>coupon_percent</code> and <code>coupon_expires</code> to <code>orders</code>.<div class="ex-note">The rules of one coupon are repeated on every order that used it. Fixing a wrong percentage is many updates.</div></li>
+<li data-key="b">A <code>coupons</code> table, and <code>orders.coupon_id</code> pointing at it. Compute discounts from the coupon when needed.<div class="ex-note">Stores each coupon once, but history now follows the coupon. Change 10% to 20% and every old order using it changes its total.</div></li>
+<li data-key="c">A <code>coupons</code> table, <code>orders.coupon_id</code> (nullable) and <code>orders.discount</code> in taka, copied when the order is placed.<div class="ex-note">The rules live once in <code>coupons</code>. The amount given is a snapshot on the order, like <code>unit_price</code>. The cost is one more column, and the app must write it with the order.</div></li>
+<li data-key="d">A <code>coupons</code> table and a junction table <code>order_coupons (order_id, coupon_id)</code>.<div class="ex-note">The right shape for many coupons per order, which is not the requirement. It adds a join, and without a stored discount it has option B’s history problem.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>“At most one coupon per order” makes it one-to-many: the foreign key goes on <code>orders</code>, and <code>NULL</code> means no coupon. The rules of a coupon are today’s facts and live once. The discount given is a fact about the moment of sale, so it is copied, as <code>unit_price</code> is.</p>
+<h5>When this changes</h5>
+<p>If an order could carry several coupons, option D becomes correct, and the discount belongs on the junction row, since it describes the pair.</p>
+</div>
+</div>
+
+<div class="note interview"><p><span class="label">In an interview.</span> “Normalize so each fact lives in one place and the database can enforce the links between facts. Denormalize on purpose when a value must freeze a moment, like the price on an order line, or when a measured read cost justifies keeping a summary, and say who keeps the copy correct.”</p></div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="tables-keys-types"></x-ref>: keys and foreign keys are the tools every relationship in this chapter is built from.</li>
+<li><x-ref to="joins"></x-ref>: a normalized schema is put back together with joins, and a junction table means two of them.</li>
+<li><x-ref to="changing-data"></x-ref>: constraints and <code>CASCADE</code>, which carry the schema’s rules in practice.</li>
+<li><x-ref to="mongodb"></x-ref>: the same shop with embedded documents, where some of what this chapter forbids becomes the design.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A single wide table repeats facts. That causes three failures: an update anomaly (copies disagree), an insertion anomaly (a fact has no row) and a deletion anomaly (deleting one fact removes another).</li>
+<li>Find the entities, make a table for each, and keep each fact in the table of the thing it describes.</li>
+<li>One-to-many is a foreign key on the many side. Many-to-many is a junction table, whose own columns hold facts about the pair, such as <code>quantity</code>.</li>
+<li>1NF: one value per cell. 2NF: every column depends on the whole key. 3NF: nothing depends on a non-key column. Ask “if this changes, how many rows must change?”</li>
+<li>Copy a value on purpose when it records a moment (<code>unit_price</code>, <code>ship_city</code>) or a measured read cost justifies a summary, and decide who keeps the copy correct.</li>
+<li>Use generated ids as keys, keep natural identifiers <code>UNIQUE</code>, and let foreign keys, <code>CHECK</code> and <code>UNIQUE</code> enforce the rules in the database.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why is <code>unit_price</code> on <code>order_items</code> not a violation of third normal form, even though <code>products.price</code> holds a price?</summary><p>They are two facts. <code>products.price</code> is the price today; <code>unit_price</code> is the price at the moment of the sale and depends on the order line (this product in this order). It does not depend on <code>products.price</code>, because the latter changes and the former must not.</p></details>
+<details><summary>A table <code>customers_and_cities (id, name, city, city_population)</code> has key <code>id</code>. Which form does it break and what do you do?</summary><p>Third normal form: <code>city_population</code> depends on <code>city</code>, a non-key column. Move it to a <code>cities</code> table keyed by city and keep only the city (or its id) on the customer row. Changing a population is then one update.</p></details>
+<details><summary>Order 1016 ships to Dhaka and its customer lives in Chattogram. Why does <code>ship_city</code> stay on <code>orders</code> instead of being looked up from <code>customers.city</code>?</summary><p>It is a different fact: where this order went. If it were looked up, the order would show the customer’s current city, which differs from the one used for delivery, and would change when the customer moves. A fact recorded at a moment belongs to the record of that moment.</p></details>
+<details><summary>Deleting Arif’s only order on the one big sheet also deleted Arif. What in the normalized design stops that?</summary><p>His name and email live in a <code>customers</code> row, separate from his order. Deleting the order lines removes only the order. The customer row stays, and the foreign key from <code>orders</code> would stop you from deleting the customer while orders still pointed at him (the default <code>NO ACTION</code>).</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/ddl-constraints.html">PostgreSQL documentation: Constraints</a>, on check, unique and primary key constraints, foreign keys and the <code>ON DELETE</code> actions.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/sql-createtableas.html">PostgreSQL documentation: CREATE TABLE AS</a>, for how the new table takes its columns and why it does not track its source tables.</li>
+</ol></section>

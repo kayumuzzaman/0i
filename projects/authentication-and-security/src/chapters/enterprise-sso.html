@@ -1,0 +1,580 @@
+<!--meta
+{ "description": "Enterprise SSO for a multi-tenant SaaS: federation and trust configuration, SAML 2.0 message by message (AuthnRequest, Response, assertion, bindings, signature validation, XML signature wrapping), SP-initiated versus IdP-initiated SSO, OIDC federation, and why federation is not authorization.",
+  "lede": "Acme wants its employees to sign in through Acme’s SAML identity provider, Globex through its OpenID Connect provider, and both want leavers locked out the same day. This chapter makes id.worksphere.example a federation broker, traces a SAML login and an OIDC federation through every redirect, takes an assertion apart check by check, walks through the signature wrapping attack, and draws the line between who a user is and what they may do.",
+  "stage": "stage 4",
+  "updated": "2026-10-27" }
+-->
+
+<h2 id="why">Two enterprise customers, two identity providers</h2>
+<p>At the end of Part III WorkSphere has one login system. <code>id.worksphere.example</code> verifies passwords and second factors, the web app (<code>ws-web</code>) and the mobile app (<code>ws-mobile</code>) are OpenID Connect clients of it, and the web app keeps its own server-side session after login, exactly as in Part I. Every person who signs in to WorkSphere has a WorkSphere password.</p>
+<p>Leo brings two contracts to the Monday meeting. Acme Corp has 4,000 employees and runs a SAML 2.0 identity provider. Globex runs an OpenID Connect provider. Both security questionnaires contain the same three lines: employees must sign in with the company account, WorkSphere must not hold their passwords, and when someone leaves, access must end the same day.</p>
+<div class="dialogue">
+<p data-who="Leo">Acme’s pilot starts in six weeks. Their IT team asked for our SAML metadata URL.</p>
+<p data-who="Maya">Can we add a SAML library to the web app and a second one to the mobile app?</p>
+<p data-who="Daniel">Then every client learns SAML and every client learns OIDC for Globex. What would make us revisit that in a year, when the third customer brings a third provider?</p>
+<p data-who="Nina">And the questionnaire says “the same day”. Today, when Acme disables an employee, our side does not hear about it at all.</p>
+</div>
+
+<h3 id="sequence">The decision, step by step</h3>
+<ol>
+<li><b>Current state.</b> One IdP, local passwords for every user, global users with per-workspace memberships (ADR-001A), per-workspace session policy enforced at access time (ADR-002).</li>
+<li><b>Observed behavior.</b> Acme employees already use a WorkSphere password on the trial. Acme IT cannot enforce its MFA policy on it, cannot see sign-ins, and cannot end access. Two people who left Acme in the trial period still had working accounts a month later.</li>
+<li><b>New requirement.</b> Sign-in through the customer’s IdP (SAML for Acme, OIDC for Globex); no WorkSphere password for those employees; loss of access on the day someone leaves.</li>
+<li><b>Failure of the current design.</b> Local passwords cannot satisfy the first two lines by definition, and nothing in WorkSphere learns about leavers, so the third depends on a workspace admin remembering.</li>
+<li><b>Alternatives.</b> (A) Keep local passwords and give customers a bulk “remove member” tool. (B) Teach each WorkSphere app SAML and OIDC directly. (C) Make <code>id.worksphere.example</code> a federation broker: it is the SAML service provider for Acme and an OIDC relying party of Globex, and the apps keep speaking OIDC to it. (D) Buy a separate SSO broker service in front of the IdP.</li>
+<li><b>Decision criteria.</b> Customer IdP compatibility, number of places that parse security-critical XML, effect on existing clients and local accounts, operational burden per new customer, and the time until a leaver loses access.</li>
+<li><b>Decision.</b> C, recorded below. The off-the-shelf IdP already supports inbound SAML and OIDC connections; that is a configuration task, not a new system.</li>
+<li><b>Flow before and after.</b> <x-fig to="fig-broker"></x-fig>.</li>
+<li><b>Consequences.</b> One component parses SAML. The apps do not change. A per-workspace connection becomes a new object to configure, monitor and renew. The IdP becomes the place where external identities are mapped to WorkSphere users, which <x-ref to="provisioning-and-linking"></x-ref> designs.</li>
+<li><b>When the choice would differ.</b> A single application with one enterprise customer can terminate SAML in the app with a maintained library. If the IdP product could not federate, option D would beat building SAML support in-house.</li>
+</ol>
+
+<figure class="fig wide swap" id="fig-broker">
+<div class="frame">
+<svg class="dg" viewBox="0 -8 720 330" role="img" aria-labelledby="fig-broker-t fig-broker-d">
+<title id="fig-broker-t">WorkSphere’s IdP before and after it becomes a federation broker</title>
+<desc id="fig-broker-d">The web app and the mobile app talk OpenID Connect to id.worksphere.example in both scenes. In the first scene Acme and Globex employees sign in with WorkSphere passwords and leavers are removed by hand. In the second scene id.worksphere.example accepts SAML assertions from Acme’s IdP and ID tokens from Globex’s IdP, keeps local passwords for Studio North, and receives joiners and leavers from Acme over SCIM.</desc>
+<g class="pill-tag"><rect x="25.2" y="17.875" width="139.6" height="37" rx="10"/></g><g class="iso iso-role-security" transform="translate(95 65) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><path d="M-9 -2v-6a9 9 0 0 1 18 0v6"/><rect x="-12" y="-2" width="24" height="16" rx="3"/><circle cx="0" cy="5" r="2"/><path d="M0 7v3"/></g></g><text data-pill-lbl class="tb mid" x="95" y="28.875">Web app</text><text data-pill-lbl class="ts mid" x="95" y="43.875">ws-web, own session</text>
+<g class="pill-tag"><rect x="38" y="177.875" width="114" height="37" rx="10"/></g><g class="iso iso-role-client" transform="translate(95 225) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><circle cx="0" cy="-6" r="5"/><path d="M-10 10c0-5.5 4.5-9 10-9s10 3.5 10 9"/></g></g><text data-pill-lbl class="tb mid" x="95" y="188.875">Mobile app</text><text data-pill-lbl class="ts mid" x="95" y="203.875">ws-mobile, PKCE</text>
+<g class="pill-tag"><rect x="259.6" y="82.875" width="190.8" height="52" rx="10"/></g><g class="iso iso-role-security" transform="translate(355 145) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><circle cx="0" cy="-6" r="5"/><path d="M-10 10c0-5.5 4.5-9 10-9s10 3.5 10 9"/></g></g><text data-pill-lbl class="tb mid" x="355" y="93.875">id.worksphere.example</text>
+<path class="e sig both flow-path" d="M170 65L260 125"/><path class="e sig both flow-path" d="M170 225L260 165"/>
+<text class="ts end" x="250" y="148">OIDC, unchanged</text>
+<g data-scene="before">
+<text data-pill-lbl class="ts mid" x="355" y="108.875">passwords for every user</text>
+<g class="pill-tag"><rect x="536.3" y="82.875" width="152.4" height="52" rx="10"/></g><g class="iso iso-role-edge" transform="translate(612.5 145) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><path d="M-16 6c-5 0-7-4-5-8 1-3 5-5 8-3C-9 -9 -5 -12 -1 -11c4 1 6 4 5 8 4 0 7 3 6 7-1 3-4 4-8 4h-18"/></g></g><text data-pill-lbl class="tb mid" x="612" y="93.875">Acme and Globex staff</text><text data-pill-lbl class="ts mid" x="612" y="108.875">WorkSphere passwords</text><text data-pill-lbl class="ts mid" x="612" y="123.875">offboarded by hand</text>
+<g data-s="1"><path class="e fault flow-path" d="M520 145H450"/><text class="ts mid" x="612" y="202">1. a second password to remember</text></g>
+<g data-s="2" data-packet="none"><text class="ts mid" x="612" y="294">2. leavers keep access until</text><text class="ts mid" x="612" y="309">someone removes them</text></g>
+<g data-s="3" data-packet="none"><text class="ts mid" x="370" y="208">3. no link to the customer’s directory</text></g>
+</g>
+<g data-scene="after" class="alt">
+<text data-pill-lbl class="ts mid" x="355" y="123.875">broker: SAML SP and OIDC RP</text>
+<g class="pill-tag"><rect x="587.9" y="7.875" width="69.2" height="37" rx="10"/></g><g class="iso iso-role-security" transform="translate(622.5 55) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><path d="M-9 -2v-6a9 9 0 0 1 18 0v6"/><rect x="-12" y="-2" width="24" height="16" rx="3"/><circle cx="0" cy="5" r="2"/><path d="M0 7v3"/></g></g><text data-pill-lbl class="tb mid" x="622" y="18.875">Acme IdP</text><text data-pill-lbl class="ts mid" x="622" y="33.875">SAML 2.0</text>
+<g class="pill-tag"><rect x="568.7" y="97.875" width="107.6" height="37" rx="10"/></g><g class="iso iso-role-edge" transform="translate(622.5 145) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><path d="M-16 6c-5 0-7-4-5-8 1-3 5-5 8-3C-9 -9 -5 -12 -1 -11c4 1 6 4 5 8 4 0 7 3 6 7-1 3-4 4-8 4h-18"/></g></g><text data-pill-lbl class="tb mid" x="622" y="108.875">Globex IdP</text><text data-pill-lbl class="ts mid" x="622" y="123.875">OpenID Connect</text>
+<g class="pill-tag"><rect x="549.5" y="187.875" width="146" height="37" rx="10"/></g><g class="iso iso-role-data" transform="translate(622.5 235) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph">db</g></g><text data-pill-lbl class="tb mid" x="622" y="198.875">Local login</text><text data-pill-lbl class="ts mid" x="622" y="213.875">Studio North, no SSO</text>
+<g data-s="1"><path class="e sig flow-path" d="M540 55L450 120"/><text class="ts end" x="500" y="60">1. SAML assertion</text></g>
+<g data-s="2"><path class="e sig flow-path" d="M540 145H450"/><text class="ts mid" x="495" y="137">2. ID token</text></g>
+<g data-s="3"><path class="e store flow-path" d="M540 235L450 170"/><text class="ts mid" x="465" y="234">3. local password</text></g>
+<g data-s="4" data-packet="none"><text class="ts mid" x="355" y="254">4. SCIM pushes joiners and leavers</text><text class="ts mid" x="355" y="227">(Chapter 21)</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="before" data-label="Before: local passwords">
+  <li data-msg="second password">Acme and Globex employees sign in with a WorkSphere password, a second credential their IT teams cannot see, rotate or put under their MFA policy.</li>
+  <li data-msg="none">When someone leaves Acme, their Acme account is disabled, but their WorkSphere account keeps working until a workspace admin remembers to remove it.</li>
+  <li data-msg="none">Nothing connects id.worksphere.example to the customer’s directory, so every joiner, mover and leaver is manual work for a workspace admin.</li>
+</ol>
+<ol class="steps" data-scene="after" data-label="After: federation broker">
+  <li data-msg="SAML assertion">Acme’s IdP authenticates its employees and sends a signed assertion to id.worksphere.example, which acts as the SAML service provider for Acme.</li>
+  <li data-msg="ID token">Globex’s IdP does the same over OpenID Connect. Here id.worksphere.example is an ordinary relying party of Globex, with its own client registration.</li>
+  <li data-msg="local password">Studio North keeps local passwords and MFA at id.worksphere.example. Federation is configured per workspace; nobody else is migrated.</li>
+  <li data-msg="none">Acme also pushes joiners and leavers over SCIM. The web and mobile apps change nothing: they still speak OIDC to the same issuer and receive the same tokens.</li>
+</ol>
+<figcaption>The apps’ arrows are identical in both scenes. All of the new protocol surface sits in one component, and the apps still receive ID tokens with <code>iss=https://id.worksphere.example</code> and <code>sub=u_42</code>, whichever upstream IdP authenticated the user.</figcaption></figure>
+
+<div class="note brief"><p><span class="label">ADR-SSO-1: Federate at the IdP, not in the apps.</span> <b>Context.</b> Acme requires SAML 2.0, Globex requires OIDC, both require that leavers lose access the same day. <b>Decision.</b> <code>id.worksphere.example</code> holds one inbound connection per customer workspace (SAML service provider for Acme, OIDC relying party for Globex). Apps keep talking OIDC to it and never parse SAML. A workspace may require SSO for its members; email domains used for routing must be verified by DNS. Unsolicited (IdP-initiated) SAML responses are disabled. Authorization stays in WorkSphere: federation says who, memberships say what. <b>Consequences.</b> One SAML parser to patch; certificates and metadata per connection to monitor; the IdP is now in the login path of customers’ own IdPs, so their outages become our support tickets. <b>Revisit when.</b> A customer’s IdP supports neither protocol in a way the product accepts, or the number of connections makes per-connection configuration an operational burden that a dedicated broker would remove.</p></div>
+
+<h2 id="federation">Federation and trust relationships</h2>
+<p><x-ref to="identity-and-access"></x-ref> defined identity federation: one party accepts another party’s authentication of a user through a configured trust relationship. <dfn>Single sign-on</dfn> is the user-visible result: one authentication at an identity provider gives access to several applications without signing in to each. The two are often used as synonyms. They are not. SSO can exist inside one company without federation (one IdP, many internal apps), and federation can exist without much SSO (a user who only ever uses one federated app).</p>
+<p>Before any message flows, both sides configure the trust out of band. This is the part of enterprise SSO that takes calendar time, because a person at the customer has to do it.</p>
+<table>
+<thead><tr><th>What is exchanged</th><th>Acme (SAML 2.0)</th><th>Globex (OpenID Connect)</th></tr></thead>
+<tbody>
+<tr><th>WorkSphere’s identifier at the customer</th><td>SP entity ID <code>https://id.worksphere.example/saml/acme</code></td><td>Client ID <code>worksphere-broker</code>, registered at Globex</td></tr>
+<tr><th>Customer’s identifier at WorkSphere</th><td>IdP entity ID <code>https://idp.acme.example/saml</code></td><td>Issuer <code>https://login.globex.example</code></td></tr>
+<tr><th>Where responses are delivered</th><td>Assertion Consumer Service (ACS) URL <code>https://id.worksphere.example/saml/acme/acs</code>, POST binding</td><td>Redirect URI <code>https://id.worksphere.example/federation/globex/callback</code></td></tr>
+<tr><th>Signing keys</th><td>Acme’s X.509 signing certificate, from Acme’s metadata, pinned in the connection</td><td>Globex’s JWKS, found through its discovery document</td></tr>
+<tr><th>How it is published</th><td>SAML metadata XML (<code>EntityDescriptor</code>) in each direction</td><td><code>/.well-known/openid-configuration</code> at Globex; client registration by Globex IT</td></tr>
+<tr><th>Secret material</th><td>None needed for SP-initiated POST responses; optionally a WorkSphere key to sign AuthnRequests</td><td>A client credential for <code>worksphere-broker</code> (<code>private_key_jwt</code> where Globex supports it)</td></tr>
+<tr><th>Who renews what</th><td>Acme rotates its signing certificate: WorkSphere must load the new one before the switch</td><td>Globex rotates keys in its JWKS: automatic, if the broker refreshes the JWKS on unknown <code>kid</code></td></tr>
+</tbody>
+</table>
+<p>Each connection is also bound to one WorkSphere workspace (<code>w_acme</code>, <code>w_globex</code>) and a set of verified email domains. That binding is what keeps Acme’s IdP from vouching for anyone outside Acme, and it is WorkSphere configuration, not something either protocol provides.</p>
+
+<div class="note production"><p><span class="label">In production.</span> The most common enterprise SSO outage is a certificate rotation. Acme’s IdP starts signing with a new certificate on a Tuesday morning, the connection still pins the old one, and every Acme employee sees “sign-in failed”. The broker supports two pinned certificates per connection, the connection page shows the certificate’s expiry date, and an alert fires 30 days before it. Where a customer publishes metadata at a stable HTTPS URL, the broker refreshes it daily, but only from that configured URL, so a document cannot nominate its own trust anchor.</p></div>
+
+<h2 id="saml">SAML 2.0, message by message</h2>
+<p><dfn>SAML</dfn> (Security Assertion Markup Language) 2.0 is an OASIS standard from March 2005 for exchanging authentication and attribute statements between organizations as signed XML. It predates OAuth 2.0 by seven years and is still the protocol most enterprise IdPs support most completely. It defines two main roles. The identity provider authenticates the user. The <dfn>service provider</dfn> is the party that consumes the IdP’s statement and grants access, the SAML counterpart of an OIDC relying party. For Acme, the service provider is <code>id.worksphere.example</code>, not the web app.</p>
+<p>The statement itself is an <dfn>assertion</dfn>: a signed XML document in which an issuer states facts about a subject, such as “Acme authenticated this user at 09:14 with a password and a second factor, and these are her attributes”, valid for a stated audience and time window. An assertion plays the role an ID token plays in OIDC. It travels inside a protocol message, the <code>&lt;Response&gt;</code>, which answers an <code>&lt;AuthnRequest&gt;</code>.</p>
+
+<h3 id="flow">The SP-initiated flow</h3>
+<p>Dana is a member of Acme’s workspace and signs in from her laptop. The scenes show the success path, then three responses the broker must reject: one that arrives too late, one meant for a different service provider, and a forged one built with XML signature wrapping (taken apart in <a href="#xsw">its own section</a>). Watch the readout: it shows what the broker holds after each step.</p>
+
+<script type="text/x-seq" data-id="fig-saml-sp" data-title="SP-initiated SAML SSO through the WorkSphere broker" data-caption="The browser carries every SAML message, so the broker can trust nothing about delivery. Each check in step 10 answers a different question: who signed it, which element was signed, whether it was for us, whether it is still fresh, and whether we asked for it." data-scenes="ok=Valid response|late=Expired assertion|aud=Audience mismatch|xsw=Signature wrapping">
+actors: Browser | app.worksphere.example | id.worksphere.example | Acme IdP
+boundary: id.worksphere.example
+[ok late aud] Browser -> app.worksphere.example : GET /projects @ GET /projects || Dana opens WorkSphere. The web app finds no session and starts an ordinary OIDC login, as in Chapter 16. It knows nothing about SAML. ## Browser: no WorkSphere session; Broker pending: none
+[ok late aud] app.worksphere.example --> Browser : 302 to id.worksphere /authorize @ 302 /authorize || The authorization request carries <code>client_id=ws-web</code>, PKCE, <code>state</code>, <code>nonce</code> and <code>login_hint=dana@acme.example</code>.
+[ok late aud] Browser -> id.worksphere.example : GET /authorize @ GET /authorize || The browser follows the redirect. The broker receives an ordinary OIDC authorization request from its own client, ws-web.
+[ok late aud] note id.worksphere.example : route to Acme connection || <code>acme.example</code> is a verified domain of workspace <code>w_acme</code>, which requires SSO. The broker will not show a password form for this address.
+[ok late aud] id.worksphere.example --> Browser : 302 Acme /sso?SAMLRequest=… @ SAMLRequest || HTTP-Redirect binding: the AuthnRequest is deflated, base64-encoded and URL-encoded. Its ID <code>_r81</code> is stored as pending, tied to this browser. ## Broker pending: _r81 for this browser, 5 min
+[ok late aud] Browser -> Acme IdP : GET /sso?SAMLRequest&RelayState @ AuthnRequest _r81 || The browser carries the AuthnRequest to Acme’s single sign-on endpoint. RelayState holds only an opaque handle, never a URL.
+[ok late aud] note Acme IdP : Dana signs in at Acme (MFA) || Acme’s password policy and second factor apply. WorkSphere never sees the Acme credential and cannot tell how strong it was except from the assertion.
+[ok] Acme IdP --> Browser : auto-POST form: SAMLResponse @ SAMLResponse || HTTP-POST binding: a self-submitting HTML form. The Response answers <code>_r81</code>, and its assertion is signed with Acme’s key.
+[late] Acme IdP --> Browser : form, but the laptop sleeps @ SAMLResponse || The response is generated at 09:14:30, valid until 09:19:30. Dana closes the lid before the form submits and reopens it twelve minutes later.
+[aud] Acme IdP --> Browser : response for another SP {err} @ SAMLResponse || A misconfigured tile at Acme sends a response whose assertion names Acme’s CRM, <code>https://crm.acme.example</code>, as its audience. An attacker who captured such an assertion would try the same.
+[ok late aud] Browser -> id.worksphere.example : POST /saml/acme/acs @ POST SAMLResponse || The browser submits the form to the ACS URL. Everything in it is attacker-controllable in transit through the browser, so the broker validates every part.
+[ok] note id.worksphere.example : every check passes {ok} || The signature verifies with Acme’s pinned certificate and covers the assertion that is read. Audience, Recipient, Destination, time window and <code>_r81</code> all match. ## Broker pending: _r81 used; Assertion IDs seen: _a77
+[late] note id.worksphere.example : expired at 09:19:30 {err} || The broker’s clock reads 09:26:40. Even with 60 seconds of allowed skew, the delivery window closed seven minutes ago. ## Broker pending: _r81 expired
+[aud] note id.worksphere.example : audience is another SP {err} || The signature is valid and genuine. It does not matter: the assertion was addressed to a different service provider, so this one must refuse it.
+[late aud] id.worksphere.example --> Browser : 400 sign-in failed, try again {err} @ 400 try again || A generic page with a retry button that starts a fresh request. The precise reason goes to the connection’s log with a request ID, where Acme’s IT can be shown it.
+[ok] id.worksphere.example --> Browser : 302 app…/auth/callback?code @ 302 with code || From here on it is the OIDC flow of Chapter 16. The ID token says <code>iss=https://id.worksphere.example</code>, <code>sub=u_42</code>, plus the upstream connection.
+[ok] Browser -> app.worksphere.example : GET /auth/callback?code&state @ code + state || The web app checks state against its login transaction cookie and redeems the code at the broker, as in Chapter 16.
+[ok] app.worksphere.example --> Browser : 303 /projects + Set-Cookie {ok} @ Set-Cookie ws_sid || The web app creates its own session as in Part I. The session records that this login came through the Acme connection, which the workspace’s SSO policy checks later. ## Browser: __Host-ws_sid for Dana
+[xsw] note Browser : Eve holds a signed response for her own Acme account {err} || Eve has a low-privilege Acme contractor account. Signing in once gives her a genuine signed response naming herself.
+[xsw] note Browser : she adds an unsigned assertion naming Priya {err} || She moves the signed assertion into an unused element and inserts a forged one, naming Priya, where an application expects the assertion to be.
+[xsw] Browser -> id.worksphere.example : POST /saml/acme/acs (wrapped) {err} @ POST wrapped response || The signature in the document is still mathematically valid: the bytes it covers have not changed.
+[xsw] note id.worksphere.example : unsigned assertion: reject {ok} || The library verifies the signature, then uses only the element that the signature’s reference resolves to. The forged assertion is outside it, so the response is refused.
+[xsw] id.worksphere.example --> Browser : 400 sign-in failed {ok} @ 400 || The attempt is logged with both assertion IDs and raised as a security event, because a wrapped document is never an accident.
+</script>
+
+<p>The same login on the wire. Values are fictional and the encoded parts are shortened.</p>
+<pre data-lang="http" data-kind="trace" data-title="HTTP-Redirect binding to Acme, HTTP-POST binding back">
+# 1. The broker sends the browser to Acme with a deflated, base64, URL-encoded AuthnRequest
+HTTP/1.1 302 Found
+Location: https://idp.acme.example/sso?SAMLRequest=fZJNT8MwDIb%2FSuV7l3Vfg2gtGpsQk%2FiY1sKBC0pTj0akSYndAf%2BebF0EXHqM7ffNY8tLUq1VnVxxaEJ1uP7kNp1p7wNFAgsNbOVNrJaSdaiPgg0CDK8rBj2CzSUgrb6YOkwQTUJRW3KMexkD0lcA8W5n2aBL4DwGyuEXAMPmUF0K8fbhrNpf2y4FFfPHm6Hz19hn7a1rzeT7a0wx5BbK0Fq%2BEXAMPLE&amp;RelayState=k7Q2&amp;SigAlg=http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha256&amp;Signature=EXAMPLE-not-a-signature
+Cache-Control: no-cache, no-store
+Pragma: no-cache
+
+# 2. Acme authenticates Dana, then returns a self-submitting form
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+Cache-Control: no-cache, no-store
+
+&lt;form method="post" action="https://id.worksphere.example/saml/acme/acs"&gt;
+  &lt;input type="hidden" name="SAMLResponse" value="PHNhbWxwOlJlc3BvbnNlIHhtbG5zOnNhbWxwPSJ1cm46b2FzaXM6...EXAMPLE"&gt;
+  &lt;input type="hidden" name="RelayState" value="k7Q2"&gt;
+&lt;/form&gt;&lt;script&gt;document.forms[0].submit()&lt;/script&gt;
+
+# 3. The browser posts it to the broker's Assertion Consumer Service
+POST /saml/acme/acs HTTP/1.1
+Host: id.worksphere.example
+Origin: https://idp.acme.example
+Content-Type: application/x-www-form-urlencoded
+
+SAMLResponse=PHNhbWxwOlJlc3BvbnNlIHhtbG5zOnNhbWxwPSJ1cm46b2FzaXM6...EXAMPLE&amp;RelayState=k7Q2
+</pre>
+<ul>
+<li><b>Two bindings, one per direction.</b> The request is small, so it fits in a URL (HTTP-Redirect binding). The response carries a signed XML document that is too large for a URL, so it travels as a form field (HTTP-POST binding). The Web Browser SSO Profile forbids the Redirect binding for the response. A third binding, HTTP-Artifact, sends only a reference and lets the SP fetch the message over a back channel; it is less common and Acme does not use it.</li>
+<li><b>The Redirect binding removes the XML signature.</b> If the request is signed, the signature covers the query string instead, carried in <code>SigAlg</code> and <code>Signature</code>. WorkSphere signs its AuthnRequests because Acme’s IdP asks for it in metadata; an unsigned request is legal and common.</li>
+<li><b><code>RelayState</code> is limited to 80 bytes and should be integrity protected.</b> The broker puts an opaque handle there, never a URL. Where to go after login is stored server-side with the pending request, which avoids an open redirect.</li>
+<li><b>The ACS receives a cross-site POST.</b> That is how the binding works, so the ACS cannot use the origin check from <x-ref to="http-browsers-and-trust"></x-ref>. The defense against forged or injected responses is the message validation below. The broker’s login-transaction cookie must be <code>SameSite=None; Secure</code> to arrive on this POST, which is one reason it is short-lived and holds only a handle.</li>
+</ul>
+
+<h3 id="assertion">Inside the Response</h3>
+<p>The decoded Response, trimmed to the parts that carry security decisions:</p>
+<pre data-lang="xml" data-kind="illustrative" data-title="SAMLResponse, decoded (fictional values)">
+&lt;samlp:Response ID="_resp55" InResponseTo="_r81" Version="2.0"
+    IssueInstant="2026-10-12T09:14:30Z"
+    Destination="https://id.worksphere.example/saml/acme/acs"&gt;          &lt;!-- ✓ must be our ACS URL --&gt;
+  &lt;saml:Issuer&gt;https://idp.acme.example/saml&lt;/saml:Issuer&gt;              &lt;!-- ✓ the connection's IdP --&gt;
+  &lt;samlp:Status&gt;&lt;samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/&gt;&lt;/samlp:Status&gt;
+  &lt;saml:Assertion ID="_a77" Version="2.0" IssueInstant="2026-10-12T09:14:30Z"&gt;
+    &lt;saml:Issuer&gt;https://idp.acme.example/saml&lt;/saml:Issuer&gt;
+    &lt;ds:Signature&gt;                                                         &lt;!-- ✓ enveloped, Reference URI="#_a77" --&gt;
+      &lt;ds:SignedInfo&gt;… &lt;ds:Reference URI="#_a77"&gt; … rsa-sha256 …&lt;/ds:SignedInfo&gt;
+      &lt;ds:SignatureValue&gt;EXAMPLE-not-a-signature&lt;/ds:SignatureValue&gt;
+    &lt;/ds:Signature&gt;
+    &lt;saml:Subject&gt;
+      &lt;saml:NameID Format="urn:oasis:names:tc:SAML:2.0:nameid-format:persistent"&gt;acme-7f3a91&lt;/saml:NameID&gt;
+      &lt;saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"&gt;
+        &lt;saml:SubjectConfirmationData InResponseTo="_r81"
+            Recipient="https://id.worksphere.example/saml/acme/acs"
+            NotOnOrAfter="2026-10-12T09:19:30Z"/&gt;                             &lt;!-- ✓ delivery window --&gt;
+      &lt;/saml:SubjectConfirmation&gt;
+    &lt;/saml:Subject&gt;
+    &lt;saml:Conditions NotBefore="2026-10-12T09:14:00Z" NotOnOrAfter="2026-10-12T09:19:30Z"&gt;
+      &lt;saml:AudienceRestriction&gt;
+        &lt;saml:Audience&gt;https://id.worksphere.example/saml/acme&lt;/saml:Audience&gt;  &lt;!-- ✓ our entity ID --&gt;
+      &lt;/saml:AudienceRestriction&gt;
+    &lt;/saml:Conditions&gt;
+    &lt;saml:AuthnStatement AuthnInstant="2026-10-12T09:14:22Z" SessionIndex="_s19"&gt;
+      &lt;saml:AuthnContext&gt;&lt;saml:AuthnContextClassRef&gt;…PasswordProtectedTransport&lt;/saml:AuthnContextClassRef&gt;&lt;/saml:AuthnContext&gt;
+    &lt;/saml:AuthnStatement&gt;
+    &lt;saml:AttributeStatement&gt;
+      &lt;saml:Attribute Name="email"&gt;&lt;saml:AttributeValue&gt;dana@acme.example&lt;/saml:AttributeValue&gt;&lt;/saml:Attribute&gt;
+      &lt;saml:Attribute Name="groups"&gt;&lt;saml:AttributeValue&gt;marketing&lt;/saml:AttributeValue&gt;&lt;/saml:Attribute&gt;
+    &lt;/saml:AttributeStatement&gt;
+  &lt;/saml:Assertion&gt;
+&lt;/samlp:Response&gt;
+</pre>
+<p>Each element maps onto a question the broker must answer, and most have an OIDC counterpart from <x-ref to="openid-connect"></x-ref>:</p>
+<table>
+<thead><tr><th>SAML element</th><th>Question it answers</th><th>OIDC counterpart</th><th>Rule (Core, Profiles)</th></tr></thead>
+<tbody>
+<tr><th><code>Issuer</code> + signature</th><td>Who vouches for this, and is it unaltered?</td><td><code>iss</code> + JWS signature</td><td>Verify with the connection’s pinned key; ignore keys inside the message</td></tr>
+<tr><th><code>Subject/NameID</code></th><td>Which user, as the IdP identifies them?</td><td><code>sub</code></td><td>Use a <code>persistent</code> identifier, scoped to the connection, as the account key</td></tr>
+<tr><th><code>AudienceRestriction</code></th><td>Was it meant for me?</td><td><code>aud</code></td><td>The SP’s entity ID must be an <code>Audience</code></td></tr>
+<tr><th><code>SubjectConfirmationData/@NotOnOrAfter</code>, <code>Conditions</code></th><td>Is it still within its delivery and validity window?</td><td><code>exp</code>, <code>iat</code></td><td>Bearer confirmation must carry <code>NotOnOrAfter</code> and must not carry <code>NotBefore</code></td></tr>
+<tr><th><code>InResponseTo</code></th><td>Did I ask for this, in this browser?</td><td><code>nonce</code> plus <code>state</code></td><td>Must match the request’s ID when the response answers a request</td></tr>
+<tr><th><code>Recipient</code>, <code>Destination</code></th><td>Was it addressed to this endpoint?</td><td>Redirect URI matching</td><td>Recipient must be the ACS URL; a signed message’s Destination must match where it arrived</td></tr>
+<tr><th><code>ID</code> of the assertion</th><td>Have I seen it before?</td><td>Single-use code, <code>nonce</code></td><td>The SP keeps used IDs until <code>NotOnOrAfter</code> to block replay</td></tr>
+<tr><th><code>AuthnStatement</code></th><td>When and how did the user authenticate?</td><td><code>auth_time</code>, <code>acr</code>, <code>amr</code></td><td>At least one is required in the profile</td></tr>
+</tbody>
+</table>
+<p>NameID formats matter more than they look. <code>persistent</code> is an opaque, stable identifier, different for each SP: Acme gives WorkSphere <code>acme-7f3a91</code> for Dana and would give another SP a different value. <code>transient</code> changes on every login and cannot key an account at all. <code>emailAddress</code> is convenient and fragile: email addresses are renamed and reassigned, which is why <x-ref to="provisioning-and-linking"></x-ref> keys external identities on the connection plus the persistent NameID and treats email as an attribute.</p>
+
+<div class="mcq" data-qid="enterprise-sso-q1" data-answer="c">
+<p class="mcq-q">Acme’s IdP also signs assertions for Acme’s CRM. An attacker with access to the CRM’s logs copies a valid, signed, unexpired assertion for Priya and posts it to WorkSphere’s ACS. Which check stops it?</p>
+<ol class="mcq-opts">
+<li data-key="a">Signature validation.<span class="why">The signature is Acme’s, genuine and intact. Signature checks prove origin and integrity, not intended recipient.</span></li>
+<li data-key="b">The <code>NotOnOrAfter</code> check.<span class="why">The question says it is unexpired. Short windows reduce the opportunity but do not address it.</span></li>
+<li data-key="c">The audience restriction (and the Recipient), which name the CRM rather than WorkSphere.<span class="why">Right. An assertion is addressed to a specific service provider. Accepting one addressed to someone else is the SAML version of accepting an ID token whose <code>aud</code> is another client.</span></li>
+<li data-key="d">The replay cache.<span class="why">WorkSphere has never seen this assertion ID, so the cache has nothing to match. The CRM’s cache is not WorkSphere’s.</span></li>
+</ol>
+</div>
+
+<h2 id="validation">Validating a Response: the assertion checker</h2>
+<p>WorkSphere does not write this validator. The broker product does it, and the team’s job is to configure it strictly and test it. Still, an engineer who cannot list the checks cannot test them. The lab below holds a fictional, simplified Response and runs the broker’s checks in order. Change one condition at a time and read the reason; then combine them. Nothing here is a real assertion or key, and the page sends nothing anywhere.</p>
+
+<div class="widget" data-widget="saml-check">
+<h4>SAML Response checker</h4>
+<p>A fictional Response from Acme’s IdP arrives at the broker’s ACS at the clock time you choose. Every check runs; the first failure decides the error shown to the user.</p>
+<div class="controls">
+  <label>Signature
+    <select name="sig"><option value="ok" selected>Valid, with Acme’s pinned certificate</option><option value="keyinfo">Valid, but with a key carried in the message</option><option value="bad">Invalid: assertion edited after signing</option><option value="none">No signature at all</option></select></label>
+  <label>What the signature covers
+    <select name="covers"><option value="assertion" selected>The assertion that is read</option><option value="response">Only the enclosing Response</option><option value="other">A different assertion (wrapped)</option></select></label>
+  <label>Connection policy
+    <select name="policy"><option value="assertion" selected>Require a signed assertion</option><option value="either">Accept a signed Response or assertion</option></select></label>
+  <label>Audience
+    <select name="aud"><option value="ours" selected>https://id.worksphere.example/saml/acme</option><option value="crm">https://crm.acme.example</option><option value="none">No AudienceRestriction</option></select></label>
+  <label>InResponseTo
+    <select name="irt"><option value="pending" selected>_r81, pending for this browser</option><option value="used">_r81, already used</option><option value="other">_r40, pending for another browser</option><option value="absent">Absent (unsolicited response)</option></select></label>
+  <label>Destination and Recipient
+    <select name="dest"><option value="ours" selected>Both our ACS URL</option><option value="other">Another SP’s ACS URL</option><option value="missing">Destination missing</option></select></label>
+  <label>Seconds after issue when it arrives <input type="number" name="age" value="20" min="-600" max="1800" step="10"></label>
+  <label>Allowed clock skew, in seconds <input type="number" name="skew" value="60" min="0" max="600" step="10"></label>
+</div>
+<dl class="results">
+  <div><dt>Decision</dt><dd data-out="decision">Accept</dd></div>
+  <div><dt>First failed check</dt><dd data-out="first">none</dd></div>
+  <div><dt>Checks failed</dt><dd data-out="count">0 of 7</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">Every check passes. The signature was made with the certificate pinned for this connection and covers exactly the assertion the broker reads, the response was addressed to this ACS and this entity ID, it answers a request this browser made, and it arrived inside its window.</p>
+<div class="picture"><div class="code"><pre><code data-out="xml">&lt;samlp:Response ID="_resp55" InResponseTo="_r81"
+    Destination="https://id.worksphere.example/saml/acme/acs"&gt;
+  &lt;saml:Issuer&gt;https://idp.acme.example/saml&lt;/saml:Issuer&gt;
+  &lt;saml:Assertion ID="_a77"&gt;
+    &lt;ds:Signature&gt; Reference URI="#_a77", key: Acme pinned cert &lt;/ds:Signature&gt;
+    &lt;saml:Subject&gt;
+      &lt;saml:NameID&gt;acme-7f3a91&lt;/saml:NameID&gt;  (Dana)
+      &lt;saml:SubjectConfirmationData InResponseTo="_r81"
+          Recipient="https://id.worksphere.example/saml/acme/acs"
+          NotOnOrAfter="09:19:30"/&gt;
+    &lt;/saml:Subject&gt;
+    &lt;saml:Conditions NotBefore="09:14:00" NotOnOrAfter="09:19:30"&gt;
+      &lt;saml:Audience&gt;https://id.worksphere.example/saml/acme&lt;/saml:Audience&gt;
+    &lt;/saml:Conditions&gt;
+  &lt;/saml:Assertion&gt;
+&lt;/samlp:Response&gt;
+broker clock: 09:14:50, skew allowed: 60 s</code></pre></div></div>
+</div>
+
+<p>Three settings in the lab deserve a sentence each. <b>Signed Response versus signed assertion:</b> the Web Browser SSO Profile says the assertions in a POST response must be signed, while SAML Core’s signature inheritance lets a signed Response cover the unsigned assertion it contains, and the OWASP cheat sheet accepts either. Many IdPs sign only the Response. Both are sound when the validator checks that the signature covers the element it reads, which is the whole subject of the next section. WorkSphere asks every customer for signed assertions and accepts a signed Response only by exception. <b>Clock skew:</b> SAML Core acknowledges that some skew always exists but sets no number. The broker allows 60 seconds, close to the API’s 30 seconds from <x-ref to="jwt-jws-jwe"></x-ref>; allowances of several minutes are common and widen the replay window by the same amount. <b>Unsolicited responses:</b> an absent <code>InResponseTo</code> is legal in SAML and refused by WorkSphere, for the reasons in <a href="#initiated">SP-initiated versus IdP-initiated</a>.</p>
+
+<h2 id="xsw">XML signature wrapping</h2>
+<p>A JWT has one payload and one signature over it. An XML document can hold many elements, and an XML signature covers only the element its <code>Reference</code> points to. The document can contain other, unsigned elements that look the same. Signature wrapping exploits the gap between two pieces of code: the part that checks “is there a valid signature in here?” and the part that reads “who is the user?”. If they select different elements, the attacker chooses what the second one reads.</p>
+
+<div class="mcq predict" data-qid="enterprise-sso-p1" data-answer="b">
+<p class="mcq-q">A homegrown service provider calls a signature-verification function on the Response, which returns true. It then reads the user from the first <code>NameID</code> element in the document. Eve sends a wrapped Response: her genuine signed assertion is moved inside an extension element, and a forged, unsigned assertion naming Priya is placed first. What happens?</p>
+<ol class="mcq-opts">
+<li data-key="a">Verification fails, because the document changed.<span class="why">The bytes the signature covers did not change. They moved, and the reference finds them by ID wherever they are.</span></li>
+<li data-key="b">Verification succeeds and Eve is signed in as Priya.<span class="why">Right. The verifier found a valid signature over <code>_a90</code>. The reader picked the first <code>NameID</code>, which is in the forged assertion. Each function was correct on its own; together they authenticated a forgery.</span></li>
+<li data-key="c">Eve is signed in as herself, because the signed assertion wins.<span class="why">Nothing in this code connects the signed element to the one read. Which assertion is used depends only on how the reader selects it.</span></li>
+<li data-key="d">The XML parser rejects two assertions in one Response.<span class="why">The SAML schema allows more than one assertion in a Response, and extension points accept arbitrary content, which is why schema validation alone is not the fix.</span></li>
+</ol>
+</div>
+
+<p>In 2012 Somorovsky and colleagues analyzed 14 major SAML frameworks and found critical signature wrapping flaws in 11, including widely deployed commercial and open source products. The class has not gone away. In 2024 and 2025 ruby-saml had authentication bypasses of this family (CVE-2024-45409, then CVE-2025-25291 and CVE-2025-25292, where two XML parsers disagreed about which element they saw), and the Node.js library samlify fixed a signature wrapping flaw rated critical in version 2.10.0 (CVE-2025-47949). Every one of these was in a maintained library. Using a library is necessary, and it is not the end of the job.</p>
+
+<ol>
+<li><b>Vulnerable assumption.</b> “If the document contains a valid signature from the IdP, everything in the document came from the IdP.”</li>
+<li><b>Preconditions and attacker capability.</b> Any document signed by the target IdP: a response for the attacker’s own low-privilege account, an old assertion, sometimes signed metadata. The attacker controls their own browser, so they can edit the POST body. No key is needed.</li>
+<li><b>Demonstration.</b> The <i>Signature wrapping</i> scene of <x-fig to="fig-saml-sp"></x-fig>, with fictional users: Eve’s signed assertion <code>_a90</code> is moved, and a forged assertion naming Priya is placed where a careless reader looks first.</li>
+<li><b>Impact.</b> Sign-in as any user of that connection, including Acme admins, with no credential and no MFA. Because the broker issues WorkSphere tokens afterwards, the forgery is laundered into perfectly valid OIDC tokens for every WorkSphere client.</li>
+<li><b>How to test.</b> Run a corpus of wrapped responses against the ACS in staging, built from a real signed response of a test account: assertion moved into <code>Extensions</code> or <code>Object</code>, duplicate IDs, a second assertion before and after the signed one, a signed Response wrapping an unsigned assertion, comments inside the NameID, and signatures whose key sits in <code>KeyInfo</code>. Every case must be refused. Rerun the corpus on every broker upgrade.</li>
+<li><b>Prevention.</b> <span class="claim bp">Best practice</span> Verify with the pinned key and ignore <code>KeyInfo</code>; read only from the element the signature’s reference resolved to; reject documents with more than one assertion or with duplicate IDs; validate against a local, hardened schema; use one XML parser for verification and reading; require RSA-SHA256 or stronger and reject SHA-1, which NIST disallows for digital signatures.</li>
+<li><b>Detection and response.</b> Log the assertion ID that the signature covered next to the one used, and alert when they differ or when a response contains more than one assertion. Subscribe to the broker product’s security advisories and patch within days. If a bypass is found, disable the affected connections, revoke sessions and refresh tokens issued through them for the exposure window, and review the audit trail.</li>
+<li><b>Residual risk.</b> Parser differentials are found in mature libraries every few years. Limiting the number of components that parse SAML to one, and testing it with hostile input, is what keeps that risk small.</li>
+</ol>
+
+<p>If you ever build a service provider yourself, the shape of the code is to hand the whole response to a maintained library, configured strictly, and use only what it returns. The flawed version is what homegrown SPs often look like:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="saml/acs.ts: homegrown validation">
+const doc = new DOMParser().parseFromString(xml, 'text/xml');
+if (!verifyXmlSignature(doc, idpCert)) throw new Error('bad signature'); // ✗ "some signature in here is valid"
+const nameId = doc.getElementsByTagName('saml:NameID')[0].textContent;  // ✗ reads whichever NameID comes first
+const audience = doc.getElementsByTagName('saml:Audience')[0]?.textContent; // ✗ same problem, and optional
+return { user: nameId };                                                 // ✗ no time, InResponseTo or replay checks
+</pre>
+<pre data-lang="ts" data-kind="illustrative" data-title="saml/acs.ts: a maintained library, configured strictly">
+import { SAML, ValidateInResponseTo } from '@node-saml/node-saml';
+
+const acme = new SAML({
+  issuer: 'https://id.worksphere.example/saml/acme',        // our SP entity ID
+  audience: 'https://id.worksphere.example/saml/acme',      // ✓ AudienceRestriction must name us
+  callbackUrl: 'https://id.worksphere.example/saml/acme/acs',
+  entryPoint: 'https://idp.acme.example/sso',
+  idpCert: [ACME_CERT_CURRENT, ACME_CERT_NEXT],             // ✓ pinned; KeyInfo in the message is not trusted
+  wantAssertionsSigned: true,                               // ✓ the assertion itself must be signed
+  wantAuthnResponseSigned: false,                           // Acme signs assertions; a signed Response is optional
+  validateInResponseTo: ValidateInResponseTo.always,        // ✓ refuses unsolicited responses
+  requestIdExpirationPeriodMs: 5 * 60_000,
+  acceptedClockSkewMs: 60_000,
+  cacheProvider: pendingRequestStore,                       // shared across broker instances, not process memory
+  signatureAlgorithm: 'sha256',
+});
+
+export async function acs(form: { SAMLResponse: string; RelayState?: string }) {
+  const { profile } = await acme.validatePostResponseAsync(form); // throws on any failed check
+  if (!profile) throw new Error('logout response at the ACS');
+  await replayCache.claimOnce(profile.ID as string, profile.notOnOrAfter); // ✓ assertion IDs are single use
+  return { connection: 'acme', externalSubject: profile.nameID, attributes: profile.attributes };
+}
+</pre>
+<p><b>Assumptions:</b> option names follow the current <code>@node-saml/node-saml</code> documentation (checked October 2026); <code>pendingRequestStore</code> and <code>replayCache</code> are shared stores with expiry; profile property names depend on the library version. <b>Left out:</b> metadata generation, single logout, certificate rotation automation and decryption of encrypted assertions. <b>Test</b> it with the wrapping corpus above, an assertion one second past <code>NotOnOrAfter</code> plus skew, a wrong audience, an unknown and a reused <code>InResponseTo</code>, and a reused assertion ID, and assert that each produces a refusal and a log line with the reason.</p>
+
+<h2 id="initiated">SP-initiated versus IdP-initiated SSO</h2>
+<p>Everything so far started at WorkSphere: the service provider sent a request, and the response answered it. SAML also allows the IdP to start: Acme’s employee portal shows a WorkSphere tile, and clicking it posts a fresh, unsolicited Response straight to the ACS. The Profiles specification allows this, and such a response must not contain <code>InResponseTo</code>. Many enterprise IT teams expect it, because portals are how their employees find applications.</p>
+<p>The four scenes compare the two flows, show what an attacker does with an ACS that accepts unsolicited responses, and show how WorkSphere supports portal tiles without accepting them.</p>
+
+<script type="text/x-seq" data-id="fig-initiated" data-title="SP-initiated, IdP-initiated, an injected response, and the bookmark tile" data-caption="In the SP-initiated flow the response proves it answers a request this browser made. An unsolicited response proves only that Acme signed it for someone, which is exactly what a login CSRF attacker needs." data-scenes="sp=SP-initiated|idp=IdP-initiated|inject=Injected response|tile=Tile starts SP flow">
+actors: evil.example | Dana’s browser | id.worksphere.example | Acme IdP
+[sp] Dana’s browser -> id.worksphere.example : GET /sso/acme @ GET /sso/acme || Dana starts at WorkSphere, from the app’s sign-in page or a bookmark. The broker is the one asking.
+[sp] id.worksphere.example --> Dana’s browser : 302 SAMLRequest ID=_r90 @ AuthnRequest _r90 || The pending request is stored with a handle in Dana’s login-transaction cookie, so it belongs to this browser only. ## Broker pending: _r90 for Dana’s browser
+[sp] Dana’s browser -> Acme IdP : GET /sso?SAMLRequest @ AuthnRequest || The browser delivers the AuthnRequest to Acme’s single sign-on endpoint, exactly as in the earlier SAML figure.
+[sp] Acme IdP --> Dana’s browser : POST form, InResponseTo=_r90 @ Response for _r90 || Acme authenticates Dana and answers the request by ID.
+[sp] Dana’s browser -> id.worksphere.example : POST /saml/acme/acs @ POST SAMLResponse || The browser submits the form to the broker’s ACS together with Dana’s login-transaction cookie.
+[sp] note id.worksphere.example : _r90 pending in this browser: match {ok} || The response is bound to a request that this browser started a moment ago, which rules out injection and limits replay to a single, short window. ## Broker pending: _r90 used
+[idp] Dana’s browser -> Acme IdP : click WorkSphere tile in portal @ click tile || Dana starts at Acme’s portal. WorkSphere has not been asked anything yet.
+[idp] Acme IdP --> Dana’s browser : POST form, no InResponseTo @ unsolicited Response || Acme signs a response for Dana, addressed to WorkSphere’s ACS, answering no request.
+[idp] Dana’s browser -> id.worksphere.example : POST /saml/acme/acs @ POST SAMLResponse || The browser submits the unsolicited form to the ACS. The broker has no pending request to compare it with.
+[idp] note id.worksphere.example : nothing ties it to this browser || Signature, audience and time can be checked. Whether this browser asked for a login cannot, because no request exists. Only a replay cache stands between a copied response and reuse.
+[inject] Dana’s browser -> evil.example : GET /free-template @ GET page || Dana visits a page Eve controls. Eve holds a fresh signed response for her own Acme contractor account.
+[inject] evil.example --> Dana’s browser : auto-POST Eve’s response {err} @ Eve’s SAMLResponse || The page submits Eve’s unsolicited response to WorkSphere’s ACS from Dana’s browser.
+[inject] Dana’s browser -> id.worksphere.example : POST /saml/acme/acs {err} @ POST Eve’s response || Valid signature, right audience, inside its window: an SP that accepts unsolicited responses has no reason to refuse it.
+[inject] note id.worksphere.example : Dana is now signed in as Eve {err} || Login CSRF from Chapter 5, at enterprise scale. What Dana uploads next lands where Eve can read it.
+[tile] Dana’s browser -> Acme IdP : click WorkSphere tile in portal @ click tile || The tile is configured as a bookmark to WorkSphere’s start URL instead of an unsolicited post.
+[tile] Acme IdP --> Dana’s browser : 302 id.worksphere…/sso/acme @ 302 /sso/acme || No assertion is sent. Acme only points the browser at WorkSphere.
+[tile] Dana’s browser -> id.worksphere.example : GET /sso/acme @ GET /sso/acme || The browser follows the redirect to the broker’s start URL, which begins a normal SP-initiated login.
+[tile] id.worksphere.example --> Dana’s browser : 302 SAMLRequest ID=_r91 @ AuthnRequest _r91 || The broker issues a fresh AuthnRequest and records it as pending for this browser only. ## Broker pending: _r91 for Dana’s browser
+[tile] Dana’s browser -> Acme IdP : GET /sso?SAMLRequest @ AuthnRequest || Dana already has a session at Acme, so there is no prompt. To her, it looks the same as the IdP-initiated tile.
+[tile] Acme IdP --> Dana’s browser : POST form, InResponseTo=_r91 @ Response for _r91 || Acme answers the new request by ID, so the response is bound to this browser’s login.
+[tile] Dana’s browser -> id.worksphere.example : POST /saml/acme/acs @ POST SAMLResponse || The browser submits the response to the ACS together with the login-transaction cookie that identifies _r91.
+[tile] note id.worksphere.example : match _r91; unsolicited POSTs refused {ok} || The portal experience is preserved, every response answers a request, and the injected response from the previous scene now fails the <code>InResponseTo</code> check. ## Broker pending: _r91 used
+</script>
+
+<table>
+<thead><tr><th></th><th>SP-initiated</th><th>IdP-initiated (unsolicited)</th></tr></thead>
+<tbody>
+<tr><th>Who starts</th><td>The service provider sends an AuthnRequest</td><td>The IdP posts a Response nobody asked for</td></tr>
+<tr><th>Binding to the browser</th><td><code>InResponseTo</code> matches a request stored for this browser</td><td>None: no request exists</td></tr>
+<tr><th>Login CSRF</th><td>Blocked by the <code>InResponseTo</code> match</td><td>Possible: an attacker can post their own valid response</td></tr>
+<tr><th>Replay window</th><td>One use of a request ID that expires in minutes, plus the assertion-ID cache</td><td>The assertion-ID cache alone, for the whole validity window</td></tr>
+<tr><th>Deep links</th><td>The SP stores the target with the request</td><td><code>RelayState</code> chosen by the IdP; a URL there must be allowlisted to avoid an open redirect</td></tr>
+<tr><th>User experience</th><td>Start at the app, or at a tile that bookmarks the app’s start URL</td><td>Start at the portal, one click</td></tr>
+<tr><th>OIDC equivalent</th><td>The normal authorization request</td><td>None: OIDC’s third-party initiated login sends the user to the RP’s <code>initiate_login_uri</code>, and the RP then starts a normal request</td></tr>
+</tbody>
+</table>
+<p>OIDC never had an unsolicited ID token for a reason: its third-party initiated login is exactly the bookmark tile of the last scene, written into the specification, and OIDC Core requires the RP to verify <code>target_link_uri</code> so that the login endpoint cannot become an open redirector. The OWASP SAML cheat sheet calls unsolicited responses inherently less secure because the SP cannot confirm the user meant to log in, and recommends, as a best practice that the specification does not require, that SPs not allow them.</p>
+
+<div class="mcq" data-qid="enterprise-sso-q2" data-answer="a">
+<p class="mcq-q">An Acme admin argues that unsolicited responses are safe because every one is signed by Acme and expires in five minutes. What is the strongest reply?</p>
+<ol class="mcq-opts">
+<li data-key="a">A signature proves Acme issued it for someone, not that this browser asked for it; an attacker can deliver their own valid response into a victim’s browser.<span class="why">Right. That is login CSRF, and neither signatures nor short lifetimes address it. Only binding the response to a request made by this browser does.</span></li>
+<li data-key="b">Five minutes is too long; it should be thirty seconds.<span class="why">A shorter window reduces replay of a stolen response but does nothing against an attacker who uses a fresh response of their own.</span></li>
+<li data-key="c">Unsolicited responses cannot carry an audience.<span class="why">They can and must. The audience check still works; it is not the missing property.</span></li>
+<li data-key="d">IdP-initiated SSO is forbidden by SAML 2.0.<span class="why">The Profiles specification explicitly allows it. The objection is about risk, not legality.</span></li>
+</ol>
+</div>
+
+<div class="exercise" data-best="c">
+<h4>Acme wants a tile in its employee portal</h4>
+<p>Acme’s IT team says 90% of its employees launch applications from the portal and asks WorkSphere to accept IdP-initiated SSO. The broker supports unsolicited responses per connection. Nina owns the decision. What do you recommend?</p>
+<ol class="ex-options">
+<li data-key="a">Enable unsolicited responses for Acme only, with a replay cache on assertion IDs.<div class="ex-note">Meets the request in one setting. The replay cache stops reuse of one response, but nothing stops an attacker posting their own fresh response into a victim’s browser. Every Acme contractor account becomes a login CSRF tool.</div></li>
+<li data-key="b">Refuse; employees must start at app.worksphere.example.<div class="ex-note">Secure, but it ignores how Acme’s staff work and costs the deal nothing it needed to cost. Security that customers route around tends to come back as an exception.</div></li>
+<li data-key="c">Configure the portal tile as a bookmark to the broker’s <code>/sso/acme</code> start URL, which starts an SP-initiated flow; keep unsolicited responses disabled.<div class="ex-note">Same one-click experience, because Acme’s session makes the round trip silent. Every response answers a request this browser made. Costs one extra redirect and a short instruction for Acme IT.</div></li>
+<li data-key="d">Accept unsolicited responses but require <code>AuthnInstant</code> within the last 60 seconds and an allowlisted <code>RelayState</code>.<div class="ex-note">Narrows replay and closes the open redirect, but an attacker’s own fresh login still satisfies both conditions. The core problem, no binding to the browser, remains.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>It gives Acme the portal experience it asked for without accepting any message that the broker did not request. It assumes Acme’s portal can publish a bookmark-style tile, which mainstream IdPs support, and that the extra redirect is invisible to users because they already have an Acme session.</p>
+<h5>When this changes</h5>
+<p>If a large customer’s portal can only send unsolicited responses and the contract depends on it, enable them for that connection alone with a replay cache, an allowlisted <code>RelayState</code>, a short validity window, and monitoring for sign-ins whose account differs from the browser’s previous session. Record it as an accepted risk with an expiry date.</p>
+<h5>Common interview mistakes</h5>
+<p>Saying IdP-initiated SSO is “insecure” without naming the property it lacks; assuming a signature or a short lifetime fixes login CSRF; forgetting that <code>RelayState</code> can be an open redirect.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “IdP-initiated SAML can’t bind the response to a request the browser made, so it’s open to login CSRF and has a wider replay window. I’d keep the portal tile but point it at our SP-initiated start URL: one click for the user, and every response we accept answers a request we issued. If a customer can only do unsolicited posts, I’d allow it per connection, with replay detection and an allowlisted RelayState, as a documented exception.”</p></div>
+</div>
+</div>
+
+<h2 id="globex">OIDC federation for Globex</h2>
+<p>Globex’s IdP speaks OpenID Connect, so the broker is a relying party of Globex and runs the same authorization code flow with PKCE that <x-ref to="authorization-code-pkce"></x-ref> traced for WorkSphere’s own clients, with every check from <x-ref to="openid-connect"></x-ref> and <x-ref to="callback-security"></x-ref>. Nothing new needs teaching. What is new is that two complete flows are nested: the web app’s flow to the broker, and inside it the broker’s flow to Globex, each with its own <code>state</code>, <code>nonce</code> and code verifier. Globex’s IdP is a multi-tenant cloud service, which adds one failure mode worth a scene.</p>
+
+<script type="text/x-seq" data-id="fig-globex" data-title="OIDC federation: the broker as a relying party of Globex" data-caption="Two independent authorization code flows, one inside the other. The inner one ends at the broker, which validates Globex’s ID token and then issues its own tokens to the web app. Globex’s tokens never reach the apps." data-scenes="ok=Omar signs in|denied=Not assigned at Globex|tenant=Another tenant">
+actors: Browser | app.worksphere.example | id.worksphere.example | Globex IdP
+boundary: id.worksphere.example
+Browser -> app.worksphere.example : GET /projects @ GET /projects || A Globex user opens WorkSphere with no session. The web app starts its usual OIDC login, exactly as for Dana.
+app.worksphere.example --> Browser : 302 /authorize (ws-web, PKCE) @ 302 /authorize || The outer flow: <code>client_id=ws-web</code>, state, nonce, code challenge. ## Outer flow: state1, nonce1, verifier1 (app)
+Browser -> id.worksphere.example : GET /authorize @ GET /authorize || The browser follows the redirect to the broker with the outer authorization request from ws-web.
+note id.worksphere.example : route to Globex connection || The address entered on the broker’s sign-in page belongs to a verified domain of <code>w_globex</code>, which requires SSO.
+id.worksphere.example --> Browser : 302 Globex /authorize @ 302 to Globex || The inner flow: <code>client_id=worksphere-broker</code>, its own state, nonce and PKCE challenge. The broker is now the client. ## Inner flow: state2, nonce2, verifier2 (broker)
+[ok denied] Browser -> Globex IdP : GET /authorize?client_id=worksphere-broker @ inner /authorize || The browser carries the broker’s own authorization request to Globex, with state2, nonce2 and a PKCE challenge.
+[ok] note Globex IdP : Omar signs in at Globex || Globex applies its own MFA and conditional access policy. WorkSphere sees the result only as claims.
+[denied] note Globex IdP : Omar is not assigned to WorkSphere {err} || Globex IT controls who may use the application at all. This is the customer’s first authorization decision, and WorkSphere respects it.
+[denied] Globex IdP --> Browser : 302 callback?error=access_denied @ error=access_denied || An OIDC error response, with <code>state2</code> so the broker can match it.
+[denied] Browser -> id.worksphere.example : GET /federation/globex/callback?error @ callback with error || The browser returns the error to the broker’s callback; the broker matches state2 before trusting anything in it.
+[denied] id.worksphere.example --> Browser : page: ask Globex IT for access {ok} @ ask your IT team || A clear page that names the customer’s IdP as the decision maker. No WorkSphere account or membership is created.
+[ok] Globex IdP --> Browser : 302 callback?code&state2&iss @ code + state2 || Globex returns an authorization code for the broker, together with state2 and its issuer identifier.
+[ok] Browser -> id.worksphere.example : GET /federation/globex/callback @ callback?code || The broker checks <code>state2</code> against its login transaction and the <code>iss</code> parameter against the connection’s issuer.
+[ok] id.worksphere.example -> Globex IdP : POST /token (code, verifier2) @ POST /token || Back channel, authenticated as <code>worksphere-broker</code>. The code is useless without the broker’s verifier and client credential.
+[ok] Globex IdP --> id.worksphere.example : ID token for Omar @ ID token || Globex answers with an ID token for Omar, signed with a key from Globex’s JWKS, and an access token for Globex’s APIs.
+[ok] note id.worksphere.example : ID token checks pass {ok} || Same rules as Chapter 15: issuer pinned to <code>https://login.globex.example</code>, audience <code>worksphere-broker</code>, signature from Globex’s JWKS. ## Inner flow: done; Omar: (globex, sub g-5521)
+[ok] id.worksphere.example --> Browser : 302 app…/auth/callback?code @ 302 with code || The broker maps Globex’s subject to WorkSphere user <code>u_88</code> and finishes the outer flow with a code for <code>ws-web</code>.
+[ok] Browser -> app.worksphere.example : GET /auth/callback?code&state1 @ code + state1 || The web app checks state1 and redeems the code at the broker for WorkSphere’s own tokens, exactly as in Chapter 16.
+[ok] app.worksphere.example --> Browser : 303 /projects + Set-Cookie {ok} @ Set-Cookie ws_sid || The web app validates WorkSphere’s ID token and creates its own session. It never sees a Globex token. ## Outer flow: done; Browser: __Host-ws_sid for Omar
+[tenant] Browser -> Globex IdP : Eve signs in to her own tenant @ Eve’s tenant || Eve has a tenant of her own at the same cloud IdP that Globex uses. Its keys sign tokens for every tenant.
+[tenant] Globex IdP --> Browser : 302 callback?code&state2 @ code + state2 || The cloud IdP returns a valid authorization code for Eve’s tenant, with the state2 the broker issued.
+[tenant] Browser -> id.worksphere.example : GET /federation/globex/callback @ callback?code || The browser delivers the code to the broker’s Globex callback, where state2 matches.
+[tenant] id.worksphere.example -> Globex IdP : POST /token (code, verifier2) @ POST /token || The broker redeems the code at the provider’s token endpoint, which serves every tenant.
+[tenant] Globex IdP --> id.worksphere.example : ID token, iss = Eve’s tenant {err} @ ID token (Eve) || The signature verifies with the shared provider keys. The issuer names Eve’s tenant, not Globex’s.
+[tenant] note id.worksphere.example : wrong issuer: reject {ok} || The connection pins one exact issuer. A broker configured with the provider’s shared “any tenant” endpoint and no issuer check would have accepted any tenant’s users into Globex’s workspace.
+</script>
+
+<p>Two lessons from that diagram generalize. First, <b>the trust anchor is the issuer, not the signing key</b>. A multi-tenant IdP signs every tenant’s tokens with the same keys, so a valid signature tells you which provider, and only the exact <code>iss</code> (or tenant claim the provider documents) tells you which customer. Second, <b>the upstream tokens stay at the broker</b>. The apps receive WorkSphere’s tokens with WorkSphere’s audiences, lifetimes and revocation. Globex’s access token, if the broker even keeps it, is for Globex’s APIs and has nothing to do with WorkSphere’s API.</p>
+
+<h2 id="compare">OAuth, OIDC and SAML compared</h2>
+<p><x-ref to="openid-connect"></x-ref> gave a first comparison. With both federation protocols now traced, here is the full one. These three are not three versions of one thing: OAuth 2.0 is a delegated authorization framework, OIDC is an identity layer on top of it, and SAML is a separate federation standard that covers roughly what OIDC covers, with different encodings and bindings.</p>
+<table>
+<thead><tr><th></th><th>OAuth 2.0</th><th>OpenID Connect</th><th>SAML 2.0</th></tr></thead>
+<tbody>
+<tr><th>Problem it solves</th><td>Let a client call an API with limited, delegated authority</td><td>Tell a relying party who the user is and how they authenticated</td><td>Tell a service provider who the user is, across organizations</td></tr>
+<tr><th>Standard and age</th><td>IETF RFC 6749, 2012; security BCP RFC 9700, 2025</td><td>OpenID Foundation, Core 1.0, 2014</td><td>OASIS, 2005</td></tr>
+<tr><th>Main artifact</th><td>Access token (format unspecified), refresh token</td><td>ID token (always a JWT), plus OAuth tokens</td><td>Assertion (signed XML)</td></tr>
+<tr><th>Audience of the artifact</th><td>A resource server</td><td>The client (relying party)</td><td>The service provider</td></tr>
+<tr><th>Transport</th><td>Redirects for the code, back-channel token request</td><td>Same as OAuth</td><td>Bindings: HTTP-Redirect, HTTP-POST, Artifact, others</td></tr>
+<tr><th>Binding a response to a request</th><td><code>state</code>, PKCE</td><td><code>state</code>, <code>nonce</code>, PKCE</td><td><code>InResponseTo</code>, absent for unsolicited responses</td></tr>
+<tr><th>Signature format</th><td>Not defined for access tokens</td><td>JWS: one payload, one signature</td><td>XML Signature over a referenced element of a larger document</td></tr>
+<tr><th>Configuration discovery</th><td>RFC 8414 metadata</td><td>Discovery document and JWKS, keys rotate automatically</td><td>Metadata XML exchanged per partner, certificates often rotated by hand</td></tr>
+<tr><th>Native and mobile apps</th><td>Designed for it (RFC 8252)</td><td>Designed for it</td><td>Browser-centric; poor fit</td></tr>
+<tr><th>API access</th><td>Its purpose</td><td>Through the OAuth access token</td><td>Not its purpose; tokens must come from somewhere else</td></tr>
+<tr><th>Typical failure</th><td>Treated as login (<x-ch to="oauth2"></x-ch>), wrong audience</td><td>Missing <code>iss</code>/<code>aud</code>/<code>nonce</code> checks</td><td>Signature wrapping, unsolicited responses, expired certificates</td></tr>
+<tr><th>WorkSphere uses it for</th><td>The API, Orbit Calendar (Stage 6), workers</td><td>Its own apps, and Globex federation</td><td>Acme federation, inside the broker only</td></tr>
+</tbody>
+</table>
+<p>The consequential differences are three. <b>Signatures:</b> a JWS signs a whole compact string, so there is nothing to wrap; XML signatures sign one element inside a document that the receiver must also parse, which is where the signature wrapping class lives. <b>API access:</b> a SAML assertion says who the user is; it is not a credential for an API, which is why the broker turns every federated login into WorkSphere’s own OIDC tokens. <b>Operations:</b> OIDC keys rotate through a JWKS the client refreshes, while SAML certificates are usually pinned per partner and rotated by a phone call, which is why a certificate expiry alert matters more than any SAML feature.</p>
+<p>A senior engineer does not pick a winner here. For a new enterprise integration where both are available, OIDC is usually the simpler and better-fitting choice. When a customer’s IdP has a mature, audited SAML setup and an IT team that knows it, SAML is a perfectly sound choice, and supporting it in one well-tested component costs less than talking the customer out of it. Acme keeps SAML.</p>
+
+<h3 id="three-kinds">First-party login, enterprise SSO and third-party delegated access</h3>
+<p>Three situations look alike in a browser, because all of them redirect to some provider and come back. They differ in whose account it is and what WorkSphere ends up holding.</p>
+<table>
+<thead><tr><th></th><th>First-party login</th><th>Enterprise SSO</th><th>Third-party delegated access</th></tr></thead>
+<tbody>
+<tr><th>WorkSphere example</th><td>Dana at Studio North, password and TOTP at <code>id.worksphere.example</code></td><td>Dana at Acme, through Acme’s SAML IdP</td><td>Dana connects Orbit Calendar (Stage 6)</td></tr>
+<tr><th>Who authenticates the user</th><td>WorkSphere’s IdP</td><td>The customer’s IdP</td><td>Orbit, for its own account</td></tr>
+<tr><th>WorkSphere’s role</th><td>Identity provider and application</td><td>Service provider or relying party</td><td>OAuth client</td></tr>
+<tr><th>What WorkSphere receives</th><td>A verified credential</td><td>An assertion or ID token about the user</td><td>An access token for someone else’s API</td></tr>
+<tr><th>What it is used for</th><td>Signing in to WorkSphere</td><td>Signing in to WorkSphere</td><td>Reading the user’s calendar; never signing in</td></tr>
+<tr><th>Who can end access</th><td>WorkSphere</td><td>The customer, at its IdP and by SCIM</td><td>The user or Orbit, by revoking the grant</td></tr>
+<tr><th>Owner chapter</th><td><x-ref to="passwords"></x-ref>, <x-ref to="sessions"></x-ref></td><td>This chapter and <x-ref to="provisioning-and-linking"></x-ref></td><td><x-ref to="third-party-delegated-access"></x-ref></td></tr>
+</tbody>
+</table>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Treating “Connect your calendar” as a login because it also redirects to a provider. An Orbit access token proves that someone authorized WorkSphere to read a calendar. It says nothing reliable about which WorkSphere user is at the keyboard, and it must never create or sign in to an account.</p></div>
+
+<h2 id="authz">Federation is not authorization</h2>
+<p>When Acme’s IdP says “this is Dana”, it answers one question. It does not say what Dana may do in WorkSphere, and it says nothing at all about workspaces other than Acme’s. Three rules keep that separation intact.</p>
+<ol>
+<li><b>A connection vouches only for its own workspace.</b> The Acme connection can create or match users whose email is in Acme’s verified domains, and it can grant a membership only in <code>w_acme</code>. If Acme’s IdP were compromised, the blast radius is Acme’s workspace, not Studio North’s.</li>
+<li><b>Signing in grants the default role, not the IdP’s opinion.</b> A first login creates a <code>member</code> of <code>w_acme</code>. Membership gives access only to what the authorization model of Part II allows: workspace-visible projects and explicit grants. Priya’s private <code>p_12</code> “Q3 roadmap” stays private to Dana even though both signed in through the same IdP.</li>
+<li><b>Attributes become roles only through explicit mapping.</b> An assertion that says <code>groups=admins</code> grants nothing unless Acme’s workspace has a mapping from that group to <code>admin</code>, configured by an Acme owner. <code>owner</code> is never granted by an IdP. <x-ref to="provisioning-and-linking"></x-ref> designs the mapping.</li>
+</ol>
+<pre data-lang="ts" data-kind="flawed" data-title="federation/on-login.ts: first draft">
+export async function onFederatedLogin(conn: Connection, claims: ExternalClaims) {
+  const user = await users.upsertByEmail(claims.email);                    // ✗ email from any IdP finds any account
+  await memberships.upsert(user.id, conn.workspaceId,
+    claims.groups?.includes('admins') ? 'admin' : 'member');               // ✗ the IdP's group name becomes a role
+  return user;
+}
+</pre>
+<pre data-lang="ts" data-kind="fixed" data-title="federation/on-login.ts: who comes from the IdP, what comes from WorkSphere">
+export async function onFederatedLogin(conn: Connection, ext: { subject: string; email?: string; groups: string[] }) {
+  if (ext.email &amp;&amp; !conn.verifiedDomains.includes(domainOf(ext.email)))
+    throw new FederationError('email outside the connection’s verified domains');   // ✓ blast radius = one workspace
+  const user = await identities.findUser(conn.id, ext.subject)                         // ✓ key: (connection, subject)
+            ?? await provisionOrLink(conn, ext);                                       // rules in Chapter 21
+  const role = conn.groupRoleMap.resolve(ext.groups) ?? conn.defaultRole;              // ✓ explicit mapping, default 'member'
+  if (role === 'owner') throw new FederationError('owner is never assigned by an IdP');
+  await memberships.ensure(user.id, conn.workspaceId, role);                           // ✓ only this connection's workspace
+  return { user, amr: ext.amr, viaConnection: conn.id };                               // recorded on the session
+}
+</pre>
+
+<h3 id="sso-required">Verified domains and the “SSO required” policy</h3>
+<p>Routing a user to the right IdP is called home realm discovery. WorkSphere routes by email domain, and only verified domains route. Acme’s owner proves control of <code>acme.example</code> by publishing a DNS TXT record (<code>_worksphere-verify.acme.example TXT "ws-verify=EXAMPLE-3f9c"</code>); the broker checks it at setup and daily after. Without that step, anyone could create a workspace, claim <code>acme.example</code>, and route Acme’s employees to an IdP of their choosing.</p>
+<p>A workspace with <b>SSO required</b> admits a session to its data only if that session was established through its connection. The check runs at access time, the same pattern as <code>requireFreshEnough</code> in <x-ref to="session-lifecycle"></x-ref>: Dana’s single WorkSphere session can be used for Studio North after a password login, and opening Acme’s workspace from it sends her through Acme’s IdP first. The policy is enforced where data is served, not only on the sign-in page, because a session can be created through any connection or with a password. How existing local accounts and the owners’ emergency access fit with this policy is designed in <x-ref to="provisioning-and-linking"></x-ref>.</p>
+
+<div class="mcq" data-qid="enterprise-sso-q3" data-answer="d">
+<p class="mcq-q">Globex’s IdP starts sending <code>groups: ["worksphere-admins"]</code> for Omar. Globex’s workspace has no group mapping configured. What does Omar get at his next login?</p>
+<ol class="mcq-opts">
+<li data-key="a">Admin in <code>w_globex</code>, because the IdP is authoritative for Globex.<span class="why">The IdP is authoritative for who Omar is. What a group name means in WorkSphere is WorkSphere configuration, owned by Globex’s workspace owner.</span></li>
+<li data-key="b">Admin in every workspace he belongs to.<span class="why">A connection never affects other workspaces. That would let one customer’s IdP change roles in Studio North.</span></li>
+<li data-key="c">Nothing: the login fails because of an unknown claim.<span class="why">Unknown claims are ignored, as OIDC requires for claims a client does not understand.</span></li>
+<li data-key="d">His existing role, or <code>member</code> on a first login.<span class="why">Right. Without an explicit mapping, groups are recorded as attributes and grant nothing. The audit log shows the unmapped group, which is a prompt for Globex’s owner, not a role change.</span></li>
+</ol>
+</div>
+
+<div class="dtree">
+<h4>Decision guide 6: enterprise SSO for business customers</h4>
+<script type="application/json">{"start":"a","nodes":{
+"a":{"q":"Does the customer require its employees to sign in through the customer’s own identity provider?","opts":[["Yes, it is in the contract or questionnaire","b"],["No, but they want MFA and admin control","r0"]]},
+"b":{"q":"Will the customer’s IdP do OpenID Connect for this application, with an IT team willing to configure it?","opts":[["Yes","c"],["No, SAML 2.0 only, or SAML is their tested standard","d"]]},
+"c":{"q":"Must leavers lose access within hours, rather than at their next sign-in attempt?","opts":[["Yes","r1"],["No, next sign-in is acceptable","r2"]]},
+"d":{"q":"Must leavers lose access within hours, rather than at their next sign-in attempt?","opts":[["Yes","r3"],["No, next sign-in is acceptable","r4"]]},
+"r0":{"r":"First-party login with strong defaults","body":"<p>Keep local accounts at your IdP, require MFA for the workspace, and give admins member management and session revocation. Assumes the customer accepts vendor-held credentials. Changes the day a contract requires their IdP; build the broker before that day, not on it.</p>"},
+"r1":{"r":"OIDC federation through your IdP, plus SCIM","body":"<p>Your IdP is the relying party of the customer’s IdP; your apps keep one OIDC issuer. Pin the customer’s exact issuer, key users on (connection, sub), route only verified domains, JIT-create members with the default role, and accept SCIM for joiners and leavers so that deprovisioning revokes sessions and refresh tokens. Trade-off: a SCIM endpoint and a per-customer token to operate.</p>"},
+"r2":{"r":"OIDC federation with JIT provisioning only","body":"<p>As above without SCIM. Access ends when the customer disables the account and the user next needs to authenticate, so it lasts as long as your longest session or refresh token. State that delay in the contract. Add SCIM when a customer’s timeline is shorter than your session lifetime.</p>"},
+"r3":{"r":"SAML federation through your IdP, plus SCIM","body":"<p>Your IdP is the SAML service provider; apps never parse XML. Require signed assertions, pin certificates with expiry alerts, disable unsolicited responses (offer a bookmark tile), check audience, recipient, destination, time and InResponseTo, keep a replay cache, and test with a signature wrapping corpus on every upgrade. Add SCIM for leavers. Trade-off: certificate rotation is manual for most customers.</p>"},
+"r4":{"r":"SAML federation with JIT provisioning only","body":"<p>As above without SCIM, with the same honest statement of how long a leaver keeps access. If you have only one application and one customer, terminating SAML in the app with a maintained library is acceptable; move it into an IdP when the second application or customer arrives.</p>"}
+}}</script>
+<p class="dt-static">If the customer requires its own IdP, federate through your IdP rather than in each app: OIDC where the customer’s IdP offers it, SAML where that is their standard. Add SCIM whenever leavers must lose access faster than your session and refresh-token lifetimes. Without the requirement, keep first-party login with MFA and admin controls.</p>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="identity-and-access"></x-ref>: the definition of identity federation that this chapter puts into practice.</li>
+<li><x-ref to="openid-connect"></x-ref> and <x-ref to="authorization-code-pkce"></x-ref>: the OIDC flows the broker runs for its own clients and, as a client, for Globex.</li>
+<li><x-ref to="callback-security"></x-ref>: <code>state</code>, <code>nonce</code> and issuer checks, which have SAML counterparts in <code>InResponseTo</code>, the replay cache and the pinned issuer.</li>
+<li><x-ref to="sessions"></x-ref>: login CSRF, which unsolicited responses reopen.</li>
+<li><x-ref to="provisioning-and-linking"></x-ref>: how external identities become WorkSphere users, and how leavers lose access.</li>
+<li><x-ref to="refresh-and-revocation"></x-ref>: what revoking a federated user’s tokens can and cannot stop.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>Federate in one place. WorkSphere’s IdP is the SAML SP and OIDC RP for customers; the apps keep one OIDC issuer and never parse SAML.</li>
+<li>Trust is configured out of band per connection: entity IDs or client IDs, ACS or redirect URIs, pinned certificates or JWKS, and the workspace and verified domains the connection may vouch for.</li>
+<li>A SAML Response is accepted only if the signature, made with the pinned key, covers the assertion that is read, and the audience, recipient, destination, time window, <code>InResponseTo</code> and replay checks all pass.</li>
+<li>Signature wrapping attacks the gap between the code that verifies and the code that reads. Maintained libraries have had it as recently as 2025: configure strictly, test with hostile documents, patch fast.</li>
+<li>Unsolicited (IdP-initiated) responses cannot be bound to the browser, which reopens login CSRF. A bookmark tile that starts an SP-initiated flow gives the same experience.</li>
+<li>In multi-tenant IdPs the issuer, not the signing key, identifies the customer.</li>
+<li>Federation says who; WorkSphere’s memberships, default roles and explicit group mappings say what. SSO-required policy is enforced where data is served.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why does the broker refuse a perfectly signed assertion whose audience is Acme’s CRM, when both WorkSphere and the CRM trust the same IdP?</summary><p>A signature proves who issued the assertion and that it is unaltered, not whom it was for. Accepting assertions addressed to other service providers means any one of them, or anyone who can read its logs, can sign in to WorkSphere as any Acme user. The audience restriction and the Recipient make each assertion usable at one SP only.</p></details>
+<details><summary>Acme rotates its signing certificate without warning. What do users see, what is the fastest safe fix, and what prevents a repeat?</summary><p>Every Acme sign-in fails signature validation, which users see as a generic failure page. The fix is to load the new certificate from Acme’s metadata, obtained over a channel you already trust (Acme’s published metadata URL or Acme IT), never from <code>KeyInfo</code> in a failing response. Prevention: two pinned certificates per connection, daily metadata refresh from the configured URL, and an alert 30 days before expiry.</p></details>
+<details><summary>A vendor says its SAML library is “secure against signature wrapping”. What would you still test, and why?</summary><p>The configuration and the integration: that assertion signatures are required, that keys come from configuration rather than the message, that only the library’s returned profile is used, and that unsolicited responses are refused. Then run a wrapping corpus against your own ACS, because maintained libraries had wrapping and parser-differential bypasses in 2024 and 2025, and a correct library can still be called in an unsafe way.</p></details>
+<details><summary>Why does WorkSphere’s web app not need to change when Acme moves from SAML to OIDC next year?</summary><p>The web app is a client of <code>id.worksphere.example</code> only. It receives WorkSphere ID tokens with the same issuer, audience and subject either way. The change is a new connection type at the broker, plus remapping Acme’s external subjects to the same WorkSphere users, which is a data migration at the IdP and not a code change in the apps.</p></details>
+<details><summary>What does an SSO-required policy have to check on every request, and why is checking at the sign-in page not enough?</summary><p>That the session used to reach the workspace’s data was established through that workspace’s connection, recent enough for its policy. Sessions can be created with a password or through another connection, and a user with several workspaces has one session. A check on the sign-in page only controls which form is shown; the data is protected only where it is served.</p></details>
+<details><summary>Globex’s IdP is a multi-tenant cloud service. Which single misconfiguration would let users of any tenant into Globex’s workspace, and which check prevents it?</summary><p>Configuring the broker with the provider’s shared multi-tenant endpoint and accepting any issuer it returns. Signatures verify for every tenant because the keys are shared. Pinning the connection to Globex’s exact issuer (or documented tenant claim) and rejecting anything else is what restricts the connection to Globex.</p></details>
+<details><summary>Why is <code>InResponseTo</code> not a complete replay defense on its own, and what is the other half?</summary><p>It proves the response answers a request this browser made, and the broker marks the request as used. But a request can be answered by several responses, and an unsolicited response has none. The other half is the replay cache of assertion IDs, kept until each assertion’s <code>NotOnOrAfter</code>, which the Web Browser SSO Profile requires of the SP.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>OASIS, <a href="https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf">Assertions and Protocols for the OASIS Security Assertion Markup Language (SAML) V2.0</a>, March 2005. Conditions, audience restriction, subject confirmation, signature rules.</li>
+<li>OASIS, <a href="https://docs.oasis-open.org/security/saml/v2.0/saml-bindings-2.0-os.pdf">Bindings for SAML V2.0</a>, March 2005. HTTP-Redirect and HTTP-POST, the 80-byte RelayState limit, Destination checks, caching.</li>
+<li>OASIS, <a href="https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf">Profiles for SAML V2.0</a>, March 2005. Web Browser SSO Profile (section 4.1), including unsolicited responses and replay requirements.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/SAML_Security_Cheat_Sheet.html">SAML Security Cheat Sheet</a>. Message validation, signature wrapping defenses, unsolicited responses. Checked October 2026.</li>
+<li>Juraj Somorovsky, Andreas Mayer, Jörg Schwenk, Marco Kampmann and Meiko Jensen, <a href="https://www.usenix.org/conference/usenixsecurity12/technical-sessions/presentation/somorovsky">On Breaking SAML: Be Whoever You Want to Be</a>, USENIX Security 2012.</li>
+<li>Peter Stöckli, GitHub Security Lab, <a href="https://github.blog/security/sign-in-as-anyone-bypassing-saml-sso-authentication-with-parser-differentials/">Sign in as anyone: Bypassing SAML SSO authentication with parser differentials</a>, March 2025. CVE-2025-25291 and CVE-2025-25292 in ruby-saml.</li>
+<li>OSV, <a href="https://osv.dev/vulnerability/CVE-2025-47949">CVE-2025-47949: signature wrapping in samlify</a>, fixed in 2.10.0. Checked October 2026.</li>
+<li>OpenID Foundation, <a href="https://openid.net/specs/openid-connect-core-1_0.html">OpenID Connect Core 1.0</a>. Third-party initiated login (section 4) and ID token validation.</li>
+<li>node-saml project, <a href="https://github.com/node-saml/node-saml">@node-saml/node-saml</a>. Configuration options used in the illustrative example. Checked October 2026.</li>
+</ol></section>

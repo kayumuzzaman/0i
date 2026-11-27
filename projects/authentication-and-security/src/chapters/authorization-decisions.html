@@ -1,0 +1,582 @@
+<!--meta
+{ "description": "How to model an authorization decision as subject, action, resource, context and policy; where the decision is made and where it is enforced; deny by default, least privilege, failing closed when policy data is unavailable, decision logging, and why hiding a button is not access control.",
+  "lede": "Leo ships project sharing, and on the second day a guest from another company is reading every project in the workspace. Nothing was wrong with his login. This chapter turns WorkSphere’s scattered permission checks into an explicit decision with named inputs, one place that makes it, a check in every handler that enforces it, and a defined answer for the moment the data behind the decision is unavailable.",
+  "stage": "stage 2",
+  "updated": "2026-10-21" }
+-->
+
+<h2 id="incident">The guest who saw fourteen projects</h2>
+<p>At the end of Part I, WorkSphere knows who is asking. The session lookup from <x-ref to="sessions"></x-ref> attaches a principal to every request, and <x-ref to="identity-and-access"></x-ref> separated that question from the next one: may this principal do this? The answer in Stage 1 was a small function, <code>can(principal, action, project)</code>, plus repositories that join <code>memberships</code> into every project query. It worked because every person inside a workspace was an employee of the customer, and every employee was meant to see every workspace project.</p>
+<p>Then Leo shipped sharing. A project owner can now invite anyone by email. If the invitee is not in the workspace, WorkSphere creates a membership with the role <code>guest</code> and sends a link. Dana, an admin at the Studio North agency, invited Omar, an engineer at Globex, to the one project Studio North runs for Globex: the Globex launch site, <code>p_31</code>.</p>
+<p>The next morning Omar wrote to support: “I can see fourteen projects in Studio North, including one called <i>Acme campaign brief</i>. I don’t think I should.”</p>
+<div class="dialogue">
+<p data-who="Leo">The guest role was already in the enum from Stage 1. I assumed the checks handled it.</p>
+<p data-who="Nina">They did handle it. They let him in. Every check asked “is this user in the workspace?”, and a guest is in the workspace. Nobody asked whether this project was shared with him.</p>
+<p data-who="Daniel">Before anyone patches the list query: how many places make this decision, and do they all agree?</p>
+</div>
+<p>Predict what Omar’s project list contained before you play the figure.</p>
+
+<div class="mcq predict" data-qid="authorization-decisions-p1" data-answer="c">
+<p class="mcq-q">The list handler checks that the user has a membership in the workspace, then runs <code>SELECT * FROM projects WHERE workspace_id = $1 AND visibility = 'workspace'</code>. Omar is a guest with one invitation. What does he see?</p>
+<ol class="mcq-opts">
+<li data-key="a">Only the Globex launch site, because invitations are per project.<span class="why">The invitation created a project grant, but the list query never reads grants. It reads the workspace and the visibility column.</span></li>
+<li data-key="b">Nothing, because guests have no role permissions.<span class="why">The membership check accepts any role, guest included. No code path says what a guest may not do.</span></li>
+<li data-key="c">Every workspace-visible project in Studio North, but not private ones.<span class="why">Right. The query is scoped to the tenant, which is why he cannot see Acme’s own workspace, but inside the tenant it treats a guest exactly like an employee. Private projects stay hidden because the visibility filter excludes them.</span></li>
+<li data-key="d">Every project in every workspace, because the query is not scoped.<span class="why">The query is scoped by workspace, so the tenant boundary held. This is a leak inside one tenant, not across tenants.</span></li>
+</ol>
+</div>
+
+<figure class="fig wide swap" id="fig-guest-leak">
+<div class="frame">
+<svg class="dg" viewBox="0 -8 760 384" role="group" aria-labelledby="fig-guest-leak-t fig-guest-leak-d">
+<title id="fig-guest-leak-t">Omar opens his project list, before and after the fix</title>
+<desc id="fig-guest-leak-d">A sequence between Omar’s browser, WorkSphere app, PostgreSQL. Omar’s browser to WorkSphere app: GET /projects. WorkSphere app to PostgreSQL: SELECT membership. PostgreSQL to WorkSphere app: role = guest. WorkSphere app to PostgreSQL: SELECT projects by workspace. PostgreSQL to WorkSphere app: 14 rows. WorkSphere app to Omar’s browser: 200 list of 14 projects. WorkSphere app: decide(): guests need a grant. WorkSphere app to PostgreSQL: SELECT projects JOIN grants. PostgreSQL to WorkSphere app: 1 row. WorkSphere app to Omar’s browser: 200 list of 1 project. Omar’s browser to WorkSphere app: GET /projects/p_27. WorkSphere app to Omar’s browser: 404 Not Found.</desc>
+<line class="grp bnd" x1="230" y1="36" x2="230" y2="366"/><text class="ts bnd-t" x="235" y="362">trust boundary</text>
+<g class="pill-tag"><rect x="5" y="4" width="150" height="28" rx="10"/></g><text class="tb mid" x="80" y="23">Omar’s browser</text><line class="axis" x1="80" y1="32" x2="80" y2="360"/>
+<g class="pill-tag"><rect x="305" y="4" width="150" height="28" rx="10"/></g><text class="tb mid" x="380" y="23">WorkSphere app</text><line class="axis" x1="380" y1="32" x2="380" y2="360"/>
+<g class="pill-tag"><rect x="605" y="4" width="150" height="28" rx="10"/></g><text class="tb mid" x="680" y="23">PostgreSQL</text><line class="axis" x1="680" y1="32" x2="680" y2="360"/>
+<g data-scene="vuln"><g data-s="1"><path class="e sig flow-path" d="M81 70H379"/><text class="ts mid lbl" x="230" y="64">1. GET /projects</text></g>
+<g data-s="2"><path class="e store flow-path" d="M381 102H679"/><text class="ts mid lbl" x="530" y="96">2. SELECT membership</text></g>
+<g data-s="3"><path class="e store dash flow-path" d="M679 134H381"/><text class="ts mid lbl" x="530" y="128">3. role = guest</text></g>
+<g data-s="4"><path class="e fault flow-path" d="M381 166H679"/><text class="ts mid lbl" x="530" y="160">4. SELECT projects by workspace</text></g>
+<g data-s="5"><path class="e fault flow-path" d="M679 198H381"/><text class="ts mid lbl" x="530" y="192">5. 14 rows</text></g>
+<g data-s="6"><path class="e fault flow-path" d="M379 230H81"/><text class="ts mid lbl" x="230" y="224">6. 200 list of 14 projects</text></g></g>
+<g data-scene="fixed" class="alt"><g data-s="1"><path class="e sig flow-path" d="M81 70H379"/><text class="ts mid lbl" x="230" y="64">1. GET /projects</text></g>
+<g data-s="2"><path class="e store flow-path" d="M381 102H679"/><text class="ts mid lbl" x="530" y="96">2. SELECT membership</text></g>
+<g data-s="3"><path class="e store dash flow-path" d="M679 134H381"/><text class="ts mid lbl" x="530" y="128">3. role = guest</text></g>
+<g data-s="4" data-packet="none"><g class="pill-tag"><rect x="268.6" y="135.875" width="222.8" height="22" rx="10"/></g><g class="iso iso-role-security" transform="translate(380 168) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><circle cx="0" cy="-6" r="5"/><path d="M-10 10c0-5.5 4.5-9 10-9s10 3.5 10 9"/></g></g><text data-pill-lbl class="ts mid" x="380" y="146.875">4. decide(): guests need a grant</text></g>
+<g data-s="5"><path class="e store flow-path" d="M381 204H679"/><text class="ts mid lbl" x="530" y="212">5. SELECT projects JOIN grants</text></g>
+<g data-s="6"><path class="e store dash flow-path" d="M679 236H381"/><text class="ts mid lbl" x="530" y="230">6. 1 row</text></g>
+<g data-s="7"><path class="e store flow-path" d="M379 268H81"/><text class="ts mid lbl" x="230" y="262">7. 200 list of 1 project</text></g>
+<g data-s="8"><path class="e sig flow-path" d="M81 300H379"/><text class="ts mid lbl" x="230" y="294">8. GET /projects/p_27</text></g>
+<g data-s="8"><path class="e store flow-path" d="M379 332H81"/><text class="ts mid lbl" x="230" y="326">404 Not Found</text></g></g>
+</svg>
+</div>
+<ol class="steps" data-scene="vuln" data-label="Role check only">
+  <li data-msg="GET /projects" data-state="Omar is: guest in Studio North; Omar can see: nothing yet">Omar accepted Dana’s invitation to the Globex launch site yesterday. His session is valid, so authentication succeeds.</li>
+  <li data-msg="membership">The handler looks up Omar’s membership in Studio North, the workspace he is browsing.</li>
+  <li data-msg="role = guest">A membership exists, so the Stage 1 check, “is this user in the workspace?”, passes.</li>
+  <li data-msg="all workspace projects">The list query filters by workspace and visibility only. “Workspace visibility” was defined when every member was an employee.</li>
+  <li data-msg="14 rows">Every workspace-visible project in Studio North, including the brief for another client, Acme.</li>
+  <li data-msg="14 projects" data-state="Omar is: guest in Studio North; Omar can see: 14 projects, including Acme campaign brief">The page renders all fourteen. Clicking one opens it, because the project page uses the same membership test.</li>
+</ol>
+<ol class="steps" data-scene="fixed" data-label="Grant checked">
+  <li data-msg="GET /projects" data-state="Omar is: guest in Studio North; Omar can see: nothing yet">Omar accepted Dana’s invitation to the Globex launch site yesterday. His session is valid, so authentication succeeds.</li>
+  <li data-msg="membership">The handler looks up Omar’s membership in Studio North, the workspace he is browsing.</li>
+  <li data-msg="role = guest">A membership exists, so the Stage 1 check, “is this user in the workspace?”, passes.</li>
+  <li data-msg="none">The list goes through the decision module, which says a guest may read a project only if a grant names them.</li>
+  <li data-msg="granted projects only">The query applies the same rule: for a guest it joins <code>project_grants</code> on Omar’s user ID.</li>
+  <li data-msg="1 row">Only the Globex launch site has a grant for Omar.</li>
+  <li data-msg="1 project" data-state="Omar is: guest in Studio North; Omar can see: Globex launch site only">Omar sees the project he was invited to and nothing else.</li>
+  <li data-msg="GET p_27|404">Suppose he had kept the address of the Acme brief from yesterday and tries it again.</li>
+</ol>
+<figcaption>The role check passed in both scenes. What changed is the question: the fixed version asks whether this guest holds a grant for each project, and an unshared project looks exactly like one that does not exist.</figcaption></figure>
+
+<p>Support confirmed the report within the hour: Omar had opened two projects that were not his, and the two other guests invited that day had opened none. Leo turned off guest invitations until the fix shipped a day later. The fix was a few lines. This chapter is about making those lines the only place the rule lives.</p>
+
+<p>Follow the brief’s causal sequence for the change:</p>
+<ol>
+<li><b>Current state.</b> Authentication middleware, membership-scoped queries, a <code>can()</code> function, and permission checks written inline in about thirty handlers.</li>
+<li><b>Observed behavior.</b> Every handler asks “is there a membership?” and then applies whatever extra condition its author thought of.</li>
+<li><b>New requirement.</b> Guests: people inside the tenant who may see only what was shared with them.</li>
+<li><b>Failure.</b> The rules were never written down as rules. Each handler encoded its own version, and none of them knew guests existed.</li>
+<li><b>Alternatives.</b> Patch the list query and move on; write one decision module that every handler calls; adopt a policy engine; or give each client its own workspace and drop guests.</li>
+<li><b>Criteria.</b> Correct for guests today and for the next role tomorrow; one place to review; testable without a browser; no new infrastructure for a team of four; no extra network hop per request.</li>
+<li><b>Decision.</b> The decision module, recorded in ADR-AUTHZ-1 at the end of this chapter.</li>
+<li><b>Before and after.</b> <x-fig to="fig-before-after"></x-fig>.</li>
+<li><b>Consequences.</b> Every route must pass through one function, and a route that does not is a review failure. Rules become data a test can enumerate.</li>
+<li><b>When it would differ.</b> When several services need the same rules, which is Stage 10.</li>
+</ol>
+
+<figure class="fig wide swap" id="fig-before-after">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 272" role="img" aria-labelledby="fig-before-after-t fig-before-after-d">
+<title id="fig-before-after-t">Permission checks before and after the decision module</title>
+<desc id="fig-before-after-d">Three route handlers on the left, for the project list, the project page and project deletion, and PostgreSQL on the right. In the first scene each handler goes straight to the database with its own check: the list filters by workspace only, the page accepts any role including guest, and delete checks nothing beyond authentication. In the second scene all three handlers call one authorize function, which writes denies to a decision log and lets only allowed requests continue to the scoped repository, which queries PostgreSQL.</desc>
+<rect class="n" x="20" y="30" width="170" height="48" rx="6"/>
+<text class="tb mid" x="105" y="51">GET /projects</text>
+<rect class="n" x="20" y="110" width="170" height="48" rx="6"/>
+<text class="tb mid" x="105" y="131">GET /projects/:id</text>
+<rect class="n" x="20" y="190" width="170" height="48" rx="6"/>
+<text class="tb mid" x="105" y="211">POST …/delete</text>
+<rect class="n store" x="590" y="100" width="110" height="60" rx="6"/>
+<text class="tb mid" x="645" y="126">PostgreSQL</text>
+<text class="ts mid" x="645" y="143">projects, grants</text>
+<g data-scene="before">
+<text class="ts mid" x="105" y="68">any membership</text>
+<text class="ts mid" x="105" y="148">requireRole(…, guest)</text>
+<text class="ts mid" x="105" y="228">authenticate only</text>
+<g data-s="1"><path class="e sig" d="M190 54L590 112"/><text class="ts" x="250" y="52">1. WHERE workspace_id = $1</text></g>
+<g data-s="2"><path class="e sig" d="M190 134H590"/><text class="ts" x="250" y="126">2. any role passes, guest included</text></g>
+<g data-s="3"><path class="e fault" d="M190 214L590 148"/><text class="ts" x="250" y="232">3. no authorization at all</text></g>
+<g data-s="4" data-packet="none"><text class="tb" x="20" y="264">4. Three handlers, three different rules, none of which knows about grants.</text></g>
+</g>
+<g data-scene="after" class="alt">
+<text class="ts mid" x="105" y="68">calls authorize()</text>
+<text class="ts mid" x="105" y="148">calls authorize()</text>
+<text class="ts mid" x="105" y="228">calls authorize()</text>
+<rect class="n sig" x="250" y="100" width="140" height="60" rx="6"/>
+<text class="tb mid" x="320" y="126">authorize()</text>
+<text class="ts mid" x="320" y="143">decide() + log</text>
+<rect class="n store" x="430" y="100" width="120" height="60" rx="6"/>
+<text class="tb mid" x="490" y="126">Scoped</text>
+<text class="ts mid" x="490" y="143">repository</text>
+<rect class="n async" x="250" y="206" width="140" height="44" rx="6"/>
+<text class="tb mid" x="320" y="233">Decision log</text>
+<g data-s="1"><path class="e sig" d="M190 54L250 110"/><path class="e sig" d="M190 134H250"/><path class="e sig" d="M190 214L250 150"/><text class="ts mid" x="320" y="90">1. every route</text></g>
+<g data-s="2"><path class="e async" d="M320 160V206"/><text class="ts" x="328" y="188">2. rule, outcome</text></g>
+<g data-s="3"><path class="e sig" d="M390 130H430"/><text class="ts mid" x="415" y="70">3. allowed only</text></g>
+<g data-s="4"><path class="e store" d="M550 130H590"/><text class="ts mid" x="575" y="90">4. scoped query</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="before" data-label="Before: checks in handlers">
+  <li data-msg="list query">The list handler checks for a membership and queries every workspace-visible project. Guests are members, so they get the full list.</li>
+  <li data-msg="page query">The project page accepts any role from a list that includes guest, because guests had to open the project they were invited to.</li>
+  <li data-msg="DELETE">The delete route was written when only the UI could call it. It checks authentication and CSRF, nothing else.</li>
+  <li>Each author wrote a reasonable check for the case they had in mind. Nothing makes the three agree, and none of them reads grants.</li>
+</ol>
+<ol class="steps" data-scene="after" data-label="After: one decision module">
+  <li data-msg="subject, action, resource|subject, action, resource|subject, action, resource">Every handler calls the same <code>authorize()</code> with a subject, an action and a loaded resource. A test fails if a route does not.</li>
+  <li data-msg="decision">Every deny and every indeterminate decision is written to the decision log with its rule and the policy version.</li>
+  <li data-msg="allowed">Only allowed requests continue. The handler has no permission logic of its own left to get wrong.</li>
+  <li data-msg="scoped query">The repository still scopes every query by membership, so a forgotten call cannot cross the tenant boundary.</li>
+</ol>
+<figcaption>The fix for the guest bug is one rule. The architectural fix is that the rule now has exactly one home, so the next role or action cannot be handled differently in thirty places.</figcaption>
+</figure>
+
+<h2 id="authn-vs-authz">An authentication check is not an authorization check</h2>
+<p>The two checks look alike in code. Both are middleware or early returns, both produce a status code, and both are written by the same people. They answer different questions with different inputs.</p>
+<table>
+<thead><tr><th></th><th>Authentication check</th><th>Authorization check</th></tr></thead>
+<tbody>
+<tr><th>Question</th><td>Who is making this request, and is the proof still valid?</td><td>May this principal perform this action on this resource, now?</td></tr>
+<tr><th>Inputs</th><td>The credential (session cookie, later a token) and the session or token state</td><td>Principal, action, resource, tenant, context, and the facts the policy needs (memberships, grants)</td></tr>
+<tr><th>Output</th><td>A principal, or a rejection</td><td>Allow or deny, with the rule that decided</td></tr>
+<tr><th>Runs</th><td>Once per request, before routing to business logic</td><td>Once per protected operation, often several times per request (a list checks every row)</td></tr>
+<tr><th>Typical failure</th><td>Accepting a stale, stolen or forged credential</td><td>Asking the wrong question, or asking it in only some of the code paths</td></tr>
+<tr><th>Failure response</th><td>Redirect to login for pages, 401 with a challenge for APIs</td><td>403, or 404 when existence must stay hidden</td></tr>
+</tbody>
+</table>
+<p>The consequential difference is the resource. An authentication check can run at the edge of the application because it needs only the request. An authorization check cannot decide about <code>p_27</code> without knowing its workspace, owner and visibility, which forces it into the code that loads the resource, the code most often written in a hurry. Most access-control bugs, Omar’s included, are authorization checks run with authentication-level facts: “a valid user, with some membership, asked for something.”</p>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Naming middleware <code>requireLogin</code> or <code>requireMember</code> and treating it as access control. Both are useful filters. Neither knows which object the request is about, so neither can stop a member from reading the wrong one.</p></div>
+
+<h2 id="anatomy">The anatomy of a decision</h2>
+<p>A decision has five parts. Writing each one down, as a type, is what makes the next role, the next resource and the next audit question cheap.</p>
+<ul>
+<li><b>Subject.</b> The principal from <x-ref to="identity-and-access"></x-ref>: for now always a user, with the facts of their session (<code>authTime</code>, <code>amr</code>). Later it can be a mobile client acting for a user or a worker acting for itself. The type should say which.</li>
+<li><b>Action.</b> A verb from a closed list: <code>project:read</code>, <code>project:edit</code>, <code>project:share</code>, <code>project:delete</code>, <code>workspace:export</code>. Never an HTTP method. <code>POST</code> covers both commenting and deleting.</li>
+<li><b>Resource.</b> The object, with the attributes the policy needs: its ID, its <b>workspace</b>, its owner, its visibility. The workspace is the tenant boundary, and it is a property of the resource, never of the request.</li>
+<li><b>Context.</b> Facts about the circumstances: the time, the request ID, how recently the user authenticated. In Stage 2 few rules use it. <x-ch to="rbac-abac-rebac"></x-ch> introduces one that will.</li>
+<li><b>Policy.</b> The rules that map the other four, plus stored facts such as memberships and grants, to allow or deny.</li>
+</ul>
+<p>Two more questions turn this into a design: <em>which component enforces the outcome</em>, and <em>what happens when the facts are unavailable</em>.</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="authz/types.ts: the decision, written as types">
+export type Action =
+  | 'project:read' | 'project:comment' | 'project:edit'
+  | 'project:share' | 'project:delete' | 'workspace:export';
+
+export interface Subject {
+  kind: 'user';                  // Part III adds 'client' and Part VI adds 'workload'
+  userId: string;
+  authTime: number;              // from the session; used by freshness rules
+  amr: string[];
+}
+
+export interface ProjectResource {
+  kind: 'project';
+  id: string;
+  workspaceId: string;           // the tenant: always read from the row, never from the request
+  ownerId: string;
+  visibility: 'workspace' | 'private';
+}
+
+export interface Context { now: number; requestId: string; }
+
+// Facts the policy needs, loaded for this subject and this resource's workspace.
+export interface Facts {
+  role: 'owner' | 'admin' | 'member' | 'guest' | null;   // membership in resource.workspaceId
+  grant: 'viewer' | 'editor' | null;                      // project_grants row, if any
+}
+
+export type Decision =
+  | { allow: true;  rule: string }
+  | { allow: false; rule: string; hide: boolean };        // hide: answer 404 instead of 403
+</pre>
+<p>The <code>rule</code> field matters more than it looks. A bare “false” cannot be explained, tested for the right reason or usefully logged, so every decision names its rule.</p>
+
+<h2 id="pdp-pep">Where the decision is made, and where it is enforced</h2>
+<p>Access-control standards separate two jobs that application code usually blurs. The OASIS XACML 3.0 standard defines them, and NIST SP 800-162 uses the same vocabulary for attribute-based systems.</p>
+<p>A <dfn>policy enforcement point</dfn> is the code that intercepts an operation, asks for a decision, and carries it out: it returns the data, or refuses. In WorkSphere it is the route handler, at the line before the project is rendered or changed. A <dfn>policy decision point</dfn> is the component that evaluates policy against a request and returns allow or deny. In WorkSphere it is a pure function, <code>decide()</code>, in one module. The standards name two more roles: the policy information point, which supplies attribute values (the <code>memberships</code> and <code>project_grants</code> tables), and the policy administration point, where policy is written (for WorkSphere, a pull request).</p>
+<p>The separation buys three things. The decision can be tested without HTTP. The enforcement can be checked mechanically, because every handler calls the same function. And the decision point can later move into a shared library or a separate service without rewriting handlers. That is a preview only: <x-ref to="policy-engines"></x-ref> compares central and local decision points, and WorkSphere does not move it in this part.</p>
+<p>Step through three requests below. The first is allowed, the second is denied, and in the third the membership query times out.</p>
+
+<figure class="fig wide swap" id="fig-pipeline">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="fig-pipeline-t fig-pipeline-d">
+<title id="fig-pipeline-t">One request through the enforcement point and the decision point</title>
+<desc id="fig-pipeline-d">A request enters on the left and reaches the enforcement point, the route handler. The handler gathers four inputs, subject, action, resource and context, and sends them to the decision point. The decision point reads memberships and grants from the policy information store below it and returns a decision, which the handler turns into a response shown at the bottom left. In the first scene Omar reads the project shared with him and gets 200. In the second he asks for a project that is not shared with him and gets 404. In the third the membership query times out, the decision point cannot decide, and the handler answers 503 rather than allowing the request.</desc>
+<rect class="n" x="10" y="40" width="130" height="56" rx="6"/>
+<text class="tb mid" x="75" y="63">Omar’s request</text>
+<rect class="n sig" x="180" y="40" width="150" height="56" rx="6"/>
+<text class="tb mid" x="255" y="63">Enforcement point</text>
+<text class="ts mid" x="255" y="80">route handler</text>
+<rect class="n sig" x="430" y="40" width="150" height="56" rx="6"/>
+<text class="tb mid" x="505" y="63">Decision point</text>
+<text class="ts mid" x="505" y="80">decide()</text>
+<rect class="n store" x="430" y="200" width="150" height="56" rx="6"/>
+<text class="tb mid" x="505" y="223">Policy information</text>
+<text class="ts mid" x="505" y="240">memberships, grants</text>
+<rect class="n" x="10" y="200" width="130" height="56" rx="6"/>
+<text class="tb mid" x="75" y="223">Response</text>
+<rect class="grp" x="180" y="122" width="170" height="92" rx="6"/>
+<text class="ts" x="190" y="138">inputs gathered by the handler</text>
+<g data-scene="allow">
+<text class="ts mid" x="75" y="80">GET /projects/p_31</text>
+<g data-s="1"><path class="e sig" d="M140 68H180"/></g>
+<g data-s="2" data-packet="none"><text class="mono" x="190" y="158">subject  user:omar</text><text class="mono" x="190" y="173">action   project:read</text><text class="mono" x="190" y="188">resource project:p_31</text><text class="mono" x="190" y="203">context  req_7c1</text></g>
+<g data-s="3"><path class="e sig" d="M330 58H430"/><text class="ts mid" x="380" y="30">3. decide(…)</text></g>
+<g data-s="4"><path class="e store" d="M480 96V200"/><path class="e store" d="M530 200V96"/><text class="ts" x="590" y="144">4. guest, grant viewer</text></g>
+<g data-s="5"><path class="e" d="M430 84H330"/><text class="ts" x="600" y="64">5. allow:</text><text class="ts" x="600" y="79">guest-with-grant</text></g>
+<g data-s="6"><path class="e sig" d="M180 86H160V228H140"/><text class="ts mid" x="75" y="240">200 project page</text></g>
+</g>
+<g data-scene="deny" class="alt">
+<text class="ts mid" x="75" y="80">GET /projects/p_27</text>
+<g data-s="1"><path class="e sig" d="M140 68H180"/></g>
+<g data-s="2" data-packet="none"><text class="mono" x="190" y="158">subject  user:omar</text><text class="mono" x="190" y="173">action   project:read</text><text class="mono" x="190" y="188">resource project:p_27</text><text class="mono" x="190" y="203">context  req_7c2</text></g>
+<g data-s="3"><path class="e sig" d="M330 58H430"/><text class="ts mid" x="380" y="30">3. decide(…)</text></g>
+<g data-s="4"><path class="e store" d="M480 96V200"/><path class="e store" d="M530 200V96"/><text class="ts" x="590" y="144">4. guest, no grant</text></g>
+<g data-s="5"><path class="e fault" d="M430 84H330"/><text class="ts" x="600" y="64">5. deny:</text><text class="ts" x="600" y="79">guest-needs-grant</text></g>
+<g data-s="6"><path class="e fault" d="M180 86H160V228H140"/><text class="ts mid" x="75" y="240">404 Not Found</text></g>
+</g>
+<g data-scene="timeout" class="alt">
+<text class="ts mid" x="75" y="80">GET /projects/p_31</text>
+<g data-s="1"><path class="e sig" d="M140 68H180"/></g>
+<g data-s="2" data-packet="none"><text class="mono" x="190" y="158">subject  user:omar</text><text class="mono" x="190" y="173">action   project:read</text><text class="mono" x="190" y="188">resource project:p_31</text><text class="mono" x="190" y="203">context  req_7c3</text></g>
+<g data-s="3"><path class="e sig" d="M330 58H430"/><text class="ts mid" x="380" y="30">3. decide(…)</text></g>
+<g data-s="4"><path class="e fault" d="M480 96V200"/><text class="ts" x="590" y="144">4. no answer</text><text class="ts" x="590" y="159">after 250 ms</text></g>
+<g data-s="5"><path class="e fault" d="M430 84H330"/><text class="ts" x="600" y="64">5. cannot decide:</text><text class="ts" x="600" y="79">treat as deny</text></g>
+<g data-s="6"><path class="e fault" d="M180 86H160V228H140"/><text class="ts mid" x="75" y="240">503, retry later</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="allow" data-label="Allowed">
+  <li data-msg="GET p_31" data-state="Omar holds: guest role, viewer grant on p_31; Decision: none yet">Omar opens the Globex launch site, the one project shared with him. His session has already been checked.</li>
+  <li>The handler loads the project row and gathers the four inputs. The workspace comes from the row, not from anything Omar sent.</li>
+  <li data-msg="subject, action, resource">The handler asks the decision point. It does not decide anything itself.</li>
+  <li data-msg="role + grant|guest, viewer">The decision point reads Omar’s membership in the project’s workspace and any grant on the project, in one indexed query.</li>
+  <li data-msg="allow" data-state="Omar holds: guest role, viewer grant on p_31; Decision: allow, rule guest-with-grant">A guest with a viewer grant may read. The decision names the rule that allowed it.</li>
+  <li data-msg="200">The enforcement point carries out the decision and renders the page. The allow is sampled into the decision log.</li>
+</ol>
+<ol class="steps" data-scene="deny" data-label="Denied">
+  <li data-msg="GET p_27" data-state="Omar holds: guest role, no grant on p_27; Decision: none yet">Omar types the address of the Acme brief he saw yesterday. His session is valid.</li>
+  <li>The handler loads <code>p_27</code>. It exists, and it belongs to Studio North, where Omar is a guest.</li>
+  <li data-msg="subject, action, resource">The same question goes to the same decision point. Only the resource differs.</li>
+  <li data-msg="role + grant|guest, no grant">Omar has a membership but no grant on this project.</li>
+  <li data-msg="deny" data-state="Omar holds: guest role, no grant on p_27; Decision: deny, rule guest-needs-grant, hide">No rule allows a guest without a grant, so the default applies: deny. The decision also says to hide the project’s existence.</li>
+  <li data-msg="404">The handler answers 404, the same as for a project that does not exist. Every deny is logged with its rule.</li>
+</ol>
+<ol class="steps" data-scene="timeout" data-label="Lookup times out">
+  <li data-msg="GET p_31" data-state="Database: overloaded; Decision: none yet">Omar opens his own shared project while the database is under heavy load.</li>
+  <li>The project row loads by primary key, so the handler can gather its four inputs as usual.</li>
+  <li data-msg="subject, action, resource">The handler asks the decision point, which needs the membership and grant facts.</li>
+  <li data-msg="timeout">The facts query exceeds its 250 millisecond budget. There is no membership answer, true or false.</li>
+  <li data-msg="indeterminate" data-state="Database: overloaded; Decision: indeterminate, treated as deny">The decision point cannot decide. It reports that, rather than guessing, and the enforcement point treats it as a deny.</li>
+  <li data-msg="503">The handler answers 503 with <code>Retry-After</code>, not 404: this is an outage, not a decision, and the user should try again.</li>
+</ol>
+<figcaption>The handler never decides, and the decision point never touches HTTP. A missing fact produces a refusal that says “try later”, never an allow and never a misleading “not found”.</figcaption>
+</figure>
+
+<p>In code, the enforcement point is one call per protected operation. Everything else lives in the module.</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="authz/authorize.ts: the enforcement helper every handler calls">
+export class Denied extends Error { constructor(public d: Decision) { super(d.rule); } }
+export class Undecidable extends Error {}
+
+export async function authorize(subject: Subject, action: Action, resource: ProjectResource, ctx: Context) {
+  let facts: Facts;
+  try {
+    facts = await withTimeout(loadFacts(subject.userId, resource), 250);   // policy information point
+  } catch (e) {
+    log.decision({ ctx, subject, action, resource, outcome: 'indeterminate', rule: 'facts-unavailable' });
+    throw new Undecidable();                                              // ✓ fail closed: never fall through to allow
+  }
+  const d = decide(subject, action, resource, facts, ctx);                // policy decision point: pure, no I/O
+  log.decision({ ctx, subject, action, resource, outcome: d.allow ? 'allow' : 'deny', rule: d.rule });
+  if (!d.allow) throw new Denied(d);
+}
+
+// One error handler maps outcomes to responses, so no route invents its own.
+app.use((err, req, res, next) => {
+  if (err instanceof Denied) return res.status(err.d.hide ? 404 : 403).render(err.d.hide ? 'not-found' : 'forbidden');
+  if (err instanceof Undecidable) return res.status(503).set('Retry-After', '5').render('try-again');
+  next(err);
+});
+</pre>
+<pre data-lang="ts" data-kind="fixed" data-title="routes/projects.ts: the handler only enforces">
+// Assumes Express 5 (or an async wrapper), which passes a rejected handler promise to the error middleware.
+app.get('/projects/:id', authenticate, async (req, res) => {
+  // Stage 1's scoped repository: returns the row only if the user has a membership in its workspace.
+  const project = await projects.findInMemberWorkspace(req.params.id, req.principal.userId);
+  if (!project) return res.status(404).render('not-found');          // other tenants, and missing IDs, look the same
+  await authorize(req.principal, 'project:read', project, req.ctx);  // ✓ throws Denied or Undecidable
+  res.render('project', { project });
+});
+</pre>
+<p>Stage 1’s membership-scoped repository did not go away. It now sits behind <code>authorize()</code> as a second, structural guard for the tenant boundary, which <x-ref to="roles-and-ownership"></x-ref> develops. The two are not redundant: the scoped query makes a forgotten check fail safe at the tenant boundary, and <code>decide()</code> handles everything inside the tenant, which is where Omar’s bug was.</p>
+
+<div class="mcq" data-qid="authorization-decisions-q1" data-answer="b">
+<p class="mcq-q">Why does <code>decide()</code> take the workspace from the project row rather than from the URL or the user’s “current workspace” in the session?</p>
+<ol class="mcq-opts">
+<li data-key="a">It is faster, because the row is already in memory.<span class="why">It is usually already loaded, but speed is not the reason. A faster wrong answer is still wrong.</span></li>
+<li data-key="b">The tenant boundary is a property of the resource. A value the client sends, or a session setting, can name a different workspace from the one that owns the row.<span class="why">Right. If Dana is an admin in Studio North and her session says Studio North is active, an Acme project ID in the URL must still be judged by her role in Acme. <x-ch to="roles-and-ownership"></x-ch> shows this exact bug.</span></li>
+<li data-key="c">The URL never contains the workspace.<span class="why">Many designs put it in the path. It is useful for routing and display, but it is a selector, not proof.</span></li>
+<li data-key="d">Sessions cannot store a workspace.<span class="why">They can, and WorkSphere’s does, for the user interface. That value must not decide permissions.</span></li>
+</ol>
+</div>
+
+<h2 id="deny-by-default">Deny by default</h2>
+<p><dfn>Deny by default</dfn> means that a request is refused unless some rule explicitly allows it. Absence of a rule is a refusal. The principle is older than the web: Saltzer and Schroeder called it fail-safe defaults in 1975, arguing that access decisions should be based on permission rather than exclusion, because a mistake in a permission list shows up as someone being refused, which they report, while a mistake in an exclusion list shows up as someone being let in, which nobody reports. Omar did report it, which was luck.</p>
+<p>Stage 1’s <code>can()</code> looked deny-by-default, because it started with <code>if (!role) return false</code>. Look at what it did after that:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="authz/projects.ts: Stage 1, as it was when sharing shipped">
+export function can(p: Principal, action: Action, project: ProjectWithMembership): boolean {
+  const role = project.viewerRole;
+  if (!role) return false;                                         // denies outsiders...
+  if (project.visibility === 'private' &amp;&amp; project.ownerId !== p.userId
+      &amp;&amp; role !== 'owner' &amp;&amp; role !== 'admin') return false;
+  switch (action) {
+    case 'project:read':   return true;                            // ✗ ...but allows every role, guest included
+    case 'project:update': return role !== 'guest';                // ✗ exclusion list: whoever is not named gets in
+    case 'project:delete': return role === 'owner' || role === 'admin' || project.ownerId === p.userId;
+    default:               return true;                            // ✗ a new action is allowed until someone notices
+  }
+}
+</pre>
+<p>Three allow-by-default habits hide in a function that starts with a deny. <code>read</code> is true for any membership, so a new role inherits it. <code>update</code> is an exclusion list, so the next role, say <code>billing</code>, can edit. And <code>default: true</code> allowed Leo’s new <code>project:share</code> for everyone. The fixed version lists what is allowed and lets everything else fall to the end:</p>
+<pre data-lang="ts" data-kind="fixed" data-title="authz/decide.ts: allow rules only, deny at the end">
+export function decide(s: Subject, a: Action, r: ProjectResource, f: Facts, ctx: Context): Decision {
+  const isOwner = r.ownerId === s.userId;
+  if (f.role === null) return { allow: false, rule: 'not-a-member', hide: true };       // other tenants never learn it exists
+
+  // Workspace-wide rights. Guests have none.
+  if ((f.role === 'owner' || f.role === 'admin') &amp;&amp; a !== 'workspace:export')
+    return { allow: true, rule: 'workspace-admin' };
+
+  // Visibility first: can this subject see the project at all?
+  const sees = isOwner || f.grant !== null || (f.role === 'member' &amp;&amp; r.visibility === 'workspace');
+  if (!sees) return { allow: false, rule: f.role === 'guest' ? 'guest-needs-grant' : 'private-project', hide: true };
+
+  // Then the action, as an allow list per relationship.
+  if (isOwner &amp;&amp; ['project:read', 'project:comment', 'project:edit', 'project:share', 'project:delete'].includes(a))
+    return { allow: true, rule: 'project-owner' };
+  if (f.grant === 'editor' &amp;&amp; ['project:read', 'project:comment', 'project:edit'].includes(a))
+    return { allow: true, rule: 'grant-editor' };
+  if ((f.grant === 'viewer' || f.role === 'member') &amp;&amp; ['project:read', 'project:comment'].includes(a))
+    return { allow: true, rule: f.grant ? 'grant-viewer' : 'member-workspace-visible' };
+
+  return { allow: false, rule: 'no-rule-allows', hide: false };                        // ✓ the only fall-through is a deny
+}
+</pre>
+<p>A new role now gets nothing until a rule names it. A new action gets nothing until a rule lists it. The <code>Action</code> type is closed, so adding an action is a compile-time event that a reviewer sees. <span class="claim bp">Best practice</span> OWASP’s Authorization Cheat Sheet and its API Security Top 10 (API5:2023, broken function level authorization) both ask for deny by default with explicit grants, and the cheat sheet adds a practical warning: configure it explicitly rather than trusting a framework’s default, because third-party defaults change.</p>
+<table>
+<thead><tr><th></th><th>Deny by default</th><th>Allow by default</th></tr></thead>
+<tbody>
+<tr><th>Rule shape</th><td>Allow rules; anything unmatched is refused</td><td>Deny rules; anything unmatched is permitted</td></tr>
+<tr><th>A missing rule causes</th><td>A refusal that a legitimate user reports</td><td>An exposure that nobody reports</td></tr>
+<tr><th>A new role or action</th><td>Has no access until granted</td><td>Has every access not explicitly removed</td></tr>
+<tr><th>Developer experience</th><td>New features need a rule before they work, which some teams find slow</td><td>Features work at once, and the rule is written later or never</td></tr>
+<tr><th>Review question</th><td>“Is each allow justified?” (a finite list)</td><td>“Did we deny everything that must be denied?” (an open question)</td></tr>
+<tr><th>Fits</th><td>Any multi-tenant data, anything with guests, any API</td><td>Content meant to be public, with a short list of exceptions such as an admin area. Even there, the admin area itself should be deny-by-default inside.</td></tr>
+<tr><th>Misconception</th><td>“It means every request hits a slow check.” It means the check exists, not that it is slow.</td><td>“A blocklist is simpler.” It is shorter today and wrong tomorrow.</td></tr>
+</tbody>
+</table>
+<p>A senior engineer defends deny by default with the asymmetry: a missing allow costs a support ticket, a missing deny costs a breach notice. The fair objection is friction, and its answer is a clear error and a test that names the missing rule.</p>
+
+<h2 id="least-privilege">Least privilege, for people and for programs</h2>
+<p><dfn>Least privilege</dfn> means that every principal, a person or a program, gets only the access its work requires, for only as long as it requires it. Deny by default is how the rules are written. Least privilege is what the allows contain.</p>
+<p>OWASP describes it in two directions. Vertically, a principal should not reach functions above its role: a guest should not reach sharing or deletion. Horizontally, a principal should not reach objects of the same kind that belong to someone else: a guest with a grant on <code>p_31</code> should not reach <code>p_27</code>, even though both are projects and both support <code>project:read</code>. Omar’s leak was horizontal. Most of the bugs that make the news are.</p>
+<p>For Stage 2 the principle produces concrete defaults:</p>
+<ul>
+<li><b>Invitations start small.</b> Sharing with someone outside the workspace creates a <code>guest</code> membership and a <code>viewer</code> grant on one project. Editing is a second, deliberate choice.</li>
+<li><b>Guests have no workspace-wide rights.</b> No listing of members, no creating projects, no sharing onward. Each of those was implicitly allowed before.</li>
+<li><b>Grants can expire.</b> A grant row has an optional <code>expires_at</code>, which sharing links in <x-ref to="roles-and-ownership"></x-ref> always set.</li>
+<li><b>Privilege creep is reviewed.</b> A freelancer made admin for a launch stays admin unless someone looks. Owners get a quarterly review page of admins, which is detective, not preventive.</li>
+</ul>
+<p>The same principle applies to programs, and WorkSphere will need it soon. In Stage 7 a nightly worker sends digest emails. It must be allowed to call the internal endpoint that builds a digest, and it must <em>not</em> be able to read any project as any user it names. Permission to call an endpoint is not permission to act on behalf of an arbitrary user. A request that says “I am the digest worker, show me Priya’s private project” must be refused unless Priya’s own authority, narrowly delegated, comes with it. <x-ref to="machine-identity"></x-ref> gives the worker its own identity, and <x-ref to="identity-propagation"></x-ref> shows how a service carries a user’s authority without becoming a confused deputy. For now the type system holds the line: <code>Subject.kind</code> is <code>'user'</code>, and a subject of another kind will need its own rules.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “Deny by default is the shape of the rules; least privilege is their content. I’d check both directions: vertical (can a guest reach admin functions?) and horizontal (can one guest reach another guest’s objects?). Horizontal is where most real leaks are, because nothing fails when it’s missing.”</p></div>
+
+<h2 id="fail-closed">When the decision cannot be made</h2>
+<p>The third scene of <x-fig to="fig-pipeline"></x-fig> is the one teams forget to design. The facts behind a decision live somewhere: a table, a cache, later a service. Sooner or later that somewhere is slow, down, or returns an error. The enforcement point then has three choices.</p>
+<table>
+<thead><tr><th>On missing facts</th><th>What the user sees</th><th>What an attacker gains</th><th>When it is defensible</th></tr></thead>
+<tbody>
+<tr><th>Fail open: allow</th><td>Nothing goes wrong</td><td>Anything they can make slow becomes a bypass: a heavy query, a flood that saturates the pool</td><td>Almost never for authorization. Perhaps for a non-sensitive feature flag.</td></tr>
+<tr><th>Fail closed: deny as “not found” or 403</th><td>A project that exists looks deleted or forbidden; support tickets follow</td><td>Nothing</td><td>Acceptable, but misleading to users and to monitoring</td></tr>
+<tr><th>Fail closed: refuse as unavailable (503)</th><td>“Try again shortly”</td><td>Nothing</td><td>WorkSphere’s choice: the refusal is honest about the cause</td></tr>
+<tr><th>Bounded cache: use facts at most N seconds old, then fail closed</th><td>Usually nothing</td><td>A removed user keeps access for up to N seconds</td><td>When the facts live in another service. Stage 10 revisits this.</td></tr>
+</tbody>
+</table>
+<p>Failing open is the classic bug, cataloged as CWE-636, “Not Failing Securely (‘Failing Open’)”, and listed among the weaknesses of the OWASP Top 10:2025 category A10, mishandling of exceptional conditions. It rarely looks like a decision. It looks like this:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="authz/facts.ts: the timeout nobody designed">
+async function isGuestWithoutGrant(userId: string, projectId: string) {
+  try {
+    return await withTimeout(db.guestWithoutGrant(userId, projectId), 250);
+  } catch {
+    return false;      // ✗ "no evidence of a problem" becomes "no problem": the guest check is skipped
+  }
+}
+</pre>
+<p>The function answers a negative question (“is this a guest without a grant?”), so its error value means allow. Two rules prevent this class of bug. Ask positive questions only (“which rule allows this?”), so that any missing answer is a deny. And make “could not decide” a third outcome with its own type, as <code>Undecidable</code> is above, so that no <code>catch</code> block can quietly turn it into a boolean.</p>
+<p><span class="claim ctx">Context-dependent</span> In Stage 2 failing closed costs WorkSphere almost nothing: the facts live in the same PostgreSQL database as the projects, so when the membership query cannot run, the page would fail anyway. The trade-off becomes real when the facts move to a separate service, which is one reason WorkSphere does not move them yet.</p>
+
+<div class="mcq" data-qid="authorization-decisions-q2" data-answer="d">
+<p class="mcq-q">The grants query fails with a connection error while a guest opens a project. Which response is correct for WorkSphere?</p>
+<ol class="mcq-opts">
+<li data-key="a">200, because the project row loaded, which proves the project exists.<span class="why">Existence is not permission. Allowing here is failing open.</span></li>
+<li data-key="b">404, because a deny for a guest must hide existence.<span class="why">This is safe, but it reports an outage as a fact about the project. Users think it was deleted, and monitoring sees ordinary 404s.</span></li>
+<li data-key="c">401, so the browser logs in again.<span class="why">Authentication was fine. Sending the user to log in loops and hides the real cause.</span></li>
+<li data-key="d">503 with <code>Retry-After</code>, logged as an indeterminate decision.<span class="why">Right. It refuses, which is fail-closed, and it tells the truth: no decision was made. Alerting counts indeterminate decisions separately from denies.</span></li>
+</ol>
+</div>
+
+<h2 id="ui-hiding">Hiding a button is not access control</h2>
+<p>After the fix, Leo hid the Delete and Share buttons from guests. That is good design: people should not be offered actions that will fail. It is not access control, because the browser is on the other side of the trust boundary and sends whatever Omar tells it to. The page carries a CSRF token, as every form does, so Omar can submit a request the page never offered.</p>
+
+<script type="text/x-seq" data-id="fig-ui-hiding" data-title="A guest deletes a project through a button that is not there" data-caption="The template decides what Omar sees. Only the server decides what Omar can do. Without the server-side check, the hidden button is a suggestion." data-scenes="hidden=Button hidden only|enforced=Server enforces">
+actors: Omar’s browser | WorkSphere app | PostgreSQL*
+boundary: Omar’s browser
+Omar’s browser -> WorkSphere app : GET /projects/p_31 @ GET p_31 || Omar opens the project shared with him as a viewer.
+WorkSphere app --> Omar’s browser : 200 page, no Delete button @ 200, no Delete || The template hides Delete and Share for guests. The page still contains a CSRF token for its comment form. ## Omar sees: no Delete button; Omar holds: CSRF token for his session
+Omar’s browser -> WorkSphere app : POST /projects/p_31/delete {err} @ POST …/delete || He copies a delete request from his own workspace’s page, changes the ID, and sends it from the developer tools with his own session.
+[hidden] WorkSphere app -> PostgreSQL : DELETE project p_31 {err} @ DELETE p_31 || The route checks authentication and CSRF, both valid, and trusts that only the UI could have produced this request.
+[hidden] WorkSphere app --> Omar’s browser : 303 /projects {err} @ 303 deleted || The project is gone for everyone in Studio North and Globex. ## Omar sees: project deleted; Omar holds: CSRF token for his session
+[enforced] note WorkSphere app : decide(): viewer cannot delete {ok} || The route calls <code>authorize()</code> with <code>project:delete</code>. Omar can read the project, so the deny is not hidden.
+[enforced] WorkSphere app --> Omar’s browser : 403 Forbidden {ok} @ 403 || A plain refusal. The deny is logged with rule <code>no-rule-allows</code>, and repeated denies from one user raise an alert. ## Omar sees: 403; Omar holds: CSRF token for his session
+</script>
+
+<p>The same attempt on the wire, with fictional values. Note the CSRF token: it is valid, because CSRF defenses prove that a request came from WorkSphere’s own page in Omar’s browser. They say nothing about whether Omar may delete.</p>
+<pre data-lang="http" data-kind="trace" data-title="A guest viewer submits a delete the page never offered">
+POST /projects/p_31/delete HTTP/1.1
+Host: app.worksphere.example
+Cookie: __Host-ws_sid=EXAMPLE-omar-session-NOT-REAL
+Origin: https://app.worksphere.example
+Sec-Fetch-Site: same-origin
+Content-Type: application/x-www-form-urlencoded
+
+csrf=EXAMPLE-csrf-token-NOT-REAL
+
+HTTP/1.1 403 Forbidden
+Content-Type: text/html; charset=utf-8
+Cache-Control: no-store
+X-Request-Id: req_7c9e41
+</pre>
+<table>
+<thead><tr><th></th><th>UI hiding</th><th>Server-side enforcement</th></tr></thead>
+<tbody>
+<tr><th>Purpose</th><td>Usability: do not offer actions that will fail</td><td>Security: refuse actions that are not allowed</td></tr>
+<tr><th>Runs on</th><td>The client, under the user’s control</td><td>The resource-owning server, under WorkSphere’s control</td></tr>
+<tr><th>Bypassed by</th><td>Developer tools, curl, an old page, a mobile client that renders differently</td><td>Nothing short of a server bug</td></tr>
+<tr><th>Test</th><td>Snapshot or UI test: guests see no Delete button</td><td>HTTP test: a guest’s POST to delete returns 403 and the row still exists</td></tr>
+<tr><th>Misconception</th><td>“The endpoint is not linked anywhere, so nobody will call it.”</td><td>“If the server checks, the UI can show everything.” It can, but users will hate it.</td></tr>
+</tbody>
+</table>
+<p>WorkSphere’s templates call a small helper, <code>allowedActions(subject, project)</code>, that runs <code>decide()</code> for each action and passes the results to the page. The UI and the server then share one policy, so a hidden button and a refused request always agree. <span class="claim req">Requirement</span> OWASP states it bluntly: developers must never rely on client-side access control checks. In Part VII, the mobile app’s API makes the point harder to forget, because there is no template at all. <x-ref to="bola-incident"></x-ref> returns to it.</p>
+<p>This is also the right place to name <b>defense in depth</b>: several independent controls, so that one failing does not expose the resource. For project access WorkSphere now has three layers: the hidden button (usability, not security), <code>authorize()</code> in the handler (the decision), and the membership-scoped query (the tenant boundary, structurally). They are layers only because they are independent. Three checks that all call the same buggy function are one check.</p>
+
+<h2 id="logging">Decision logs</h2>
+<p>Support could answer Omar within an hour because WorkSphere logs every request with its route and user. It could not answer the next question, “did any other guest read anything they should not have?”, without an hour of SQL. Decisions deserve their own log line.</p>
+<pre data-lang="json" data-kind="illustrative" data-title="One decision log line (fictional values)">
+{"ts":"2026-10-21T09:14:07.311Z","evt":"authz.decision","requestId":"req_7c9e41",
+ "subject":"user:u_88","action":"project:delete","resource":"project:p_31","workspace":"ws_studio_north",
+ "outcome":"deny","rule":"no-rule-allows","factsMs":3,"policyVersion":"2026-10-21.2"}
+</pre>
+<ul>
+<li><b>What goes in.</b> Subject, action, resource, the resource’s workspace, the outcome (allow, deny, indeterminate), the rule, the policy version (the git commit of the authorization module) and the request ID that ties it to the access log.</li>
+<li><b>What never goes in.</b> Session identifiers, cookies, CSRF tokens, request bodies. A decision log is read by more people than the session table, and it must not become a source of credentials.</li>
+<li><b>How much.</b> Every deny and indeterminate decision, every allow on share, delete or export, and a sample of read allows, because a list decides once per row.</li>
+<li><b>Alerts.</b> A spike of <code>indeterminate</code> means an outage; many denies from one subject across many IDs means enumeration; a new rule firing right after a deploy usually means legitimate users broke.</li>
+</ul>
+<p>A decision log is not an audit trail. Audit events record business facts a customer may ask about (“Dana shared p_31 with Omar”) and are part of the product; decision logs record why the code allowed or refused, for operators. <x-ref to="testing-and-observability"></x-ref> designs both.</p>
+
+<h2 id="decision">The decision, and a proposal that was declined</h2>
+<p>Daniel asked for alternatives including keeping what exists. Nina brought one more: a policy engine, a separate component with its own policy language that the app queries for every decision.</p>
+<table>
+<thead><tr><th>Option</th><th>Fixes the guest bug</th><th>Stops the next one</th><th>Cost now</th></tr></thead>
+<tbody>
+<tr><th>A. Patch the list query and the project page</th><td>Yes</td><td>No: thirty handlers still decide independently</td><td>An afternoon</td></tr>
+<tr><th>B. One decision module, enforced in every handler</th><td>Yes</td><td>Mostly: one place to review, test and log</td><td>A week, including tests for every route</td></tr>
+<tr><th>C. A policy engine</th><td>Yes, once the policy is rewritten in its language</td><td>As well as B, with policy separated from code</td><td>A new component on the request path, a language to learn, policy data to synchronize, a network hop or a sidecar per decision</td></tr>
+<tr><th>D. No guests: each client gets its own workspace</th><td>Yes</td><td>For this case only</td><td>Rejected by product: clients want to see the agency’s project, not a copy</td></tr>
+</tbody>
+</table>
+<div class="note brief"><p><span class="label">ADR-AUTHZ-1: An explicit authorization decision in code.</span> <b>Context:</b> sharing introduced guests, and inline checks in about thirty handlers allowed guests to read every workspace-visible project. <b>Decision:</b> one module defines <code>Subject</code>, <code>Action</code>, <code>Resource</code>, <code>Context</code> and a pure <code>decide()</code> (the decision point); every handler calls <code>authorize()</code> (the enforcement point) before returning or changing data; rules are allow-only with a final deny; missing facts produce an <code>Undecidable</code> outcome answered with 503; every deny and indeterminate decision is logged with its rule; templates use the same policy to hide actions. Membership-scoped repositories stay as a structural tenant guard. A policy engine is not adopted. <b>Consequences:</b> a route without <code>authorize()</code> is a review failure, enforced by a test that lists every route and checks each one for an authorization call; rules can be unit-tested exhaustively; new roles and actions start with no access. <b>Revisit when:</b> a second service needs the same rules, policy must change faster than deploys, or people who are not engineers need to author policy.</p></div>
+<p>Option C was declined for reasons specific to WorkSphere, not because policy engines are bad. The rules fit on one screen, change only when the code is deployed anyway, and need facts that sit in the same database as the data. An engine would add a component to operate, a language three of four engineers do not know, and a synchronization problem for memberships and grants, in exchange for a separation nobody needs yet. <x-ref to="rbac-abac-rebac"></x-ref> returns to the proposal with the full rule set, and <x-ref to="policy-engines"></x-ref> shows when the balance changes.</p>
+
+<div class="exercise" data-best="c">
+<h4>The membership service is slow</h4>
+<p>A year from now, memberships and grants live in a separate service that answers in 4 ms at the median and 180 ms at p99. Twice a month it is unavailable for a few minutes. The project page makes one decision per page; the project list makes up to 50 (one per row). Product asks that the list “keep working” during those minutes. Security asks that a removed guest lose access within a minute. What should the enforcement point do?</p>
+<ol class="ex-options">
+<li data-key="a">Fail open for reads, fail closed for writes.<div class="ex-note">Meets product’s request and breaks security’s: during an outage every guest reads every project, and an attacker who can slow the service down chooses when that happens. Reads are where Omar’s leak was.</div></li>
+<li data-key="b">Fail closed everywhere, no caching.<div class="ex-note">Correct and simple. The list and the page fail during every outage, and the p99 latency of the facts service is added to every page, 50 times on a list unless the calls are batched.</div></li>
+<li data-key="c">Batch the list’s facts into one call, cache facts per subject and workspace for at most 30 seconds, invalidate on membership and grant changes, and fail closed (503) once the cache entry is older than 60 seconds.<div class="ex-note">The list keeps working through short outages; a removal takes effect at once through invalidation, and at worst within a minute if an invalidation is lost. It adds a cache with an invalidation path to build and test, and a removed guest’s access during a lost invalidation is a stated residual risk.</div></li>
+<li data-key="d">Copy each user’s roles and grants into their session at login.<div class="ex-note">No lookups at all, and stale until the next login, which can be 30 days away. Removal from a workspace would not end access. This is the stale-snapshot bug <x-ch to="identity-and-access"></x-ch> warns about.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>It meets both stated requirements with explicit bounds. The cache never turns a missing answer into an allow: it serves a recent positive or negative fact, and beyond its maximum age it refuses. Batching matters as much as caching, because 50 sequential calls at p99 make the page slow even when the service is healthy.</p>
+<h5>When this changes</h5>
+<p>If removal must take effect immediately in every case, drop the stale window and accept B’s outage behavior, or keep an event-fed local replica of the facts with a freshness check.</p>
+<h5>Common interview mistakes</h5>
+<p>Treating “fail closed” as “return 403”, which hides outages; caching decisions instead of facts, so that a policy change does not take effect; and forgetting that a list makes many decisions.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I’d fail closed, but with a bounded cache of facts, not decisions: batch the lookups for a list, cache per subject and tenant for tens of seconds, invalidate on membership changes, and refuse with a 503 once the cache is older than the bound. That gives an explicit worst case for a removed user, which I’d agree with security in seconds.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="authorization-decisions-q3" data-answer="a">
+<p class="mcq-q">A new action, <code>project:archive</code>, is added to the <code>Action</code> type but nobody writes a rule for it. What happens with the fixed <code>decide()</code>?</p>
+<ol class="mcq-opts">
+<li data-key="a">Workspace owners and admins can archive; everyone else gets <code>no-rule-allows</code>.<span class="why">Right. The admin rule covers every action except export, so admins get it. Owners of the project, editors and viewers do not, until a rule lists the action. That is deny by default doing its job, and the failing test for the project owner tells the developer what is missing.</span></li>
+<li data-key="b">Everyone can archive, because there is no case for it.<span class="why">That was Stage 1’s <code>default: true</code>. The fixed function has no allowing fall-through.</span></li>
+<li data-key="c">Nobody can archive, including admins.<span class="why">The admin rule is written as “every action except export”, so it does include new actions. Whether that is wise is a fair review question.</span></li>
+<li data-key="d">The code fails to compile.<span class="why">The type accepts the new action, and <code>decide()</code> has no exhaustive switch that would force a case.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="identity-and-access"></x-ref>: the principal and the first form of the decision model.</li>
+<li><x-ref to="sessions"></x-ref>: where the subject comes from, and why authentication ends where this chapter begins.</li>
+<li><x-ref to="roles-and-ownership"></x-ref>: what the rules in <code>decide()</code> mean: roles, permissions, ownership, grants and tenant isolation.</li>
+<li><x-ref to="rbac-abac-rebac"></x-ref>: the same rules written in three models, and the policy engine proposal again.</li>
+<li><x-ref to="bola-incident"></x-ref>: what happens when a new endpoint skips the enforcement point.</li>
+<li><x-ref to="enforcement-boundaries"></x-ref>: structural guards that make a missing check hard to write.</li>
+<li><x-ref to="policy-engines"></x-ref>: central versus local decision points, in full.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>Authentication tells you who; authorization needs the resource. Most access bugs are authorization checks made with authentication-level facts.</li>
+<li>Model every decision as subject, action, resource, context and policy, and take the tenant from the resource, never from the request.</li>
+<li>Separate the decision point (a pure function) from the enforcement point (a call in every handler). Each decision names the rule that made it.</li>
+<li>Deny by default means the only fall-through is a deny. Exclusion lists and <code>default: true</code> are allow-by-default in disguise.</li>
+<li>Least privilege runs in two directions; horizontal leaks are the common ones. Permission to call an endpoint is not permission to act for any user.</li>
+<li>When facts are missing, fail closed and say so: an indeterminate decision is a 503, not an allow and not a 404.</li>
+<li>Hiding a button is usability. The server enforces, and the template should ask the same policy.</li>
+<li>Log every deny and indeterminate decision with its rule and policy version, and never with credentials.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Omar’s leak happened inside one tenant, and the membership-scoped query held the tenant boundary. Why did that structural guard not help?</summary><p>The scoped query answers “is this user in the project’s workspace?”, and Omar was. It protects the boundary between tenants. The rule that failed was inside the tenant: a guest may read only projects shared with him. Only a decision that knows about grants can enforce that, which is why the scoped query and <code>decide()</code> are complements, not duplicates.</p></details>
+<details><summary>A colleague writes <code>if (user.role === 'guest') return deny()</code> at the top of each guest-sensitive handler. What is wrong with this as a fix?</summary><p>It is an exclusion list spread over many files. Every handler that forgets the line allows guests, and the next restricted role (a billing contact, an auditor) needs the line added everywhere again. Writing allow rules in one module means a new role starts with nothing and a missing rule is a refusal.</p></details>
+<details><summary>Why is <code>project:delete</code> answered with 403 for Omar on <code>p_31</code> but 404 on <code>p_27</code>?</summary><p>Omar can read <code>p_31</code>, so he already knows it exists; hiding it gains nothing, and 403 tells him truthfully that the action is refused. He cannot read <code>p_27</code>, so any answer other than the one a nonexistent project would get confirms that it exists. The <code>hide</code> flag in the decision carries this distinction to the error handler.</p></details>
+<details><summary>A function <code>isBlocked(user, project)</code> returns <code>false</code> when its query times out. Why is this failing open even though nobody wrote “allow”?</summary><p>The function answers a negative question, so its safe-looking default, false, means “not blocked”, which the caller treats as permission. Asking positive questions (“which rule allows this?”) makes every missing answer a deny, and a separate “could not decide” outcome stops any catch block from turning an error into a boolean.</p></details>
+<details><summary>The CSRF token on Omar’s forged delete was valid. What does a CSRF defense prove, and what does it not?</summary><p>It proves the request came from WorkSphere’s own page in the user’s browser, not from another site riding on the user’s cookie. It does not say anything about whether this user may perform this action. Omar sent a same-origin request from his own session, which CSRF defenses are designed to accept.</p></details>
+<details><summary>Why did WorkSphere decline a policy engine in Stage 2, and what would change the answer?</summary><p>The rules fit on one screen, change only when the code changes, and need facts that live in the same database, so an engine would add a component, a language and a data synchronization problem for little benefit. The answer changes when several services need the same rules, when policy must change faster than deploys, or when non-engineers need to author it.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html">Authorization Cheat Sheet</a>. Least privilege horizontally and vertically, deny by default with explicit configuration, validating permissions on every request, never relying on client-side checks, exiting safely when checks fail, logging. Checked October 2026.</li>
+<li>OWASP, <a href="https://owasp.org/API-Security/editions/2023/en/0xa5-broken-function-level-authorization/">API5:2023 Broken Function Level Authorization</a> and <a href="https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/">API1:2023 Broken Object Level Authorization</a>, OWASP API Security Top 10, 2023.</li>
+<li>OWASP, <a href="https://owasp.org/Top10/2025/">OWASP Top 10:2025</a>. A01 Broken Access Control; A10 Mishandling of Exceptional Conditions, which maps CWE-636. Checked October 2026.</li>
+<li>MITRE, <a href="https://cwe.mitre.org/data/definitions/636.html">CWE-636: Not Failing Securely (‘Failing Open’)</a>.</li>
+<li>OASIS, <a href="https://docs.oasis-open.org/xacml/3.0/xacml-3.0-core-spec-os-en.html">eXtensible Access Control Markup Language (XACML) Version 3.0</a>, OASIS Standard, 22 January 2013. Definitions of policy enforcement, decision, information and administration points, and the Indeterminate result.</li>
+<li>Vincent C. Hu, David Ferraiolo, Rick Kuhn and others, <a href="https://csrc.nist.gov/pubs/sp/800/162/upd2/final">NIST SP 800-162: Guide to Attribute Based Access Control (ABAC) Definition and Considerations</a>, January 2014, updated August 2019.</li>
+<li>Jerome H. Saltzer and Michael D. Schroeder, <a href="https://web.mit.edu/Saltzer/www/publications/protection/">The Protection of Information in Computer Systems</a>, Proceedings of the IEEE 63(9), September 1975. Fail-safe defaults, complete mediation and least privilege.</li>
+</ol></section>

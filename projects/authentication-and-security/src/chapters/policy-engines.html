@@ -1,0 +1,407 @@
+<!--meta
+{ "description": "Where authorization decisions live once there are several services: in-service code, a shared library, a sidecar engine or a central policy decision point. Policy-as-code engines (OPA, Cedar), Zanzibar-style relationship systems (OpenFGA, SpiceDB) and the new enemy problem, decision caching, fail open versus fail closed, and build versus buy.",
+  "lede": "Five services now need the same answers to “may Dana do this to that?”, and the copies have started to disagree. A central policy engine is the obvious proposal. This chapter measures what it buys and what it costs in latency, availability, consistency and operations, explains relationship systems and the new enemy problem, and follows WorkSphere to a smaller answer: one versioned library, one source of truth for relationships, and decision logs.",
+  "stage": "stage 10",
+  "updated": "2026-10-27" }
+-->
+
+<h2 id="why">Five copies of one rule</h2>
+<p>After the split in <x-ref to="identity-propagation"></x-ref>, every service authenticates for itself and receives the user as subject. Each one must then decide. In the monolith that was one call to <code>decide()</code> (<x-ref to="authorization-decisions"></x-ref>). Now projects owns the module, and the other services needed answers quickly, so they copied the parts they used.</p>
+<p>Three weeks later, Nina finds the result in the audit log. A Globex guest had opened a share link for a Studio North project; the link expired after seven days, and with it the guest’s grant. Projects denied access on day eight, as it should. Search kept returning the project’s task titles for two more weeks, because search’s copy of the read rule checked <code>project_grants</code> but not <code>expires_at</code>. Nothing was forged and no check was skipped. Two services implemented the same rule differently.</p>
+<div class="dialogue">
+<p data-who="Leo">This is the argument for a policy engine. One place for the rules, every service asks it.</p>
+<p data-who="Daniel">One place for the rules is the requirement. A network service every request depends on is one way to meet it. What else would give us one place?</p>
+<p data-who="Nina">And whichever we pick, I want to know what happens to a request when that place is slow or down, and how long a removed guest keeps access.</p>
+</div>
+<p>This is the revisit trigger recorded in ADR-AUTHZ-3 (<x-ref to="rbac-abac-rebac"></x-ref>): several services needing the same rules. It does not by itself decide the answer. The rest of the chapter separates the two things that are often bundled as “a policy engine”: where the <em>rules</em> live, and where the <em>facts</em> live.</p>
+
+<h2 id="where">Where a decision can live</h2>
+<p>A <dfn>policy engine</dfn> is a component that evaluates authorization policy, written in a language or data model of its own and kept separate from application code, against a request and the facts it is given, and returns a decision. It plays the policy decision point role of <x-ref to="authorization-decisions"></x-ref>. It can run as a library inside the service, as a process beside it, or as a central network service. The enforcement point stays in the service that owns the resource in every case: an engine answers, it does not stop anything.</p>
+<p>Four placements, from most local to most central:</p>
+<ul>
+<li><b>In-service code.</b> Each service writes its own rules. What WorkSphere has now, by accident.</li>
+<li><b>A shared, versioned library.</b> One package, <code>@worksphere/authz</code>, contains <code>decide()</code> and its tests; every service imports a pinned version and evaluates in process. Facts come from a source of truth over the network, with a cache.</li>
+<li><b>A host-local engine.</b> An engine such as OPA runs as a sidecar or daemon next to each service, receives policy and sometimes data as bundles, and answers over localhost.</li>
+<li><b>A central decision service.</b> One cluster that every service asks over the network, holding policy and facts.</li>
+</ul>
+<p>Step through the three scenes: the library, the central decision point, and the central decision point when it does not answer.</p>
+
+<figure class="fig wide swap" id="fig-decision-paths">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 296" role="img" aria-labelledby="fig-dp-t fig-dp-d">
+<title id="fig-dp-t">A decision in a local library, at a central decision point, and during an outage</title>
+<desc id="fig-dp-d">A request enters the billing service, whose route handler is the enforcement point. In the first scene the handler calls an authorization library in the same process, which reads facts from the membership service on a cache miss, and the handler logs the decision and answers. In the second scene the handler asks a central policy decision point over the network, which reads the facts itself and returns allow with a rule name. In the third scene the central decision point does not answer within the 250 millisecond budget, so the handler logs an indeterminate decision and answers 503 with Retry-After.</desc>
+<rect class="grp" x="136" y="72" width="284" height="146" rx="10"/>
+<text class="ts" x="146" y="88">billing service</text>
+<rect class="n" x="8" y="110" width="96" height="56" rx="6"/>
+<text class="tb mid" x="56" y="133">Request</text>
+<text class="ts mid" x="56" y="150">GET plan</text>
+<rect class="n sig" x="156" y="110" width="100" height="56" rx="6"/>
+<text class="tb mid" x="206" y="133">PEP</text>
+<text class="ts mid" x="206" y="150">route handler</text>
+<rect class="n async" x="150" y="236" width="150" height="48" rx="6"/>
+<text class="tb mid" x="225" y="256">Decision logs</text>
+<text class="ts mid" x="225" y="272">rule, policy version</text>
+<rect class="n store" x="470" y="236" width="170" height="48" rx="6"/>
+<text class="tb mid" x="555" y="256">Membership service</text>
+<text class="ts mid" x="555" y="272">memberships, grants</text>
+<g data-scene="library">
+<rect class="n" x="300" y="110" width="104" height="56" rx="6"/>
+<text class="tb mid" x="352" y="133">authz library</text>
+<text class="ts mid" x="352" y="150">v3.2, decide()</text>
+<g data-s="1"><path class="e sig" d="M104 126H156"/><text class="ts" x="8" y="100">1. GET plan</text></g>
+<g data-s="2"><path class="e sig" d="M256 138H300"/><text class="ts mid" x="278" y="104">2. decide()</text></g>
+<g data-s="3"><path class="e store" d="M404 150H520V236"/><text class="ts" x="426" y="128">cache: 30 s + events</text><text class="ts" x="426" y="142">3. facts on a miss</text></g>
+<g data-s="4"><path class="e async" d="M206 166V236"/><text class="ts" x="212" y="200">4. log rule + version</text></g>
+<g data-s="5"><path class="e dash" d="M156 150H104"/><text class="ts" x="8" y="190">5. 200</text></g>
+</g>
+<g data-scene="central" class="alt">
+<rect class="n sig" x="540" y="100" width="172" height="64" rx="6"/>
+<text class="tb mid" x="626" y="122">Central PDP</text>
+<text class="ts mid" x="626" y="139">policy + data bundle</text>
+<text class="ts mid" x="626" y="154">logs every decision</text>
+<g data-s="1"><path class="e sig" d="M104 126H156"/><text class="ts" x="8" y="100">1. GET plan</text></g>
+<g data-s="2"><path class="e sig" d="M256 126H540"/><text class="ts" x="430" y="118">2. ask the PDP</text></g>
+<g data-s="3"><path class="e store" d="M626 164V236"/><text class="ts" x="632" y="204">3. facts</text></g>
+<g data-s="4"><path class="e dash" d="M540 150H256"/><text class="ts" x="430" y="180">4. allow + rule</text></g>
+<g data-s="5"><path class="e dash" d="M156 150H104"/><text class="ts" x="8" y="190">5. 200 (one more hop)</text></g>
+</g>
+<g data-scene="outage" class="alt">
+<rect class="n fault" x="540" y="100" width="172" height="64" rx="6"/>
+<text class="tb mid" x="626" y="128">Central PDP</text>
+<text class="ts mid" x="626" y="145">unreachable</text>
+<g data-s="1"><path class="e sig" d="M104 126H156"/><text class="ts" x="8" y="100">1. GET plan</text></g>
+<g data-s="2"><path class="e fault" d="M256 126H540"/><text class="ts" x="266" y="108">2. no answer in 250 ms</text></g>
+<g data-s="3"><path class="e async" d="M206 166V236"/><text class="ts" x="212" y="200">3. log: indeterminate</text></g>
+<g data-s="4"><path class="e fault" d="M156 150H104"/><text class="ts" x="8" y="190">4. 503 Retry-After</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="library" data-label="Shared library">
+  <li data-msg="GET plan-limits" data-state="Network calls for the decision: none yet; Facts: cached">Dana’s request arrives at billing with an exchanged token. The route handler is the enforcement point.</li>
+  <li data-msg="decide()">The handler calls the library in the same process. Policy evaluation is a function call that takes microseconds and cannot time out.</li>
+  <li data-msg="read memberships" data-state="Network calls for the decision: one, on a cache miss only; Facts: fresh">On a cache miss the library reads Dana’s memberships from the membership service. Hits are served from a cache of at most 30 seconds, cleared by events.</li>
+  <li data-msg="decision log">The decision is logged asynchronously with the rule name, the policy version and both identities, for audit and debugging.</li>
+  <li data-msg="200">The handler enforces the allow and answers. The only remote dependency was the source of facts, and only on a miss.</li>
+</ol>
+<ol class="steps" data-scene="central" data-label="Central PDP">
+  <li data-msg="GET plan-limits" data-state="Network calls for the decision: none yet; Policy lives: in the PDP">The same request, the same enforcement point.</li>
+  <li data-msg="subject, action, resource" data-state="Network calls for the decision: one per decision; Policy lives: in the PDP">The handler sends subject, action, resource and context to the central decision point over the network, on every decision that is not cached.</li>
+  <li data-msg="facts">The PDP holds or fetches the facts it needs. Either it keeps a replicated copy, which can lag, or it reads the source of truth, which adds another hop.</li>
+  <li data-msg="allow, rule">It returns allow with a rule name. Policy changes reach every service at once when the PDP loads a new version.</li>
+  <li data-msg="200">The handler enforces and answers. The request paid a network round trip per uncached decision and now depends on the PDP being up.</li>
+</ol>
+<ol class="steps" data-scene="outage" data-label="PDP outage">
+  <li data-msg="GET plan-limits" data-state="PDP: unreachable; Decision: none yet">The same request during a PDP incident, a network partition or a deploy gone wrong.</li>
+  <li data-msg="no answer">The handler waits for its 250 millisecond budget. No answer arrives, so no decision was made: neither allow nor deny.</li>
+  <li data-msg="indeterminate" data-state="PDP: unreachable; Decision: indeterminate">The handler logs an indeterminate outcome, counted separately from denies so that alerts fire on the outage, not on users.</li>
+  <li data-msg="503 Retry-After">It fails closed and says why: 503 with Retry-After. Every service that depends on the PDP does the same, at the same moment.</li>
+</ol>
+<figcaption>Both designs keep enforcement in the service. What moves is evaluation: a function call with remote facts, or a remote call for everything. The outage scene is what a central decision point adds to every request path.</figcaption>
+</figure>
+
+<h2 id="comparison">Centralized and local authorization compared</h2>
+<table>
+<thead><tr><th></th><th>In-service code</th><th>Shared versioned library</th><th>Host-local engine (sidecar)</th><th>Central PDP service</th></tr></thead>
+<tbody>
+<tr><th>Latency per decision</th><td>Microseconds, plus fact reads</td><td>Microseconds, plus fact reads (cached)</td><td>A localhost round trip, typically sub-millisecond, plus data sync</td><td>A network round trip per uncached decision, often milliseconds, worse at p99</td></tr>
+<tr><th>Availability</th><td>Shares fate with the service and its fact store</td><td>Same, plus the fact source on cache misses</td><td>A second process per host to keep healthy; works from its last bundle if the control plane is down</td><td>A shared dependency: when it is down, every service is down or open</td></tr>
+<tr><th>Consistency of rules</th><td>None across services: copies drift</td><td>One source; services can run different versions during a rollout</td><td>One source; bundle revisions differ per host for a while</td><td>One version at a time, everywhere</td></tr>
+<tr><th>Consistency of facts</th><td>As good as each service’s own reads</td><td>Bounded by the cache (here 30 s, less with events)</td><td>Bounded by data sync to each engine</td><td>Bounded by the PDP’s replica or its reads</td></tr>
+<tr><th>Auditability</th><td>Whatever each team logs</td><td>Uniform decision logs from the library</td><td>Engine decision logs, uniform</td><td>Central decision logs, uniform</td></tr>
+<tr><th>Change velocity</th><td>Per service deploy</td><td>Library release, then each service upgrades</td><td>Bundle push, no service deploy</td><td>PDP policy push, no service deploy</td></tr>
+<tr><th>Who authors policy</th><td>Each team’s engineers</td><td>Engineers, reviewed in one repository</td><td>Engineers or a platform team, in the policy language</td><td>Same; with tooling, possibly non-engineers</td></tr>
+<tr><th>Testing</th><td>Per service, rarely shared</td><td>One test matrix runs once, imported everywhere</td><td>Policy tests in the engine’s tooling, plus integration tests</td><td>Same, plus tests of the network contract</td></tr>
+<tr><th>Blast radius of a bad policy change</th><td>One service</td><td>Services that upgraded, one at a time</td><td>Every host that loads the bundle</td><td>Everything, at once</td></tr>
+<tr><th>Operational cost</th><td>None extra</td><td>A package and its release process</td><td>An engine per host, bundles, a control plane</td><td>A highly available cluster, capacity planning, on-call</td></tr>
+</tbody>
+</table>
+<p>Three differences decide most cases.</p>
+<p><b>Latency and availability come together.</b> A local evaluation cannot be slow for network reasons and cannot be down while its service is up. A central PDP turns every decision into a remote call, and remote calls fail. Caching decisions softens both and adds staleness, which is a third cost. The calculator further down puts numbers on it.</p>
+<p><b>Rules and facts are different problems.</b> The search incident was a rule problem: two implementations. A library fixes that without moving any evaluation. A guest removed at 14:02 who keeps access until 14:07 is a facts problem: how fresh is the membership data the decision used. A central engine does not fix that by itself; it needs the facts too, and if it keeps a copy, that copy lags exactly like a cache.</p>
+<p><b>Change velocity matters only if policy changes faster than code.</b> Pushing policy without a deploy is a strong reason for an engine when customers edit their own rules or compliance changes them weekly. When rules change a few times a year alongside features, a library release is the same pull request either way.</p>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> “A central policy engine is more secure.” It makes rules consistent and decisions uniformly logged, which helps. It also adds a component whose compromise or misconfiguration affects every service, and it does not stop a service from skipping the call. Enforcement still lives in each service, and so do the bugs of forgetting to enforce.</p></div>
+
+<h2 id="engines">Policy-as-code engines</h2>
+<p>A policy-as-code engine takes rules written in a dedicated language, versioned and tested like code, and evaluates them against an input document. The application asks a question (“may this subject perform this action on this resource, in this context?”) and receives an answer, sometimes with reasons. The engine knows nothing about WorkSphere’s database; facts arrive in the input, as pushed data, or through lookups the engine is allowed to make.</p>
+<p>Two engines show the range. Both are examples, not recommendations.</p>
+<p><b>Open Policy Agent</b> is a general-purpose engine whose language, Rego, queries structured documents. It is used for API authorization, Kubernetes admission and infrastructure configuration, which is the strength (one tool for many kinds of policy) and the cost (a general language that most application engineers must learn). Policy and data are distributed as bundles, and each decision can be logged with its input, result, a decision ID and the bundle revision that produced it, with a masking policy to remove sensitive fields before the log leaves the engine. <span class="claim emerging">Checked October 2026</span> OPA is a CNCF graduated project; in August 2025 several of its maintainers moved from Styra to Apple, and the project stated that its governance and license did not change.</p>
+<pre data-lang="rego" data-kind="illustrative" data-title="policy/billing.rego: plan limits, in Rego (OPA 1.x syntax)">
+package worksphere.billing
+
+default allow := false                            # ✓ deny by default
+
+allow if {
+	input.action == "billing:plan:read"
+	input.subject.actor == "ws-svc-projects"
+	some m in data.memberships[input.subject.userId]   # facts pushed as data, or looked up
+	m.workspaceId == input.resource.workspaceId        # ✓ tenant comes from the resource
+}
+</pre>
+<p><b>Cedar</b> is a policy language and evaluation library designed for application authorization. Requests have four parts (principal, action, resource, context); a request is denied unless some <code>permit</code> policy matches, and any matching <code>forbid</code> overrides every <code>permit</code>. A policy that fails with an error is skipped and reported in diagnostics. Its specification has been formally verified with the Lean theorem prover, and its structure is meant to be analyzable, for example to prove that one policy set never allows more than another. <span class="claim emerging">Checked October 2026</span> Cedar joined the CNCF as a sandbox project in late 2025; managed services such as Amazon Verified Permissions evaluate Cedar policies.</p>
+<pre data-lang="cedar" data-kind="illustrative" data-title="policy/billing.cedar: the same rule, and the step-up rule, in Cedar">
+permit (
+  principal,
+  action == Action::"readPlanLimits",
+  resource
+)
+when { principal in resource.workspace };         // membership as entity hierarchy
+
+forbid (
+  principal,
+  action == Action::"changePaymentDetails",
+  resource
+)
+unless { context.mfaAgeSeconds &lt; 900 };          // forbid wins over any permit
+</pre>
+<p>What the samples leave out is the larger part of the work: <code>data.memberships</code> and <code>principal in resource.workspace</code> require someone to deliver memberships to the engine, keep them current, and agree on entity identifiers across services. An engine centralizes <em>logic</em>. Getting the facts there is a data-distribution problem, and its freshness sets how long a removed user keeps access.</p>
+<p><b>What existed before.</b> XACML, an OASIS standard from the 2000s, defined the PDP and PEP roles, an XML policy language and a request/response format. Its vocabulary survives; few new systems write XACML policies, mostly because the language is verbose for developers. Policy-as-code engines keep the separation and replace the format.</p>
+
+<div class="mcq" data-qid="policy-engines-q1" data-answer="c">
+<p class="mcq-q">WorkSphere adopts an engine and pushes memberships to it as data every five minutes. Priya removes a guest from Acme at 14:02. What is the longest the guest can keep access, if access tokens live five minutes?</p>
+<ol class="mcq-opts">
+<li data-key="a">None: the engine is the single source of policy.<span class="why">The engine holds a copy of the facts. Until the next push, its copy still says the guest is a member.</span></li>
+<li data-key="b">Five minutes, the access token lifetime.<span class="why">Token lifetime bounds authentication. Membership removal is an authorization fact; the token is still valid, and the decision depends on the engine’s data.</span></li>
+<li data-key="c">Up to five minutes from the data push interval, plus however long the push takes to apply.<span class="why">Right. Freshness of facts, not location of rules, bounds the delay. Event-driven updates or reading the source of truth on sensitive decisions would shorten it.</span></li>
+<li data-key="d">Until the guest logs out.<span class="why">Logout ends a session; it plays no part in whether a decision uses fresh facts.</span></li>
+</ol>
+</div>
+
+<h2 id="relationships">Relationship systems and the new enemy problem</h2>
+<p>Rule engines evaluate conditions over facts they are given. Relationship systems store the facts themselves, as <x-ref to="rbac-abac-rebac">relationship tuples</x-ref>, and answer by following them. The model comes from Google’s Zanzibar paper (USENIX ATC 2019), which describes one system storing access control lists for hundreds of Google services: trillions of ACLs, millions of authorization requests a second, 95th-percentile latency under 10 milliseconds and availability above 99.999% over three years. A tuple is written <code>object#relation@user</code>, for example <code>project:p_12#viewer@user:u_42</code>; a schema says how relations imply each other (an editor is a viewer; a workspace admin is an editor of every project in the workspace). The service answers <em>check</em> (does this user have this relation?), and also the reverse questions a rule engine cannot: which users can see this project, which projects can this user see.</p>
+<p>Open-source systems in this style include OpenFGA (a CNCF incubating project since November 2025) and SpiceDB. They suit permissions that follow chains, such as nested groups, folders and inheritance, and products that must list what a user can see across services.</p>
+<h3 id="new-enemy">The new enemy problem</h3>
+<p>A relationship service is replicated and cached to be fast. That makes the order of changes matter. The Zanzibar paper gives two examples; the second, in WorkSphere terms: Priya removes Dana’s viewer grant on p_12, then uploads an acquisition plan to it. If the check for Dana’s download is evaluated against a replica that has not yet seen the removal, Dana sees content created after she lost access. She is the “new enemy”: someone who should be excluded from content that did not exist when they still had access.</p>
+<p>Zanzibar’s answer is a consistency token, the <em>zookie</em>. When content is saved, the client asks for a token that encodes a point in time, stores it with the content version, and sends it with later checks, so that the check is evaluated at a snapshot at least as fresh as the content. SpiceDB calls its equivalent a ZedToken and lets each request choose a consistency level (for example <code>minimize_latency</code>, the default for checks, or <code>at_least_as_fresh</code> with a token). <span class="claim emerging">Checked October 2026</span> OpenFGA offers a per-request choice between cached and higher-consistency reads and does not implement zookies.</p>
+
+<script type="text/x-seq" data-id="fig-new-enemy" data-title="The new enemy problem, and a consistency token" data-caption="Removing access and then adding content are two writes in a known order. The consistency token carries that order to the replica that answers the check, so it cannot answer from before the removal." data-scenes="stale=Check at any freshness|fresh=Check at least as fresh as the content">
+actors: Priya | Dana | Projects service | Relationship store* | Replica*
+Priya -> Projects service : remove Dana’s grant on p_12 @ remove grant || Dana’s agency contract with Acme has ended. Priya removes her viewer grant on the private Q3 roadmap project. ## Primary: Dana is not a viewer; Replica: Dana is a viewer
+Projects service -> Relationship store : delete p_12#viewer@u_42 @ delete tuple || The write goes to the primary store.
+& Relationship store --> Projects service : ok, revision 1043 @ revision 1043
+Priya -> Projects service : upload acquisition-plan.pdf @ upload file || Minutes later, Priya adds a confidential file to the same project.
+note Projects service : save file with revision 1043 || The content version records the permission revision it was written under: the consistency token.
+Dana -> Projects service : GET p_12 acquisition-plan.pdf @ GET file || Dana still has the link from a notification and tries it from her phone.
+[stale] Projects service -> Replica : check(u_42, view, p_12) @ check, any freshness || The check goes to the nearest replica, which is the fast path.
+[stale] note Replica : lagging at revision 1040: allow {err} || The replica has not applied the removal yet, so Dana is still a viewer there. ## Primary: Dana is not a viewer; Replica: Dana is a viewer (at 1040)
+[stale] Replica --> Projects service : allow {err} @ allow
+[stale] Projects service --> Dana : 200 acquisition-plan.pdf {err} @ 200 file || Dana reads content that was created after she lost access. Each component did its job; the order of the two writes was lost.
+[fresh] Projects service -> Replica : check at least revision 1043 @ check, at least 1043 || The same check, carrying the token saved with the file.
+[fresh] note Replica : behind 1043: wait or forward {ok} || A replica older than the token must catch up or forward the check to the primary. It may not answer from the past.
+[fresh] Replica --> Projects service : deny at revision 1044 @ deny || ## Primary: Dana is not a viewer; Replica: Dana is not a viewer (at 1044)
+[fresh] Projects service --> Dana : 404 Not Found {ok} @ 404 || The usual answer for something Dana cannot see. The file was protected by the permission state it was written under.
+</script>
+
+<p>WorkSphere does not run Zanzibar, but its membership service has read replicas, so the problem applies. The same technique works with PostgreSQL: the membership service returns the write’s log position, projects stores it with the content version, and reads for that content go to a replica that has replayed at least that far, or to the primary.</p>
+
+<div class="mcq predict" data-qid="policy-engines-p1" data-answer="a">
+<p class="mcq-q">Projects caches decisions for 60 seconds, keyed by subject, project and action. Priya removes Dana’s grant and uploads the file within the same minute. Dana’s check uses a fresh replica, with the consistency token. Is she still protected?</p>
+<ol class="mcq-opts">
+<li data-key="a">No, if a cached allow for Dana on p_12 from before the removal is still in the cache.<span class="why">Right. The token protects the check, but a decision cache in front of the check answers first. Cached decisions must be invalidated on the write, or keyed so that the content’s revision is part of the key.</span></li>
+<li data-key="b">Yes, the consistency token covers every path.<span class="why">Only paths that carry it. A cache that never consults the replica never sees the token.</span></li>
+<li data-key="c">Yes, because 404 hides the file’s existence.<span class="why">The 404 comes only if the decision is deny. The question is whether the decision is stale.</span></li>
+<li data-key="d">No, because consistency tokens do not work with replicas.<span class="why">They exist for replicas: they tell a replica how fresh it must be before it answers.</span></li>
+</ol>
+</div>
+
+<h2 id="caching">Decision caching and staleness</h2>
+<p>Any design with remote facts or a remote PDP caches, because otherwise each request pays a round trip per decision. Three things can be cached, with different risks:</p>
+<table>
+<thead><tr><th>Cached item</th><th>Key</th><th>Goes stale when</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><th>Facts (memberships, grants)</th><td>Subject and tenant</td><td>A membership or grant changes</td><td>Small, reusable across decisions; invalidation by event is precise</td></tr>
+<tr><th>Decisions</th><td>Subject, tenant, resource, action, policy version, and any context the rule reads</td><td>Facts change, policy changes, or context changes (MFA age)</td><td>Many keys; forgetting one input in the key returns another request’s answer</td></tr>
+<tr><th>Policy</th><td>Version</td><td>A new version is released</td><td>Cheap to cache; record the version in every decision log</td></tr>
+</tbody>
+</table>
+<p>WorkSphere caches facts, not decisions. Decisions are cheap to compute in process, and caching them would multiply the keys and the ways to forget an input: a cached allow for “export” computed 14 minutes after Dana’s MFA would still say allow at minute 16. Facts are cached for at most 30 seconds and dropped on an event from the membership service. The TTL bounds staleness when an event is lost.</p>
+
+<script type="text/x-seq" data-id="fig-decision-cache" data-title="A removed member and a cached membership" data-caption="The access token stays valid through every step: removal from a workspace is an authorization change. How long Dana keeps access depends only on how her membership facts are cached and invalidated." data-scenes="ttl=Five-minute TTL, no events|event=30-second TTL plus events">
+actors: Priya | Membership service | Projects service | Dana’s phone
+Priya -> Membership service : remove Dana from Acme @ remove Dana || 14:02. Dana’s contract with Acme ends. Her five-minute access token remains valid; nothing about her authentication changes. ## Source of truth: Dana not in Acme; Projects cache: Dana is a member (since 14:00)
+[ttl] note Membership service : no event is published || In this design projects learns about changes only when its cache entry expires.
+[ttl] Dana’s phone -> Projects service : GET w_acme projects (14:03) @ list Acme projects || A valid token, a valid signature, a valid audience.
+[ttl] note Projects service : cache hit: Dana is a member {err} || The cached facts from 14:00 are used. decide() is correct for the facts it was given.
+[ttl] Projects service --> Dana’s phone : 200 Acme project list {err} @ 200 project list || Dana keeps access until the entry expires at 14:05, and any other service with its own cache has its own window.
+[event] Membership service -> Projects service : membership.removed event {async} @ membership.removed || Published from the same database transaction as the removal, through an outbox table, so the event cannot be lost if the service crashes.
+[event] note Projects service : drop Dana’s Acme facts {ok} || The library’s cache deletes the entry. A lost event is still bounded by the 30-second TTL. ## Source of truth: Dana not in Acme; Projects cache: empty for Dana in Acme
+[event] Dana’s phone -> Projects service : GET w_acme projects (14:03) @ list Acme projects || The same request.
+[event] Projects service -> Membership service : read memberships (miss) @ cache miss: read || The miss costs one call within the 250 millisecond facts budget.
+[event] Membership service --> Projects service : no Acme membership @ no membership
+[event] Projects service --> Dana’s phone : 404 Not Found {ok} @ 404 || The tenant boundary holds within a second of the removal, typically, and within 30 seconds at worst.
+</script>
+
+<h2 id="failure">Fail open or fail closed when the policy service is down</h2>
+<p><x-ref to="authorization-decisions"></x-ref> settled the rule for one process: when facts are unavailable, the outcome is indeterminate and the request gets 503 with Retry-After. With remote dependencies the same rule holds, but its cost is now a number of failed requests, and it lands on every service that shares the dependency.</p>
+<ul>
+<li><b>Fail closed</b> (refuse) protects data and turns a PDP outage into an outage of every feature behind it.</li>
+<li><b>Fail open</b> (allow) keeps the product up and turns a PDP outage, or anything an attacker can do to slow the PDP, into an authorization bypass. It is defensible for decisions where a wrong allow costs nothing, such as which beta features to show. It is not defensible for tenant data.</li>
+<li><b>Bounded staleness</b> uses cached facts or decisions up to an age limit, then fails closed. A removed user keeps access for at most that age. This is often the honest middle, if the limit is stated in the ADR and matches the revocation promises of <x-ref to="refresh-and-revocation"></x-ref>.</li>
+<li><b>Per-operation policy.</b> Reading a project list on a stale cache is acceptable for 30 seconds; changing payment details is not, and always reads the source of truth or refuses.</li>
+</ul>
+
+<div class="widget" data-widget="pdp-cost">
+<h4>What a central decision point adds to each request</h4>
+<p>Each authorization decision that misses the cache becomes a call to the PDP. Assumptions: decisions in a request are made one after another, misses are independent, the median latency stands in for the typical one, and the PDP answers a share of calls equal to its availability.</p>
+<div class="controls">
+  <label>Decisions per request<input type="number" name="decisions" value="3" min="1" max="50" step="1"></label>
+  <label>PDP latency p50, ms<input type="number" name="p50" value="2" min="0.1" max="1000" step="0.1"></label>
+  <label>PDP latency p99, ms<input type="number" name="p99" value="25" min="0.1" max="5000" step="0.1"></label>
+  <label>Cache hit rate, %<input type="number" name="hit" value="80" min="0" max="100" step="1"></label>
+  <label>PDP availability, %<input type="number" name="avail" value="99.95" min="90" max="100" step="0.01"></label>
+  <label>Peak requests a second<input type="number" name="rps" value="2000" min="1" max="1000000" step="1"></label>
+</div>
+<dl class="results">
+  <div><dt>PDP calls per request</dt><dd data-out="calls">0.6</dd></div>
+  <div><dt>Typical added latency</dt><dd data-out="typical">1.2 ms</dd></div>
+  <div><dt>Requests with a p99-slow decision</dt><dd data-out="slow">0.599% (1 in 167)</dd></div>
+  <div><dt>PDP calls a second at peak</dt><dd data-out="load">1,200</dd></div>
+  <div><dt>Failed per million, fail closed</dt><dd data-out="closed">300</dd></div>
+  <div><dt>Unchecked per million, fail open</dt><dd data-out="open">300</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">At peak, about 36 requests a minute would fail under fail closed because the PDP did not answer, and under fail open the same number would be served without a decision. Raising the cache hit rate or evaluating in process shrinks both; a cache adds staleness instead.</p>
+</div>
+
+<p>Set the cache hit rate to 0 and decisions to 5: one request in twenty meets a slow PDP call, and the failure count grows by about eight times. Set availability to 99.99% and it falls by five. The number that does not appear in the calculator is the staleness bought by the hit rate, which is why the cache policy and the fail-closed policy belong in the same ADR.</p>
+
+<div class="mcq" data-qid="policy-engines-q2" data-answer="b">
+<p class="mcq-q">During a PDP incident, an engineer proposes switching billing to fail open “for 20 minutes, to protect revenue”. What is the strongest objection?</p>
+<ol class="mcq-opts">
+<li data-key="a">Fail open increases latency.<span class="why">It removes the wait. Latency is not the problem.</span></li>
+<li data-key="b">Every billing decision becomes allow for anyone with a valid token, across tenants, and an attacker who can slow the PDP can trigger the same state on purpose.<span class="why">Right. Authentication still works, so any WorkSphere user could read or change any workspace’s billing. Degrade by refusing only what cannot be decided, or serve from bounded cached facts, never by allowing.</span></li>
+<li data-key="c">It violates RFC 8693.<span class="why">Token exchange says nothing about authorization outages.</span></li>
+<li data-key="d">Decision logs stop working.<span class="why">Logs can record fail-open decisions. The issue is what the decisions allow.</span></li>
+</ol>
+</div>
+
+<h2 id="build-vs-buy">Build or buy authorization</h2>
+<p>“Build” rarely means writing an engine. It means owning the model, the library and the source of truth. “Buy” ranges from embedding an open-source evaluator to sending every decision to a managed service.</p>
+<table>
+<thead><tr><th></th><th>Own library over your data</th><th>Embed an open-source engine</th><th>Run an open-source relationship service</th><th>Managed authorization service</th></tr></thead>
+<tbody>
+<tr><th>Examples</th><td><code>decide()</code> in a package</td><td>OPA as a library or sidecar, the Cedar SDK</td><td>OpenFGA, SpiceDB</td><td>Cloud services that evaluate Cedar or similar policies</td></tr>
+<tr><th>What you still own</th><td>Everything</td><td>Facts delivery, integration, operations</td><td>Schema, tuple sync from your data, operations, consistency tokens</td><td>Facts delivery, schema, vendor dependency on the request path</td></tr>
+<tr><th>Strength</th><td>No new dependency; rules and facts in one transaction</td><td>Mature language, tooling, decision logs</td><td>Reverse lookups, chains, scale</td><td>No cluster to run, audit features</td></tr>
+<tr><th>Weakness</th><td>You write the tests and the logs; rules change by release</td><td>A new language; facts copied into another place</td><td>A second source of truth for relationships</td><td>Network hop to a vendor; data residency; cost per decision</td></tr>
+<tr><th>Fits</th><td>Few services, one language, rules that change with features</td><td>Many services or languages, policy that must change without deploys</td><td>Deep sharing hierarchies, “what can I see” across services</td><td>Teams without capacity to operate a cluster, policies that fit the vendor’s model</td></tr>
+</tbody>
+</table>
+<p>The comparison is not old against new. The library is the right answer for WorkSphere’s current constraints and would be the wrong one for a company with forty services in five languages whose customers write their own access rules.</p>
+
+<h3 id="simpler">A proposal where a function is enough</h3>
+<p>Maya builds the notifications preferences page and needs one rule: a user may receive notifications about a project only while they may read it. She drafts a Rego policy and a sidecar for notifications.</p>
+<div class="dialogue">
+<p data-who="Maya">Notifications needs an authorization decision, so it needs a policy engine.</p>
+<p data-who="Daniel">It needs the same decision projects already makes. Import the library, call <code>authorize(subject, 'project:read', project, ctx)</code> with the exchanged token’s subject, and the rule stays in one place. What would the sidecar add?</p>
+</div>
+<p>The sidecar would add a language, a process, a bundle pipeline and a copy of the facts, to evaluate a rule that already exists in tested code. The application-level check is sufficient because the rule is shared by import, changes rarely, and reads facts that the membership service already serves.</p>
+
+<h2 id="worksphere">WorkSphere’s decision</h2>
+<p>WorkSphere separates the two problems. Rules go into one package; facts go into one service.</p>
+<ul>
+<li><b><code>@worksphere/authz</code></b> contains <code>decide()</code>, the action catalog, the generated test matrix from <x-ref to="bola-incident"></x-ref>, and the decision-log format. It is released with semantic versions; a service’s CI fails if it is more than one minor version behind, so a security fix reaches every service within a release cycle.</li>
+<li><b>The membership service</b> becomes the single source of truth for <code>memberships</code>, <code>project_grants</code> and <code>share_links</code>, including expiry. Projects keeps the project rows; the grants move. Writes publish events through an outbox; reads support “at least as fresh as” a log position for content written after a permission change.</li>
+<li><b>Decision logs</b> from every service share one schema: subject, actor, tenant, resource, action, outcome, rule name, policy version, facts revision, correlation ID. Masked like every log (<x-ref to="testing-and-observability"></x-ref>).</li>
+</ul>
+<pre data-lang="ts" data-kind="illustrative" data-title="packages/authz/src/authorize.ts: the enforcement wrapper every service uses">
+import { decide, POLICY_VERSION, type Action, type Resource, type Decision } from './policy';
+import { facts } from './facts';           // membership-service client: 30 s cache, event invalidation
+import { logDecision } from './log';
+
+export type Outcome = Decision | { outcome: 'indeterminate'; reason: string };
+
+export async function authorize(subject: Subject, action: Action, resource: Resource,
+                                ctx: Context, opts: { minRevision?: string } = {}): Promise&lt;Outcome&gt; {
+  let f;
+  try {
+    f = await facts.for(subject.userId, resource.workspaceId, {
+      budgetMs: 250,                                    // ✓ the facts budget from Part II
+      minRevision: opts.minRevision,                    // ✓ content written after a permission change
+      bypassCache: SENSITIVE.has(action),               // ✓ payment details, SSO settings, exports
+    });
+  } catch (e) {
+    const out = { outcome: 'indeterminate' as const, reason: String(e) };
+    logDecision({ subject, action, resource, out, policyVersion: POLICY_VERSION });
+    return out;                                         // ✓ caller answers 503 with Retry-After: fail closed
+  }
+  const d = decide(subject, action, resource, f, ctx);  // pure: no I/O, same answer in every service
+  logDecision({ subject, action, resource, out: d, policyVersion: POLICY_VERSION, factsRevision: f.revision });
+  return d;
+}
+</pre>
+<p><b>Left out:</b> the event consumer that invalidates the cache, metrics for hit rate and indeterminate outcomes, and the outbox publisher. <b>How to test:</b> the shared matrix runs in the library’s CI; each service runs a contract test that its routes call <code>authorize()</code> with the action the catalog lists; an integration test removes a membership and asserts denial within one second with events and within 30 seconds with events disabled; a chaos test stops the membership service and asserts 503, never 200, on tenant data.</p>
+
+<div class="note brief"><p><span class="label">ADR-SVC-2: Authorization across services, without a central policy engine.</span> Context: five services need the same project and workspace rules; copies diverged and search ignored grant expiry; a central policy engine was proposed. Decision: one shared, versioned library (<code>@worksphere/authz</code>) holds every rule and evaluates in process; a membership service is the single source of truth for memberships, grants and share links; facts are cached at most 30 seconds with event invalidation, bypassed for sensitive actions; consistency by log position for content written after permission changes; uniform decision logs with rule, policy version and facts revision; unavailable facts give an indeterminate outcome and 503 (fail closed); no central PDP, no sidecar engine, no Zanzibar-style service. Consequences: no network hop for evaluation and no new shared failure point beyond the membership service; rules change by library release, with services possibly one minor version apart; a removed member keeps access for about a second, at most 30 seconds. Revisit when: policies must change faster than deploys or be authored by people who are not engineers (customer-defined rules, compliance-owned policy); services in other languages need the same rules; sharing gains chains such as nested groups or folders, or products need “everything this user can see” across services at volume (consider a relationship service with consistency tokens); decision volume or audit requirements outgrow per-service logs.</p></div>
+
+<div class="dtree">
+<h4>Decision guide 12, full form: fine-grained or relationship-based authorization across services</h4>
+<script type="application/json">{"start":"a","nodes":{
+"a":{"q":"Do two or more services need to make the same kind of decision about the same resources?","opts":[["Yes","b"],["No, one service owns the data and the rules","r1"]]},
+"b":{"q":"Must policy change faster than you deploy, or be written by people who are not engineers (customers, compliance)?","opts":[["Yes","r2"],["No, rules change with features","c"]]},
+"c":{"q":"Do permissions follow chains (nested groups, folders, inheritance), or must services answer “everything this user can see” at volume?","opts":[["Yes","r3"],["No: roles, an owner, grants, the tenant","r4"]]},
+"r1":{"r":"Keep the decision in the owning service","body":"<p>A pure decide() function in the service that owns the data, reading facts in the same transaction. Chapter 9’s guide picks the model. Assumes no other service needs these answers. Changes when a second service starts copying the rules.</p>"},
+"r2":{"r":"A policy-as-code engine, as close to the service as you can run it","body":"<p>An engine such as OPA or Cedar, embedded or as a sidecar with policy bundles, so evaluation stays local and policy ships without service deploys; a central PDP only if every caller can afford the hop. You still own facts delivery and its staleness, a new language, and fail-closed behavior on every path. Changes if policy settles down and the engine is only adding moving parts.</p>"},
+"r3":{"r":"A Zanzibar-style relationship service","body":"<p>Tuples, a schema of relation rewrites, check and reverse-lookup APIs, and consistency tokens against the new enemy problem. OpenFGA and SpiceDB are examples. It becomes a dependency on every request and a second source of truth that must be kept in sync with your data. Conditions such as MFA age still need attribute rules elsewhere. Changes if chains stay shallow and SQL answers in time.</p>"},
+"r4":{"r":"A shared versioned library plus one source of truth for relationships","body":"<p>WorkSphere’s choice: rules in one package evaluated in process, memberships and grants in one service with cached reads, events and decision logs. No new evaluation dependency. Rules change by release. Revisit when policy must change without deploys, other languages appear, or sharing grows chains.</p>"}
+}}</script>
+<p class="dt-static">If one service owns the data and the rules, keep the decision there. If several services share rules that must change without deploys or be written by non-engineers, use a policy-as-code engine as close to each service as possible. If permissions follow chains or services need to list everything a user can see, consider a Zanzibar-style relationship service. Otherwise, use a shared versioned library with one source of truth for relationships, as WorkSphere does.</p>
+</div>
+
+<div class="exercise" data-best="c">
+<h4>Decide whether to introduce a centralized authorization policy engine</h4>
+<p>Constraints: five TypeScript services; peak 2,000 API requests a second with about three authorization decisions each; p99 target 300 ms; rules change about once a month with product features; one enterprise customer requires a one-year record of every access decision on its workspace; another asks whether its admins could define their own rules “some day”; a platform team of two supports eight product engineers.</p>
+<ol class="ex-options">
+<li data-key="a">A central PDP cluster (for example OPA behind a load balancer) that every service calls.<div class="ex-note">One policy version everywhere and central logs. Costs: about 6,000 decisions a second through one dependency, a hop on every uncached decision, a new shared outage mode, and facts copied into the PDP. The platform team of two now runs a tier-zero cluster.</div></li>
+<li data-key="b">A policy engine as a sidecar per service, with bundles from a control plane.<div class="ex-note">Local latency and policy without deploys. Costs: an engine per pod, a bundle pipeline, Rego for eight engineers, and still a facts-delivery problem. Solves “change without deploys”, which nobody needs this year.</div></li>
+<li data-key="c">A shared versioned library plus a membership service as the source of truth, with uniform decision logs shipped to retained storage, and revisit triggers in the ADR.<div class="ex-note">Fixes the divergence that caused the incident, meets the audit requirement through logs, adds no evaluation dependency. Costs: rules change by release, services may run adjacent versions, and the team owns the library’s tests and log format.</div></li>
+<li data-key="d">Keep each service’s own rules and add more tests.<div class="ex-note">Tests that run per service cannot prove that five implementations agree, and the search incident shows they will not. Cheapest now, most expensive at the next drift.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>The stated problems are divergent rules, stale facts and an audit record. A library removes divergence, a single source of truth with events bounds staleness, and decision logs meet the audit need. None of them requires moving evaluation onto the network. Assumptions: one language, rules that change with features, and logs retained for a year with masking.</p>
+<h5>When this changes</h5>
+<p>When customer-defined rules become a committed feature (policy authored outside engineering and changed without deploys), when services in other languages need the rules, or when sharing grows chains that the membership service cannot answer quickly. Then B, or a relationship service, earns its cost; A is justified only when the callers can afford the hop and the PDP can be run as the most available component in the system.</p>
+<h5>Common interview mistakes</h5>
+<p>Choosing a product before naming the rule it must express; treating “central” as “secure”; ignoring how facts reach the engine; not saying what happens when the PDP is down; forgetting that enforcement stays in every service regardless.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I’d split it into rules and facts. Rules into one versioned library so every service evaluates the same policy in process; facts into one membership service with event-invalidated caches and a 30-second bound; decision logs with rule and policy version for audit. I’d move to an engine when policy has to change without a deploy or be written by customers, and to a relationship service when permissions start following chains. A central PDP is a tier-zero dependency, so I’d want a reason to put a network hop in front of every decision.”</p></div>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="authorization-decisions"></x-ref>: PDP and PEP, indeterminate outcomes and decision logs, which this chapter scales out.</li>
+<li><x-ref to="rbac-abac-rebac"></x-ref>: the model mix, relationship tuples, and ADR-AUTHZ-3 with the trigger this chapter acts on.</li>
+<li><x-ref to="identity-propagation"></x-ref>: how each service learns the subject and actor it decides about.</li>
+<li><x-ref to="bola-incident"></x-ref>: the test matrix that now ships inside the shared library.</li>
+<li><x-ref to="refresh-and-revocation"></x-ref>: revocation delays for authentication, which add to the staleness of authorization facts.</li>
+<li><x-ref to="testing-and-observability"></x-ref>: decision logs, masking and outage drills.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A policy engine separates policy from code and evaluates it; enforcement stays in the service that owns the resource.</li>
+<li>Separate rules from facts. Divergent rules are fixed by one shared implementation; stale facts are fixed by one source of truth and bounded caching.</li>
+<li>A central PDP adds a network hop and a shared failure point to every uncached decision. Local evaluation trades that for rollout across versions.</li>
+<li>Policy-as-code engines (OPA, Cedar) earn their cost when policy must change without deploys or be authored outside engineering, or when many languages need the same rules.</li>
+<li>Relationship systems (Zanzibar, OpenFGA, SpiceDB) store the facts and answer reverse questions; replicas and caches create the new enemy problem, which consistency tokens solve.</li>
+<li>Cache facts rather than decisions where you can, invalidate by event, and bound staleness with a TTL you are willing to write in the ADR.</li>
+<li>When the decision cannot be made, fail closed for tenant data, with an honest 503, and measure what that costs.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Which part of the search incident would a central policy engine fix, and which part would it not?</summary><p>It would fix the duplicate rule: one implementation would check <code>expires_at</code> for every service. It would not, by itself, fix freshness: if the engine held a copy of grants pushed periodically, an expired grant would still allow until the next push. The shared library fixes the same rule problem without a network hop.</p></details>
+<details><summary>Why does WorkSphere cache membership facts but not decisions?</summary><p>Facts have a small key (subject and tenant), change on events that can invalidate them precisely, and are reused by many decisions. Decisions depend on resource, action, policy version and context such as MFA age; a key that omits any input returns a wrong answer, and context makes decisions go stale on their own. Evaluating in process is cheap, so caching decisions buys little.</p></details>
+<details><summary>Explain the new enemy problem in one example and its fix.</summary><p>Priya removes Dana from p_12 and then adds a file. A check evaluated on a replica that has not applied the removal lets Dana read the new file. The fix is a consistency token stored with the content version and sent with later checks, so the check runs on data at least as fresh as the content.</p></details>
+<details><summary>A PDP has 99.95% availability. Why can the product’s availability be lower than that, even if nothing else fails?</summary><p>A request that needs several uncached decisions fails if any of them fails, so the request’s failure probability compounds per call, and every service sharing the PDP fails at the same time. Caching reduces the number of calls; local evaluation removes them.</p></details>
+<details><summary>When is failing open defensible for an authorization decision?</summary><p>Only when a wrong allow costs nothing that matters, such as showing a non-sensitive UI feature. For tenant data, payment details or administrative actions, failing open turns an outage, or an attacker’s ability to slow the PDP, into a bypass. Bounded cached facts followed by fail closed is the usual middle ground.</p></details>
+<details><summary>What must be true before WorkSphere replaces the library with a policy engine?</summary><p>One of the revisit triggers: policy that changes faster than deploys or is written by non-engineers, services in other languages needing the same rules, or decision volume or audit needs the library cannot meet. Even then, the engine would run as close to each service as possible, and the facts would still come from the membership service.</p></details>
+<details><summary>Why does an exchanged token with the right scope not make the policy library unnecessary in billing?</summary><p>The token says who the subject is, which service is acting and what kind of operation the identity provider allows. It does not say whether this subject may act on this workspace’s billing. That resource-level decision needs memberships and the rules, which the library evaluates.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Ruoming Pang et al., <a href="https://www.usenix.org/conference/atc19/presentation/pang">Zanzibar: Google’s Consistent, Global Authorization System</a>, USENIX ATC 2019. Relation tuples, zookies and the new enemy problem.</li>
+<li>Open Policy Agent, <a href="https://www.openpolicyagent.org/docs/management-decision-logs">Decision Logs</a> documentation, and <a href="https://openpolicyagent.org/blog/note-from-teemu-tim-and-torin-to-the-open-policy-agent-community-2dbbfe494371">a note from the maintainers to the OPA community</a>, August 2025. Checked October 2026.</li>
+<li>Cedar, <a href="https://docs.cedarpolicy.com/auth/authorization.html">Authorization</a> documentation: default deny, forbid overrides permit, skipped policies on error. Checked October 2026.</li>
+<li>AWS Open Source Blog, <a href="https://aws.amazon.com/blogs/opensource/cedar-joins-cncf-as-a-sandbox-project">Cedar joins CNCF as a sandbox project</a>, December 2025.</li>
+<li>OpenFGA, <a href="https://openfga.dev/docs/interacting/consistency">Query Consistency Modes</a>, and CNCF, <a href="https://www.cncf.io/blog/2025/11/11/openfga-becomes-a-cncf-incubating-project/">OpenFGA becomes a CNCF incubating project</a>, November 2025. Checked October 2026.</li>
+<li>AuthZed, <a href="https://authzed.com/docs/spicedb/concepts/consistency">SpiceDB consistency</a> documentation: ZedTokens and consistency levels. Checked October 2026.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Microservices_Security_Cheat_Sheet.html">Microservices Security Cheat Sheet</a>. Service-level authorization and shared, reviewed policies. Checked October 2026.</li>
+</ol></section>

@@ -1,0 +1,425 @@
+<!--meta
+{ "description": "How WorkSphere’s background workers and office TV get credentials: the Client Credentials grant traced with private_key_jwt, client authentication methods compared, workload identity federation from platform-issued tokens, least privilege per worker, machine versus delegated authority, overprivileged service identities, and the Device Authorization Grant with its phishing risk.",
+  "lede": "Stage 7 adds programs that act with nobody at the keyboard: a nightly digest, workspace exports and cleanup jobs, and an office TV that shows a project board. Each needs an identity of its own, with only the authority its job requires. This chapter traces how a machine gets a token, why a platform-issued short-lived credential beats a long-lived secret, how a worker acts for a user without holding the user’s token, and how a device without a keyboard signs in.",
+  "stage": "stage 7",
+  "updated": "2026-10-27" }
+-->
+
+<h2 id="why">Work that runs while everyone sleeps</h2>
+<p>At the end of Stage 6 every WorkSphere credential belongs to a person, or to WorkSphere’s web app acting during a person’s request. The API checks a token that names a user, and authorization asks what that user may do in that workspace.</p>
+<p>Leo’s Stage 7 list has three jobs that fit none of that. A <b>digest worker</b> sends each user a morning email of tasks due that day. An <b>exports worker</b> builds a ZIP of a workspace when an admin asks for one and the API has queued the job. A <b>cleanup worker</b> deletes expired sessions, share links past their expiry and transactions left behind by abandoned logins. All three run as containers on WorkSphere’s managed Kubernetes cluster, start on a schedule or from a queue, and call <code>api.worksphere.example</code>.</p>
+<div class="dialogue">
+<p data-who="Maya">I’ll create one client called <code>ws-workers</code> with every scope, put its secret in an environment variable, and all three jobs share it. One secret to manage.</p>
+<p data-who="Nina">Then the cleanup job, which only deletes expired rows, can export Acme’s workspace. And when that variable shows up in a crash dump, so can whoever finds it, until somebody remembers to rotate it.</p>
+<p data-who="Daniel">Write down the alternatives, including the boring one: a secret per worker, rotated. Then tell me what would make us pick each.</p>
+</div>
+<p><b>Current state:</b> every API caller is a user or a user’s client. <b>Observed behavior:</b> the first prototype of the digest ran under Maya’s own account “to test”. <b>Requirement:</b> scheduled and queued jobs call the API with no user present, some of them on behalf of a user (the digest reads Dana’s tasks to email Dana). <b>Limitation:</b> user tokens expire within minutes, refresh tokens are bound to the user’s client, and borrowing them would make every worker as powerful as every user it touches.</p>
+<p>The OAuth answer for a program acting on its own account is the <dfn>client credentials grant</dfn>: the client authenticates to the authorization server’s token endpoint with its own credentials and receives an access token for itself, with no user, no browser and no redirect (RFC 6749 §4.4). Who the client is, and how it proves it, is the rest of the chapter.</p>
+
+<h2 id="client-credentials">Client Credentials, message by message</h2>
+<p><span class="claim req">Requirement</span> RFC 6749 §4.4 says the grant “MUST only be used by confidential clients”, because the client’s own credential is the only thing standing between the token endpoint and anyone who asks. The request is a single POST with <code>grant_type=client_credentials</code> and an optional <code>scope</code>, and §4.4.3 adds that “a refresh token SHOULD NOT be included”: a client that can authenticate can ask again, so there is nothing to refresh.</p>
+<p>The exports worker is registered at <code>id.worksphere.example</code> as client <code>ws-exports</code> with a single allowed scope, <code>exports:run</code>, and a registered public key. It authenticates with <code>private_key_jwt</code>, the same method the web app uses (<x-ref to="authorization-code-pkce"></x-ref>): it signs a short JWT with its private key, and the identity provider checks the signature against the registered public key. Step through the three scenes.</p>
+
+<script type="text/x-seq" data-id="fig-cc" data-title="Client Credentials with private_key_jwt: success, a replayed assertion, and an over-broad scope" data-caption="The private key never leaves the worker, and the identity provider stores only a public key. A copied assertion is worth seconds at most and only once, and a client can never obtain more than its registration allows, whatever it asks for." data-scenes="ok=Success|replay=Replayed assertion|scope=Scope too broad">
+actors: Eve | Exports worker | id.worksphere.example | API
+boundary: Eve
+note Exports worker : sign client assertion || The worker signs a JWT with its private key: iss and sub are ws-exports, aud is the identity provider’s issuer, a random jti, and exp 60 seconds ahead. ## Worker holds: private key, fresh assertion; Access token: none
+[ok replay] Exports worker -> id.worksphere.example : POST /token client_credentials @ POST /token || The body carries grant_type=client_credentials, scope=exports:run, client_assertion_type and the signed assertion. No shared secret is sent.
+[ok replay] note id.worksphere.example : verify signature, aud, exp, jti {ok} || The provider picks the registered key by kid, verifies ES256, checks that aud is its own issuer and exp is near, and records the jti as used.
+[ok replay] id.worksphere.example --> Exports worker : access token: exports:run, 5 min @ access token || A JWT access token with sub ws-exports, aud https://API and no refresh token. ## Worker holds: private key, access token (exports:run, 5 min)
+[ok] Exports worker -> API : POST /v1/workspaces/w_acme/exports/x_88/run @ Bearer token || The worker runs the job the API queued when Priya asked for an export. The job record names the workspace.
+[ok] note API : scope exports:run, job x_88 queued {ok} || The API validates the token, requires exports:run, and checks that job x_88 exists and is pending. The scope alone does not choose the workspace.
+[ok] API --> Exports worker : 202 Accepted {ok} @ 202 || The export runs. The audit event records client ws-exports, job x_88, workspace w_acme and Priya as the requester.
+[replay] note Eve : copies the assertion from a debug log {err} || A verbose HTTP client in a staging build logged the token request body, assertion included. ## Eve holds: one used assertion
+[replay] Eve -> id.worksphere.example : POST /token, same assertion {err} @ replayed assertion || Within its 60 seconds Eve sends the identical request from her own machine.
+[replay] id.worksphere.example --> Eve : 401 invalid_client {ok} @ 401 invalid_client || The jti is already recorded as used. After 60 seconds the expired exp would reject it anyway. ## Eve holds: nothing usable
+[scope] Exports worker -> id.worksphere.example : POST /token, scope=* {err} @ scope=* || A misconfigured deploy asks for every scope, the way Maya’s first draft would have.
+[scope] note id.worksphere.example : ws-exports may have exports:run only {ok} || The registration lists allowed scopes. A client can never be issued a scope that is not on its list.
+[scope] id.worksphere.example --> Exports worker : 400 invalid_scope {ok} @ 400 invalid_scope || The job fails loudly at startup instead of running with more authority than it needs.
+</script>
+
+<pre data-lang="http" data-kind="trace" data-title="Client Credentials with private_key_jwt">
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=client_credentials
+&amp;scope=exports%3Arun
+&amp;client_id=ws-exports
+&amp;client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer
+&amp;client_assertion=eyJhbGciOiJFUzI1NiIsImtpZCI6ImV4cG9ydHMtMjAyNi0xMCIsInR5cCI6ImNsaWVudC1hdXRoZW50aWNhdGlvbitqd3QifQ.EXAMPLE.EXAMPLE
+
+# decoded assertion header: { "alg": "ES256", "kid": "exports-2026-10", "typ": "client-authentication+jwt" }
+# decoded assertion claims: { "iss": "ws-exports", "sub": "ws-exports", "aud": "https://id.worksphere.example",
+#                             "jti": "EXAMPLE-6f1c9a", "iat": 1793080800, "exp": 1793080860 }
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{ "access_token": "eyJhbGciOiJFUzI1NiIsImtpZCI6IndzLTIwMjYtMTAiLCJ0eXAiOiJhdCtqd3QifQ.EXAMPLE.EXAMPLE",
+  "token_type": "Bearer", "expires_in": 300, "scope": "exports:run" }
+</pre>
+<p>Three details of the assertion are worth defending in review:</p>
+<ul>
+<li><b>Required claims.</b> <span class="claim req">Requirement</span> RFC 7523 §3 requires <code>iss</code>, <code>sub</code>, <code>aud</code> and <code>exp</code>, and for client authentication <code>sub</code> MUST be the <code>client_id</code>. OpenID Connect Core §9, which defines the name <code>private_key_jwt</code>, also requires <code>iss</code> to be the client ID and makes <code>jti</code> required and single-use. RFC 7523 alone leaves replay protection optional, so WorkSphere configures its identity provider to enforce single use.</li>
+<li><b>The audience is the issuer.</b> RFC 7523 allowed the token endpoint URL as audience, and OIDC Core says it SHOULD be. <span class="claim emerging">Emerging</span> The OAuth working group’s update, draft-ietf-oauth-rfc7523bis (in the RFC Editor queue, checked October 2026), requires the authorization server’s issuer identifier as the sole audience value and defines the <code>client-authentication+jwt</code> type, after researchers showed that ambiguous audiences let a malicious authorization server reuse a client’s assertion at another. WorkSphere’s workers follow the update; its identity provider accepts both forms until every client has moved.</li>
+<li><b>Short expiry.</b> Sixty seconds is enough for clock skew and a retry, and it caps the value of a logged assertion even where single-use tracking fails.</li>
+</ul>
+<pre data-lang="ts" data-kind="illustrative" data-title="workers/shared/client-assertion.ts">
+import { SignJWT, importPKCS8 } from 'jose';
+import { randomUUID } from 'node:crypto';
+
+// Fallback path only: used where workload identity (next section) is unavailable.
+export async function clientAssertion(clientId: string, pkcs8: string, kid: string) {
+  const key = await importPKCS8(pkcs8, 'ES256');                 // private key from the secret manager, never logged
+  return new SignJWT({})
+    .setProtectedHeader({ alg: 'ES256', kid, typ: 'client-authentication+jwt' })
+    .setIssuer(clientId).setSubject(clientId)                     // ✓ RFC 7523 §3: sub is the client_id
+    .setAudience('https://id.worksphere.example')                 // ✓ the issuer identifier, a single value
+    .setJti(randomUUID()).setIssuedAt().setExpirationTime('60s')  // ✓ single use, short-lived
+    .sign(key);
+}
+</pre>
+<p>Client Credentials is easy to confuse with the grant WorkSphere uses for people, because both end at the same token endpoint. They solve different problems.</p>
+<table>
+<thead><tr><th></th><th>Authorization Code with PKCE</th><th>Client Credentials</th></tr></thead>
+<tbody>
+<tr><th>Problem solved</th><td>A user lets a client act for them</td><td>A client acts for itself</td></tr>
+<tr><th>Whose authority is in the token</th><td>The user’s, narrowed by scope and consent</td><td>The client’s registration only</td></tr>
+<tr><th>Messages</th><td>Browser redirect, callback, back-channel code exchange</td><td>One back-channel POST</td></tr>
+<tr><th><code>sub</code> in the access token</th><td>The user (<code>u_42</code>)</td><td>The client (<code>ws-exports</code>)</td></tr>
+<tr><th>Client type</th><td>Public or confidential</td><td>Confidential only</td></tr>
+<tr><th>Refresh token</th><td>Usually</td><td>SHOULD NOT be issued</td></tr>
+<tr><th>Main risk</th><td>Code interception or injection, consent abuse</td><td>A leaked client credential, an overprivileged client</td></tr>
+<tr><th>Wrong when</th><td>No user is involved</td><td>The action must be limited to what one user may do</td></tr>
+</tbody>
+</table>
+<p>The last row is the one that causes incidents. A Client Credentials token says “this is the exports worker”. It says nothing about which user’s data the worker may touch, so every handler that accepts one must decide that from something else: the job record, a workspace policy, or a delegated token, which the section on acting for a user covers.</p>
+
+<h2 id="client-auth">How a client proves who it is</h2>
+<p>The grant says what to ask for. The client authentication method says how the client proves it is <code>ws-exports</code>. OAuth and OpenID Connect register several, and they differ mainly in what a thief would need and what the authorization server must store.</p>
+<table>
+<thead><tr><th></th><th><code>client_secret_basic</code> / <code>_post</code></th><th><code>private_key_jwt</code></th><th><code>tls_client_auth</code> / <code>self_signed_tls_client_auth</code></th></tr></thead>
+<tbody>
+<tr><th>Defined in</th><td>RFC 6749 §2.3.1; names from OIDC Core §9</td><td>RFC 7521 and RFC 7523; name from OIDC Core §9</td><td>RFC 8705 §2</td></tr>
+<tr><th>What the client holds</th><td>A shared secret</td><td>A private key</td><td>A private key and a certificate (CA-issued or self-signed)</td></tr>
+<tr><th>What the server stores</th><td>The secret, or a hash of it</td><td>A public key or a JWKS URL</td><td>The expected subject (CA) or the certificate (self-signed)</td></tr>
+<tr><th>What crosses the wire</th><td>The secret itself, inside TLS</td><td>A signed, short-lived, single-use assertion</td><td>Nothing secret; possession is proved in the TLS handshake</td></tr>
+<tr><th>A captured request gives</th><td>The credential, until rotated</td><td>One assertion, worthless after use or 60 s</td><td>Nothing reusable</td></tr>
+<tr><th>Binds tokens to the client</th><td>No</td><td>No (combine with DPoP for that)</td><td>Yes, optionally: certificate-bound tokens (<code>cnf.x5t#S256</code>)</td></tr>
+<tr><th>Operational cost</th><td>Lowest; rotation is a coordinated change on both sides</td><td>Key generation and publication; rotation by adding a key</td><td>Certificate issuance, renewal, TLS termination that passes the client certificate</td></tr>
+<tr><th>Breaks when</th><td>The secret leaks through env dumps, logs or repos</td><td>The private key leaks</td><td>A proxy terminates TLS before the server and drops the certificate</td></tr>
+</tbody>
+</table>
+<p><span class="claim bp">Best practice</span> RFC 9700 §2.5 recommends asymmetric client authentication, mutual TLS or private-key JWTs, because “authorization servers do not need to store sensitive symmetric keys”. A shared secret is not insecure by definition: kept in a secret manager, never logged and rotated, it is what WorkSphere uses at Orbit, where nothing else is offered (<x-ref to="third-party-delegated-access"></x-ref>). It is weaker because it is the same value on both sides and travels in every request.</p>
+<p>Mutual TLS gives the strongest binding, since a stolen access token is useless without the client’s private key. It costs a certificate lifecycle and a network path in which TLS reaches the identity provider and the API intact. <x-ref to="sender-constrained-tokens"></x-ref> covers certificate-bound tokens; WorkSphere reserved mTLS for service-to-service channels in Stage 5 and uses it between services from Stage 10 (<x-ref to="identity-propagation"></x-ref>).</p>
+<p>All three methods share a weakness: something long-lived has to be put on the worker first. A secret, a private key or a certificate key must be generated, stored, delivered at startup and rotated. That bootstrap problem is what the next section removes.</p>
+
+<div class="mcq" data-qid="machine-identity-q1" data-answer="c">
+<p class="mcq-q">An attacker records one complete token request from the exports worker, including all headers and the body. With which client authentication method is the recording most valuable to them?</p>
+<ol class="mcq-opts">
+<li data-key="a"><code>private_key_jwt</code>, because the assertion is a signed JWT.<span class="why">The assertion expires in 60 seconds and its jti is single-use. The private key never left the worker.</span></li>
+<li data-key="b"><code>tls_client_auth</code>, because the certificate is in the handshake.<span class="why">The certificate is public. Proving possession needs the private key, which is never sent.</span></li>
+<li data-key="c"><code>client_secret_basic</code>, because the Authorization header contains the secret itself.<span class="why">Right. Base64 is not encryption. The recording is the credential, valid until someone rotates it.</span></li>
+<li data-key="d">All three equally, because the recording includes the access token in the response.<span class="why">The access token is valuable for its five minutes in every case. The question is what the recording gives after that.</span></li>
+</ol>
+</div>
+
+<h2 id="workload-identity">Workload identity: credentials the platform issues</h2>
+<p>A worker runs on a platform that already knows exactly what it is. The Kubernetes control plane started the pod, knows its namespace and service account, and can sign a statement saying so. A <dfn>workload identity</dfn> is that statement used as a credential: an identity the platform asserts for a running workload, delivered to it as a short-lived signed token or certificate that the platform rotates, so that no long-lived secret has to be placed on the workload.</p>
+<p>Three families are common. Describe them generically, because the details are vendor-specific:</p>
+<ul>
+<li><b>Kubernetes service account tokens.</b> A pod can mount a projected service account token with a chosen <code>audience</code> and <code>expirationSeconds</code>, which defaults to one hour and must be at least ten minutes. The kubelet renews the file when the token is older than 80% of its lifetime or 24 hours, and the application must reread it. The token is bound to the pod, and its <code>sub</code> looks like <code>system:<wbr>serviceaccount:<wbr>workers:<wbr>exports</code>. The cluster can publish an OpenID-style discovery document and JWKS for its issuer, so outside systems can verify these tokens without calling the cluster (checked against the Kubernetes documentation, October 2026).</li>
+<li><b>Managed identities on cloud platforms.</b> The platform attaches an identity to a virtual machine, function or container, and a local metadata endpoint hands the workload short-lived tokens for it. Microsoft describes managed identities as the case where “the Azure platform manages the credentials for you”; other clouds offer the equivalent under other names.</li>
+<li><b>SPIFFE.</b> An open standard for workload identity across platforms. A SPIFFE ID is a URI, <code>spiffe://trust-domain/path</code>, such as <code>spiffe://worksphere<wbr>.example/<wbr>workers/<wbr>exports</code>. It is carried in an SVID, either an X.509 certificate or a JWT, obtained from a local Workload API that requires no prior credential from the caller. SPIRE is its reference implementation. The SPIFFE documentation advises X.509-SVIDs where possible because JWT-SVIDs can be replayed if captured.</li>
+</ul>
+<p>A platform token is not yet a WorkSphere token. Its issuer is the cluster, not <code>id.worksphere.example</code>, and the API trusts only the latter. <b>Workload identity federation</b> closes the gap: the identity provider is configured to trust the cluster’s issuer for a narrow set of subjects, and exchanges a valid platform token for its own short-lived access token. Major clouds work the same way in the other direction. Google describes its federation as following the “OAuth 2.0 token exchange” specification, and Microsoft’s as a workload exchanging “trusted tokens from the external IdP for access tokens”. WorkSphere uses the token exchange grant of RFC 8693 at its own identity provider; the JWT bearer grant of RFC 7523 §2.1 is an equivalent shape that some products offer instead (<span class="claim impl">Implementation-specific</span>).</p>
+
+<script type="text/x-seq" data-id="fig-wif" data-title="Workload identity federation, and what a thief gets from a crash dump" data-caption="With federation the worker holds only credentials that expire within an hour. The same theft that would have kept working for months with a client secret is worthless three days later." data-scenes="wif=Federation|stolen=Stolen, used 3 days later|secret=Same theft, client secret">
+actors: Kubernetes | Exports worker | WorkSphere IdP | API | Eve
+[wif stolen] Kubernetes -> Exports worker : 1-hour token @ platform token || The kubelet writes a token into the pod: iss is the cluster issuer, sub is system:serviceaccount:workers:exports, aud is https://id.worksphere.example. ## Worker holds: platform token (1 h); Long-lived secret: none
+[wif stolen] Exports worker -> WorkSphere IdP : token exchange @ subject_token || The worker posts the platform token as subject_token to the token endpoint and asks for scope exports:run at the API.
+[wif stolen] note WorkSphere IdP : verify via cluster JWKS {ok} || Signature from the cluster’s published key, issuer on the trust list, aud is the IdP, not expired, and the trust rule maps this exact sub to client ws-exports.
+[wif stolen] WorkSphere IdP --> Exports worker : 5-min access token @ access token || An ordinary WorkSphere access token: sub ws-exports, scope exports:run, aud the API. ## Worker holds: platform token, access token (5 min)
+[wif] Exports worker -> API : POST …/exports/x_88/run @ Bearer || The API sees a normal token from its normal issuer and cannot tell, or care, how the worker authenticated.
+[wif] API --> Exports worker : 202 Accepted {ok} @ 202 || The job runs. Nothing on the worker outlives the pod by more than an hour.
+[stolen] note Eve : day 1: copies a crash dump {err} || The dump contains the platform token file and the cached access token. ## Eve holds: platform token, access token (both copied on day 1)
+[stolen] Eve -> WorkSphere IdP : day 4: token exchange {err} @ old platform token || Eve tries the same exchange from her own machine.
+[stolen] WorkSphere IdP --> Eve : 400 invalid_grant {ok} @ 400 expired || The platform token expired 71 hours ago, and its pod no longer exists. ## Eve holds: nothing usable
+[stolen] Eve -> API : day 4: old access token {err} @ old access token || The copied access token is tried directly.
+[stolen] API --> Eve : 401 invalid_token {ok} @ 401 || Expired after five minutes on day 1.
+[secret] note Exports worker : CLIENT_SECRET in the environment || The design before federation: a secret delivered at deploy and rotated every 90 days. ## Worker holds: client secret (until rotated)
+[secret] Exports worker -> WorkSphere IdP : client_credentials + secret @ POST /token || The worker authenticates with the secret and gets the same access token.
+[secret] note Eve : day 1: the crash dump has the secret {err} || Environment variables are in most crash dumps, process listings and debug endpoints. ## Eve holds: client secret
+[secret] Eve -> WorkSphere IdP : day 4: client_credentials {err} @ POST /token + secret || From her own machine, with the copied secret.
+[secret] WorkSphere IdP --> Eve : 200 access token {err} @ 200 exports:run || It works, and keeps working until someone notices the leak and rotates the secret.
+[secret] Eve -> API : run queued exports {err} @ POST …/run || She can run any pending export job and read its output. The API cannot tell her from the worker.
+</script>
+
+<pre data-lang="http" data-kind="trace" data-title="Token exchange of a platform token at id.worksphere.example">
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange
+&amp;subject_token=eyJhbGciOiJSUzI1NiIsImtpZCI6IkVYQU1QTEUifQ.EXAMPLE.EXAMPLE
+&amp;subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt
+&amp;audience=https%3A%2F%2Fapi.worksphere.example
+&amp;scope=exports%3Arun
+
+# subject_token claims (decoded, fictional): { "iss": "https://k8s.worksphere.example", "aud": ["https://id.worksphere.example"],
+#   "sub": "system:serviceaccount:workers:exports", "exp": 1793084400, "kubernetes.io": { "pod": { "name": "exports-7c9d" } } }
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{ "access_token": "eyJhbGciOiJFUzI1NiIsImtpZCI6IndzLTIwMjYtMTAiLCJ0eXAiOiJhdCtqd3QifQ.EXAMPLE.EXAMPLE",
+  "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+  "token_type": "Bearer", "expires_in": 300, "scope": "exports:run" }
+</pre>
+<p>The security of federation lives in the trust rule at the identity provider, not in the protocol. WorkSphere’s rule for <code>ws-exports</code> accepts a token only if: the issuer is exactly <code>https://k8s.worksphere.example</code>; the signature verifies against that issuer’s JWKS; the audience is exactly <code>https://id.worksphere.example</code> (a token minted for some other service cannot be replayed here); <code>sub</code> is exactly <code>system:<wbr>serviceaccount:<wbr>workers:<wbr>exports</code>, never a prefix or wildcard; and the token is unexpired. The rule maps that subject to one client and that client’s allowed scopes.</p>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Trusting a platform issuer without pinning the subject. A rule that accepts any token from the cluster turns every pod in every namespace, including a compromised test deployment, into the exports worker. The trust rule is an authorization policy and gets the same review.</p></div>
+<p>What federation does not fix: an attacker who runs code inside the exports pod can read the token file and use it, exactly as the worker does, for as long as they stay in. Short lifetimes limit what they take away, not what they do while present. And the cluster’s signing key becomes a root of trust for WorkSphere: whoever controls the cluster’s issuer can mint tokens the identity provider accepts.</p>
+<p>How big is the difference? Choose a credential type and see how long a stolen copy stays useful, and what it costs to keep fresh.</p>
+
+<div class="widget" data-widget="secret-exposure">
+<h4>Secret exposure calculator</h4>
+<p>How long a stolen worker credential keeps working, and how many rotations a year keep it fresh. Fictional numbers; nothing leaves the browser.</p>
+<div class="controls">
+<label>Worker identities (one running instance each)<input type="number" name="workers" value="3" min="1" max="10000" step="1"></label>
+<label>Credential type<select name="cred"><option value="0">Long-lived secret, never rotated</option><option value="1" selected>Secret rotated every N days</option><option value="2">Workload identity token</option></select></label>
+<label>Rotation interval N, in days<input type="number" name="days" value="90" min="1" max="3650" step="1"></label>
+<label>Workload token lifetime, in minutes<input type="number" name="minutes" value="60" min="10" max="1440" step="1"></label>
+<label>Days until a leak is noticed<input type="number" name="detect" value="30" min="0" max="3650" step="1"></label>
+</div>
+<dl class="results">
+<div><dt>Worst-case time a stolen copy works</dt><dd data-out="window">30 days</dd></div>
+<div><dt>Rotations a year, by people or a pipeline</dt><dd data-out="rotations">12</dd></div>
+<div><dt>Automatic renewals a year, by the platform</dt><dd data-out="renewals">0</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">Rotation caps the window at the shorter of the rotation interval and the time to notice a leak: here 30 days. It costs 12 secret changes a year, each a chance to break a worker if done by hand.</p>
+</div>
+
+<p>Set the type to workload identity and the window drops to an hour while the human work drops to zero; the platform does tens of thousands of renewals nobody sees. Set the detection time to zero (you noticed instantly) and rotation and federation look alike, which is the honest version of the trade-off: short-lived credentials matter because leaks are usually noticed late.</p>
+
+<div class="mcq predict" data-qid="machine-identity-p1" data-answer="b">
+<p class="mcq-q">Before reading on: the cleanup worker runs on a partner’s on-premises scheduler that has no workload identity and cannot reach the cluster. What should it use?</p>
+<ol class="mcq-opts">
+<li data-key="a">The exports worker’s client, since it already exists.<span class="why">Sharing a client merges two identities and two sets of privileges, and audit logs can no longer tell them apart.</span></li>
+<li data-key="b">Its own client with <code>private_key_jwt</code>, a key kept in that scheduler’s secret store, rotated, and the narrowest scopes.<span class="why">Right. This is the fallback ADR-MACHINES-1 names: asymmetric client authentication where workload identity is unavailable.</span></li>
+<li data-key="c">A Dana-owned personal access token, because she runs the scheduler.<span class="why">That would give a machine a person’s authority and break the day Dana leaves.</span></li>
+<li data-key="d">No authentication, restricted by IP address.<span class="why">Network location is not identity. Addresses are shared, translated and spoofable from inside the network.</span></li>
+</ol>
+</div>
+
+<h2 id="least-privilege">One identity per worker, and only what it needs</h2>
+<p>Each worker gets its own client, its own trust rule and its own scopes. The scopes describe jobs, not tables, and none of them is <code>*</code>.</p>
+<table>
+<thead><tr><th>Worker</th><th>Client</th><th>Scopes</th><th>Which data it may touch</th><th>What it can never do</th></tr></thead>
+<tbody>
+<tr><th>Exports</th><td><code>ws-exports</code></td><td><code>exports:run</code></td><td>Workspaces with a pending export job, created through the API by an admin</td><td>Start an export, read projects outside a job</td></tr>
+<tr><th>Digest</th><td><code>ws-digest</code></td><td><code>digest:send</code>, plus a delegated token per user</td><td>One user’s due tasks at a time, through that user’s delegated token</td><td>Read anyone’s tasks without a delegated token</td></tr>
+<tr><th>Cleanup</th><td><code>ws-cleanup</code></td><td><code>cleanup:expired</code></td><td>Rows already past their expiry: sessions, share links, login transactions</td><td>Delete anything unexpired, read content</td></tr>
+</tbody>
+</table>
+<p>The API enforces the right column, not the scope alone. <code>exports:run</code> lets the caller run a job; the handler then checks that the job exists, is pending and names the workspace in the URL. This is the brief’s case of “a service has permission to call an endpoint but not to act on behalf of an arbitrary user”: the scope opens the door, and the resource-level check from <x-ref to="roles-and-ownership"></x-ref> decides which room. Database credentials follow the same split. The cleanup job’s database role can <code>DELETE</code> from three tables with a mandatory expiry predicate enforced by a function, and cannot <code>SELECT</code> project content.</p>
+
+<h3 id="overprivileged">Attack: an overprivileged service identity</h3>
+<p>Consider Maya’s first draft at its worst: one client <code>ws-workers</code> with scope <code>*</code>, a secret in each worker’s environment.</p>
+<ol>
+<li><b>Vulnerable assumption.</b> “Our workers are our own code, so their identity can be as powerful as our platform.” The identity outlives the code’s good behavior: it works for anyone who copies it.</li>
+<li><b>Preconditions and attacker capability.</b> Read access to one worker’s environment: a crash dump sent to an error tracker, a debug endpoint left on, a dependency that exfiltrates environment variables, or a container image with a baked-in <code>.env</code>.</li>
+<li><b>Demonstration.</b> In a test environment with fictional data: take the cleanup worker’s environment, request a token with <code>scope=*</code>, call the export endpoint for a workspace the cleanup job has never touched. With the shared client, it succeeds; with per-worker clients, the token request fails with <code>invalid_scope</code> and the export call with 403.</li>
+<li><b>Impact.</b> The weakest worker’s exposure becomes the strongest worker’s authority: exports of any workspace, deletion of live data, and audit logs that say only “ws-workers”.</li>
+<li><b>How to detect or test.</b> An automated check over client registrations fails the build if any client has a wildcard scope or a scope its worker’s code never requests. A contract test per worker asserts that its token is refused by every endpoint outside its table row.</li>
+<li><b>Preventive controls.</b> One client per worker, scopes per job, resource checks in handlers, workload identity so there is no secret to copy, and database roles per worker.</li>
+<li><b>Detection and response.</b> Alert on token requests for a client from an unexpected network or at an unexpected time, on scope failures (a worker asking for more than it has), and on API calls by a worker client outside its usual endpoints. Response: disable the client at the identity provider (new tokens stop at once), wait at most five minutes for issued access tokens to expire or add the client to the revoked-subjects list for high-risk endpoints, then rotate or re-federate.</li>
+<li><b>Residual risk.</b> A compromised worker can still do its own job maliciously: the exports worker can read exports it runs. Least privilege bounds the damage to one job’s authority; it does not make that authority harmless.</li>
+</ol>
+
+<h2 id="on-behalf">Acting for a user without holding the user’s token</h2>
+<p>The digest worker is different from the other two. Its job is “email Dana the tasks Dana can see”, so it needs Dana’s view of WorkSphere, not a view of everything. Maya’s second draft stores each user’s refresh token when they enable the digest, and has the worker refresh as the user every morning.</p>
+<p>Nina lists what that does. The worker then holds every subscriber’s refresh token, so one compromise yields a full-power token for each of them. The tokens carry the user’s full scope (<code>projects:write</code> included), not “read due tasks”. Refresh token rotation and reuse detection (<x-ref to="refresh-and-revocation"></x-ref>) would fight the user’s own mobile app for the same family. And the audit log would show Dana doing things at 06:00 that Dana never did.</p>
+<table>
+<thead><tr><th></th><th>Machine credential</th><th>A copy of the user’s token</th><th>Narrowly delegated token</th></tr></thead>
+<tbody>
+<tr><th>Who the API sees</th><td>The worker</td><td>The user</td><td>The user as subject, the worker as actor</td></tr>
+<tr><th>Authority</th><td>The worker’s scopes, across users</td><td>Everything the user can do</td><td>One purpose (<code>digest:read</code>) for one user, minutes long</td></tr>
+<tr><th>Resource checks</th><td>Must come from job data</td><td>The user’s, but for any action</td><td>The user’s, limited to the delegated scope</td></tr>
+<tr><th>Audit trail</th><td>“ws-digest did it”</td><td>“Dana did it” (false)</td><td>“ws-digest did it for Dana”</td></tr>
+<tr><th>If the worker is compromised</th><td>Its own scopes</td><td>Every subscriber’s full account</td><td>Short tokens for one purpose, issued only while the trust rule allows</td></tr>
+</tbody>
+</table>
+<p>WorkSphere chooses the third column. The digest worker authenticates as itself (through workload identity), then asks the identity provider for a token exchange: subject Dana (<code>u_42</code>), actor <code>ws-digest</code>, audience the API, scope <code>digest:read</code>. The identity provider issues it only if Dana has the digest enabled, which is a stored, revocable setting in WorkSphere. The token’s <code>act</code> claim (RFC 8693 §4.1) names the worker, the API applies Dana’s memberships and project grants as usual, and <code>digest:read</code> allows reading due tasks and nothing else. Token exchange, the <code>act</code> claim and the confused deputy problem it prevents are owned by <x-ref to="identity-propagation"></x-ref>; here the rule is enough: <b>a worker that acts for a user gets a narrowly delegated token for that purpose, never a copy of the user’s token.</b></p>
+<div class="note interview"><p><span class="label">In an interview.</span> “Machine identity and delegated authority are different credentials. A worker authenticates as itself with a short-lived platform-issued credential, gets its own least-privilege token, and when it must act for a user, it exchanges for a token whose subject is the user, whose actor is the worker, and whose scope is the one purpose. It never stores user tokens.”</p></div>
+
+<div class="mcq" data-qid="machine-identity-q2" data-answer="a">
+<p class="mcq-q">Dana turns off her daily digest at 21:00. What stops the digest worker from reading her tasks the next morning?</p>
+<ol class="mcq-opts">
+<li data-key="a">The identity provider refuses the token exchange for <code>u_42</code> because her digest setting is off, so the worker never gets a delegated token for her.<span class="why">Right. Delegation is granted per request against a revocable setting, so turning it off takes effect at the next exchange.</span></li>
+<li data-key="b">The worker’s own token loses the <code>digest:send</code> scope.<span class="why">The worker’s scopes do not depend on any one user. They let it run the job, not read Dana’s data.</span></li>
+<li data-key="c">Her stored refresh token is revoked.<span class="why">In this design the worker never stores her refresh token, which is the point.</span></li>
+<li data-key="d">Nothing until her session expires.<span class="why">The digest never used her session. Sessions and delegated tokens are separate.</span></li>
+</ol>
+</div>
+
+<h2 id="device-grant">The office TV: a device without a keyboard</h2>
+<p>Studio North asks for a <b>WorkSphere Wall</b>: a project board on the TV in their office, refreshing itself all day. The TV app has a browser engine but no keyboard, and typing a password with a remote is slow and visible to the room. Leo’s first suggestion, a long-lived API key pasted into the TV’s settings, has every problem of the previous sections.</p>
+<p>The <dfn>device authorization grant</dfn> (RFC 8628) is the OAuth grant for devices that can show text but cannot comfortably take input. The device asks the authorization server for a pair of codes, shows a short user code and a URL, and polls the token endpoint while a person approves on another device, such as a phone, where they can sign in properly. The TV is registered as public client <code>ws-wall</code>, allowed only the scope <code>wall:read</code>, which reads one board chosen at approval. Only workspace admins may approve a Wall, and approved Walls are listed under the workspace’s devices, where they can be revoked.</p>
+
+<script type="text/x-seq" data-id="fig-device" data-title="The device authorization grant for the WorkSphere Wall, a phishing attempt, and the defense" data-caption="The user code connects two devices that never talk to each other. That gap is also the risk: whoever started the flow receives the tokens, so the approval page must make Dana check that the code is on a screen in front of her." data-scenes="ok=Dana sets up the TV|phish=Remote phishing|defended=Phishing, defended">
+actors: WorkSphere Wall | id.worksphere.example | Dana’s phone | Eve
+[ok] WorkSphere Wall -> id.worksphere.example : POST /device_authorization @ client_id=ws-wall || The TV asks for codes with client_id=ws-wall and scope=wall:read. It is a public client: it holds no secret. ## TV shows: nothing yet; TV holds: no codes
+[ok] id.worksphere.example --> WorkSphere Wall : device_code, user_code, interval 5 @ user_code BKDW-QTZM || A long device_code for polling, a short user_code for people, verification_uri, expires_in 600 and interval 5. ## TV shows: id.worksphere.example/device, BKDW-QTZM; TV holds: device_code
+[ok] WorkSphere Wall -> id.worksphere.example : POST /token, device_code @ poll || The TV polls with grant_type urn:ietf:params:oauth:grant-type:device_code and its device_code.
+[ok] id.worksphere.example --> WorkSphere Wall : 400 authorization_pending @ authorization_pending || Dana has not approved yet. The TV waits its interval and tries again.
+[ok] WorkSphere Wall -> id.worksphere.example : poll after 3 s {err} @ poll too soon || A bug makes the TV poll faster than the interval.
+[ok] id.worksphere.example --> WorkSphere Wall : 400 slow_down @ slow_down || RFC 8628 requires the TV to add 5 seconds to its interval for this and every later request. ## TV holds: device_code, interval now 10 s
+[ok] Dana’s phone -> id.worksphere.example : open /device, sign in, BKDW-QTZM @ enter BKDW-QTZM || Dana signs in with her passkey or password and second factor, and types the code shown on the TV.
+[ok] note id.worksphere.example : approve WorkSphere Wall for one board {ok} || The page names the device, Studio North and the board, and asks Dana to confirm the code is on a screen in front of her.
+[ok] WorkSphere Wall -> id.worksphere.example : poll @ poll || The next poll, ten seconds after the last.
+[ok] id.worksphere.example --> WorkSphere Wall : access + refresh token, wall:read {ok} @ tokens (wall:read) || Five-minute access tokens with a rotating refresh token, limited to reading one board. ## TV holds: tokens for wall:read on one board
+[phish defended] Eve -> id.worksphere.example : POST /device_authorization {err} @ client_id=ws-wall || Eve starts the flow on her own laptop, posing as a Wall. Nothing stops anyone from starting it. ## Eve holds: device_code; Dana: unaware
+[phish defended] id.worksphere.example --> Eve : user_code HMRT-XWZB @ user_code HMRT-XWZB || Eve gets a genuine code that is valid for ten minutes.
+[phish defended] Eve -> Dana’s phone : “confirm your Wall: HMRT-XWZB” {err} @ phishing message || An email or chat message that looks like WorkSphere support, with the real verification URL. The link is genuine, which is what makes it convincing.
+[phish] Dana’s phone -> id.worksphere.example : sign in, enter code, approve {err} @ approve HMRT-XWZB || A bare approval page shows only “Approve this device?”. Dana approves.
+[phish] Eve -> id.worksphere.example : poll @ poll || Eve’s laptop keeps polling with its device_code.
+[phish] id.worksphere.example --> Eve : tokens for Dana’s board {err} @ tokens (wall:read) || Eve now reads the board, with a refresh token, until someone notices the device in the list. ## Eve holds: tokens for Studio North’s board
+[defended] note Dana’s phone : “Is HMRT-XWZB on a TV in front of you?” {ok} || The page shows the device type, the approximate location of the requesting network, and warns that support never sends codes.
+[defended] Dana’s phone -> id.worksphere.example : “No, cancel” {ok} @ deny || Dana is at home, and no TV in front of her shows the code. She cancels and reports the message.
+[defended] id.worksphere.example --> Eve : 400 access_denied {ok} @ access_denied || Eve’s polling ends. The denied attempt and the reported message become an audit event for Studio North’s admins.
+</script>
+
+<pre data-lang="http" data-kind="trace" data-title="Device authorization and polling">
+POST /device_authorization HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+
+client_id=ws-wall&amp;scope=wall%3Aread
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{ "device_code": "EXAMPLE-GmRhmhcxhwAzkoEqiMEg_DnyEysNkuNhszIySk9eS",
+  "user_code": "BKDW-QTZM",
+  "verification_uri": "https://id.worksphere.example/device",
+  "expires_in": 600, "interval": 5 }
+
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code
+&amp;device_code=EXAMPLE-GmRhmhcxhwAzkoEqiMEg_DnyEysNkuNhszIySk9eS&amp;client_id=ws-wall
+
+HTTP/1.1 400 Bad Request
+Content-Type: application/json
+Cache-Control: no-store
+
+{ "error": "authorization_pending" }
+</pre>
+<p>The details are set by RFC 8628. <span class="claim req">Requirement</span> If the server sends no <code>interval</code>, clients MUST use 5 seconds; on <code>slow_down</code> the interval MUST increase by 5 seconds for that and all later requests. Polling ends with tokens, <code>access_denied</code> or <code>expired_token</code>. <span class="claim bp">Best practice</span> §6.1 suggests user codes from a case-insensitive set without digits or vowels, “BCDFGHJKLMNPQRSTVWXZ”, so codes are easy to type and never spell words; eight such characters give 20<sup>8</sup>, about 2.6 × 10<sup>10</sup> combinations, and §5.1 asks the server to rate-limit code entry so that guessing a live code is impractical. WorkSphere omits <code>verification_uri_complete</code>, the optional URL with the code embedded that is often shown as a QR code: RFC 8628 §5.4 notes that it makes confirming possession “particularly important”, because the user no longer types the code they see.</p>
+
+<h3 id="device-phishing">The user-code phishing risk</h3>
+<p>The phishing scene is not a flaw in any implementation. RFC 8628 §5.4 describes it: “It is possible for the device flow to be initiated on a device in an attacker’s possession.” The attacker needs no access to WorkSphere, only a convincing message and a victim who approves. The defenses are partial, and the chapter says so:</p>
+<ul>
+<li><b>Tell the user what they are approving.</b> <span class="claim req">Requirement</span> The RFC recommends informing the user that they are authorizing a device and asking them to confirm it is in their possession, and says the server SHOULD display information about the device. WorkSphere’s page names the client, the workspace and the board, and asks whether the code is on a screen in front of the user.</li>
+<li><b>Keep codes short-lived.</b> Ten minutes is long enough to find a phone and short enough to spoil most emailed codes, though not a phisher in a live chat.</li>
+<li><b>Limit what approval grants.</b> <code>wall:read</code> on one board, approved only by an admin, listed and revocable. A successful phish leaks one board, not a workspace.</li>
+<li><b>Restrict the grant to clients that need it.</b> Only <code>ws-wall</code> may use the device grant. A phisher cannot request <code>projects:write</code> through it.</li>
+<li><b>Detect.</b> Alert admins when a Wall is approved from a network far from the network that requested it, and show “new device approved” notices.</li>
+</ul>
+<p>Residual risk remains: a user who is told to approve, in real time, by someone they trust, will often approve. Phishing-resistant authentication of Dana (passkeys, <x-ref to="mfa-passkeys-step-up"></x-ref>) does not help, because Dana is authenticating to the real site; the deception is about which device receives the tokens.</p>
+
+<div class="mcq" data-qid="machine-identity-q3" data-answer="d">
+<p class="mcq-q">Which change most reduces the impact of a successful device-code phish against the WorkSphere Wall?</p>
+<ol class="mcq-opts">
+<li data-key="a">Longer user codes.<span class="why">The phisher sends the victim a valid code; length does not matter to an attack that never guesses.</span></li>
+<li data-key="b">Polling every second so the TV appears faster.<span class="why">Polling speed changes nothing about who started the flow, and the server will answer slow_down.</span></li>
+<li data-key="c">Showing a QR code with <code>verification_uri_complete</code>.<span class="why">Convenient, but it removes the moment where the user types what they see, which RFC 8628 says makes possession checks more important, not less.</span></li>
+<li data-key="d">Restricting <code>ws-wall</code> to <code>wall:read</code> on one board, approved by an admin and revocable from the devices list.<span class="why">Right. It does not prevent the phish, but it bounds what the attacker gets and how long they keep it.</span></li>
+</ol>
+</div>
+
+<h2 id="decision">What WorkSphere decides for Stage 7</h2>
+<div class="note brief"><p><span class="label">ADR-MACHINES-1: Machine identity for workers and devices.</span> Context: digest, exports and cleanup workers on the managed Kubernetes cluster; a Wall device for office TVs; the brief’s rule that background jobs get only the privileges they need. Decision: each worker has its own client at <code>id.worksphere.example</code> with job-shaped scopes (<code>exports:run</code>, <code>digest:send</code>, <code>cleanup:expired</code>; never <code>*</code>), authenticated by workload identity federation: a projected service account token (audience the identity provider, one hour) exchanged with RFC 8693 for a five-minute access token, under a trust rule pinned to issuer, audience and exact subject. Where workload identity is unavailable, Client Credentials with <code>private_key_jwt</code> (audience the issuer, single-use <code>jti</code>, 60 s expiry), key in the secret manager, rotated. Workers acting for a user receive a delegated token with the user as subject and the worker as actor (detailed in <x-ref to="identity-propagation"></x-ref>), never a stored user token. The Wall uses the device authorization grant, admin approval, <code>wall:read</code> on one board, no <code>verification_uri_complete</code>. Consequences: no long-lived worker secrets in the cluster; the cluster’s issuer key becomes a WorkSphere trust root; trust rules need review like any policy; one more grant to support. Revisit when: workers move to a platform without workload identity (fall back per worker), a service needs certificate-bound tokens (mTLS, Stage 10), or the identity provider adopts the finished rfc7523bis and the transition window closes.</p></div>
+
+<div class="dtree">
+<h4>Background jobs and service-to-service calls</h4>
+<script type="application/json">{"start":"a","nodes":{
+"a":{"q":"Does the job act for a specific user, limited to what that user may do?","opts":[["Yes","deleg"],["No, it acts on its own account","b"]]},
+"b":{"q":"Does the platform it runs on issue verifiable workload credentials (service account tokens, managed identity, SPIFFE)?","opts":[["Yes","c"],["No","d"]]},
+"c":{"q":"Does the token endpoint or API accept those credentials directly, or by federation?","opts":[["Yes, or we can configure federation","r-wif"],["Not yet","d"]]},
+"d":{"q":"Can the network path carry client certificates end to end, and do you need tokens bound to the caller?","opts":[["Yes to both","r-mtls"],["No","r-pkjwt"]]},
+"deleg":{"r":"A narrowly delegated token per user and purpose","body":"<p>Authenticate the job as itself, then use token exchange to get a token with the user as subject, the job as actor and one purpose as scope, issued only while the user’s setting allows it. Never store or copy the user’s tokens. Changes if: the job works on workspace data as a whole (then it is a machine job keyed by a job record).</p>"},
+"r-wif":{"r":"Workload identity federation","body":"<p>Exchange the short-lived platform credential for a short-lived access token under a trust rule pinned to issuer, audience and exact subject. One identity per job, job-shaped scopes. Assumes you trust the platform’s issuer. Changes if: the job leaves the platform.</p>"},
+"r-mtls":{"r":"Client Credentials with mutual TLS","body":"<p>Use <code>tls_client_auth</code> or <code>self_signed_tls_client_auth</code> and certificate-bound tokens. Strongest binding, highest certificate lifecycle cost. Changes if: a proxy terminates TLS, or certificate automation is unavailable.</p>"},
+"r-pkjwt":{"r":"Client Credentials with private_key_jwt","body":"<p>A key pair per job, private key in a secret store, assertion with the issuer as audience, single-use jti and a short expiry. Rotate by publishing a new key first. A shared secret with basic authentication is the last resort, acceptable only when the server offers nothing else.</p>"}
+}}</script>
+<p class="dt-static">If the job acts for a user, give it a narrowly delegated token per user and purpose and never the user’s own token. If it acts for itself and its platform issues workload credentials that the identity provider can federate, use workload identity federation. Otherwise use Client Credentials with mutual TLS where certificates and binding are practical, and private_key_jwt where they are not, with a shared secret only as a last resort.</p>
+</div>
+
+<div class="exercise" data-best="b">
+<h4>Design service-to-service access for background workers</h4>
+<p>Requirements: the three Stage 7 workers on the managed Kubernetes cluster, plus a fourth, a billing reconciliation job that a partner runs on their own servers and that reads invoice totals. Security asks that a leaked worker credential be useless within an hour and that audit logs name the job. Operations has two people and no appetite for manual rotation. The digest must reflect each user’s current permissions. Choose the design.</p>
+<ol class="ex-options">
+<li data-key="a">One client <code>ws-workers</code> with all scopes, its secret in a Kubernetes Secret, rotated every 90 days by a script; the partner gets the same secret.<div class="ex-note">One thing to manage. A leak works for up to 90 days, every job has every job’s power, the partner holds WorkSphere’s worker credential, and the audit log cannot tell the jobs apart.</div></li>
+<li data-key="b">A client per worker with job scopes; the three cluster workers use workload identity federation (projected tokens exchanged for five-minute access tokens); the partner job uses <code>private_key_jwt</code> with a key the partner generates and WorkSphere registers, scope <code>billing:reconcile:read</code>; the digest uses per-user delegated tokens.<div class="ex-note">No long-lived secrets in the cluster, nothing for operations to rotate there, the partner’s key never leaves the partner, and logs name every job. Costs: trust rules to configure and review, token exchange support at the identity provider.</div></li>
+<li data-key="c">A client per worker, each with a secret rotated every 7 days by an automated pipeline; the digest uses the worker’s own token and filters tasks per user in code.<div class="ex-note">Better isolation and a seven-day window, but the window misses the one-hour target, rotation is a pipeline that must never fail, and the digest’s filtering in code is a resource check the API no longer enforces.</div></li>
+<li data-key="d">mTLS everywhere: a private CA, certificates for every worker and the partner, certificate-bound tokens.<div class="ex-note">Strong binding. Requires a CA, short-lived certificate automation, and TLS that reaches the identity provider and API intact, which the current load balancer does not provide. Over-built for Stage 7.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>It meets the one-hour target where WorkSphere controls the platform, removes rotation work for the two-person operations team, keeps the partner’s credential asymmetric and under the partner’s control, and makes the digest subject to the API’s ordinary checks for each user. It assumes the identity provider supports token exchange with external issuers and that the cluster publishes its issuer metadata.</p>
+<h5>When this changes</h5>
+<p>If the identity provider cannot federate external tokens, fall back to <code>private_key_jwt</code> per worker with automated key rotation (C’s structure with asymmetric keys). If Stage 10’s services need tokens bound to the caller and the network carries client certificates, move service-to-service calls to D. If the partner’s job ever runs in a cloud with workload identity, federate it too.</p>
+<h5>Common interview mistakes</h5>
+<p>Calling Client Credentials “the machine-to-machine solution” without asking how the client authenticates; giving one identity to several jobs; letting a worker borrow user tokens; trusting a platform issuer without pinning the subject; forgetting that a scope does not choose the tenant.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “Every job gets its own identity and job-shaped scopes. On our platform the identity comes from short-lived platform tokens federated to our IdP, so there is no secret to leak or rotate. Off-platform I’d use private_key_jwt. When a job acts for a user, it exchanges for a delegated token scoped to that purpose. And the API still checks the resource, because a scope says what kind of action, not whose data.”</p></div>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="oauth2"></x-ref>: the grants overview where Client Credentials and the device grant were first named.</li>
+<li><x-ref to="third-party-delegated-access"></x-ref>: delegated authority from a user, the contrast to a machine acting for itself.</li>
+<li><x-ref to="sender-constrained-tokens"></x-ref>: certificate-bound and DPoP-bound tokens, the next step after client authentication.</li>
+<li><x-ref to="identity-propagation"></x-ref>: token exchange in depth, the act claim and confused deputies.</li>
+<li><x-ref to="roles-and-ownership"></x-ref>: the resource-level checks that a scope never replaces.</li>
+<li><x-ref to="credential-compromise"></x-ref>: what disabling a client does and does not stop, with timings.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>Client Credentials gives a confidential client a token for itself, with no user and no refresh token. It is wrong whenever the action must be limited to one user’s authority.</li>
+<li>How the client authenticates decides what a thief needs. Prefer asymmetric methods: <code>private_key_jwt</code> or mutual TLS. A shared secret is the last resort.</li>
+<li>Workload identity removes the bootstrap secret: the platform issues short-lived credentials, and federation exchanges them for WorkSphere tokens under a trust rule pinned to issuer, audience and exact subject.</li>
+<li>One identity per worker, scopes shaped like jobs, never <code>*</code>, and resource checks in the API, because a scope never chooses the tenant.</li>
+<li>A worker acting for a user gets a narrowly delegated token for that purpose, with the worker as actor. It never stores or copies the user’s tokens.</li>
+<li>The device grant suits devices that can display but not type. Its known risk is remote phishing of the user code; bound the damage with narrow scopes, admin approval and a clear approval page.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why does RFC 6749 say a refresh token SHOULD NOT be issued with Client Credentials?</summary><p>A refresh token exists so a client can get new access tokens without involving the user again. A Client Credentials client can always authenticate again with its own credential, so a refresh token adds a second long-lived credential and nothing else.</p></details>
+<details><summary>The exports worker’s token has scope <code>exports:run</code>. What prevents it from exporting Globex’s workspace when only Acme requested an export?</summary><p>The API handler, not the scope. It requires a pending job record created through the API by an authorized admin of that workspace, and checks that the job names the workspace in the URL. The scope says what kind of action the client may perform; the job record and resource checks decide on which data.</p></details>
+<details><summary>A trust rule at the identity provider accepts any token whose issuer is the cluster and whose <code>sub</code> starts with <code>system:serviceaccount:workers:</code>. What is wrong?</summary><p>Any service account in the workers namespace, including one created later for an unrelated or test job, becomes acceptable for this client. The rule must pin the exact subject (and audience) for each client, so one identity cannot become another.</p></details>
+<details><summary>Federation removed the client secret from the exports pod. An attacker gets a shell inside the running pod. What can they do, and for how long?</summary><p>Everything the worker can do: read the projected token file and exchange it, call the API with <code>exports:run</code>. They keep that ability while they keep access to the pod, and anything they take away expires within an hour (the platform token) or five minutes (the access token). Federation shortens the value of stolen copies; it does not stop an attacker who is present.</p></details>
+<details><summary>Why is the audience of a <code>private_key_jwt</code> assertion now recommended to be the authorization server’s issuer identifier rather than its token endpoint URL?</summary><p>An audience that names the server unambiguously prevents an assertion made for one authorization server from being accepted by another. Researchers showed that with endpoint URLs and multiple accepted values, a malicious server in a multi-server setup could obtain a client’s assertion and replay it elsewhere. The rfc7523bis draft (in the RFC Editor queue, October 2026) requires the issuer as the single audience.</p></details>
+<details><summary>Why does the Wall not use <code>verification_uri_complete</code> and a QR code, even though it would make setup faster?</summary><p>With the code embedded in the link, a user who scans or clicks never types the code they see on the screen in front of them, which removes the moment where a phishing attempt might look wrong. RFC 8628 says this makes confirming possession particularly important. WorkSphere chose the slower flow because Walls are set up rarely.</p></details>
+<details><summary>Dana leaves Studio North. Which of her Stage 7 artifacts need action?</summary><p>Any Wall she approved keeps working, because its tokens are tied to the board and the device, not to her membership; Studio North’s admins see it in the devices list and may revoke it (WorkSphere notifies them). Her digest stops for Studio North, because the token exchange checks her current memberships. No worker holds her tokens, so there is nothing else to revoke.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Dick Hardt (ed.), <a href="https://www.rfc-editor.org/rfc/rfc6749">RFC 6749: The OAuth 2.0 Authorization Framework</a>, October 2012. §2.3.1 client passwords, §4.4 Client Credentials grant.</li>
+<li>Michael Jones, Brian Campbell and Chuck Mortimore, <a href="https://www.rfc-editor.org/rfc/rfc7523">RFC 7523: JSON Web Token (JWT) Profile for OAuth 2.0 Client Authentication and Authorization Grants</a>, May 2015.</li>
+<li>Michael Jones, Brian Campbell, Chuck Mortimore and Filip Skokan, <a href="https://datatracker.ietf.org/doc/draft-ietf-oauth-rfc7523bis/">Updates to OAuth 2.0 JSON Web Token (JWT) Client Authentication and Assertion-Based Authorization Grants (draft-ietf-oauth-rfc7523bis)</a>, Internet-Draft, revision 11, 2026. In the RFC Editor queue, checked October 2026.</li>
+<li>OpenID Foundation, <a href="https://openid.net/specs/openid-connect-core-1_0.html#ClientAuthentication">OpenID Connect Core 1.0, §9 Client Authentication</a>. Names <code>client_secret_basic</code>, <code>client_secret_post</code>, <code>client_secret_jwt</code>, <code>private_key_jwt</code>.</li>
+<li>Brian Campbell, John Bradley, Nat Sakimura and Torsten Lodderstedt, <a href="https://www.rfc-editor.org/rfc/rfc8705">RFC 8705: OAuth 2.0 Mutual-TLS Client Authentication and Certificate-Bound Access Tokens</a>, February 2020.</li>
+<li>William Denniss, John Bradley, Michael Jones and Hannes Tschofenig, <a href="https://www.rfc-editor.org/rfc/rfc8628">RFC 8628: OAuth 2.0 Device Authorization Grant</a>, August 2019. §3.5 polling errors, §5.4 remote phishing, §6.1 user code recommendations.</li>
+<li>Michael Jones, Anthony Nadalin, Brian Campbell, John Bradley and Chuck Mortimore, <a href="https://www.rfc-editor.org/rfc/rfc8693">RFC 8693: OAuth 2.0 Token Exchange</a>, January 2020.</li>
+<li>Torsten Lodderstedt, John Bradley, Andrey Labunets and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025. §2.5 client authentication.</li>
+<li>SPIFFE project, <a href="https://spiffe.io/docs/latest/spiffe-about/spiffe-concepts/">SPIFFE Concepts</a>. SPIFFE IDs, SVIDs, the Workload API. Checked October 2026.</li>
+<li>Kubernetes, <a href="https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/">Configure Service Accounts for Pods</a> and <a href="https://kubernetes.io/docs/concepts/storage/projected-volumes/">Projected Volumes</a>. Token projection, lifetime, rotation and issuer discovery. Checked October 2026.</li>
+<li>Google Cloud, <a href="https://docs.cloud.google.com/iam/docs/workload-identity-federation">Workload Identity Federation</a>; Microsoft, <a href="https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation">Workload identity federation</a>. Two vendors’ descriptions of exchanging external tokens for short-lived credentials. Checked October 2026.</li>
+</ol></section>

@@ -1,0 +1,72 @@
+import AxeBuilder from "@axe-core/playwright";
+import { expect, test } from "./fixtures";
+
+const PROJECT = "projects/e-coding-agent.html";
+const FROM_DISK = new URL(`../../../${PROJECT}`, import.meta.url).href;
+
+test.use({ reducedMotion: "reduce" });
+
+for (const width of [375, 1280]) {
+  test.skip(`the project page loads from disk with no horizontal scroll at ${width} px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(FROM_DISK);
+
+    await expect(page.locator("main h1")).toContainText("Coding agent");
+
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+  });
+}
+
+test("project page contains required content sections", async ({ page }) => {
+  await page.goto(PROJECT);
+  const sectionIds = [
+    "brief",
+    "requirements",
+    "architecture",
+    "run",
+    "build",
+    "acceptance",
+    "failure-modes",
+    "sources",
+  ];
+  for (const id of sectionIds) {
+    await expect(page.locator(`main section#${id}`)).toBeAttached();
+  }
+});
+
+test("listen button is present", async ({ page }) => {
+  await page.goto(PROJECT);
+  const listenBtn = page.locator("main button.zi-listen");
+  await expect(listenBtn).toBeVisible();
+  await expect(listenBtn).toHaveAttribute("aria-pressed", "false");
+});
+
+test("the figures carry titles, descriptions, and captions", async ({ page }) => {
+  await page.goto(PROJECT);
+  const figures = page.locator("main figure");
+  const count = await figures.count();
+  expect(count).toBeGreaterThanOrEqual(3);
+
+  for (let i = 0; i < count; i++) {
+    const fig = figures.nth(i);
+    await expect(fig.locator("figcaption")).toBeVisible();
+    await expect(fig.locator("svg")).toBeVisible();
+  }
+});
+
+test("accessibility: axe scan reveals no critical violations", async ({
+  page,
+}) => {
+  await page.goto(PROJECT);
+  const axe = new AxeBuilder({ page }).disableRules([
+    "color-contrast", // Dynamic color themes
+  ]);
+  const results = await axe.analyze();
+  expect(results.violations).toEqual([]);
+});

@@ -1,0 +1,578 @@
+<!--meta
+{ "description": "The OAuth 2.0 authorization code flow with PKCE traced message by message for WorkSphere’s mobile app and web app: every parameter, the authorization and token endpoints, the resulting tokens, comparisons with implicit and client credentials, and the code interception and PKCE downgrade attacks.",
+  "lede": "Chapters 14 and 15 decided that WorkSphere gets an identity provider and that both apps sign in through it. This chapter follows the bytes. We trace the authorization code flow with PKCE for the mobile app and the web app, explain every parameter at the step where it matters, generate a real code verifier in the page, and break the flow twice: once by stealing a code on the phone, once by talking an authorization server out of checking PKCE.",
+  "stage": "stage 3",
+  "updated": "2026-10-21" }
+-->
+
+<h2 id="why">One login system, two unlike clients</h2>
+<p>By the end of <x-ref to="openid-connect"></x-ref>, ADR-003 is settled. Password verification has moved into <code>https://id.worksphere<wbr>.example</code>, an off-the-shelf OpenID Provider that WorkSphere operates. Two clients are registered with it. <code>ws-web</code> is the server-rendered web app, which can keep a secret on its servers. <code>ws-mobile</code> is the native iOS and Android app, which runs on phones WorkSphere does not control and therefore cannot keep a secret at all.</p>
+<p>Both use the same grant: the authorization code grant with PKCE. What differs is what each client can prove about itself at the token endpoint. Maya had a different first draft for the phone.</p>
+<div class="dialogue">
+<p data-who="Maya">The app already has a login screen design. Could it post the email and password to the identity provider and get tokens back? One screen, no browser hop.</p>
+<p data-who="Nina">That is the password grant. Every password would pass through our app’s code, passkeys and enterprise SSO would be impossible, and we would be training users to type their password into whatever screen asks for it.</p>
+<p data-who="Daniel">And RFC 9700 says it must not be used. The browser hop is the point: the password only ever goes to <code>id.worksphere.example</code>. So what stops another app on the phone from catching what comes back?</p>
+<p data-who="Nina">That is what PKCE is for. Let us trace it.</p>
+</div>
+<p>The flow has two halves that travel by different routes, and keeping them apart in your head explains almost every rule in this chapter:</p>
+<ul>
+  <li><b>The front channel</b> runs through the browser as redirects. Everything in it is a URL: visible to the browser, its history, extensions, the operating system’s link handling, and sometimes to logs and <code>Referer</code> headers. It carries the request and a short-lived code, never tokens.</li>
+  <li><b>The back channel</b> is a direct HTTPS request from the client to the token endpoint. It carries the code, the proof that this client started the flow, and the tokens. Nothing in it appears in a URL.</li>
+</ul>
+
+<figure class="fig wide" id="fig-channels">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="fig-channels-t fig-channels-d">
+<title id="fig-channels-t">Front channel and back channel in the authorization code flow</title>
+<desc id="fig-channels-d">The mobile app on the left, the system browser at the top center and the identity provider on the right. The authorization request travels from the app through the browser to the identity provider, and the authorization response with the code travels back through the browser to the app. Below, the app sends the code and the code verifier directly to the identity provider’s token endpoint and receives the tokens in the response body, without the browser.</desc>
+<rect class="n" x="290" y="20" width="140" height="56" rx="6"/>
+<text class="tb mid" x="360" y="44">System browser</text>
+<text class="ts mid" x="360" y="62">front channel: URLs</text>
+<rect class="n sig" x="20" y="120" width="140" height="60" rx="6"/>
+<text class="tb mid" x="90" y="146">Mobile app</text>
+<text class="ts mid" x="90" y="163">ws-mobile</text>
+<rect class="n sig" x="560" y="120" width="140" height="60" rx="6"/>
+<text class="tb mid" x="630" y="146">Identity provider</text>
+<text class="ts mid" x="630" y="163">id.worksphere.example</text>
+<g data-s="1"><path class="e sig" d="M160 135L320 76"/><path class="e sig" d="M400 76L560 135"/><text class="ts mid" x="360" y="100">1. authorization request:</text><text class="ts mid" x="360" y="115">client_id, redirect_uri, state,</text><text class="ts mid" x="360" y="130">nonce, code_challenge</text></g>
+<g data-s="2"><path class="e" d="M600 120L430 48"/><path class="e" d="M290 48L60 120"/><text class="ts" x="20" y="30">2. response: code, state, iss</text></g>
+<g data-s="3"><path class="e sig" d="M160 165H560"/><text class="ts mid" x="360" y="158">3. POST /token: code + code_verifier</text></g>
+<g data-s="4"><path class="e store" d="M630 180V228H90V180"/><text class="ts mid" x="360" y="250">4. tokens in a JSON body: access, ID, refresh</text><text class="ts mid" x="360" y="284">back channel: app to IdP over TLS, never in a URL</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="GET /authorize" data-state="In URLs so far: client_id, redirect_uri, scope, state, nonce, code_challenge; Never in a URL: code_verifier, tokens">The app opens the authorization URL in the system browser. Everything in it is public in practice: the browser, its history and the operating system can all see it.</li>
+  <li data-msg="?code&amp;state&amp;iss" data-state="In URLs so far: request parameters, code, state, iss; Never in a URL: code_verifier, tokens">The identity provider redirects back with a one-time code. The code is the only valuable thing that ever crosses the front channel, so it is short-lived and useless on its own.</li>
+  <li data-msg="code + code_verifier">The app sends the code with its secret code verifier straight to the token endpoint. The browser is not involved and cannot see this request.</li>
+  <li data-msg="tokens" data-state="In URLs so far: request parameters, code, state, iss; Never in a URL: code_verifier, access, ID and refresh tokens">The tokens come back in the body of a direct HTTPS response. They never appear in a URL, a redirect, browser history or a <code>Referer</code> header.</li>
+</ol>
+<figcaption>The front channel can be observed, so it carries only a code. The back channel carries what proves the client started the flow, and the tokens. PKCE exists because on a phone, the end of the front channel is the weakest point.</figcaption>
+</figure>
+
+<p>An <dfn>authorization code</dfn> is a short-lived, single-use value that the authorization server sends through the front channel and the client exchanges, over the back channel, for tokens. It is a claim ticket, not a credential: it is worth something only to whoever can also satisfy the token endpoint’s checks. For a confidential client that check includes client authentication. For a public client like <code>ws-mobile</code>, before PKCE, the check was little more than “knows the code and the public <code>client_id</code>”. That gap is the subject of this chapter.</p>
+
+<h2 id="mobile-flow">The mobile flow, message by message</h2>
+<p>Here is the whole exchange for <code>ws-mobile</code>. Step through the normal scene first and watch the readout: it shows what the app, the browser and the identity provider hold after each step. Then try the scene where Dana cancels, and the scene where the request carries a redirect URI that is not registered.</p>
+
+<script type="text/x-seq" data-id="fig-mobile-flow" data-title="Authorization Code with PKCE for the WorkSphere mobile app" data-caption="Only the code crosses the front channel, and the identity provider will only exchange it for the party that holds the verifier. Note the two error scenes: a refused consent comes back to the app, but a bad redirect URI never redirects at all." data-scenes="ok=Normal sign-in|cancel=Dana cancels|badredir=Unregistered redirect URI">
+actors: Mobile app | System browser | Identity provider | API
+boundary: System browser
+note Mobile app : make verifier, state, nonce || The app generates a 256-bit random code verifier and hashes it into the code challenge. It also generates state and nonce, and keeps all three in memory for this one attempt. ## Mobile app holds: verifier V, state S, nonce N; Identity provider holds: nothing for Dana yet
+[ok cancel] Mobile app -> System browser : open /authorize?…&code_challenge @ open /authorize || The app hands the URL to the system browser through the platform’s authentication session API. The challenge is in the URL. The verifier is not.
+[badredir] Mobile app -> System browser : open /authorize?redirect_uri=evil @ redirect_uri=evil {err} || Something built the request with a redirect URI that is not the registered one, for example a tampered link or a misconfigured build.
+System browser -> Identity provider : GET /authorize @ GET /authorize || The browser fetches the authorization endpoint. The identity provider first checks <code>client_id</code> and an exact match of <code>redirect_uri</code>, before it shows any page.
+[badredir] Identity provider --> System browser : 400 error page, no redirect {err} @ 400, no redirect || A missing or mismatching redirect URI must never be redirected to. The user sees an error page at the identity provider, and nothing reaches the attacker’s address. ## Identity provider holds: nothing issued
+[ok cancel] Identity provider --> System browser : sign-in page @ sign-in page || Dana signs in at the identity provider: password and, if enabled, a second factor. Her password never touches the app.
+[ok] note Identity provider : issue code C, bind it to the request {ok} || The code is bound to <code>client_id</code>, <code>redirect_uri</code>, the challenge, the nonce, the scopes, Dana and her authentication time. It expires in 60 seconds. ## Identity provider holds: code C bound to challenge, unused
+[ok] Identity provider --> System browser : 302 mobile-callback?code=C&state=S&iss @ 302 ?code=C || The authorization response. The identity provider adds <code>iss</code> so the app can tell which server answered.
+[ok] System browser -> Mobile app : open claimed https link @ claimed link || The operating system routes the verified <code>https://app.worksphere.example/oauth/mobile-callback</code> link to the WorkSphere app, not to the browser page. ## Mobile app holds: verifier V, state S, nonce N, code C
+[ok] note Mobile app : state matches, iss matches || The app rejects any response whose state is not the one it is waiting for, or whose issuer is not <code>https://id.worksphere.example</code>.
+[ok] Mobile app -> Identity provider : POST /token code=C, code_verifier=V @ code + verifier || A direct HTTPS request, outside the browser. No secret: the public client proves it started the flow by revealing the verifier.
+[ok] note Identity provider : SHA-256(V) equals challenge {ok} || The identity provider hashes the verifier, compares it with the stored challenge, checks the redirect URI and client, and marks the code as used.
+[ok] Identity provider --> Mobile app : 200 access, ID and refresh tokens {ok} @ 200 tokens || Access token for the API, ID token for the app, refresh token for later. The app validates the ID token and its nonce. ## Mobile app holds: access token (15 min), ID token, refresh token; Identity provider holds: code C used
+[ok] Mobile app -> API : GET /v1/projects + Bearer token @ Bearer access token || The API validates the JWT locally: signature from the JWKS, issuer, audience, expiry. Then authorization decides what Dana may see.
+[cancel] Identity provider --> System browser : 302 mobile-callback?error=access_denied @ error=access_denied {err} || Dana closed the sign-in. The error goes to the registered redirect URI with the same state, so the app can match it to its attempt.
+[cancel] System browser -> Mobile app : error=access_denied&state=S @ error, state || The app checks state, discards the verifier and nonce, and shows a calm “sign-in was canceled” message. No code was issued. ## Mobile app holds: nothing (attempt discarded)
+</script>
+
+<p>The rest of the chapter takes those messages apart. Two details from the scenes deserve a sentence each before we go on. First, the error in the cancel scene goes back to the app, but the bad redirect URI produces an error page at the identity provider: <span class="claim req">Requirement</span> RFC 6749 §4.1.2.1 says the authorization server must not automatically redirect to a missing, invalid or mismatching redirect URI. Second, the claimed HTTPS link only works because the app proves to the operating system that it owns <code>app.worksphere.example</code>. How that association is configured, and what happens when it fails, belongs to <x-ref to="mobile-and-public-clients"></x-ref>.</p>
+
+<h2 id="request">Step 1: the authorization request, parameter by parameter</h2>
+<p>This is the request the browser sends. The values are fictional, the line breaks are for reading, and the code challenge is the example from RFC 7636 Appendix B so you can check it yourself.</p>
+<pre data-lang="http" data-kind="trace" data-title="ws-mobile: the authorization request, as the system browser sends it">
+GET /authorize?response_type=code
+    &amp;client_id=ws-mobile
+    &amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Foauth%2Fmobile-callback
+    &amp;scope=openid%20offline_access%20projects%3Aread%20projects%3Awrite
+    &amp;state=EXAMPLE-st-Jx3kq0Lr8vYw2nTb5HcZ
+    &amp;nonce=EXAMPLE-n-Qp7mV1sD4fGh9kLx0aWe
+    &amp;code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+    &amp;code_challenge_method=S256 HTTP/1.1
+Host: id.worksphere.example
+</pre>
+<p>Each parameter answers a different question. The table lists what it is, who checks it and what goes wrong without it; the paragraphs after it cover the ones with sharp edges.</p>
+<table>
+<thead><tr><th>Parameter</th><th>Question it answers</th><th>Checked by</th><th>Spec status</th><th>Without it, or done wrong</th></tr></thead>
+<tbody>
+<tr><th><code>response_type=code</code></th><td>What should come back on the front channel?</td><td>Identity provider</td><td>Required, RFC 6749 §4.1.1</td><td><code>token</code> would put an access token in the URL: the implicit flow, which RFC 9700 says clients should not use.</td></tr>
+<tr><th><code>client_id</code></th><td>Which registered client is asking?</td><td>Identity provider</td><td>Required</td><td>Public, not a secret. It selects the client’s registration: redirect URIs, allowed scopes, client type, PKCE policy.</td></tr>
+<tr><th><code>redirect_uri</code></th><td>Where should the code go?</td><td>Identity provider, exact string match against the registration</td><td>Optional in RFC 6749; WorkSphere always sends it</td><td>Pattern matching lets attackers steer codes to their own pages (<x-ref to="callback-security"></x-ref>).</td></tr>
+<tr><th><code>scope</code></th><td>What access is requested?</td><td>Identity provider, then the API on every call</td><td>Optional; <code>openid</code> makes it an OIDC request</td><td>Asking for more than needed widens the damage of a leaked token.</td></tr>
+<tr><th><code>state</code></th><td>Is this response the answer to a request this client instance made?</td><td>The client, at the callback</td><td>Recommended in RFC 6749; see <x-ch to="callback-security"></x-ch> for when RFC 9700 makes it mandatory</td><td>The callback accepts responses an attacker started (callback CSRF).</td></tr>
+<tr><th><code>nonce</code></th><td>Is this ID token the one issued for this login attempt?</td><td>The client, inside the ID token</td><td>Optional for the code flow in OIDC Core; WorkSphere always sends it</td><td>An ID token from another attempt can be replayed or injected.</td></tr>
+<tr><th><code>code_challenge</code></th><td>Who may later redeem the code?</td><td>Identity provider, at the token endpoint</td><td>Required by RFC 9700 for public clients, recommended for confidential ones</td><td>Anyone holding the code can redeem it (public clients).</td></tr>
+<tr><th><code>code_challenge_method=S256</code></th><td>How was the challenge derived?</td><td>Identity provider</td><td>Optional in RFC 7636, but it defaults to <code>plain</code></td><td>Omitted, the server treats the challenge as the verifier itself.</td></tr>
+</tbody>
+</table>
+
+<h3 id="client-id-redirect">client_id and redirect_uri: identity without a secret</h3>
+<p>For a public client, the pair <code>client_id</code> plus registered <code>redirect_uri</code> is the closest thing to client identity the authorization server has at the front channel. Anyone can type <code>client_id=ws-mobile</code>, so the identity provider’s real assurance is that the code will only be delivered to a redirect URI registered for that client. That is why the redirect URI must be compared as an exact string, and why WorkSphere uses a claimed HTTPS link, whose ownership the operating system verifies, rather than a custom scheme like <code>worksphere://</code> that any app can register. RFC 8252 says native apps should prefer claimed HTTPS redirects where the platform supports them.</p>
+<p>The redirect URI appears twice in the protocol: in this request and again in the token request, where RFC 6749 requires the two values to be identical. That second check binds the code to the place it was delivered.</p>
+
+<h3 id="scope">scope: what the tokens will be allowed to do</h3>
+<p><code>openid</code> turns the OAuth request into an OpenID Connect authentication request, so an ID token comes back. <code>offline_access</code> asks for a refresh token. <code>projects:read projects:write</code> are WorkSphere API scopes, defined in <x-ref to="oauth2"></x-ref>. Scopes are an upper bound on what the client may do with the token, never a replacement for the API’s own checks: a token with <code>projects:write</code> still cannot touch a project Dana is not a member of, as <x-ref to="roles-and-ownership"></x-ref> showed.</p>
+
+<h3 id="state-nonce">state and nonce: one for the response, one for the ID token</h3>
+<p>The app keeps a random <code>state</code> for this attempt and rejects any authorization response that does not carry it back. The app also keeps a random <code>nonce</code>, which the identity provider copies into the ID token, so the app can reject an ID token that was minted for some other attempt. They look alike and are easy to merge in your head. They protect different messages against different attackers, and <x-ref to="callback-security"></x-ref> is devoted to keeping them apart. In this chapter, all you need is that both are generated per attempt, kept on the device, and checked.</p>
+
+<h3 id="pkce">code_challenge and code_challenge_method: PKCE</h3>
+<p><dfn>PKCE</dfn> (Proof Key for Code Exchange, RFC 7636, pronounced “pixie”) is an extension to the authorization code grant that binds the code to a secret created by the client instance for one authorization request. The client sends a hash of the secret with the request and reveals the secret itself only at the token endpoint. Whoever intercepts the code on the front channel lacks the secret, so the code is useless to them.</p>
+<p>The secret is the <dfn>code verifier</dfn>: a high-entropy random string of 43 to 128 characters from the unreserved URL alphabet (<code>A–Z a–z 0–9 - . _ ~</code>), created fresh for every authorization request. <span class="claim bp">Best practice</span> RFC 7636 recommends 32 random octets, base64url-encoded, which gives exactly 43 characters and 256 bits of entropy. The <dfn>code challenge</dfn> is the value derived from it and sent in the authorization request. With <code>S256</code> it is <code>BASE64URL(SHA-256(ASCII(code_verifier)))</code>. With <code>plain</code> it is the verifier itself.</p>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Leaving out <code>code_challenge_method</code>. RFC 7636 makes the parameter optional and <em>defaults it to <code>plain</code></em>. A client that computes an S256 challenge but forgets the method sends a hash that the server will compare directly with the verifier. The flow then fails, and the tempting “fix” is to switch the client to <code>plain</code>, which puts the secret in the URL. <span class="claim req">Requirement</span> A client capable of S256 must use S256 (RFC 7636 §4.2), and must not fall back to <code>plain</code> after trying S256 (§7.2).</p></div>
+<p>Why a hash and not, say, a signature? Because the only property needed is that the value in the URL cannot be turned back into the value at the token endpoint. SHA-256 of a 256-bit random input has no list of likely preimages to search, so, as with the session identifiers in <x-ref to="sessions"></x-ref>, a fast unsalted hash is enough. RFC 7636 §7.3 makes the same argument for not salting it.</p>
+
+<div class="mcq" data-qid="authorization-code-pkce-q1" data-answer="b">
+<p class="mcq-q">The authorization request is visible to the browser, its history and the operating system. Which of its values would, if copied, let a stranger redeem the resulting code at the token endpoint?</p>
+<ol class="mcq-opts">
+<li data-key="a"><code>code_challenge</code> with method S256.<span class="why">The challenge is a SHA-256 hash of a 256-bit random value. Knowing it does not reveal the verifier, and the token endpoint asks for the verifier.</span></li>
+<li data-key="b">None of them, as long as the method is S256.<span class="why">Right. Nothing in the front channel lets a stranger satisfy the token endpoint. That is the design goal, and it fails only if the method is <code>plain</code>, where the challenge is the verifier.</span></li>
+<li data-key="c"><code>state</code>.<span class="why">State is checked by the client at the callback. The token endpoint never sees it.</span></li>
+<li data-key="d"><code>client_id</code>.<span class="why">It is public by design. For a public client it identifies the registration but proves nothing.</span></li>
+</ol>
+</div>
+
+<h2 id="authorize">Step 2: at the authorization server, and the response</h2>
+<p>Before any page appears, the identity provider validates the request in a fixed order, and the order matters:</p>
+<ol>
+  <li><b><code>client_id</code> is known and <code>redirect_uri</code> matches a registered value exactly.</b> If either fails, show an error page and stop. Redirecting with an error here would turn the identity provider into an open redirect for any address an attacker types.</li>
+  <li><b>Everything else is valid:</b> <code>response_type</code> is allowed for this client, scopes are allowed, the challenge is present (WorkSphere’s identity provider requires PKCE for every client) and the method is <code>S256</code>. Failures here are redirected back with <code>error=invalid_request</code> or <code>invalid_scope</code>, because the redirect URI is now known to be safe.</li>
+  <li><b>Authenticate the user.</b> If Dana has a live session at the identity provider (its own cookie on <code>id.worksphere.example</code>), she may not see a password prompt at all. This is single sign-on between the WorkSphere apps, and it is why the sign-in page, not the app, owns MFA and lockout.</li>
+  <li><b>Consent.</b> Both clients are first-party and pre-approved, so no consent screen appears. Orbit Calendar in <x-ref to="third-party-delegated-access"></x-ref> is a different story.</li>
+  <li><b>Issue the code.</b> WorkSphere’s identity provider records, against the code: the client, the exact redirect URI, the challenge and method, the nonce, the granted scopes, the user, the authentication time and methods, and an expiry of 60 seconds.</li>
+</ol>
+<p><span class="claim req">Requirement</span> RFC 6749 requires the code to expire shortly after issue (it recommends at most 10 minutes) and says the client must not use it more than once. If a code is presented twice, the server must deny the request and should revoke the tokens already issued from it. That last clause matters: a second redemption is evidence that someone else had the code.</p>
+<pre data-lang="http" data-kind="trace" data-title="The authorization response, and the error form">
+HTTP/1.1 302 Found
+Location: https://app.worksphere.example/oauth/mobile-callback
+    ?code=EXAMPLE-code-4mT9wQ2zK7pR1vX8
+    &amp;state=EXAMPLE-st-Jx3kq0Lr8vYw2nTb5HcZ
+    &amp;iss=https%3A%2F%2Fid.worksphere.example
+Cache-Control: no-store
+
+HTTP/1.1 302 Found
+Location: https://app.worksphere.example/oauth/mobile-callback
+    ?error=access_denied
+    &amp;state=EXAMPLE-st-Jx3kq0Lr8vYw2nTb5HcZ
+    &amp;iss=https%3A%2F%2Fid.worksphere.example
+</pre>
+<p>Three response parameters, three jobs. <code>code</code> is the claim ticket. <code>state</code> is echoed exactly, so the app can match the response to its pending attempt. <code>iss</code> (RFC 9207) names the server that produced the response, and the app compares it with the issuer it sent the request to. With a single identity provider that check costs nothing and protects against little; it becomes essential when a client talks to more than one authorization server, which <x-ref to="callback-security"></x-ref> works through.</p>
+<div class="note production"><p><span class="label">In production.</span> A claimed HTTPS link can fail to open the app: the app is not installed, the association file is stale, or the user long-pressed and chose “open in browser”. The browser then loads <code>https://app.worksphere<wbr>.example/<wbr>oauth/<wbr>mobile-callback<wbr>?code=…</code> from the web server. That page must not log the query string, must not load third-party resources, must send <code>Referrer-Policy: no-referrer</code> and <code>Cache-Control: no-store</code>, and should show only “open the WorkSphere app to continue”. The code is still protected by PKCE, which is the point of the next sections.</p></div>
+
+<h2 id="token">Step 3: the token request and the tokens</h2>
+<p>The app now holds the code and, in memory since step 1, the verifier. It makes one direct request.</p>
+<pre data-lang="http" data-kind="trace" data-title="ws-mobile: token request and response (public client)">
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+Accept: application/json
+
+grant_type=authorization_code
+&amp;code=EXAMPLE-code-4mT9wQ2zK7pR1vX8
+&amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Foauth%2Fmobile-callback
+&amp;client_id=ws-mobile
+&amp;code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+Pragma: no-cache
+
+{
+  "access_token": "eyJhbGciOiJFUzI1NiIs…EXAMPLE",
+  "token_type": "Bearer",
+  "expires_in": 900,
+  "refresh_token": "EXAMPLE-rt-opaque-NOT-REAL",
+  "id_token": "eyJhbGciOiJFUzI1NiIs…EXAMPLE",
+  "scope": "openid offline_access projects:read projects:write"
+}
+</pre>
+<p><code>grant_type=authorization_code</code> says which grant this is. <code>client_id</code> is required here because a public client does not authenticate, so the server needs to know which registration to check the code against. There is no <code>client_secret</code>: a secret compiled into an app that thousands of people download is not a secret, and RFC 8252 says a server that still requires one for native apps must treat the client as public anyway.</p>
+<p>Before issuing anything, the token endpoint checks, and fails closed on, each of these:</p>
+<ul>
+  <li>The code exists, has not expired and has not been used. A reused code is rejected and the tokens from its first use are revoked.</li>
+  <li>The code was issued to this <code>client_id</code>.</li>
+  <li><code>redirect_uri</code> is identical to the one in the authorization request.</li>
+  <li>A challenge was stored with the code, a verifier is present, and <code>BASE64URL(SHA-256(code_verifier))</code> equals the challenge. A mismatch is <code>invalid_grant</code> (RFC 7636 §4.6).</li>
+  <li>If no challenge was stored, a request that nevertheless carries a <code>code_verifier</code> is rejected. This is the downgrade defense, and it is a separate check (see <a href="#downgrade">PKCE downgrade</a>).</li>
+</ul>
+<p>The response carries <code>Cache-Control: no-store</code> because it contains credentials. <code>expires_in: 900</code> is the access token’s lifetime in seconds: 15 minutes, the Stage 3 value that <x-ref to="refresh-and-revocation"></x-ref> later shortens.</p>
+
+<h3 id="tokens">What came back: issuer, audience and expiry of each token</h3>
+<p>Three tokens, three audiences. Decoded payloads, illustrative only:</p>
+<pre data-lang="js" data-kind="illustrative" data-title="Decoded payloads of the access token and the ID token (fictional)">
+// access token: header { "alg": "ES256", "typ": "at+jwt", "kid": "ws-2026-10" }
+{
+  "iss": "https://id.worksphere.example",   // who issued it: the API trusts only this issuer
+  "aud": "https://api.worksphere.example",  // who it is for: the API rejects any other audience
+  "sub": "u_42",                            // Dana
+  "client_id": "ws-mobile",                 // which client obtained it
+  "scope": "projects:read projects:write",
+  "iat": 1792487640,
+  "exp": 1792488540,                        // iat + 900 s
+  "jti": "EXAMPLE-at-7c1f"
+}
+// ID token: header { "alg": "ES256", "kid": "ws-2026-10" }
+{
+  "iss": "https://id.worksphere.example",
+  "aud": "ws-mobile",                       // for the app, not for the API
+  "sub": "u_42",
+  "nonce": "EXAMPLE-n-Qp7mV1sD4fGh9kLx0aWe",  // must equal the nonce this attempt sent
+  "auth_time": 1792487631,
+  "amr": ["pwd"],
+  "iat": 1792487640,
+  "exp": 1792487940                         // short: it is a statement about this login
+}
+</pre>
+<table>
+<thead><tr><th></th><th>Access token</th><th>ID token</th><th>Refresh token</th></tr></thead>
+<tbody>
+<tr><th>Issuer</th><td><code>https://id.worksphere<wbr>.example</code></td><td><code>https://id.worksphere<wbr>.example</code></td><td>Opaque; only the identity provider can read it</td></tr>
+<tr><th>Audience</th><td><code>https://api.worksphere<wbr>.example</code></td><td><code>ws-mobile</code> (the client)</td><td>The identity provider’s token endpoint, presented by <code>ws-mobile</code></td></tr>
+<tr><th>Format</th><td>JWT, ES256, validated locally by the API (<x-ref to="jwt-jws-jwe"></x-ref>)</td><td>JWT, validated by the app (<x-ref to="openid-connect"></x-ref>)</td><td>Opaque handle, looked up at the identity provider</td></tr>
+<tr><th>Lifetime in Stage 3</th><td>15 minutes</td><td>5 minutes; used once at sign-in</td><td>30 days, not yet rotating</td></tr>
+<tr><th>Sent to</th><td>The API, in <code>Authorization: Bearer</code></td><td>Nobody; the app reads it</td><td>Only the token endpoint</td></tr>
+</tbody>
+</table>
+<p>The access token’s <code>aud</code> is what stops the API from accepting a token minted for something else, and the ID token’s <code>aud</code> is what stops the app from accepting an ID token minted for another client. Sending the ID token to the API as a credential is a classic mistake that <x-ref to="access-id-refresh-tokens"></x-ref> takes apart. The <code>alg</code>, <code>kid</code> and JWKS lookup are in <x-ref to="keys-and-jwks"></x-ref>.</p>
+
+<div class="mcq predict" data-qid="authorization-code-pkce-p1" data-answer="c">
+<p class="mcq-q">Before the next section: a malicious app on Dana’s phone has registered itself for the same callback and receives <code>code=C</code> and <code>state=S</code> a moment before the WorkSphere app would have. It immediately posts <code>code=C</code> and <code>client_id=ws-mobile</code> to the token endpoint, with no verifier. What happens?</p>
+<ol class="mcq-opts">
+<li data-key="a">It gets tokens, because the code and client ID are all a public client ever sends.<span class="why">That was true before PKCE. Here the code is bound to a challenge, so the identity provider requires the matching verifier.</span></li>
+<li data-key="b">It is rejected because the state value was not sent to the token endpoint.<span class="why">The token endpoint never sees state. State protects the client’s callback, not the token endpoint.</span></li>
+<li data-key="c">It is rejected because a challenge is bound to the code and no valid verifier came with it.<span class="why">Right. The verifier never left the WorkSphere app’s memory, and the challenge in the URL cannot be reversed. The stolen code is worthless, and the real app’s exchange still succeeds if it gets there within the code’s 60 seconds.</span></li>
+<li data-key="d">It gets tokens, but they are useless because their audience is the WorkSphere app.<span class="why">The access token’s audience is the API, and a bearer token works for whoever holds it. If the exchange had succeeded, the attacker could call the API as Dana.</span></li>
+</ol>
+</div>
+
+<h2 id="interception">Attack: stealing the code on the device</h2>
+<p>This is the attack PKCE was written for, described in RFC 7636 §1 and observed in the wild before it was published. Play all three scenes. In the first, the app uses no PKCE. In the second, PKCE is in place. The third shows the same attack against a custom URI scheme, which is why WorkSphere uses a claimed HTTPS link as well.</p>
+
+<script type="text/x-seq" data-id="fig-interception" data-title="Authorization code interception on the phone" data-caption="Without PKCE, the code and the public client_id are enough. With PKCE, the code is bound to a secret that never left the real app. A claimed HTTPS link makes interception harder, but PKCE is what makes a stolen code worthless." data-scenes="nopkce=No PKCE|pkce=PKCE with S256|scheme=Custom scheme, PKCE">
+actors: WorkSphere app | Malicious app | System browser | Identity provider
+[nopkce] WorkSphere app -> System browser : /authorize (no challenge) @ /authorize || The app starts a sign-in without PKCE. Nothing in the request ties the future code to this app instance. ## Real app holds: state S; Malicious app holds: nothing
+[pkce scheme] WorkSphere app -> System browser : /authorize + code_challenge @ /authorize + challenge || The app sends SHA-256 of a fresh verifier V. The verifier stays in the app’s memory. ## Real app holds: state S, verifier V; Malicious app holds: nothing
+System browser -> Identity provider : GET /authorize, Dana signs in @ GET /authorize || Dana signs in normally at the real identity provider. Nothing looks wrong, because nothing is wrong yet.
+[nopkce pkce] Identity provider --> System browser : 302 callback?code=C @ 302 ?code=C || The code goes to the redirect URI. Assume the attacker can observe it, for example through a leaky intermediate, a log, or a link-handling flaw.
+[scheme] Identity provider --> System browser : 302 worksphere://cb?code=C @ worksphere://cb?code=C || With a custom scheme, any app may register <code>worksphere://</code>. The operating system may hand the URL to either app.
+System browser -> Malicious app : code=C, state=S {err} @ code=C {err} || The malicious app receives the authorization response instead of, or as well as, the real app. ## Malicious app holds: code C, state S
+Malicious app -> Identity provider : POST /token code=C, client_id=ws-mobile {err} @ code=C, ws-mobile {err} || It redeems the code itself. It knows the public client ID, and the client ID is all a public client has.
+[nopkce] Identity provider --> Malicious app : 200 Dana’s tokens {err} @ 200 Dana’s tokens || Nothing distinguishes the attacker from the app. It now holds Dana’s access and refresh tokens for 30 days. ## Malicious app holds: Dana’s access and refresh tokens
+[pkce scheme] Identity provider --> Malicious app : 400 invalid_grant {ok} @ 400 invalid_grant || The code is bound to a challenge and no matching verifier came with it. The attempt is logged against the code. ## Malicious app holds: a worthless code
+[pkce scheme] note Identity provider : later reuse of C revokes tokens {ok} || If the attacker’s request had arrived second, after the real exchange, the reuse rule would also revoke the real app’s tokens and raise an alert.
+</script>
+
+<ol>
+  <li><b>Vulnerable assumption.</b> “The code is delivered to our redirect URI, so only our app receives it.” On a device, the last hop of the front channel is inter-app communication that TLS does not protect.</li>
+  <li><b>Preconditions and attacker capability.</b> A malicious app on the same device that can observe or receive the authorization response: a custom scheme registered twice, an operating system log of URLs, or a misrouted link. The attacker knows the public <code>client_id</code>. It cannot read the real app’s memory.</li>
+  <li><b>Demonstration.</b> The scenes above, with fictional apps and values. In a test environment, register a second test app for the same custom scheme on an emulator and observe which app receives the callback.</li>
+  <li><b>Impact without PKCE.</b> Full API access as the victim for the access token’s lifetime, and for 30 days through the refresh token. No password or second factor is needed, because the victim already provided them.</li>
+  <li><b>How to test.</b> Against the identity provider’s test tenant: complete an authorization request with a challenge, then send the code without <code>code_verifier</code>, with a wrong verifier, and with a verifier for a different attempt. All three must fail with <code>invalid_grant</code> or <code>invalid_request</code>, and the code must stay unusable afterwards. Also assert that a request <em>without</em> a challenge is refused at the authorization endpoint for <code>ws-mobile</code>.</li>
+  <li><b>Prevention.</b> <span class="claim req">Requirement</span> RFC 9700 and RFC 8252: public clients must use PKCE, and authorization servers must support it. <span class="claim bp">Best practice</span> S256 only; the identity provider configured to require PKCE for every client; claimed HTTPS redirect URIs instead of custom schemes; codes with a short lifetime and single use.</li>
+  <li><b>Detection and response.</b> Failed PKCE verifications and code reuse are rare in normal traffic, so a spike is a strong signal. Alert on them, and on reuse revoke the token family that the code produced.</li>
+  <li><b>Residual risk.</b> PKCE protects the code, not the tokens. Malware that can read the real app’s memory or storage, or an attacker who controls the authorization request itself, are outside what PKCE defends. Token storage on the device is in <x-ref to="mobile-and-public-clients"></x-ref>, and binding tokens to a key is in <x-ref to="sender-constrained-tokens"></x-ref>.</li>
+</ol>
+
+<h2 id="lab">PKCE lab: make a verifier and try to cheat</h2>
+<p>This lab generates a real code verifier with your browser’s cryptographic random generator, derives the S256 challenge with <code>crypto.subtle.digest</code>, builds the full authorization URL for <code>ws-mobile</code> and then plays the token endpoint. Change what the token request carries and see the verdict. Switch the server to the lax policy to see what an authorization server that does not enforce PKCE accepts.</p>
+
+<div class="widget" data-widget="pkce-lab">
+<h4>PKCE lab: from verifier to verdict</h4>
+<p><b>Nothing leaves this page.</b> Values are computed in your browser with the Web Crypto API, no request is sent anywhere, the “server” is a few lines of script on this page, and every value is fictional. It starts with the example values from RFC 7636 Appendix B.</p>
+<div class="controls">
+  <label>Challenge method in the request<select name="method"><option value="S256" selected>S256 (hash of the verifier)</option><option value="plain">plain (the verifier itself)</option></select></label>
+  <label>What the token request carries<select name="send"><option value="real" selected>The app’s own verifier</option><option value="flip">The verifier with one character changed</option><option value="none">No verifier (a stolen code)</option><option value="custom">Whatever is typed below</option></select></label>
+  <label>code_verifier sent to /token<input type="text" name="sent" value="dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" spellcheck="false" autocomplete="off" aria-describedby="pkce-lab-hint"></label>
+  <label>Identity provider policy<select name="policy"><option value="strict" selected>Strict: PKCE required, S256 only</option><option value="lax">Lax: PKCE optional, plain allowed</option></select></label>
+</div>
+<p id="pkce-lab-hint" style="padding-top:.8rem"><button type="button" class="btn small" data-act="gen">Generate a new verifier</button> <span data-out="cryptonote">Generated with crypto.getRandomValues: 32 random bytes, base64url-encoded.</span></p>
+<dl class="results">
+  <div><dt>code_verifier, kept in the app</dt><dd data-out="verifier" style="font-size:.85rem;overflow-wrap:anywhere;font-family:var(--mono,monospace)">dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk</dd></div>
+  <div><dt>code_challenge, sent in the URL</dt><dd data-out="challenge" style="font-size:.85rem;overflow-wrap:anywhere;font-family:var(--mono,monospace)">E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM</dd></div>
+  <div><dt>Server recomputes from what it received</dt><dd data-out="recomputed" style="font-size:.85rem;overflow-wrap:anywhere;font-family:var(--mono,monospace)">E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM</dd></div>
+</dl>
+<div style="padding:0 1.15rem">
+<pre data-lang="http" data-kind="illustrative" data-title="The authorization URL the app opens in the system browser">
+GET /authorize?response_type=code
+    &amp;client_id=ws-mobile
+    &amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Foauth%2Fmobile-callback
+    &amp;scope=openid%20offline_access%20projects%3Aread%20projects%3Awrite
+    &amp;state=EXAMPLE-st-Jx3kq0Lr8vYw2nTb5HcZ
+    &amp;nonce=EXAMPLE-n-Qp7mV1sD4fGh9kLx0aWe
+    &amp;code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+    &amp;code_challenge_method=S256 HTTP/1.1
+Host: id.worksphere.example
+</pre>
+<table>
+<thead><tr><th>Parameter</th><th>Value in this attempt</th><th>Why it is there</th></tr></thead>
+<tbody>
+<tr><td><code>response_type</code></td><td><code>code</code></td><td>Only a code comes back through the browser; tokens come from the token endpoint.</td></tr>
+<tr><td><code>client_id</code></td><td><code>ws-mobile</code></td><td>Selects the public client’s registration. Not a secret.</td></tr>
+<tr><td><code>redirect_uri</code></td><td><code>https://app.worksphere<wbr>.example/<wbr>oauth/<wbr>mobile-callback</code></td><td>Must match the registered value exactly. A claimed link the operating system routes to the app.</td></tr>
+<tr><td><code>scope</code></td><td><code>openid offline_access projects:read projects:write</code></td><td>Sign-in (ID token), a refresh token, and two API scopes.</td></tr>
+<tr><td><code>state</code></td><td data-out="p-state" style="overflow-wrap:anywhere">EXAMPLE-st-Jx3kq0Lr8vYw2nTb5HcZ</td><td>Checked by the app at the callback: is this the answer to my request?</td></tr>
+<tr><td><code>nonce</code></td><td data-out="p-nonce" style="overflow-wrap:anywhere">EXAMPLE-n-Qp7mV1sD4fGh9kLx0aWe</td><td>Copied into the ID token; checked by the app.</td></tr>
+<tr><td><code>code_challenge</code></td><td data-out="p-challenge" style="overflow-wrap:anywhere">E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM</td><td>Binds the code to the verifier that only this app instance holds.</td></tr>
+<tr><td><code>code_challenge_method</code></td><td data-out="p-method">S256</td><td>How the server must transform the verifier. Omitted, it means plain.</td></tr>
+</tbody>
+</table>
+<pre data-lang="http" data-kind="illustrative" data-title="Simulated token request and the identity provider’s answer">
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&amp;code=EXAMPLE-code-4mT9wQ2zK7pR1vX8
+&amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Foauth%2Fmobile-callback
+&amp;client_id=ws-mobile&amp;code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+
+HTTP/1.1 200 OK
+Cache-Control: no-store
+
+{ "access_token": "eyJhbGciOi…EXAMPLE", "token_type": "Bearer", "expires_in": 900, … }
+</pre>
+</div>
+<p class="verdict" data-out="verdict">Tokens issued. SHA-256 of the verifier the app sent equals the challenge stored with the code, so the identity provider knows the request comes from the instance that started the flow.</p>
+</div>
+
+<p>Things to try. Choose “No verifier” under the strict policy: rejected. Switch the policy to lax: the same stolen code now yields tokens, which is exactly the missing-verifier failure in the attack below. Choose <code>plain</code>: the challenge in the URL becomes the verifier itself, so anyone who saw the URL can redeem the code, and the strict server refuses the request before a code is ever issued.</p>
+
+<h2 id="web-flow">The web app: a confidential client that also uses PKCE</h2>
+<p><code>ws-web</code> runs the same grant from its servers. Three things change. The redirect URI is the web app’s own callback, <code>https://app.worksphere<wbr>.example/<wbr>auth/<wbr>callback</code>. The values that the phone kept in memory (state, nonce, verifier) are kept in a short-lived server-side login transaction, referenced by a <code>__Host-ws_txn</code> cookie. And at the token endpoint the web app authenticates as a client, with <code>private_key_jwt</code>: a short JWT signed with a private key held in WorkSphere’s secret manager, whose public key is registered with the identity provider. RFC 9700 recommends asymmetric client authentication because the identity provider then stores no shared secret that could leak. The methods are compared in <x-ref to="machine-identity"></x-ref>.</p>
+
+<script type="text/x-seq" data-id="fig-web-flow" data-title="Authorization Code with PKCE for the WorkSphere web app" data-caption="The web app authenticates itself at the token endpoint and still sends a verifier. Client authentication proves which client is redeeming the code; PKCE proves which login attempt, in which browser, the code belongs to." data-scenes="ok=Normal sign-in|inject=Eve injects a stolen code">
+actors: Browser | WorkSphere web app | Identity provider
+boundary: Browser
+[ok] Browser -> WorkSphere web app : GET /login @ GET /login || Dana clicks Sign in. The web app creates a login transaction holding state, nonce and verifier, and sets a 10-minute <code>__Host-ws_txn</code> cookie. ## Dana’s transaction: state S, nonce N, verifier V
+[inject] Browser -> WorkSphere web app : Eve’s browser: GET /login {err} @ Eve: GET /login || Eve starts her own sign-in from her own machine. She gets her own transaction, with values she cannot choose. ## Eve’s transaction: state S2, nonce N2, verifier V2
+[ok] WorkSphere web app --> Browser : 303 to /authorize + challenge @ 303 /authorize || The redirect carries client_id, redirect_uri, scope, state, nonce and the S256 challenge of V.
+[ok] Browser -> Identity provider : GET /authorize, Dana signs in @ GET /authorize || The identity provider validates the request and authenticates Dana, or recognizes her existing session there.
+[ok] Identity provider --> Browser : 302 /auth/callback?code=C&state=S&iss @ 302 ?code=C || The code is bound to ws-web, the redirect URI and the challenge of V.
+[ok] Browser -> WorkSphere web app : GET /auth/callback?code=C&state=S @ callback || The callback finds the transaction from the cookie and checks state and iss. Chapter 17 writes this handler.
+[inject] Browser -> WorkSphere web app : Eve’s callback with Dana’s stolen code C {err} @ callback, code=C {err} || Eve stops her own flow at the redirect and substitutes a code stolen from Dana, keeping her own valid state S2.
+[inject] note WorkSphere web app : state S2 matches Eve’s transaction || State cannot catch this: the response belongs to Eve’s browser and carries Eve’s state. That is why state alone is not enough.
+WorkSphere web app -> Identity provider : POST /token + client_assertion + verifier @ code + assertion + verifier || The web app signs a client assertion and sends the verifier from the transaction it found: V for Dana, V2 for Eve.
+[ok] note Identity provider : client signature valid, SHA-256(V) matches {ok} || Client authentication proves the request comes from ws-web. PKCE proves it comes from the attempt that received the code.
+[ok] Identity provider --> WorkSphere web app : 200 ID, access and refresh tokens {ok} @ 200 tokens || The web app validates the ID token and nonce, then creates its own server-side session exactly as in Part I. ## Dana’s browser holds: __Host-ws_sid only; Web app holds: tokens, server-side
+[ok] WorkSphere web app --> Browser : 303 /projects + Set-Cookie __Host-ws_sid @ 303 + session cookie || The browser never sees a token. It holds the same session cookie as before ADR-003.
+[inject] note Identity provider : SHA-256(V2) is not the challenge {ok} || Client authentication passes, because it is ws-web asking. PKCE fails, because V2 is Eve’s verifier and code C was bound to Dana’s.
+[inject] Identity provider --> WorkSphere web app : 400 invalid_grant {ok} @ 400 invalid_grant || The injection fails. Eve is not logged in as Dana. The failure is logged with the transaction’s request ID. ## Eve’s browser holds: no session
+</script>
+
+<pre data-lang="http" data-kind="trace" data-title="ws-web: token request with private_key_jwt and PKCE (confidential client)">
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code
+&amp;code=EXAMPLE-code-8nB2xV5qL0sW3yT6
+&amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Fauth%2Fcallback
+&amp;code_verifier=EXAMPLE-verifier-web-k3Pq9Zr1Lm7Tx2Vb5Nc8Hd0Fj4Gs6Yw
+&amp;client_id=ws-web
+&amp;client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer
+&amp;client_assertion=eyJhbGciOiJFUzI1NiIs…EXAMPLE
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{ "access_token": "eyJhbGciOiJFUzI1NiIs…EXAMPLE", "token_type": "Bearer", "expires_in": 900,
+  "refresh_token": "EXAMPLE-rt-web-NOT-REAL", "id_token": "eyJhbGciOiJFUzI1NiIs…EXAMPLE",
+  "scope": "openid profile email offline_access projects:read projects:write" }
+</pre>
+<p>The client assertion is a JWT whose <code>iss</code> and <code>sub</code> are <code>ws-web</code>, whose audience names the identity provider (RFC 9126 recommends its issuer identifier), with a unique <code>jti</code> and an expiry of a minute or so. The identity provider verifies the signature with the public key registered for <code>ws-web</code>. What the trace does not show matters as much: the tokens go into the web app’s server-side session record and are never sent to the browser. Why the web app stays server-rendered rather than becoming a SPA is argued in <x-ref to="spa-bff-server-rendered"></x-ref>.</p>
+<p>The injection scene answers the question Daniel will ask in the exercise below: if the web app can authenticate, why also PKCE? Because client authentication and PKCE answer different questions. Client authentication says <em>which client</em> is redeeming the code. In an injection attack it is the right client, tricked by the attacker’s browser. PKCE says <em>which attempt</em> the code belongs to, and only the victim’s attempt holds the right verifier. <span class="claim bp">Best practice</span> RFC 9700 recommends PKCE for confidential clients for exactly this reason, and permits OIDC nonce checking as an alternative for confidential OpenID Connect clients. WorkSphere does both.</p>
+
+<div class="note brief"><p><span class="label">ADR-004: PKCE for every client, enforced at the identity provider.</span> Context: two clients, one public and one confidential; the identity provider is a product whose PKCE enforcement is a configuration setting. Decision: both clients send S256 challenges; the identity provider is configured to require PKCE for every client, accept only S256, reject verifiers for codes issued without a challenge, keep codes single-use with a 60-second lifetime, and publish <code>code_challenge_methods_supported: ["S256"]</code> in its metadata; <code>ws-web</code> additionally authenticates with <code>private_key_jwt</code> and checks the ID token nonce. Consequences: a stolen code is worthless on its own for either client; a misconfigured identity provider policy becomes a critical finding, so the token endpoint tests below run in CI against the staging tenant after every identity provider upgrade. Revisit when: a client cannot do S256 (none known), or a new client type such as a device without a browser arrives (that is a different grant, <x-ref to="machine-identity"></x-ref>).</p></div>
+
+<h2 id="downgrade">Attack: PKCE downgrade and missing verifier checks</h2>
+<p>PKCE only protects anything if the authorization server enforces it. Because PKCE was added to OAuth after the fact, many servers support it but treat it as optional, and an optional check is an attacker-controlled check. RFC 9700 §4.8 describes the downgrade: the attacker strips the challenge from <em>her own</em> authorization request, gets a code that is bound to nothing, and pushes it into the victim’s callback. The victim’s client then redeems it with the victim’s verifier, and a lax server, seeing no challenge on the code, ignores the verifier and issues tokens for the attacker’s account into the victim’s session.</p>
+
+<script type="text/x-seq" data-id="fig-downgrade" data-title="PKCE downgrade into a victim’s session" data-caption="The lax server checks the verifier only when a challenge exists, so the attacker removes the challenge. The strict server notices a verifier with nothing to verify it against. State, if the client checks it, would also stop this; the server-side check does not depend on every client getting state right." data-scenes="lax=Lax server|strict=Strict server">
+actors: Eve’s browser | Dana’s browser | WorkSphere web app | Identity provider
+Eve’s browser -> Identity provider : /authorize with code_challenge removed {err} @ no code_challenge {err} || Eve starts a flow with the web app, intercepts her own redirect and deletes the <code>code_challenge</code> parameter before it reaches the identity provider. ## Code issued to Eve: none yet
+Identity provider --> Eve’s browser : 302 ?code=E (Eve’s account) @ code=E || Eve signs in as herself. The code is bound to Eve’s account and to no challenge. Eve does not follow the redirect. ## Code issued to Eve: E, no challenge
+Eve’s browser -> Dana’s browser : link to /auth/callback?code=E {err} @ callback?code=E {err} || Eve gets Dana to open the callback URL with Eve’s code, for example from a page Dana visits while signing in.
+Dana’s browser -> WorkSphere web app : GET /auth/callback?code=E @ callback, code=E || Assume the web app’s state check is missing or broken. This attack needs that second flaw.
+WorkSphere web app -> Identity provider : POST /token code=E + Dana’s verifier @ code=E + verifier || The web app sends the verifier from Dana’s pending transaction, as it should.
+[lax] note Identity provider : no challenge on E, skip PKCE {err} || The lax rule: verify the verifier only if the code has a challenge. Code E has none, so anything passes.
+[lax] Identity provider --> WorkSphere web app : 200 tokens for Eve’s account {err} @ 200 Eve’s tokens || Dana’s browser is now signed in to Eve’s account. What Dana uploads next lands where Eve can read it. ## Dana’s browser: signed in as Eve
+[strict] note Identity provider : verifier sent, no challenge: reject {ok} || The RFC 9700 rule: a verifier for a code issued without a challenge means someone removed it. A server that requires PKCE never issued E at all.
+[strict] Identity provider --> WorkSphere web app : 400 invalid_grant {ok} @ 400 invalid_grant || The callback shows a generic error and starts a fresh sign-in. The event is logged as a probable attack. ## Dana’s browser: not signed in
+</script>
+
+<p>The same root cause shows up in three shapes. An identity provider product is unlikely to have them in its default build, but configuration and custom token endpoints make all three possible, and they are cheap to test:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="token-endpoint/pkce.ts: three ways to not check PKCE">
+// Illustrative authorization-server code, to show what the identity provider must do.
+function checkPkce(code: StoredCode, verifier: string | undefined) {
+  if (!code.challenge) return true;                          // ✗ downgrade: a verifier with no challenge passes
+  if (!verifier) return !code.client.requirePkce;            // ✗ missing verifier accepted for "optional" clients
+  const method = code.method ?? 'plain';
+  const derived = method === 'S256' ? b64url(sha256(verifier)) : verifier;
+  return derived == code.challenge;                          // ✗ plain accepted; loose comparison
+}
+</pre>
+<pre data-lang="ts" data-kind="fixed" data-title="token-endpoint/pkce.ts: fail closed">
+import { createHash, timingSafeEqual } from 'node:crypto';
+
+const VERIFIER = /^[A-Za-z0-9\-._~]{43,128}$/;               // RFC 7636 §4.1
+
+export function checkPkce(code: StoredCode, verifier: string | undefined): 'ok' | 'invalid_grant' {
+  if (!code.challenge) return verifier === undefined && !code.client.requirePkce ? 'ok' : 'invalid_grant'; // ✓ RFC 9700 §4.8.2
+  if (verifier === undefined || !VERIFIER.test(verifier)) return 'invalid_grant';            // ✓ challenge means verifier required
+  if (code.method !== 'S256') return 'invalid_grant';                                         // ✓ policy: S256 only
+  const derived = Buffer.from(createHash('sha256').update(verifier, 'ascii').digest('base64url'));
+  const stored = Buffer.from(code.challenge);
+  return derived.length === stored.length &amp;&amp; timingSafeEqual(derived, stored) ? 'ok' : 'invalid_grant';
+}
+// Callers mark the code as used before returning tokens, and on any second use revoke what it produced.
+</pre>
+<p>WorkSphere does not write this code, because it bought its identity provider. It does own the configuration and the evidence that the configuration is right. The tests run against the staging tenant:</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="test/idp-pkce.conformance.test.ts">
+describe('identity provider enforces PKCE (ADR-004)', () => {
+  it('refuses an authorization request from ws-mobile without code_challenge', async () => {
+    const res = await authorize({ client: 'ws-mobile', challenge: null });
+    expect(res.redirectParams.error).toBe('invalid_request');
+  });
+  it('refuses code_challenge_method=plain and a missing method', async () => {
+    for (const method of ['plain', undefined]) {
+      const res = await authorize({ client: 'ws-mobile', method });
+      expect(res.redirectParams.error).toBe('invalid_request');
+    }
+  });
+  it('rejects a wrong verifier, a missing verifier, and a verifier from another attempt', async () => {
+    const a = await fullFlowUntilCode(), b = await fullFlowUntilCode();
+    for (const v of [flipOneChar(a.verifier), undefined, b.verifier]) {
+      expect((await redeem(a.code, { verifier: v })).error).toMatch(/invalid_(grant|request)/);
+    }
+  });
+  it('rejects a verifier for a code issued without a challenge (downgrade)', async () => {
+    const c = await fullFlowUntilCode({ client: 'ws-test-legacy', challenge: null }); // test client only
+    expect((await redeem(c.code, { verifier: randomVerifier() })).error).toBe('invalid_grant');
+  });
+  it('treats a code as single-use and revokes what it produced on reuse', async () => {
+    const a = await fullFlowUntilCode(); const first = await redeem(a.code, { verifier: a.verifier });
+    expect((await redeem(a.code, { verifier: a.verifier })).error).toBe('invalid_grant');
+    expect(await introspect(first.refresh_token)).toMatchObject({ active: false });
+  });
+});
+</pre>
+<p>The full eight-point walkthrough of the downgrade, with the client-side failures that make it reachable, is in the catalog of <x-ref to="oauth-token-failures"></x-ref>. The client-side PKCE mistakes (a constant verifier, one stored globally, one not bound to the browser) are in <x-ref to="callback-security"></x-ref>.</p>
+
+<div class="mcq" data-qid="authorization-code-pkce-q2" data-answer="d">
+<p class="mcq-q">An auditor asks why <code>ws-web</code>, which already authenticates with <code>private_key_jwt</code>, also sends a PKCE challenge. Which answer is correct?</p>
+<ol class="mcq-opts">
+<li data-key="a">Because the private key might leak, and PKCE replaces it.<span class="why">PKCE is not client authentication. A leaked private key lets an attacker impersonate ws-web wherever client authentication is used, PKCE or not.</span></li>
+<li data-key="b">Because RFC 6749 requires PKCE for all clients.<span class="why">RFC 6749 predates PKCE. RFC 9700 requires it for public clients and recommends it for confidential ones.</span></li>
+<li data-key="c">To protect the tokens in the token response.<span class="why">The token response travels over TLS on the back channel. PKCE protects the code, not the response.</span></li>
+<li data-key="d">Because client authentication proves which client redeems the code, not which login attempt it belongs to, so it cannot stop a stolen code being injected into an attacker’s own session.<span class="why">Right. In code injection the legitimate client does the redeeming. Only a per-attempt secret bound to the victim’s browser tells the two attempts apart.</span></li>
+</ol>
+</div>
+
+<h2 id="compare">How this flow compares with its neighbors</h2>
+<p>Four comparisons come up whenever this flow is discussed. They sit at different levels: two are alternative grants, one is about client types inside this grant, and one is about how a session continues after it.</p>
+<table>
+<thead><tr><th></th><th>Authorization code with PKCE</th><th>Implicit (<code>response_type=token</code>)</th><th>Client credentials</th></tr></thead>
+<tbody>
+<tr><th>Problem it solves</th><td>A user lets a client act for them; the client may be public or confidential</td><td>Browser apps without a back end getting a token, from a time before CORS was widely available</td><td>A program acting as itself, with no user</td></tr>
+<tr><th>User present</th><td>Yes, at the authorization server</td><td>Yes</td><td>No</td></tr>
+<tr><th>Where the access token appears</th><td>Token response body (back channel)</td><td>URL fragment on the redirect (front channel)</td><td>Token response body</td></tr>
+<tr><th>Proof at redemption</th><td>Verifier, plus client authentication when confidential</td><td>None; there is no redemption step</td><td>Client authentication only</td></tr>
+<tr><th>Replay detection</th><td>Single-use code, reuse revokes tokens</td><td>None at the server</td><td>Not applicable</td></tr>
+<tr><th>Sender-constraining (DPoP, mTLS)</th><td>Possible at the token endpoint</td><td>No standardized method for tokens issued in the authorization response (RFC 9700 §2.1.2)</td><td>Possible</td></tr>
+<tr><th>Refresh tokens</th><td>Yes</td><td>No</td><td>Usually unnecessary; get a new token</td></tr>
+<tr><th>Status</th><td>Recommended for every client that involves a user (RFC 9700)</td><td><span class="claim req">Requirement</span> Clients should not use it (RFC 9700 §2.1.2); omitted from the OAuth 2.1 draft</td><td>Standard for machine-to-machine (owned by <x-ref to="machine-identity"></x-ref>)</td></tr>
+<tr><th>WorkSphere uses it for</th><td><code>ws-mobile</code>, <code>ws-web</code>, later the Orbit integration</td><td>Nothing</td><td>Stage 7 workers, as a fallback to workload identity</td></tr>
+</tbody>
+</table>
+
+<h3 id="vs-implicit">Why implicit is not the modern default</h3>
+<p>The implicit flow was a reasonable answer to a 2012 constraint: a browser app with no server could not call a token endpoint on another origin, so the authorization server put the access token straight into the redirect’s fragment. Every weakness follows from that location. The token can leak through browser history, open redirectors that let the browser reattach the fragment, and malicious scripts on the callback page. An attacker can inject a stolen token into a client and the client cannot tell. The server cannot detect replay or bind the token to the client. Once CORS was universal, a browser app could call the token endpoint directly, and with PKCE it no longer needed a secret to do so safely. That is why RFC 9700 says clients should not use implicit and should use the code flow instead, and why the OAuth 2.1 draft (draft-ietf-oauth-v2-1-16, September 2026, still an active working group draft, not an RFC; checked October 2026) leaves it out. <span class="claim ctx">Context-dependent</span> Note the word: RFC 9700 says SHOULD NOT, with a narrow exception if token injection and leakage are prevented. Existing implicit clients are a migration item with a plan, not an emergency on day one.</p>
+
+<h3 id="vs-client-credentials">Authorization code versus client credentials</h3>
+<p>These answer different questions and should never be substitutes. The code flow produces a token that says “client <code>ws-mobile</code>, acting for user <code>u_42</code>”, and its power is bounded by what Dana may do. Client credentials produce a token that says “client <code>export-worker</code>, acting as itself”, with no user in it at all. Using client credentials where a user is involved (a back end that calls the API “as itself” and then filters results by a user ID it was told) throws away the user’s authority and makes the service an all-powerful deputy. Using the code flow for a batch job forces a human to sign in for a machine. The nightly digest worker in Stage 7 is the preview: <x-ref to="machine-identity"></x-ref> traces its grant and explains why a worker acting for a user gets a narrowly exchanged token, not a copy of the user’s.</p>
+
+<h3 id="vs-client-type">Confidential and public clients in this flow</h3>
+<table>
+<thead><tr><th></th><th><code>ws-web</code> (confidential)</th><th><code>ws-mobile</code> (public)</th></tr></thead>
+<tbody>
+<tr><th>Where the code lands</th><td>The web app’s server, through the user’s browser</td><td>The app, through the operating system’s link routing</td></tr>
+<tr><th>Where state, nonce and verifier live</th><td>Server-side login transaction, referenced by <code>__Host-ws_txn</code></td><td>App memory for the length of one attempt</td></tr>
+<tr><th>Client authentication at /token</th><td><code>private_key_jwt</code></td><td>None possible; <code>client_id</code> only</td></tr>
+<tr><th>What a stolen code gives an attacker</th><td>Nothing directly; injection is stopped by PKCE and nonce</td><td>Nothing, because of PKCE; everything without it</td></tr>
+<tr><th>Where tokens end up</th><td>Server-side session record; browser holds only <code>__Host-ws_sid</code></td><td>On the device, in platform secure storage (<x-ref to="mobile-and-public-clients"></x-ref>)</td></tr>
+<tr><th>Refresh token protection</th><td>Bound to the authenticated client</td><td>RFC 9700 requires rotation or sender-constraining; Stage 5 adds both</td></tr>
+</tbody>
+</table>
+<p>The table shows why “public” is not a synonym for “insecure”: it means the server cannot tell instances of the client apart by a secret, so every protection has to be per attempt (PKCE) or per device (sender-constrained tokens), not per client. The full treatment of the two client types is in <x-ref to="mobile-and-public-clients"></x-ref>.</p>
+
+<h3 id="vs-reauth">Refresh tokens versus signing in again</h3>
+<p>When the 15-minute access token expires, the app has two ways to get another: present the refresh token at the token endpoint, or run this whole flow again. Running the flow again is more secure in one sense, because the user proves presence and the identity provider can apply current policy, but a sign-in prompt every 15 minutes is not a product. A refresh token is a long-lived credential the app must protect, but it never touches the browser or a URL, and the identity provider can revoke it. Stage 3 issues refresh tokens for 30 days without rotation. That is a deliberate first version with a known weakness, and <x-ref to="access-id-refresh-tokens"></x-ref> and <x-ref to="refresh-and-revocation"></x-ref> show the incident that changes it. Re-authentication does not disappear: it comes back as step-up for sensitive operations in <x-ref to="mfa-passkeys-step-up"></x-ref>.</p>
+
+<div class="mcq" data-qid="authorization-code-pkce-q3" data-answer="a">
+<p class="mcq-q">A partner team proposes keeping their old implicit-flow SPA because “we already validate state”. Which risk does state leave unaddressed?</p>
+<ol class="mcq-opts">
+<li data-key="a">The access token itself travels in the redirect URL, where it can leak, be replayed, and be injected, and the server cannot detect or sender-constrain any of that.<span class="why">Right. State only tells the client the response answers its own request. It does nothing about where the token travels or who else can use it.</span></li>
+<li data-key="b">None: with state checked, implicit is as safe as the code flow.<span class="why">RFC 9700 says otherwise. State is CSRF protection; the implicit flow’s problems are token leakage, replay and injection.</span></li>
+<li data-key="c">State does not work in the implicit flow because fragments are not sent to servers.<span class="why">State works there: the browser app reads it from the fragment. The problem is everything else in the fragment.</span></li>
+<li data-key="d">The SPA cannot validate ID tokens.<span class="why">A browser app can validate an ID token with a library. That is not what makes implicit risky.</span></li>
+</ol>
+</div>
+
+<div class="exercise" data-best="c">
+<h4>Protecting ws-web’s code exchange</h4>
+<p>The identity provider supports PKCE, nonce and <code>private_key_jwt</code>. Leo wants the web login shipped this sprint and asks for the smallest correct setup. Constraints: the web app is server-rendered with a session store; WorkSphere will later add Orbit Calendar as a second authorization server for the same web app; Nina insists that stolen codes must be useless whether they leak from the browser, a proxy log or a misconfigured redirect.</p>
+<ol class="ex-options">
+<li data-key="a">Client authentication only, as in classic RFC 6749 web apps.<div class="ex-note">Stops an attacker redeeming a stolen code directly, because they cannot sign as ws-web. Does not stop code injection into the attacker’s own session, where the real client does the redeeming. RFC 9700 asks clients to prevent injection.</div></li>
+<li data-key="b">PKCE only, dropping client authentication because PKCE covers stolen codes.<div class="ex-note">Stops interception and injection, but now anyone can redeem a code obtained from a crafted authorization request they started themselves (they hold that verifier), and the identity provider loses the ability to tell ws-web from an impostor at the token endpoint. Refresh tokens would no longer be bound to an authenticated client.</div></li>
+<li data-key="c">Client authentication with <code>private_key_jwt</code>, PKCE with S256, and nonce checked before any token is used.<div class="ex-note">Each control answers a different question: which client, which attempt, which ID token. Cost: one transaction record and three comparisons. The nonce check is partly redundant with PKCE, and that is accepted as defense in depth for the identity layer.</div></li>
+<li data-key="d">Nonce instead of PKCE, since this is an OIDC client.<div class="ex-note">RFC 9700 allows it for confidential OIDC clients with precautions: the nonce from the token endpoint’s ID token must be checked and no token used until it passes. It does not cover the Orbit integration, which is plain OAuth with no ID token.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>It meets Nina’s requirement for every leak route, follows the RFC 9700 recommendations as written, and the same code path (PKCE plus client authentication) works unchanged when Orbit arrives. The implementation cost is small because the identity provider and a certified relying-party library do the heavy lifting; the web app stores three random values and compares them.</p>
+<h5>When this changes</h5>
+<p>If the identity provider did not support PKCE (it must, under RFC 9700, but legacy servers exist), option D would be the fallback for the OIDC login, with state for CSRF. If WorkSphere were a pure SPA with no server, there would be no client authentication to add, and the design moves to a BFF or a public client (<x-ref to="spa-bff-server-rendered"></x-ref>).</p>
+<h5>Common interview mistakes</h5>
+<p>Saying PKCE is “only for mobile”; treating PKCE as a replacement for client authentication; claiming state prevents code injection; forgetting that the verifier must be bound to the browser session, not stored globally.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “For a server-side web client I’d use the authorization code grant with three independent checks: private_key_jwt so the IdP knows which client is redeeming, PKCE S256 so it knows which attempt the code belongs to, and the OIDC nonce so the client knows the ID token is for this login. Client authentication alone doesn’t stop code injection, because in that attack the legitimate client does the redeeming.”</p></div>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="oauth2"></x-ref>: the roles, grants and scopes this flow puts into motion, and why ROPC and implicit were rejected.</li>
+<li><x-ref to="openid-connect"></x-ref>: how the ID token from step 3 is validated and how the web app turns it into its Part I session.</li>
+<li><x-ref to="callback-security"></x-ref>: state, nonce, redirect URIs, mix-up, PAR and the callback handler code.</li>
+<li><x-ref to="mobile-and-public-clients"></x-ref>: claimed links, system browsers, storing tokens on the device.</li>
+<li><x-ref to="refresh-and-revocation"></x-ref>: what happens to the 30-day refresh token when a phone is stolen.</li>
+<li><x-ref to="machine-identity"></x-ref>: client credentials, client authentication methods and the device grant.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>The front channel (redirects through the browser) can be observed, so it carries only a short-lived, single-use code. Tokens travel on the back channel.</li>
+<li>PKCE binds the code to a per-attempt secret: the challenge goes in the URL, the verifier only to the token endpoint. A stolen code without the verifier is worthless.</li>
+<li>Use S256 and always send <code>code_challenge_method</code>; omitted, it defaults to <code>plain</code>, which puts the secret in the URL.</li>
+<li>Public clients must use PKCE. Confidential clients should too, because client authentication says which client redeems a code, not which attempt it belongs to.</li>
+<li>PKCE is only as good as the server’s enforcement: require it, accept S256 only, reject verifiers for codes issued without a challenge, and test all of that.</li>
+<li>Each resulting token has its own audience: the access token for the API, the ID token for the client, the refresh token for the token endpoint.</li>
+<li>Implicit is not the default because it puts the access token in a URL with no replay detection or sender-constraining; client credentials are for machines acting as themselves.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>The identity provider requires the <code>redirect_uri</code> in the token request to be identical to the one in the authorization request. What does that second comparison add, given that the code was already delivered to a registered URI?</summary><p>It binds the code to the place it was delivered. If an attacker had obtained a code issued for some other redirect URI (for example through a pattern-matching flaw), a legitimate client presenting its own redirect URI at the token endpoint would not match, and the exchange fails. It is a backstop to exact matching at the authorization endpoint, not a replacement for it.</p></details>
+<details><summary>Why is a fast, unsalted SHA-256 acceptable for deriving the code challenge?</summary><p>Because the input is 256 bits of fresh randomness, not something a human chose. There is no list of likely verifiers to try, so neither slowness nor a salt would make guessing harder. RFC 7636 §7.3 makes this argument explicitly.</p></details>
+<details><summary>A developer stores one code verifier per app install, generated at first launch, to “save work”. What breaks?</summary><p>The verifier is no longer per attempt. Any code issued for that installation can be redeemed with the same verifier, so a verifier leaked once (from a log, a crash report or a debugging session) unlocks every future code. RFC 7636 requires a verifier for each authorization request, and RFC 9700 asks servers to try to detect constant challenges.</p></details>
+<details><summary>The claimed HTTPS link fails and the browser loads the mobile callback URL from the web server, with the code in the query string. Is Dana’s account at risk?</summary><p>Not from the code alone: it is bound to a challenge whose verifier is in the app, and it expires in 60 seconds. The risks are the ones around it: the web server logging the URL, the page leaking it through <code>Referer</code> to third-party resources, or the page being cached. The page must avoid all three and tell Dana to open the app.</p></details>
+<details><summary>Why does the identity provider check <code>client_id</code> and <code>redirect_uri</code> before every other parameter, and show an error page instead of redirecting when they fail?</summary><p>Until the redirect URI is known to be registered for the client, it is only an address someone typed. Redirecting to it with an error, or with anything else, would make the identity provider an open redirect. RFC 6749 §4.1.2.1 forbids automatic redirection in that case. Once the pair is valid, other errors can safely go back to the client.</p></details>
+<details><summary>A security scanner reports “refresh token returned to public client without client authentication”. Is this a vulnerability in WorkSphere’s Stage 3 design?</summary><p>It describes a real weakness, but not a protocol violation by itself: public clients cannot authenticate. RFC 9700 requires such refresh tokens to be either sender-constrained or rotated. Stage 3 does neither yet, which is a known, recorded gap that Stage 5 closes with rotation, reuse detection and DPoP.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Dick Hardt (ed.), <a href="https://www.rfc-editor.org/rfc/rfc6749">RFC 6749: The OAuth 2.0 Authorization Framework</a>, October 2012. §4.1 authorization code grant, code lifetime and single use, redirect URI at the token endpoint, error responses.</li>
+<li>Nat Sakimura, John Bradley and Naveen Agarwal, <a href="https://www.rfc-editor.org/rfc/rfc7636">RFC 7636: Proof Key for Code Exchange by OAuth Public Clients</a>, September 2015. Verifier format, S256 and plain, the default method, the interception attack, Appendix B test vector.</li>
+<li>Torsten Lodderstedt, John Bradley, Andrey Labunets and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025. §2.1.1 PKCE requirements, §2.1.2 implicit, §2.4 password grant, §2.5 client authentication, §4.5 code injection, §4.8 PKCE downgrade.</li>
+<li>William Denniss and John Bradley, <a href="https://www.rfc-editor.org/rfc/rfc8252">RFC 8252: OAuth 2.0 for Native Apps</a>, October 2017. External user agents, PKCE for native apps, claimed HTTPS redirects, client authentication of native apps.</li>
+<li>Karsten Meyer zu Selhausen and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9207">RFC 9207: OAuth 2.0 Authorization Server Issuer Identification</a>, March 2022. The <code>iss</code> response parameter.</li>
+<li>Nat Sakimura et al., <a href="https://openid.net/specs/openid-connect-core-1_0.html">OpenID Connect Core 1.0</a>. The <code>nonce</code> parameter and ID token validation.</li>
+<li>Michael Jones, Nat Sakimura and John Bradley, <a href="https://www.rfc-editor.org/rfc/rfc8414">RFC 8414: OAuth 2.0 Authorization Server Metadata</a>, June 2018. <code>code_challenge_methods_supported</code>.</li>
+<li>IETF OAuth Working Group, <a href="https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/">The OAuth 2.1 Authorization Framework</a>, draft-ietf-oauth-v2-1-16, September 2026. Active Internet-Draft; checked October 2026.</li>
+</ol></section>

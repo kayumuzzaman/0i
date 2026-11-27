@@ -1,0 +1,80 @@
+"""Tests for Exercise 34.3: Resumable Bulk Batch Job Scheduler."""
+
+from __future__ import annotations
+
+import math
+
+from bookrun.target import load
+
+ex_mod = load("index")
+
+
+def test_processes_batch_with_discount() -> None:
+    records = [
+        ex_mod.BulkRecord(id="rec-1", prompt="Triage ticket 1", tokens=100),
+        ex_mod.BulkRecord(id="rec-2", prompt="Triage ticket 2", tokens=200),
+        ex_mod.BulkRecord(id="rec-3", prompt="Triage ticket 3", tokens=300),
+        ex_mod.BulkRecord(id="rec-4", prompt="Triage ticket 4", tokens=400),
+    ]
+
+    scheduler = ex_mod.BatchScheduler(0.00001, 2, 0.5)
+    res = scheduler.process_batch(records)
+
+    assert len(res.results) == 4
+    assert set(res.checkpoint.completed_ids) == {
+        "rec-1",
+        "rec-2",
+        "rec-3",
+        "rec-4",
+    }
+    assert res.checkpoint.tokens_processed == 1000
+    assert math.isclose(res.checkpoint.total_cost_usd, 0.005)
+
+
+def test_handles_transient_retries_and_failures() -> None:
+    records = [
+        ex_mod.BulkRecord(id="rec-1", prompt="Triage ticket 1", tokens=100),
+        ex_mod.BulkRecord(id="rec-2", prompt="Triage ticket 2", tokens=200),
+        ex_mod.BulkRecord(id="rec-3", prompt="Triage ticket 3", tokens=300),
+    ]
+
+    scheduler = ex_mod.BatchScheduler(0.00001, 2, 0.5)
+    errors = {"rec-2": 1, "rec-3": 3}
+    res = scheduler.process_batch(records, errors)
+
+    r2 = next(r for r in res.results if r.id == "rec-2")
+    assert r2.status == "COMPLETED"
+    assert r2.retries == 1
+
+    r3 = next(r for r in res.results if r.id == "rec-3")
+    assert r3.status == "FAILED"
+    assert "rec-3" in res.checkpoint.failed_ids
+
+
+def test_resumes_from_checkpoint() -> None:
+    records = [
+        ex_mod.BulkRecord(id="rec-1", prompt="Triage ticket 1", tokens=100),
+        ex_mod.BulkRecord(id="rec-2", prompt="Triage ticket 2", tokens=200),
+        ex_mod.BulkRecord(id="rec-3", prompt="Triage ticket 3", tokens=300),
+        ex_mod.BulkRecord(id="rec-4", prompt="Triage ticket 4", tokens=400),
+    ]
+
+    scheduler = ex_mod.BatchScheduler(0.00001, 2, 0.5)
+    initial_checkpoint = ex_mod.BatchCheckpoint(
+        completed_ids=["rec-1", "rec-2"],
+        failed_ids=[],
+        total_cost_usd=0.0015,
+        tokens_processed=300,
+    )
+
+    res = scheduler.process_batch(records, None, initial_checkpoint)
+    assert len(res.results) == 2
+    assert [r.id for r in res.results] == ["rec-3", "rec-4"]
+    assert set(res.checkpoint.completed_ids) == {
+        "rec-1",
+        "rec-2",
+        "rec-3",
+        "rec-4",
+    }
+    assert res.checkpoint.tokens_processed == 1000
+    assert math.isclose(res.checkpoint.total_cost_usd, 0.005)

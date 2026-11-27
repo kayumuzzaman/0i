@@ -1,0 +1,527 @@
+# pyright: reportMissingImports=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false, reportUnknownParameterType=false
+"""Lore Capstone v0 - the base of the cumulative build (Python track).
+
+A real FastAPI service carrying the four pieces every later version inherits: scoped
+session credentials, an SSE stream with cursor replay, a provider seam fed by recorded
+fixtures, and a capability manifest. Nothing downstream re-implements these.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from typing import Any, cast
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+VERSION = "v0"
+BASE_CAPABILITIES = [
+    "http.sse",
+    "auth.scoped-sessions",
+    "provider.recorded-fixtures",
+    "events.replay",
+]
+BASE_SCOPES = ["chat:read", "events:read", "admin"]
+ACCESS = {"denied": "Cross-tenant access denied"}
+
+
+@dataclass(frozen=True)
+class UserSession:
+    user_id: str
+    tenant_id: str
+    role: str
+    access_groups: list[str]
+    scopes: list[str]
+    expires_at: int
+
+
+class LoreAuthManager:
+    def __init__(self, secret_key: str = "kestrel-secret-key-2026") -> None:
+        self.secret_key = secret_key
+
+    def _sign(self, encoded: str) -> str:
+        return hmac.new(
+            self.secret_key.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256
+        ).hexdigest()[:32]
+
+    def create_session_token(
+        self,
+        user_id: str,
+        tenant_id: str,
+        role: str = "member",
+        access_groups: list[str] | None = None,
+        scopes: list[str] | None = None,
+        ttl_seconds: int = 3600,
+        now_seconds: int = 0,
+    ) -> str:
+        session = {
+            "userId": user_id,
+            "tenantId": tenant_id,
+            "role": role,
+            "accessGroups": list(access_groups or ["public"]),
+            "scopes": list(scopes or ["chat:read", "events:read"]),
+            "expiresAt": now_seconds + ttl_seconds,
+        }
+        encoded = (
+            base64.urlsafe_b64encode(
+                json.dumps(session, separators=(",", ":")).encode("utf-8")
+            )
+            .decode("ascii")
+            .rstrip("=")
+        )
+        return f"lore.{encoded}.{self._sign(encoded)}"
+
+    def verify_session_token(
+        self, token: str, now_seconds: int = 0
+    ) -> UserSession | None:
+        parts = token.split(".")
+        if len(parts) != 3 or parts[0] != "lore":
+            return None
+        if not hmac.compare_digest(self._sign(parts[1]), parts[2]):
+            return None
+        try:
+            padded = parts[1] + "=" * (-len(parts[1]) % 4)
+            data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+            if (
+                now_seconds > int(data["expiresAt"])
+                or not isinstance(data["accessGroups"], list)
+                or not isinstance(data["scopes"], list)
+            ):
+                return None
+            return UserSession(
+                user_id=str(data["userId"]),
+                tenant_id=str(data["tenantId"]),
+                role=str(data["role"]),
+                access_groups=[str(g) for g in data["accessGroups"]],
+                scopes=[str(s) for s in data["scopes"]],
+                expires_at=int(data["expiresAt"]),
+            )
+        except (ValueError, KeyError, TypeError):
+            return None
+
+
+@dataclass(frozen=True)
+class StreamEvent:
+    id: int
+    event: str
+    data: str
+
+
+class LoreStreamingChat:
+    def __init__(self) -> None:
+        self._events: list[StreamEvent] = []
+        self._next_id = 1
+
+    def emit(self, event: str, payload: dict[str, Any]) -> StreamEvent:
+        record = StreamEvent(
+            self._next_id, event, json.dumps(payload, separators=(",", ":"))
+        )
+        self._next_id += 1
+        self._events.append(record)
+        return record
+
+    def frame(self, record: StreamEvent) -> str:
+        return f"id: {record.id}\nevent: {record.event}\ndata: {record.data}\n\n"
+
+    def stream_token(self, token: str) -> str:
+        return self.frame(self.emit("token", {"token": token}))
+
+    def finish_stream(self, reason: str = "stop") -> str:
+        return self.frame(self.emit("finish", {"reason": reason}))
+
+    def get_events_since(self, cursor: int) -> list[StreamEvent]:
+        return [e for e in self._events if e.id > cursor]
+
+    def frames_since(self, cursor: int) -> list[str]:
+        return [self.frame(e) for e in self.get_events_since(cursor)]
+
+
+@dataclass
+class ProviderRequest:
+    purpose: str
+    model: str
+    tenant_id: str
+    messages: list[dict[str, str]]
+    contextual: bool = False
+
+
+@dataclass
+class ProviderResponse:
+    provider: str
+    model: str
+    tokens: list[str]
+    usage: dict[str, int]
+    retained: bool
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def provider_key(request: ProviderRequest) -> str:
+    payload = {
+        "purpose": request.purpose,
+        "model": request.model,
+        "tenantId": request.tenant_id,
+        "contextual": request.contextual,
+        "messages": request.messages,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:24]
+
+
+class ProviderFixtureMissingError(Exception):
+    def __init__(self, key: str) -> None:
+        super().__init__(f"No recorded provider fixture for request {key}")
+        self.key = key
+
+
+class RecordedProvider:
+    def __init__(self, recordings: dict[str, ProviderResponse] | None = None) -> None:
+        self.recordings = recordings or {}
+
+    def complete(self, request: ProviderRequest) -> ProviderResponse:
+        key = provider_key(request)
+        response = self.recordings.get(key)
+        if response is None:
+            raise ProviderFixtureMissingError(key)
+        return ProviderResponse(**vars(response))
+
+
+class AccessDeniedError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass
+class ChatContextInput:
+    prompt: str
+    tenant_id: str
+    session: UserSession
+
+
+@dataclass
+class ChatContext:
+    context: str | None = None
+    citations: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class PreparedAnswer:
+    tokens: list[str] = field(default_factory=list)
+    violation: str | None = None
+
+
+class LoreService:
+    def __init__(
+        self,
+        secret_key: str | None = None,
+        provider: RecordedProvider | None = None,
+        clock: Callable[[], int] | None = None,
+    ) -> None:
+        self.options: dict[str, Any] = {
+            "secret_key": secret_key,
+            "provider": provider,
+            "clock": clock,
+        }
+        self.clock = clock
+        self.auth = LoreAuthManager(secret_key) if secret_key else LoreAuthManager()
+        self.provider = provider or RecordedProvider()
+        self.stream = LoreStreamingChat()
+        self.capabilities = list(BASE_CAPABILITIES)
+        self.scopes = list(BASE_SCOPES)
+        self.usage = {"input_tokens": 0, "output_tokens": 0}
+        self.state: dict[str, Any] = {}
+
+    def now(self) -> int:
+        import time
+
+        return self.clock() if self.clock else int(time.time())
+
+    def assert_scope(self, session: UserSession, scope: str) -> None:
+        if scope not in session.scopes:
+            raise AccessDeniedError(403, f"Missing required scope: {scope}")
+
+    def assert_tenant(self, session: UserSession, tenant_id: str) -> None:
+        if session.tenant_id != tenant_id:
+            raise AccessDeniedError(403, ACCESS["denied"])
+
+    def build_chat_request(
+        self, model: str, prompt: str, tenant_id: str, context: str | None = None
+    ) -> ProviderRequest:
+        content = f"{prompt}\n\nContext:\n{context}" if context else prompt
+        return ProviderRequest(
+            purpose="chat",
+            model=model,
+            tenant_id=tenant_id,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Answer using only the supplied context.",
+                },
+                {"role": "user", "content": content},
+            ],
+            contextual=bool(context),
+        )
+
+    def complete(self, request: ProviderRequest) -> ProviderResponse:
+        response = self.provider.complete(request)
+        self.usage["input_tokens"] += response.usage["inputTokens"]
+        self.usage["output_tokens"] += response.usage["outputTokens"]
+        return response
+
+    def chat_context(self, input: ChatContextInput) -> ChatContext:
+        return ChatContext()
+
+    def guard_input(self, input: ChatContextInput) -> str:
+        return input.prompt
+
+    def guard_context(self, context: ChatContext) -> str | None:
+        return None
+
+    def cached_answer(self, input: ChatContextInput) -> str | None:
+        return None
+
+    def remember_answer(self, input: ChatContextInput, tokens: list[str]) -> None:
+        return None
+
+    def prepare_answer(
+        self, response: ProviderResponse, request: ProviderRequest
+    ) -> PreparedAnswer:
+        return PreparedAnswer(tokens=list(response.tokens))
+
+
+def create_service(**options: Any) -> LoreService:
+    return LoreService(**options)
+
+
+def require_scope(service: LoreService, scope: str):
+    def dependency(request: Request) -> UserSession:
+        header = request.headers.get("Authorization", "")
+        token = header[7:] if header.startswith("Bearer ") else ""
+        session = service.auth.verify_session_token(token, service.now())
+        if not session:
+            raise JSONResponseError(
+                401,
+                "invalid or expired credential",
+                {"WWW-Authenticate": 'Bearer error="invalid_token"'},
+            )
+        if scope not in session.scopes:
+            raise JSONResponseError(
+                403,
+                f"missing scope {scope}",
+                {
+                    "WWW-Authenticate": f'Bearer error="insufficient_scope", scope="{scope}"'
+                },
+            )
+        return session
+
+    return dependency
+
+
+class JSONResponseError(Exception):
+    def __init__(self, status: int, message: str, headers: dict[str, str]) -> None:
+        super().__init__(message)
+        self.status = status
+        self.headers = headers
+
+
+def _deny(error: Exception) -> JSONResponse:
+    status = getattr(error, "status", 403)
+    return JSONResponse(
+        {"error": str(error)},
+        status,
+        headers={"WWW-Authenticate": 'Bearer error="insufficient_scope"'},
+    )
+
+
+async def _json(request: Request) -> dict[str, Any]:
+    body: object = await request.json()
+    return cast(dict[str, Any], body) if isinstance(body, dict) else {}
+
+
+AppType = FastAPI
+
+
+def create_app(
+    service: LoreService, extend: Callable[[FastAPI, LoreService], None] | None = None
+) -> FastAPI:
+    app = FastAPI()
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok", "version": VERSION}
+
+    @app.get("/capabilities")
+    def capabilities() -> dict[str, Any]:
+        return {
+            "version": VERSION,
+            "capabilities": service.capabilities,
+            "scopes": service.scopes,
+            "transport": "streamable-http + server-sent events",
+        }
+
+    @app.post("/auth/session")
+    async def session(request: Request):
+        body = await _json(request)
+        if not body.get("userId") or not body.get("tenantId"):
+            return JSONResponse({"error": "userId and tenantId are required"}, 400)
+        token = service.auth.create_session_token(
+            str(body["userId"]),
+            str(body["tenantId"]),
+            role=body.get("role", "member"),
+            access_groups=body.get("accessGroups"),
+            scopes=body.get("scopes"),
+            ttl_seconds=body.get("ttlSeconds", 3600),
+            now_seconds=service.now(),
+        )
+        return {
+            "token": token,
+            "tokenType": "Bearer",
+            "session": service.auth.verify_session_token(token, service.now()),
+        }
+
+    @app.post("/chat")
+    async def chat(request: Request):
+        try:
+            session = require_scope(service, "chat:read")(request)
+        except JSONResponseError as error:
+            return JSONResponse(
+                {"error": str(error)}, error.status, headers=error.headers
+            )
+        body = await _json(request)
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return JSONResponse({"error": "prompt must be a non-empty string"}, 400)
+        tenant_id = body.get("tenantId", session.tenant_id)
+        try:
+            service.assert_tenant(session, tenant_id)
+        except AccessDeniedError as error:
+            return _deny(error)
+        hook = ChatContextInput(prompt=prompt, tenant_id=tenant_id, session=session)
+        service.state["currentUserId"] = session.user_id
+        try:
+            context = service.chat_context(hook)
+            violation = service.guard_context(context)
+            if violation:
+                return StreamingResponse(
+                    iter(
+                        [
+                            service.stream.frame(
+                                service.stream.emit(
+                                    "held_back",
+                                    {
+                                        "reason": f"untrusted retrieved content blocked: {violation}"
+                                    },
+                                )
+                            ),
+                            service.stream.finish_stream("held_back"),
+                        ]
+                    ),
+                    media_type="text/event-stream",
+                )
+            safe_prompt = service.guard_input(hook)
+            cached = service.cached_answer(hook)
+        except AccessDeniedError as error:
+            return _deny(error)
+
+        if cached is not None:
+
+            def cached_frames() -> Iterator[str]:
+                yield service.stream.frame(
+                    service.stream.emit(
+                        "meta",
+                        {
+                            "version": VERSION,
+                            "capabilities": service.capabilities,
+                            "cached": True,
+                        },
+                    )
+                )
+                for citation in context.citations:
+                    yield service.stream.frame(
+                        service.stream.emit("citation", citation)
+                    )
+                yield service.stream.stream_token(cached)
+                yield service.stream.finish_stream("cache")
+
+            return StreamingResponse(cached_frames(), media_type="text/event-stream")
+
+        provider_request = service.build_chat_request(
+            model=body.get("model", "lore-local"),
+            prompt=safe_prompt,
+            tenant_id=tenant_id,
+            context=context.context,
+        )
+        try:
+            response = service.complete(provider_request)
+        except ProviderFixtureMissingError:
+            return JSONResponse({"error": "upstream provider unavailable"}, 502)
+        prepared = service.prepare_answer(response, provider_request)
+
+        def frames() -> Iterator[str]:
+            yield service.stream.frame(
+                service.stream.emit(
+                    "meta",
+                    {
+                        "version": VERSION,
+                        "capabilities": service.capabilities,
+                        "requestKey": provider_key(provider_request),
+                    },
+                )
+            )
+            for citation in context.citations:
+                yield service.stream.frame(service.stream.emit("citation", citation))
+            if prepared.violation:
+                yield service.stream.frame(
+                    service.stream.emit("held_back", {"reason": prepared.violation})
+                )
+            else:
+                service.remember_answer(hook, prepared.tokens)
+                for token in prepared.tokens:
+                    yield service.stream.stream_token(token)
+                yield service.stream.frame(
+                    service.stream.emit(
+                        "usage",
+                        {
+                            "inputTokens": response.usage["inputTokens"],
+                            "outputTokens": response.usage["outputTokens"],
+                        },
+                    )
+                )
+            yield service.stream.finish_stream(
+                "held_back" if prepared.violation else "stop"
+            )
+
+        return StreamingResponse(frames(), media_type="text/event-stream")
+
+    @app.get("/events")
+    def events(request: Request, cursor: int = 0, tenantId: str | None = None):
+        try:
+            session = require_scope(service, "events:read")(request)
+        except JSONResponseError as error:
+            return JSONResponse(
+                {"error": str(error)}, error.status, headers=error.headers
+            )
+        tenant = tenantId or session.tenant_id
+        try:
+            service.assert_tenant(session, tenant)
+        except AccessDeniedError as error:
+            return _deny(error)
+        return {"tenantId": tenant, "events": service.stream.get_events_since(cursor)}
+
+    if extend:
+        extend(app, service)
+    return app
+
+
+def start_server(app: FastAPI, port: int = 0):
+    """Real uvicorn server; tests use TestClient or a loopback socket."""
+    import uvicorn
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    return uvicorn.Server(config)

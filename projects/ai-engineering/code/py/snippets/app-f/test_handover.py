@@ -1,0 +1,44 @@
+"""Offline test for the Appendix F handover drill (no model, no key)."""
+
+import runpy
+from pathlib import Path
+from typing import TypedDict
+
+
+class Turn(TypedDict):
+    user_query: str
+    confidence: float
+    frustrated: bool
+
+
+handover = runpy.run_path(str(Path(__file__).with_name("handover.py")))["handover"]
+
+
+def turn(user_query: str, confidence: float, frustrated: bool = False) -> Turn:
+    return {"user_query": user_query, "confidence": confidence, "frustrated": frustrated}
+
+
+def test_asks_for_a_human():
+    assert handover([], turn("Let me talk to a human please", 0.9)) == {
+        "escalate": True,
+        "reason": "user_requested",
+    }
+
+
+def test_frustration_precedes_confidence():
+    assert handover([], turn("This is wrong", 0.9, True)) == {
+        "escalate": True,
+        "reason": "frustration",
+    }
+
+
+def test_two_recent_low_confidence_turns():
+    history: list[Turn] = [turn("maybe", 0.4), turn("not sure", 0.5)]
+    assert handover(history, turn("thanks", 0.9)) == {
+        "escalate": True,
+        "reason": "low_confidence",
+    }
+
+
+def test_stays_with_the_agent_otherwise():
+    assert handover([turn("old", 0.1)], turn("hello", 0.9)) == {"escalate": False}

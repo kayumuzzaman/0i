@@ -1,0 +1,495 @@
+<!--meta
+{ "description": "State, nonce and PKCE as three different defenses for three different attacks, exact redirect URI matching and open-redirector chains, mix-up attacks and the RFC 9207 iss parameter, pushed authorization requests (RFC 9126), and a callback handler written wrong and then right, with tests.",
+  "lede": "Chapter 16 sent three random values through the flow: state, nonce and a PKCE verifier. They look interchangeable and they are not. This chapter gives each one its own attacker, shows which attacks none of them stops, closes the redirect URI and mix-up holes that remain, decides when pushed authorization requests are worth their cost, and rewrites WorkSphere’s first callback handler until its tests pass.",
+  "stage": "stage 3",
+  "updated": "2026-10-21" }
+-->
+
+<h2 id="why">A callback handler that passed every manual test</h2>
+<p>Maya’s first version of <code>/auth/callback</code> for <code>ws-web</code> worked on the first try. Dana could sign in, sign out and sign in again, and the end-to-end test was green. Nina reviewed it the next morning.</p>
+<div class="dialogue">
+<p data-who="Nina">The handler never reads <code>state</code>, it redirects to whatever <code>returnTo</code> says, and the access log has the full callback URL, code included, for every login since Tuesday.</p>
+<p data-who="Maya">But we have PKCE now. Does state still matter if a stolen code is useless?</p>
+<p data-who="Daniel">That is the right question, and the answer is different for each value we send. And Leo’s roadmap makes it harder: once the calendar connector ships, this app talks to more than one authorization server. What would make us revisit this handler?</p>
+<p data-who="Nina">That, for a start. Let us take the three values one at a time, and then look at what none of them covers.</p>
+</div>
+<p>This chapter follows the brief’s order for a design change. The current state is the handler above. The observed behavior is a happy-path test that passes. The new requirement is Nina’s review plus a second authorization server on the roadmap. Each section below names a failure, the options (including leaving the code as it is), the decision and what it costs. The final code is in <a href="#handler">The callback handler, wrong and right</a>.</p>
+
+<h2 id="three">Three values, three problems</h2>
+<p>All three values are random, generated per attempt by the client, and sent in the authorization request. That is where the resemblance ends. Each is checked by a different party, against a different message, and stops a different attacker.</p>
+<p>The <dfn>state parameter</dfn> is an opaque value that the client sends in the authorization request and the authorization server returns unchanged in the response, so the client can confirm that the response at its callback answers a request <em>this browser</em> started. Its job is to stop forged callbacks: cross-site request forgery against the redirect endpoint.</p>
+<p>A <dfn>nonce</dfn>, in OpenID Connect, is a value the client sends in the authentication request and the OpenID Provider copies into the ID token, so the client can confirm that an ID token was issued for this login attempt and not replayed from another. <span class="claim req">Requirement</span> OIDC Core: if the client sent a nonce, the ID token must contain it, and the client must check that it is the same value. Its job is to bind the ID token to the attempt.</p>
+<p>PKCE, from <x-ref to="authorization-code-pkce"></x-ref>, binds the authorization code to a verifier that only the attempt’s originator holds, and is checked by the authorization server at the token endpoint. Its job is to make a stolen code unredeemable and an injected code fail.</p>
+
+<table>
+<thead><tr><th></th><th><code>state</code></th><th><code>nonce</code></th><th>PKCE (<code>code_challenge</code> / <code>code_verifier</code>)</th></tr></thead>
+<tbody>
+<tr><th>Defined in</th><td>RFC 6749 §4.1.1</td><td>OpenID Connect Core 1.0</td><td>RFC 7636</td></tr>
+<tr><th>Problem it solves</th><td>A callback that the attacker started (callback CSRF, login CSRF)</td><td>An ID token from another attempt (replay, injection)</td><td>A code that someone else redeems or injects</td></tr>
+<tr><th>Travels in</th><td>Request and response, both front channel</td><td>Request (front channel), then inside the signed ID token</td><td>Challenge in the request; verifier only in the back-channel token request</td></tr>
+<tr><th>Checked by</th><td>The client, at the callback</td><td>The client, after the token response</td><td>The authorization server, at the token endpoint</td></tr>
+<tr><th>Must be bound to</th><td>The user’s browser session</td><td>The user’s browser session</td><td>The user’s browser session (or the app instance)</td></tr>
+<tr><th>Secret?</th><td>Not after it is sent; it appears in two URLs</td><td>Not after it is sent; it appears in the URL and the ID token</td><td>The verifier is; the S256 challenge is safe to expose</td></tr>
+<tr><th>Applies to plain OAuth (no ID token)</th><td>Yes</td><td>No</td><td>Yes</td></tr>
+<tr><th>Does not stop</th><td>Stolen codes, injected codes carrying the attacker’s own state, mix-up</td><td>Stolen codes of public clients, mix-up, forged callbacks in plain OAuth</td><td>Mix-up, requests the attacker built with their own challenge, a lax server</td></tr>
+<tr><th>Spec status for WorkSphere’s clients</th><td>RECOMMENDED in RFC 6749; RFC 9700 makes CSRF protection a MUST and lets PKCE or nonce provide it</td><td>OPTIONAL for the code flow; once sent, the check is a MUST</td><td>MUST for public clients, RECOMMENDED for confidential ones (RFC 9700)</td></tr>
+</tbody>
+</table>
+<p>The row that causes the most confusion is the last one. <span class="claim req">Requirement</span> RFC 9700 §2.1 says clients must prevent CSRF on the callback. A client that has made sure the authorization server supports PKCE may rely on PKCE for that, in OIDC flows the nonce also provides it, and otherwise one-time state values bound to the user agent must be used. So state is no longer the only CSRF defense, but CSRF defense is mandatory. WorkSphere keeps all three. The cost is three random values and three comparisons; the benefit is that a configuration slip in any one of them (a client that loses PKCE, an integration with no ID token) does not reopen an attack class.</p>
+<p>Now the figure that matters most in this chapter. Step through it row by row. Each row is an attack; each column is one of the three values.</p>
+
+<figure class="fig wide" id="fig-defense-matrix">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-labelledby="fig-defense-matrix-t fig-defense-matrix-d">
+<title id="fig-defense-matrix-t">Which attacks state, nonce and PKCE stop, and which they do not</title>
+<desc id="fig-defense-matrix-d">A grid with six attacks as rows and three defenses as columns. A forged callback is stopped by any of the three if bound to the browser. A stolen code at a public client is stopped only by PKCE. A code injected into a confidential client is stopped by nonce or PKCE but not by state. A replayed ID token is stopped only by nonce. A mix-up between authorization servers is stopped by none of them and needs the iss check. An authorization request built by the attacker is stopped by none of them and needs exact redirect URI matching.</desc>
+<text class="tb" x="20" y="34">Attack</text>
+<text class="tb mid" x="360" y="34">state</text>
+<text class="tb mid" x="450" y="34">nonce</text>
+<text class="tb mid" x="540" y="34">PKCE</text>
+<text class="tb" x="595" y="34">What stops it</text>
+<path class="e none" d="M20 46H710"/>
+<text class="ts" x="20" y="76">1. Forged callback (CSRF)</text>
+<text class="ts" x="20" y="118">2. Code stolen, public client</text>
+<text class="ts" x="20" y="160">3. Code injected, confidential</text>
+<text class="ts" x="20" y="202">4. ID token replayed</text>
+<text class="ts" x="20" y="244">5. Mix-up between servers</text>
+<text class="ts" x="20" y="286">6. Attacker-built request</text>
+<g data-s="1" data-packet="none"><rect class="n store" x="325" y="58" width="70" height="26" rx="5"/><text class="ts mid" x="360" y="76">stops</text><rect class="n store" x="415" y="58" width="70" height="26" rx="5"/><text class="ts mid" x="450" y="76">stops</text><rect class="n store" x="505" y="58" width="70" height="26" rx="5"/><text class="ts mid" x="540" y="76">stops</text><text class="ts" x="595" y="76">any, if bound</text></g>
+<g data-s="2" data-packet="none"><rect class="n fault" x="325" y="100" width="70" height="26" rx="5"/><text class="ts mid" x="360" y="118">no</text><rect class="n fault" x="415" y="100" width="70" height="26" rx="5"/><text class="ts mid" x="450" y="118">no</text><rect class="n store" x="505" y="100" width="70" height="26" rx="5"/><text class="ts mid" x="540" y="118">stops</text><text class="ts" x="595" y="118">PKCE only</text></g>
+<g data-s="3" data-packet="none"><rect class="n fault" x="325" y="142" width="70" height="26" rx="5"/><text class="ts mid" x="360" y="160">no</text><rect class="n store" x="415" y="142" width="70" height="26" rx="5"/><text class="ts mid" x="450" y="160">stops</text><rect class="n store" x="505" y="142" width="70" height="26" rx="5"/><text class="ts mid" x="540" y="160">stops</text><text class="ts" x="595" y="160">PKCE or nonce</text></g>
+<g data-s="4" data-packet="none"><rect class="n fault" x="325" y="184" width="70" height="26" rx="5"/><text class="ts mid" x="360" y="202">no</text><rect class="n store" x="415" y="184" width="70" height="26" rx="5"/><text class="ts mid" x="450" y="202">stops</text><rect class="n fault" x="505" y="184" width="70" height="26" rx="5"/><text class="ts mid" x="540" y="202">no</text><text class="ts" x="595" y="202">nonce</text></g>
+<g data-s="5" data-packet="none"><rect class="n fault" x="325" y="226" width="70" height="26" rx="5"/><text class="ts mid" x="360" y="244">no</text><rect class="n fault" x="415" y="226" width="70" height="26" rx="5"/><text class="ts mid" x="450" y="244">no</text><rect class="n fault" x="505" y="226" width="70" height="26" rx="5"/><text class="ts mid" x="540" y="244">no</text><text class="ts" x="595" y="244">iss check</text></g>
+<g data-s="6" data-packet="none"><rect class="n fault" x="325" y="268" width="70" height="26" rx="5"/><text class="ts mid" x="360" y="286">no</text><rect class="n fault" x="415" y="268" width="70" height="26" rx="5"/><text class="ts mid" x="450" y="286">no</text><rect class="n fault" x="505" y="268" width="70" height="26" rx="5"/><text class="ts mid" x="540" y="286">no</text><text class="ts" x="595" y="286">exact matching</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-state="Attack: Eve’s code and state pushed into Dana’s callback">A forged callback carries a response Eve started. Dana’s state does not match, Dana’s nonce is not in Eve’s ID token, and Dana’s verifier does not fit Eve’s code. Each works only if bound to Dana’s browser.</li>
+  <li data-state="Attack: malicious app redeems a code it intercepted">The thief redeems the code itself and never touches the client’s callback, so state and nonce are never checked. Only the verifier, which the thief lacks, stops it.</li>
+  <li data-state="Attack: stolen code pasted into Eve’s own session">Eve uses her own valid state, so state passes. The ID token carries Dana’s nonce, not Eve’s, and Eve’s verifier does not fit Dana’s code. Either catches it.</li>
+  <li data-state="Attack: an ID token from another attempt presented as fresh">An ID token copied from elsewhere, accepted outside a code exchange, is tied to nothing but its nonce. Only the nonce comparison catches it, which is why the check is mandatory once a nonce is sent.</li>
+  <li data-state="Attack: client sends an honest server’s code to the wrong server">In a mix-up the client itself hands the code, and even the verifier, to the attacker’s token endpoint. All three values are correct throughout. Only checking who issued the response helps.</li>
+  <li data-state="Attack: Eve builds the request, with her own state and challenge">If Eve builds the authorization request, she chooses every value, and the code goes wherever a sloppy redirect URI check allows. Nothing random saves Dana; exact redirect URI matching does.</li>
+</ol>
+<figcaption>No single value covers every row, and two rows are covered by none of them. That is why the chapter does not stop at state, nonce and PKCE: rows 5 and 6 need the <code>iss</code> check and exact redirect URI matching.</figcaption>
+</figure>
+
+<div class="mcq" data-qid="callback-security-q1" data-answer="c">
+<p class="mcq-q">A colleague proposes dropping <code>nonce</code> from <code>ws-web</code> because “PKCE already prevents code injection”. Using the matrix, what is the most accurate reply?</p>
+<ol class="mcq-opts">
+<li data-key="a">Agree: nonce and PKCE stop exactly the same attacks.<span class="why">They overlap on code injection (row 3) but not on ID token replay (row 4), and PKCE depends on the server enforcing it.</span></li>
+<li data-key="b">Disagree: without nonce, stolen codes at public clients can be redeemed.<span class="why">Row 2: nonce never protected public clients’ codes, because the thief does not go through the client’s callback.</span></li>
+<li data-key="c">Mostly redundant for injection today, but nonce is the only check that binds the ID token itself to the attempt, and it keeps protecting the login if PKCE enforcement ever slips. The check also costs almost nothing.<span class="why">Right. That is defense in depth with a named reason, not a superstition.</span></li>
+<li data-key="d">Disagree: nonce is required by OpenID Connect for the code flow.<span class="why">OIDC Core makes nonce optional for the code flow. What it requires is the check once a nonce is sent.</span></li>
+</ol>
+</div>
+
+<h2 id="state">Attack: a forged callback, and what state must be bound to</h2>
+<p>Callback CSRF is login CSRF from <x-ref to="sessions"></x-ref> moved one hop. Eve does not need Dana’s password. She completes the first half of a sign-in as herself, keeps the callback URL, and makes Dana’s browser deliver it. If <code>ws-web</code> accepts it, Dana is signed in to Eve’s account. For the calendar connector in <x-ref to="third-party-delegated-access"></x-ref> the effect is worse and quieter: Eve’s calendar gets attached to Dana’s WorkSphere account, and Dana’s exported meetings land where Eve can read them.</p>
+<p>Play the three scenes. The middle one is the bug that survives a “we check state” code review.</p>
+
+<script type="text/x-seq" data-id="fig-callback-csrf" data-title="Callback CSRF: no state, state found by URL, state bound to the browser" data-caption="State only protects anything if the client compares it with a value that this browser holds. Looking the transaction up by the state that arrives in the URL lets Eve’s state, and Eve’s verifier, through." data-scenes="nostate=No state, no PKCE|lookup=Looked up by URL state|bound=Bound to the browser">
+actors: Eve | Dana’s browser | WorkSphere web app | Identity provider
+Eve -> WorkSphere web app : GET /login from Eve’s machine @ GET /login || Eve starts a sign-in as herself. The web app creates Eve’s transaction with state S_E and, where PKCE is used, verifier V_E. ## Eve holds: state S_E, her own login; Dana’s browser holds: transaction S_D
+Eve -> Identity provider : sign in as Eve, keep the redirect @ sign in as Eve || Eve signs in with her own account and stops before following the redirect, so code E_code is never redeemed. ## Eve holds: callback URL with E_code and S_E
+Eve -> Dana’s browser : hidden image: forged callback URL {err} @ forged callback || Dana visits a page Eve controls while she has a sign-in pending. The page makes her browser request the callback.
+Dana’s browser -> WorkSphere web app : GET /auth/callback + __Host-ws_txn (Dana’s) @ callback + Dana’s cookie || The request carries Dana’s transaction cookie, which points at state S_D and verifier V_D, and Eve’s code and state in the URL.
+[nostate] note WorkSphere web app : no state check, exchange E_code {err} || The flawed handler ignores state. In this scene the client does not use PKCE, as in many older integrations.
+[nostate] WorkSphere web app --> Dana’s browser : 303 + session for Eve’s account {err} @ session as Eve {err} || Dana is signed in as Eve and does not notice. What she uploads next is in Eve’s workspace. ## Dana’s browser holds: a session for Eve’s account
+[lookup] note WorkSphere web app : find transaction by S_E from URL {err} || The handler checks state by looking it up in the transaction table. It finds Eve’s transaction, so state “matches”, and it uses Eve’s verifier.
+[lookup] WorkSphere web app -> Identity provider : POST /token E_code + V_E @ E_code + V_E || Eve’s code with Eve’s verifier: PKCE passes, because the verifier was taken from the attacker’s transaction, not Dana’s.
+[lookup] WorkSphere web app --> Dana’s browser : 303 + session for Eve’s account {err} @ session as Eve {err} || The same result as no state check at all. Neither state nor PKCE was bound to the browser. ## Dana’s browser holds: a session for Eve’s account
+[bound] note WorkSphere web app : cookie says S_D, URL says S_E: reject {ok} || The transaction comes from Dana’s cookie, never from the URL. The state in the URL must equal the one in that transaction.
+[bound] WorkSphere web app --> Dana’s browser : 400 sign-in failed, transaction discarded {ok} @ 400 generic error || A generic message and a fresh sign-in button. The mismatch is logged with a request ID, without the code. ## Dana’s browser holds: no session; transaction deleted
+</script>
+
+<ol>
+  <li><b>Vulnerable assumption.</b> “A request to our callback with a valid code is the end of a sign-in this browser started.”</li>
+  <li><b>Preconditions.</b> Eve can complete half a flow as herself (anyone can sign up) and can make Dana’s browser issue a GET (a link or image on any page). The client does not compare state, or compares it with something other than a value bound to Dana’s browser.</li>
+  <li><b>Demonstration.</b> The three scenes above, with fictional accounts.</li>
+  <li><b>Impact.</b> Dana works inside Eve’s account (login CSRF) or Eve’s external resource is bound to Dana’s account. Data flows to the attacker without any credential being stolen.</li>
+  <li><b>How to test.</b> With two test accounts: start a sign-in as account B, capture its callback URL, then deliver that URL in a browser that has a pending transaction for account A, and in a browser with no transaction at all. Both must fail without creating a session. Also replay a callback that already succeeded: it must fail, because the transaction is single-use.</li>
+  <li><b>Prevention.</b> <span class="claim req">Requirement</span> RFC 9700: clients must prevent CSRF on the callback; one-time state values securely bound to the user agent, or PKCE or nonce where their conditions hold. <span class="claim bp">Best practice</span> Look up the transaction from a <code>__Host-</code> cookie, compare the URL’s state with it in constant time, delete the transaction on first use, expire it after 10 minutes.</li>
+  <li><b>Detection and response.</b> State mismatches are rare for real users (a double-click, a stale tab). A burst of mismatches on one account or from one referrer is worth an alert.</li>
+  <li><b>Residual risk.</b> If state leaks before Dana uses it (for example from the authorization server’s page through <code>Referer</code>), it no longer protects that one attempt. PKCE and nonce, bound to the same transaction, still do. State does nothing against the attacks in rows 2, 5 and 6.</li>
+</ol>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Putting application data in state, such as <code>state=base64(<wbr>{"returnTo":<wbr>"/projects/p_19"})</code>, and trusting it on the way back. State then becomes attacker-controlled input. <span class="claim req">Requirement</span> RFC 9700 §4.7.1: if state carries application data whose integrity matters, the client must protect it against tampering and swapping. WorkSphere keeps state a pure random value and stores <code>returnTo</code> in the server-side transaction.</p></div>
+
+<h2 id="nonce">Attack: missing or incorrect nonce validation</h2>
+<p>Nonce validation fails in four recognizable ways: not compared at all; compared with a constant or a value shared by every user; compared only when the ID token happens to contain one (so an attacker who removes <code>nonce</code> from her own request gets an ID token with none, and it is accepted); and compared after the tokens were already used. RFC 9700 §4.5.3.2 is precise about the last one: a client relying on nonce against code injection must validate it in the ID token from the token endpoint, and must disregard every token until the check succeeds.</p>
+<p>The scenes below isolate the nonce. To do that, they assume a confidential client that relies on nonce instead of PKCE, which RFC 9700 permits with those precautions. In WorkSphere both checks run, so this attack meets two locks.</p>
+
+<script type="text/x-seq" data-id="fig-nonce" data-title="Code injection against a client that relies on nonce" data-caption="The injected code yields a perfectly valid ID token: right issuer, right audience, valid signature. Only the nonce says it belongs to someone else’s attempt, and only if the client compares it before using anything." data-scenes="nocheck=Nonce not compared|check=Nonce compared first">
+actors: Eve’s browser | WorkSphere web app | Identity provider
+note Eve’s browser : holds Dana’s leaked code D_code {err} || Dana’s callback failed on a broken proxy that logged the URL. Eve read the log within the code’s 60 seconds. ## Eve holds: D_code; Dana’s attempt: nonce N_D
+Eve’s browser -> WorkSphere web app : GET /login @ GET /login || Eve starts her own sign-in. Her transaction holds state S_E and nonce N_E. ## Eve’s transaction: state S_E, nonce N_E
+Eve’s browser -> WorkSphere web app : /auth/callback?code=D_code&state=S_E {err} @ callback, D_code {err} || Eve stops her own flow at the redirect and replaces her code with Dana’s. Her own state is untouched, so the state check passes.
+WorkSphere web app -> Identity provider : POST /token D_code + client auth @ D_code + client auth || The web app authenticates correctly: it is the legitimate client. In this scene the identity provider does not enforce PKCE.
+Identity provider --> WorkSphere web app : ID token for Dana, nonce N_D @ ID token, nonce N_D || Signature, iss, aud and exp are all valid. The ID token is real, and it is Dana’s.
+[nocheck] note WorkSphere web app : no nonce comparison {err} || The handler validates the ID token with a library but never passes the expected nonce.
+[nocheck] WorkSphere web app --> Eve’s browser : 303 + session for Dana {err} @ session as Dana {err} || Eve is signed in to WorkSphere as Dana, on Eve’s own machine. ## Eve’s browser holds: a session for Dana
+[check] note WorkSphere web app : N_D is not N_E: discard tokens {ok} || The expected nonce comes from Eve’s transaction. The ID token’s nonce is Dana’s, so every token from this response is thrown away unused.
+[check] WorkSphere web app --> Eve’s browser : 400 sign-in failed {ok} @ 400 || The access and refresh tokens were never stored. The event is logged as a probable injection. ## Eve’s browser holds: no session
+</script>
+
+<p>The four nonce failures, side by side with the test that catches each:</p>
+<table>
+<thead><tr><th>Failure</th><th>What it looks like in code</th><th>Test</th></tr></thead>
+<tbody>
+<tr><th>Not compared</th><td><code>validateIdToken(t)</code> with no expected nonce</td><td>Inject a code from another attempt; expect rejection</td></tr>
+<tr><th>Constant or shared</th><td>A nonce from configuration, or one per server process</td><td>Start two sign-ins; assert the nonces differ and each is 128 bits or more</td></tr>
+<tr><th>Checked only if present</th><td><code>if (claims.nonce &amp;&amp; claims.nonce !== txn.nonce)</code></td><td>Have the test identity provider omit the claim; expect rejection</td></tr>
+<tr><th>Checked too late</th><td>Tokens stored or the session created before the comparison</td><td>On a mismatch, assert no session row and no stored tokens exist</td></tr>
+</tbody>
+</table>
+<p>OIDC Core §15.5.2 suggests a stateless variant for web servers: keep a random value in an HttpOnly cookie and send its hash as the nonce. WorkSphere already has a server-side transaction, so it stores the nonce there instead. Both bind the nonce to the browser, which is the property that matters.</p>
+
+<h2 id="redirect">Redirect URIs: exact matching and the open-redirector chain</h2>
+<p>A <dfn>redirect URI</dfn> is the client endpoint, registered in advance with the authorization server, to which the authorization response (code or error) is delivered through the browser. For a public client it is most of the client’s identity at the front channel: the code will only go where the registration says. That makes the comparison between the requested and registered value the most consequential string comparison in the protocol.</p>
+<p><span class="claim req">Requirement</span> RFC 9700 §2.1: authorization servers must use exact string matching, comparing as in RFC 3986 §6.2.1 (simple string comparison), with one exception: the port of a loopback redirect for native apps (RFC 8252 §7.3). RFC 8252 already required native app registrations to include the full path and be matched exactly. Here is what the matching rules look like against WorkSphere’s registered <code>https://app.worksphere<wbr>.example/<wbr>auth/<wbr>callback</code>:</p>
+<table>
+<thead><tr><th>Requested <code>redirect_uri</code></th><th>Exact match</th><th>Prefix match</th><th>Same host only</th></tr></thead>
+<tbody>
+<tr><td><code>https://app.worksphere<wbr>.example/<wbr>auth/<wbr>callback</code></td><td>Accept</td><td>Accept</td><td>Accept</td></tr>
+<tr><td><code>https://app.worksphere<wbr>.example/<wbr>auth/<wbr>callback/<wbr>../<wbr>../<wbr>go<wbr>?to=https:/<wbr>/<wbr>evil<wbr>.example</code></td><td>Reject</td><td><b>Accept</b>: dot segments resolve to <code>/go</code></td><td><b>Accept</b></td></tr>
+<tr><td><code>https://app.worksphere<wbr>.example/<wbr>auth/<wbr>callbackx</code></td><td>Reject</td><td><b>Accept</b></td><td><b>Accept</b></td></tr>
+<tr><td><code>https://app.worksphere<wbr>.example/<wbr>go<wbr>?to=https:/<wbr>/<wbr>evil<wbr>.example</code></td><td>Reject</td><td>Depends on the prefix</td><td><b>Accept</b></td></tr>
+<tr><td><code>https://app.worksphere<wbr>.example.evil<wbr>.example/<wbr>auth/<wbr>callback</code></td><td>Reject</td><td>Reject</td><td>Accept if the host check is <code>startsWith</code></td></tr>
+<tr><td><code>https://APP.worksphere<wbr>.example/<wbr>auth/<wbr>callback</code></td><td>Reject (strings differ)</td><td>Reject</td><td>Depends on normalization</td></tr>
+</tbody>
+</table>
+<p>Exact matching is easy to implement and easy to reason about: one registered string per callback, compared byte for byte. Its cost is operational. Every environment, every preview deployment and every new callback path is a registration change, which is why teams drift toward wildcards. WorkSphere registers the production and staging callbacks explicitly and gives preview deployments their own client registration, never a wildcard on the production client.</p>
+
+<div class="mcq predict" data-qid="callback-security-p1" data-answer="a">
+<p class="mcq-q">Before you play the next figure: suppose the identity provider used prefix matching on <code>https://app.worksphere<wbr>.example/<wbr></code> for <code>ws-mobile</code>, and the web server still had an old <code>/go?to=</code> redirector that forwards its query string. Eve sends Dana a crafted authorization link with <code>client_id=ws-mobile</code> and a code challenge Eve computed herself. Dana is already signed in at the identity provider. Does PKCE protect Dana?</p>
+<ol class="mcq-opts">
+<li data-key="a">No. Eve built the request, so she chose the challenge and holds its verifier; the code reaches her through the redirector and she redeems it as the public client.<span class="why">Right. PKCE proves that the redeemer is the party that started the flow. Here the attacker started it. Only exact matching of the redirect URI stops the code from leaving.</span></li>
+<li data-key="b">Yes. The verifier is in the WorkSphere app’s memory, not Eve’s.<span class="why">The WorkSphere app never took part. Eve’s own script generated this attempt’s verifier.</span></li>
+<li data-key="c">Yes. The state value would not match.<span class="why">State is checked by the client at its callback. Eve never sends the response to WorkSphere’s app; she redeems the code herself.</span></li>
+<li data-key="d">No, but only because Dana has an existing session; with a password prompt she would notice.<span class="why">A prompt helps only if Dana reads the URL. The page is the real identity provider, so it looks right either way.</span></li>
+</ol>
+</div>
+
+<script type="text/x-seq" data-id="fig-redirect-chain" data-title="Open redirector chain against prefix matching" data-caption="Every random value in this flow belongs to Eve, so state, nonce and PKCE are all satisfied. What fails is the redirect URI comparison, and with exact matching the code never leaves the identity provider." data-scenes="prefix=Prefix matching|exact=Exact matching">
+actors: Dana’s browser | Identity provider | WorkSphere web server | evil.example
+note Dana’s browser : opens Eve’s crafted link {err} || The link is a real <code>id.worksphere.example/authorize</code> URL with <code>client_id=ws-mobile</code>, Eve’s challenge, and <code>redirect_uri=https://app.worksphere.example/go?to=https://evil.example</code>. ## Eve holds: the verifier for her challenge
+Dana’s browser -> Identity provider : GET /authorize?redirect_uri=…/go?to=evil @ /authorize, redirect=/go || The request reaches the identity provider, which compares the requested redirect URI with the registration for ws-mobile.
+[prefix] note Identity provider : starts with the registered prefix: accept {err} || The registered value is treated as a prefix, so any path on app.worksphere.example passes.
+[prefix] Identity provider --> Dana’s browser : 302 /go?to=evil&code=C (SSO, no prompt) {err} @ 302 /go?…code=C {err} || Dana already has a session at the identity provider, so a code for her account is issued without any prompt.
+[prefix] Dana’s browser -> WorkSphere web server : GET /go?to=https://evil.example&code=C @ GET /go + code || The legacy marketing redirector, forgotten since the website moved, receives the code in its query string.
+[prefix] WorkSphere web server --> Dana’s browser : 302 https://evil.example/?code=C {err} @ 302 to evil + code {err} || The redirector forwards the original query string to the target, as it was written to do for campaign tracking.
+[prefix] Dana’s browser -> evil.example : GET /?code=C {err} @ code=C {err} || Eve’s server now holds a code issued for Dana. ## Eve holds: Dana’s code C and the matching verifier
+[prefix] evil.example -> Identity provider : POST /token C + Eve’s verifier, ws-mobile {err} @ C + verifier {err} || A public client needs no secret, and the verifier matches the challenge Eve chose. The identity provider issues Dana’s tokens to Eve.
+[exact] note Identity provider : not an exact registered value: refuse {ok} || The requested redirect URI is not byte-for-byte equal to the registered <code>https://app.worksphere.example/oauth/mobile-callback</code>.
+[exact] Identity provider --> Dana’s browser : 400 error page, no redirect {ok} @ 400, no redirect || No code is issued and nothing is sent to any redirect URI. The attempt is logged with the requested value. ## Eve holds: nothing
+</script>
+
+<p>Two independent mistakes made the chain work: lenient matching at the authorization server and an open redirector at the client’s host. <span class="claim req">Requirement</span> RFC 9700 forbids both: exact matching for the server, and no open redirectors for clients and authorization servers (§2.1, §4.11). Fixing either breaks this chain; WorkSphere fixes both, because each also enables other attacks. The redirector goes, and <code>returnTo</code> on the login and callback paths uses the same-origin check from <x-ref to="sessions"></x-ref>. For implicit-flow clients the chain is worse: browsers reattach a URL fragment to a redirect that has none (RFC 9110 §17.11), so a token in a fragment survives a redirector that forwards nothing. That is one of the leakage routes behind RFC 9700’s advice against implicit (<x-ref to="authorization-code-pkce"></x-ref>).</p>
+<div class="note production"><p><span class="label">In production.</span> The web server that hosts the claimed mobile callback path also serves pages, so it must not contain an open redirector anywhere on the host, not only at the callback path. Add an automated check to the security test suite that requests every route with a <code>to</code>, <code>next</code>, <code>url</code>, <code>returnTo</code> or <code>redirect</code> parameter pointing off-site and asserts that none answers with a redirect to it.</p></div>
+
+<h2 id="mixup">Mix-up attacks and the <code>iss</code> response parameter</h2>
+<p>Today <code>ws-web</code> talks to one authorization server. Leo’s roadmap changes that twice: Orbit Calendar in <x-ref to="third-party-delegated-access"></x-ref>, and later a “bring your own calendar provider” connector where a workspace admin enters any OAuth server’s metadata URL. With the second, anyone who creates a workspace controls an authorization server that <code>ws-web</code> will talk to. That is the precondition for a mix-up attack (RFC 9700 §4.4): the client sends a code from an honest server to the attacker’s token endpoint, because it believes the code came from the attacker’s server.</p>
+<p>The attack works because an authorization response does not, by itself, say who sent it. Both servers redirect to the same callback with <code>code</code> and <code>state</code>, and the client decides where to redeem based on what it stored when the user clicked. Play the attack, then the fix.</p>
+
+<script type="text/x-seq" data-id="fig-mixup" data-title="Mix-up between an honest and a malicious authorization server" data-caption="The client redeems codes where it believes they came from. The iss parameter tells it which server issued the response, so a code from Orbit is never sent to Mallory Cal’s token endpoint." data-scenes="attack=No issuer check|iss=iss compared with the transaction">
+actors: Dana’s browser | WorkSphere web app | Mallory Cal (attacker) | Orbit Calendar
+Dana’s browser -> WorkSphere web app : Connect calendar: Mallory Cal @ connect Mallory Cal || Dana follows Eve’s workspace template, which recommends a calendar provider Eve operates. The transaction records the expected issuer. ## Transaction: issuer Mallory Cal, state S, verifier V
+WorkSphere web app --> Dana’s browser : 303 Mallory Cal /authorize?client_id=ws-at-mallory @ 303 to Mallory Cal || A normal authorization request with Dana’s state and PKCE challenge, addressed to Mallory Cal.
+Dana’s browser -> Mallory Cal (attacker) : GET /authorize @ GET /authorize || The attacker’s server receives the request and does not show a page.
+Mallory Cal (attacker) --> Dana’s browser : 303 Orbit /authorize?client_id=ws-at-orbit {err} @ 303 to Orbit {err} || It swaps in WorkSphere’s client ID at Orbit, and the code challenge from Eve’s own pending connection, then forwards Dana to the real Orbit.
+Dana’s browser -> Orbit Calendar : Dana approves calendar access @ Dana approves || Dana sees a real Orbit consent page for WorkSphere, which she uses daily, and approves it.
+[attack] Orbit Calendar --> Dana’s browser : 302 /integrations/callback?code=O&state=S @ 302 ?code=O || Orbit issues a code for Dana’s calendar and sends it to WorkSphere’s shared callback. There is no iss in this scene.
+[iss] Orbit Calendar --> Dana’s browser : 302 /integrations/callback?code=O&state=S&iss=calendar.example @ 302 ?code=O&iss || The same response, but Orbit names itself with the RFC 9207 iss parameter.
+Dana’s browser -> WorkSphere web app : callback with code O, state S @ callback || State matches Dana’s transaction: this browser did start the flow. Every random value is correct.
+[attack] WorkSphere web app -> Mallory Cal (attacker) : POST /token code=O + verifier V {err} @ code O to Mallory {err} || The transaction says Mallory Cal, so the client redeems Orbit’s code there, handing the attacker the code. ## Eve holds: Dana’s Orbit code O
+[attack] note Mallory Cal (attacker) : Eve injects O into her own session {err} || O is bound to Eve’s challenge, so Eve pastes it into her own Orbit connection at WorkSphere. Eve’s WorkSphere account now reads Dana’s calendar.
+[iss] note WorkSphere web app : iss is calendar.example, expected Mallory Cal: abort {ok} || The issuer in the response differs from the issuer stored in the transaction. The code is discarded and never sent anywhere. ## Eve holds: nothing
+[iss] WorkSphere web app --> Dana’s browser : 400 connection failed, provider flagged @ 400 || Dana sees a failure. The workspace’s custom provider is flagged for review because it forwarded a request to another server.
+</script>
+
+<p>The fix has two parts, both from RFC 9207 and RFC 9700 §4.4.2. First, the client stores, per authorization request, the issuer it sent the request to, bound to the browser (it is in WorkSphere’s transaction record). Second, the authorization server includes its issuer identifier as <code>iss</code> in every authorization response, including errors, and the client compares the received value with the stored one by simple string comparison, rejecting on any mismatch.</p>
+<pre data-lang="http" data-kind="trace" data-title="Discovery says iss is supported; the response carries it">
+GET /.well-known/openid-configuration HTTP/1.1
+Host: id.worksphere.example
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{ "issuer": "https://id.worksphere.example",
+  "authorization_endpoint": "https://id.worksphere.example/authorize",
+  "token_endpoint": "https://id.worksphere.example/token",
+  "pushed_authorization_request_endpoint": "https://id.worksphere.example/par",
+  "code_challenge_methods_supported": ["S256"],
+  "authorization_response_iss_parameter_supported": true, … }
+
+HTTP/1.1 302 Found
+Location: https://app.worksphere.example/auth/callback?code=EXAMPLE-code-8nB2xV5qL0sW3yT6
+    &amp;state=EXAMPLE-st-web-Ty6pQ1nM&amp;iss=https%3A%2F%2Fid.worksphere.example
+</pre>
+<p><span class="claim req">Requirement</span> RFC 9207 §2.4: a client must reject a response without <code>iss</code> from a server that, according to the client’s configuration, supports the parameter; for error responses, it must not assume the error came from the intended server. RFC 9207 also says the iss value is not integrity-protected and does not need to be: an attacker who could rewrite the honest server’s response would already have the code and would not need a mix-up.</p>
+<p>When a server does not send <code>iss</code>, RFC 9700 allows two fallbacks. An OIDC client that receives an ID token in the authorization response can compare that token’s <code>iss</code> claim. Otherwise the client can use a distinct redirect URI per authorization server and check that the response arrived on the one belonging to the stored issuer. RFC 9700 says the distinct-URI defense should be used only if the others are unavailable, because an attacker may register a client at the honest server with the redirect URI meant for the attacker’s server. RFC 8252 §8.10 requires distinct redirect URIs per server for native apps that use more than one.</p>
+<div class="note"><p><span class="label">When mix-up does not apply.</span> A client that can only talk to one authorization server does not need a mix-up defense (RFC 9700 §4.4.2). <code>ws-mobile</code> is such a client today. It checks <code>iss</code> anyway because the identity provider sends it and the check is one line, and because RFC 9207 warns that single-server clients tend to gain a second server later without anyone revisiting their callback.</p></div>
+
+<div class="mcq" data-qid="callback-security-q2" data-answer="b">
+<p class="mcq-q">In the mix-up attack, PKCE was in use and state was checked correctly. Why did neither help?</p>
+<ol class="mcq-opts">
+<li data-key="a">Because the attacker guessed the state value.<span class="why">State matched because Dana’s own browser carried Dana’s own response. Nothing was guessed.</span></li>
+<li data-key="b">Because the client itself sent the code, and the verifier, to the attacker’s token endpoint; every value was correct, only the destination was wrong.<span class="why">Right. State and PKCE answer “is this my attempt” and “who may redeem”. Mix-up attacks the client’s choice of where to redeem, which only the issuer check addresses.</span></li>
+<li data-key="c">Because PKCE does not work with confidential clients.<span class="why">It does, and RFC 9700 recommends it for them. It simply does not address this attack.</span></li>
+<li data-key="d">Because Orbit should have refused a request from Mallory Cal.<span class="why">Orbit saw a normal request from Dana’s browser with WorkSphere’s own client ID. It has no way to know who forwarded it.</span></li>
+</ol>
+</div>
+
+<h2 id="par">Pushed authorization requests</h2>
+<p>Every attack so far has used the fact that the authorization request travels through the browser as a URL: visible, editable, and assembled by whoever writes the link. A <dfn>pushed authorization request</dfn> (PAR, RFC 9126) moves the request to the back channel. The client posts the authorization parameters directly to the authorization server, authenticating as it would at the token endpoint, receives a short-lived single-use <code>request_uri</code>, and sends the browser to the authorization endpoint with only <code>client_id</code> and that reference.</p>
+
+<script type="text/x-seq" data-id="fig-par" data-title="Pushed authorization request for ws-web" data-caption="The authorization request no longer travels through the browser. The front channel carries an opaque, short-lived reference that only an authenticated client could have created, and edits to the URL change nothing." data-scenes="ok=Normal sign-in|tamper=URL edited in the browser|expired=Reference expired">
+actors: Browser | WorkSphere web app | Identity provider
+Browser -> WorkSphere web app : GET /login @ GET /login || Dana clicks Sign in. The web app creates the transaction with state, nonce, verifier and expected issuer, as before. ## Transaction: state S, nonce N, verifier V
+WorkSphere web app -> Identity provider : POST /par + client_assertion + all params @ POST /par || Every authorization parameter goes in the body of a direct, authenticated request. The identity provider validates them now, before any user interaction.
+Identity provider --> WorkSphere web app : 201 request_uri, expires_in 60 @ 201 request_uri || A random, single-use reference bound to ws-web. The identity provider keeps the pushed parameters on its side. ## Identity provider holds: pushed request R, 60 s
+WorkSphere web app --> Browser : 303 /authorize?client_id=ws-web&request_uri=R @ 303 ?request_uri=R || The browser URL contains no scope, redirect URI, state, nonce or challenge, only the client ID and the reference.
+[ok] Browser -> Identity provider : GET /authorize?client_id&request_uri @ GET /authorize || The identity provider loads the pushed request, checks the client ID matches, and marks the reference as used.
+[tamper] Browser -> Identity provider : GET /authorize?…&scope=admin&redirect_uri=evil {err} @ edited URL {err} || A browser extension, or Eve on her own machine, appends parameters to the URL before it is sent.
+[tamper] note Identity provider : use only the pushed parameters {ok} || Under the JAR rules that RFC 9126 builds on, the server uses only the pushed parameters. The appended scope and redirect URI have no effect.
+[expired] Browser -> Identity provider : GET /authorize after 2 minutes @ late GET /authorize || The tab sat in the background, or the reference was copied and replayed later.
+[expired] Identity provider --> Browser : 400 invalid request_uri {err} @ 400 || An expired or used reference is rejected. The web app’s error page offers a fresh sign-in, which pushes a new request. ## Identity provider holds: nothing usable
+[ok tamper] Identity provider --> Browser : 302 /auth/callback?code&state&iss @ 302 ?code&state&iss || From here the flow is unchanged: the same callback, the same checks, the same token request with PKCE and client authentication.
+</script>
+
+<pre data-lang="http" data-kind="trace" data-title="ws-web: pushed authorization request and the front-channel redirect">
+POST /par HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+
+response_type=code
+&amp;client_id=ws-web
+&amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Fauth%2Fcallback
+&amp;scope=openid%20profile%20email%20offline_access%20projects%3Aread%20projects%3Awrite
+&amp;state=EXAMPLE-st-web-Ty6pQ1nM
+&amp;nonce=EXAMPLE-n-web-Zk2rW8cV
+&amp;code_challenge=EXAMPLE-challenge-web-4Gd8Lm1Qx7Tz0Rb3Nc6Hs9Vj2Pw5Ky
+&amp;code_challenge_method=S256
+&amp;client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer
+&amp;client_assertion=eyJhbGciOiJFUzI1NiIs…EXAMPLE
+
+HTTP/1.1 201 Created
+Content-Type: application/json
+Cache-Control: no-cache, no-store
+
+{ "request_uri": "urn:ietf:params:oauth:request_uri:EXAMPLE-r7Kp2Qv9Lx", "expires_in": 60 }
+
+HTTP/1.1 303 See Other
+Location: https://id.worksphere.example/authorize?client_id=ws-web
+    &amp;request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3AEXAMPLE-r7Kp2Qv9Lx
+</pre>
+<p>What PAR gives, precisely, according to RFC 9126:</p>
+<ul>
+  <li><b>Integrity and confidentiality of the request.</b> Parameters cannot be edited in the browser and do not appear in history, logs or <code>Referer</code>.</li>
+  <li><b>Client authentication before the user sees anything.</b> The server knows the request came from <code>ws-web</code>, so a crafted link using <code>client_id=ws-web</code> cannot be built by anyone else. <span class="claim req">Requirement</span> With the RFC 9126 client metadata <code>require_pushed_authorization_requests</code> set for the client, the server refuses non-pushed requests for that client, which removes row 6 of the matrix for <code>ws-web</code> entirely.</li>
+  <li><b>No URL length limits</b> for large requests, such as fine-grained <code>authorization_details</code>.</li>
+  <li><b>Optionally, per-request redirect URIs</b> for authenticated clients (RFC 9126 §2.4). WorkSphere does not use this; it keeps exact registered values.</li>
+</ul>
+<p>What it does not give: protection of the <em>response</em> (the code still comes back through the browser, so PKCE and state still matter), and much for public clients. A public client can push requests, and keeping parameters out of the URL still has value, but anyone can push as <code>ws-mobile</code>, so the server learns nothing about who pushed. <span class="claim trade">Trade-off</span> The costs are an extra back-channel round trip on every sign-in, a new endpoint whose outage blocks every login, and the expired-reference error for slow tabs.</p>
+
+<div class="dtree">
+<h4>Should this client use PAR?</h4>
+<script type="application/json">{"start": "a", "nodes": {"a": {"q": "Does the authorization server offer a PAR endpoint (pushed_authorization_request_endpoint in its metadata)?", "opts": [["Yes", "b"], ["No", "r1"]]},
+"b": {"q": "Can the client authenticate to the authorization server (a confidential client)?", "opts": [["Yes", "c"], ["No, it is a public client", "d"]]},
+"c": {"q": "Do requests carry sensitive or tamper-prone data (high-value scopes, authorization_details, regulated personal data), or must crafted requests with this client ID be impossible?", "opts": [["Yes, any of these", "r2"], ["No, plain sign-in with fixed scopes", "r3"]]},
+"r1": {"r": "Use front-channel requests with exact redirect matching", "body": "<p>Without server support PAR is not an option. Exact redirect URI matching, PKCE, state, nonce and the iss check cover the main attacks. Revisit when the server adds PAR.</p>"},
+"r2": {"r": "Use PAR, and require it for this client", "body": "<p>Set require_pushed_authorization_requests for the client so non-pushed requests are refused. Monitor the PAR endpoint as part of login availability. This is WorkSphere’s choice for ws-web.</p>"},
+"r3": {"r": "PAR is optional; adopt it when it is cheap", "body": "<p>The security gain is real but modest when the request carries nothing sensitive and redirect matching is exact. Adopt it if the identity provider supports it without custom work; otherwise record the decision and its revisit trigger.</p>"},
+"r4": {"r": "Use PAR without client authentication", "body": "<p>PAR still keeps parameters out of URLs and removes length limits, but provides no assurance about who pushed. PKCE and claimed redirect URIs remain the main protections.</p>"},
+"r5": {"r": "Keep front-channel requests", "body": "<p>For a public client with ordinary requests, PAR adds a round trip and a dependency for little gain. This is WorkSphere’s choice for ws-mobile today.</p>"},
+"d": {"q": "Do requests exceed URL limits or carry data that should not appear in browser history?", "opts": [["Yes", "r4"], ["No", "r5"]]}}}</script>
+<p class="dt-static">Use PAR when the server supports it and the client can authenticate, especially when requests carry sensitive data or crafted requests must be impossible; for a public client with ordinary requests, front-channel requests with PKCE and exact redirect matching are usually enough.</p>
+</div>
+
+<div class="note brief"><p><span class="label">ADR-005: Callback validation and authorization request hardening.</span> Context: Nina’s review of the first callback handler; a second and third authorization server on the roadmap for ws-web; the identity provider supports RFC 9207 and RFC 9126. Decision: (1) every client keeps a server-side or in-memory transaction per attempt holding state, nonce, verifier, expected issuer, redirect URI and validated returnTo, found only through a browser-bound handle and deleted on first use; (2) every callback checks state, then iss, then error, then exchanges the code with the transaction’s verifier and validates the ID token’s nonce before using any token; (3) the integrations callback uses a distinct redirect URI per provider as a fallback for providers that do not send iss; (4) ws-web uses PAR, with require_pushed_authorization_requests set for its registration; ws-mobile does not use PAR for now; (5) codes and state are redacted from all logs. Consequences: one extra round trip per web sign-in; login availability now includes the PAR endpoint; crafted authorization links for ws-web stop working. Revisit when: the identity provider’s PAR endpoint shows availability problems, ws-mobile needs to send sensitive request data, or the bring-your-own-provider connector ships (then iss support becomes a registration requirement for custom providers).</p></div>
+
+<h2 id="handler">The callback handler, wrong and right</h2>
+<p>Here is the first draft that started the chapter. It is short, it works for honest users, and each marked line is one of the attacks above.</p>
+<pre data-lang="ts" data-kind="flawed" data-title="routes/auth-callback.ts: first draft">
+app.get('/auth/callback', async (req, res) => {
+  logger.info('oauth callback', { url: req.originalUrl });               // ✗ writes code and state to the access log
+  const { code, returnTo } = req.query as Record&lt;string, string&gt;;      // ✗ state is never read
+  const txn = await txns.findByState(String(req.query.state ?? ''));     // ✗ found by URL, not bound to this browser
+  const tokens = await idp.exchangeCode({
+    code,
+    codeVerifier: txn?.codeVerifier ?? '',                                // ✗ empty verifier if no transaction
+    redirectUri: String(req.query.redirect_uri ?? CALLBACK),              // ✗ redirect URI taken from the request
+  });
+  const claims = await idp.validateIdToken(tokens.id_token);              // ✗ no expected nonce, no iss check on the response
+  const s = await createSession(claims.sub, claims.amr, req.get('user-agent') ?? '');
+  setSessionCookie(res, s.id);
+  res.redirect(303, returnTo || '/');                                     // ✗ open redirect after login
+});
+</pre>
+<p>Why each line is wrong: the log line puts a live code (and state) into a system many people and tools can read, which is how the Stage 11 incident will start; reading no state, or finding the transaction by the state in the URL, is the forged-callback bug from the second scene; an empty verifier hides a missing transaction instead of failing; the redirect URI must be the one sent in this attempt’s request, not a value from the attacker’s URL; the ID token’s nonce and the response’s <code>iss</code> are not compared; and <code>returnTo</code> from the query string is an open redirect at the most trusted moment of the session.</p>
+<pre data-lang="ts" data-kind="fixed" data-title="routes/auth-callback.ts: bound, single-use, fail closed">
+import { createHash, timingSafeEqual } from 'node:crypto';
+
+const ISSUER = 'https://id.worksphere.example';   // from discovery; RFC 9207 support recorded per issuer
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+const same = (a: string, b: string) => a.length === b.length &amp;&amp; timingSafeEqual(Buffer.from(a), Buffer.from(b));
+const one = (v: unknown) => (typeof v === 'string' &amp;&amp; v.length &lt;= 2048 ? v : undefined); // ✓ one string, bounded
+
+app.get('/auth/callback', async (req, res) => {
+  res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });   // ✓ the URL holds a code
+  const handle = req.cookies['__Host-ws_txn'];
+  res.append('Set-Cookie', clearedTxnCookie());
+  const txn = handle ? await txns.take(sha256(handle)) : null;                   // ✓ from the browser, deleted on read
+  const state = one(req.query.state), iss = one(req.query.iss);
+  const code = one(req.query.code), error = one(req.query.error);
+
+  if (!txn || txn.expiresAt &lt; Date.now()) return fail(req, res, 'no_transaction');
+  if (!state || !same(state, txn.state)) return fail(req, res, 'state_mismatch');  // ✓ CSRF: bound to this browser
+  if (txn.issuerSendsIss ? iss !== txn.issuer : iss !== undefined &amp;&amp; iss !== txn.issuer)
+    return fail(req, res, 'issuer_mismatch');                                    // ✓ RFC 9207 §2.4: mix-up
+  if (error) return fail(req, res, 'authorization_error', { error });            // after state and iss, never trusted further
+  if (!code) return fail(req, res, 'no_code');
+
+  const tokens = await idp.exchangeCode({                                        // private_key_jwt inside the client
+    code, codeVerifier: txn.codeVerifier, redirectUri: txn.redirectUri,          // ✓ values from this attempt only
+  });
+  const id = await idp.validateIdToken(tokens.id_token, {                        // Chapter 15: signature, iss, aud, exp
+    expectedNonce: txn.nonce,                                                    // ✓ nonce compared, required
+  });                                                                            // throws before any token is stored
+
+  const session = await regenerateSession(req, res, {                           // Chapter 5: new ID at login
+    userId: id.sub, authTime: id.auth_time, amr: id.amr,
+  });
+  await tokenVault.storeForSession(session.idHash, tokens);                      // tokens stay server-side
+  audit.log('login.success', { reqId: req.id, userId: id.sub, client: 'ws-web' }); // ✓ no code, no tokens
+  res.redirect(303, safeReturnTo(txn.returnTo));                                 // ✓ same-origin path, validated at /login
+});
+
+function fail(req: Req, res: Res, reason: string, extra: Record&lt;string, string&gt; = {}) {
+  audit.log('login.callback_rejected', { reqId: req.id, reason, ...extra });     // reason only, never the URL
+  return res.status(400).render('login-failed', { retry: '/login' });            // one message for every reason
+}
+</pre>
+<p><b>Assumptions and configuration.</b> <code>idp</code> wraps a maintained, certified OpenID relying-party library; WorkSphere does not hand-write JWT verification. <code>txns.take</code> deletes and returns the row in one statement, so two concurrent callbacks cannot both succeed. The login route creates the transaction with 256-bit random state, nonce and verifier, a 10-minute expiry, the expected issuer from discovery and a <code>returnTo</code> already passed through <code>safeReturnTo</code>, and sets <code>__Host-ws_txn</code> with <code>Secure; HttpOnly; SameSite=Lax; Path=/</code>. Lax, not Strict, because a callback from an authorization server on another site (Orbit) is a cross-site top-level navigation. The access log is configured to drop query strings on <code>/auth/callback</code> and <code>/oauth/mobile-callback</code>, and the logger redacts keys named <code>code</code>, <code>state</code>, <code>code_verifier</code> and anything ending in <code>token</code>. <b>Left out:</b> rate limiting of the callback, metrics per rejection reason, and the integrations callback, which follows the same pattern with a per-provider redirect URI.</p>
+<p>Why the order of checks is state, then iss, then error: an error response is still an authorization response. RFC 9207 says a client must not assume an error came from the intended server, and a forged error is a cheap way to probe or annoy. Checking that the response belongs to this browser and this server first means nothing in the URL is acted on until both are known.</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="test/auth-callback.test.ts">
+describe('GET /auth/callback', () => {
+  it('rejects a callback with no transaction cookie', async () =>
+    expectRejected(await callback({ cookie: null, state: 's', code: 'c', iss: ISSUER }), 'no_transaction'));
+  it('rejects a state from another browser’s transaction', async () => {
+    const a = await startLogin(), b = await startLogin();
+    expectRejected(await callback({ cookie: a.cookie, state: b.state, code: 'c', iss: ISSUER }), 'state_mismatch');
+  });
+  it('rejects a replayed callback (single-use transaction)', async () => {
+    const a = await startLogin(); const ok = await completeLogin(a);
+    expectRejected(await callback({ ...ok.callbackParams, cookie: a.cookie }), 'no_transaction');
+  });
+  it('rejects a missing or different iss', async () => {
+    for (const iss of [undefined, 'https://cal.mallory.example']) {
+      const a = await startLogin();
+      expectRejected(await callback({ cookie: a.cookie, state: a.state, code: 'c', iss }), 'issuer_mismatch');
+    }
+  });
+  it('rejects an ID token whose nonce belongs to another attempt, and stores nothing', async () => {
+    const a = await startLogin(), b = await startLogin();
+    const res = await callback({ cookie: a.cookie, state: a.state, iss: ISSUER, code: await codeFor(b) });
+    expectRejected(res, 'invalid_grant_or_nonce');
+    expect(await db.sessions.countForUser(TEST_USER)).toBe(0);
+    expect(await tokenVault.count()).toBe(0);
+  });
+  it('ignores an off-site returnTo', async () => {
+    const a = await startLogin({ returnTo: '//evil.example' });
+    expect((await completeLogin(a)).headers.location).toBe('/');
+  });
+  it('never writes code or state to logs', async () => {
+    const a = await startLogin(); await completeLogin(a);
+    expect(capturedLogs()).not.toContain(a.code);
+    expect(capturedLogs()).not.toContain(a.state);
+  });
+});
+</pre>
+
+<h2 id="pkce-failures">PKCE implementation failures on the client</h2>
+<p><x-ref to="authorization-code-pkce"></x-ref> showed the server-side failures: a lax server that skips the check, and the downgrade. The client can break PKCE too, in ways no server can detect, because they all produce well-formed requests.</p>
+<table>
+<thead><tr><th>Failure</th><th>Why it breaks PKCE</th><th>How to test</th><th>Fix</th></tr></thead>
+<tbody>
+<tr><th><code>plain</code> method</th><td>The challenge in the URL is the verifier, so anyone who sees the request can redeem the code (RFC 7636 §7.2)</td><td>Assert every authorization request has <code>code_challenge_method=S256</code></td><td>S256 only; server configured to refuse plain</td></tr>
+<tr><th>Method omitted</th><td>Defaults to <code>plain</code>; the server compares a hash with the verifier and the flow fails, inviting a switch to plain</td><td>Same assertion; and a server test that a missing method is refused</td><td>Always send the method</td></tr>
+<tr><th>Verifier reused</th><td>One leaked verifier unlocks every code for that install or server; RFC 9700 asks servers to detect constant challenges</td><td>Start two flows, assert the challenges differ</td><td>Fresh 32 random bytes per authorization request</td></tr>
+<tr><th>Not bound to the browser</th><td>A forged callback retrieves the attacker’s verifier (the “looked up by URL state” scene); PKCE then protects the attacker’s flow</td><td>The cross-transaction test in the callback suite</td><td>Load the verifier only from the browser-bound transaction</td></tr>
+<tr><th>Weak randomness</th><td><code>Math.random</code> or a timestamp makes the verifier guessable</td><td>Code review rule; lint for <code>Math.random</code> in auth code</td><td><code>crypto.getRandomValues</code> or <code>randomBytes(32)</code></td></tr>
+<tr><th>Verifier logged</th><td>Debug logs of the token request body expose verifier and, worse, tokens</td><td>Log-capture test, as above</td><td>Redact request bodies to the token endpoint entirely</td></tr>
+</tbody>
+</table>
+<p>The last row is not hypothetical in this book. In <x-ref to="credential-compromise"></x-ref> a mobile HTTP client’s debug log of a token request ends up in a third-party log aggregator. The same redaction rule would have kept the refresh token out of it.</p>
+
+<div class="mcq" data-qid="callback-security-q3" data-answer="d">
+<p class="mcq-q">The identity provider sends <code>iss</code> and advertises <code>authorization_<wbr>response_<wbr>iss_<wbr>parameter_<wbr>supported: true</code>. A callback arrives with correct state and a code, but no <code>iss</code>. What should <code>ws-web</code> do?</p>
+<ol class="mcq-opts">
+<li data-key="a">Accept it: <code>iss</code> is optional in OAuth.<span class="why">It is optional for servers to support, but once a client knows a server supports it, RFC 9207 requires rejecting responses without it.</span></li>
+<li data-key="b">Accept it, because state already proves the response is genuine.<span class="why">State proves this browser started the flow. It says nothing about which server answered, which is the mix-up question.</span></li>
+<li data-key="c">Exchange the code, then check <code>iss</code> in the ID token.<span class="why">By then the code has been sent to a token endpoint, which is what a mix-up attack wants. The check must happen before the exchange.</span></li>
+<li data-key="d">Reject it before exchanging the code.<span class="why">Right. RFC 9207 §2.4: clients must reject responses without iss from servers that support it, and must not proceed with the grant.</span></li>
+</ol>
+</div>
+
+<div class="exercise" data-best="c">
+<h4>Mix-up defense for the calendar connectors</h4>
+<p>The integrations callback will serve Orbit Calendar (supports PKCE, does not send <code>iss</code>, publishes RFC 8414 metadata) and, later, providers that workspace admins configure by metadata URL. Requirements: no code from one provider may ever be redeemed at another; adding a provider must not need a deploy; Nina wants the defense to keep working if a custom provider turns out to be malicious.</p>
+<ol class="ex-options">
+<li data-key="a">One shared callback, state and PKCE on every request.<div class="ex-note">State and PKCE are correct and necessary, but the mix-up scene shows both pass during the attack. Fails the first requirement as soon as one provider is malicious.</div></li>
+<li data-key="b">A distinct redirect URI per provider, checked against the transaction.<div class="ex-note">Works with Orbit today and needs no server support. RFC 9700 says it should be used only if issuer-based defenses are unavailable, because an attacker can register a client at an honest server using the URI meant for the attacker’s server; it also needs a registration at each provider for each URI.</div></li>
+<li data-key="c">Store the expected issuer per transaction; require <code>iss</code> for providers whose metadata advertises it; use per-provider redirect URIs as the fallback for providers that do not, such as Orbit today; make <code>iss</code> support a requirement for admin-configured providers.<div class="ex-note">Follows RFC 9700’s order of preference and degrades predictably. Costs: per-provider configuration state, and a policy decision that excludes some providers from the self-service connector.</div></li>
+<li data-key="d">Use PAR for every provider.<div class="ex-note">PAR protects the request, not the response, and many providers do not offer it. It does not tell the client who issued the code it received.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>The issuer check is the defense RFC 9700 prefers and RFC 9207 standardizes, and it does not depend on the honest provider’s registration hygiene. Per-provider redirect URIs cover the providers that cannot send <code>iss</code> yet. Requiring <code>iss</code> for self-service providers keeps the open-ended part of the system on the strong defense.</p>
+<h5>When this changes</h5>
+<p>If the connector stayed limited to a fixed, vetted list of providers that WorkSphere configures itself, the threat model loses the attacker-controlled server and option B alone would be defensible. If a provider returns an ID token in the authorization response, its <code>iss</code> claim can serve as the issuer check (RFC 9207 §4).</p>
+<h5>Common interview mistakes</h5>
+<p>Claiming state or PKCE prevents mix-up; storing only the authorization endpoint URL instead of the issuer (RFC 9700 notes an attacker can declare an honest authorization endpoint with its own token endpoint); checking <code>iss</code> after the token exchange.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “Mix-up only matters once a client talks to more than one authorization server. Then I bind the expected issuer to each transaction and compare the RFC 9207 <code>iss</code> response parameter before redeeming anything. For servers that don’t send it, I fall back to a distinct redirect URI per server. State and PKCE don’t help here, because the client itself is tricked into sending the code to the wrong token endpoint.”</p></div>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="authorization-code-pkce"></x-ref>: the full flow and the server-side PKCE checks this chapter builds on.</li>
+<li><x-ref to="openid-connect"></x-ref>: ID token validation, which the callback calls before checking the nonce.</li>
+<li><x-ref to="sessions"></x-ref>: login CSRF, open redirects and session regeneration, reused here at the callback.</li>
+<li><x-ref to="third-party-delegated-access"></x-ref>: Orbit Calendar, where mix-up and per-provider callbacks become real.</li>
+<li><x-ref to="oauth-token-failures"></x-ref>: the full catalog of OAuth failures, including authorization code injection, with tests.</li>
+<li><x-ref to="testing-and-observability"></x-ref>: redaction, correlation IDs and the callback rejection metrics.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>State protects the client’s callback against responses it did not ask for; nonce binds the ID token to the attempt; PKCE binds the code to its originator. Different messages, different checkers, different attackers.</li>
+<li>All three must be per attempt and bound to the user’s browser. A transaction found by the state in the URL defeats state and PKCE together.</li>
+<li>None of them stops mix-up or an attacker-built request. Those need the RFC 9207 <code>iss</code> check and exact redirect URI matching.</li>
+<li>Exact string matching of redirect URIs is a requirement of RFC 9700; open redirectors anywhere on the client’s host turn lenient matching into code theft.</li>
+<li>Once a nonce is sent, the ID token must carry it and the client must compare it before using any token.</li>
+<li>PAR moves the request to an authenticated back channel; it is most valuable for confidential clients and does not protect the response.</li>
+<li>A correct callback checks state, then iss, then error, exchanges with this attempt’s verifier and redirect URI, checks the nonce, and logs reasons, never codes.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>RFC 9700 lets a client rely on PKCE for CSRF protection. Under what condition, and why does WorkSphere still send state?</summary><p>Only if the client has made sure the authorization server supports PKCE; if it does not, state or nonce must be used. WorkSphere sends state anyway because it costs nothing, covers plain OAuth integrations where PKCE support may vary, and keeps the callback safe if a server-side PKCE setting regresses.</p></details>
+<details><summary>Why must the transaction be found through a cookie rather than through the state value in the URL?</summary><p>The URL is controlled by whoever made the browser request it. If the URL’s state selects the transaction, an attacker’s state selects the attacker’s transaction, which then “matches” and supplies the attacker’s verifier and nonce. Binding means the browser’s own handle selects the transaction and the URL’s values are compared against it.</p></details>
+<details><summary>In the open-redirector chain, every random value belonged to Eve. Which single control would have stopped the attack, and which other control would also have broken the chain?</summary><p>Exact redirect URI matching at the identity provider stops it: the crafted redirect URI is not the registered string. Removing the open redirector on <code>app.worksphere.example</code> also breaks this chain, though other lenient-matching attacks would remain.</p></details>
+<details><summary>Why does RFC 9207 not require the <code>iss</code> response parameter to be signed?</summary><p>In a mix-up the client receives the honest server’s unmodified response. An attacker able to modify that response in transit would already have the code and would not need a mix-up, so integrity protection adds nothing against this attack.</p></details>
+<details><summary>A developer adds PAR to <code>ws-mobile</code> and argues the app no longer needs PKCE because the request is now protected. What is wrong with the argument?</summary><p>PAR protects the request, not the response. The code still returns through the browser and the operating system’s link routing, where interception happens. Also, as a public client, ws-mobile cannot authenticate the push, so anyone can create pushed requests in its name. PKCE remains mandatory for public clients.</p></details>
+<details><summary>The callback rejects an authorization response because <code>iss</code> differs from the transaction’s issuer. What should it log, and what should the user see?</summary><p>Log the request ID, the reason (<code>issuer_mismatch</code>), the expected issuer and the received one, and the provider or workspace involved; never the code or state. The user sees the same generic failure as for every other rejection, with a way to start again, and the provider is flagged for review.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Torsten Lodderstedt, John Bradley, Andrey Labunets and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025. §2.1 exact matching, open redirectors, CSRF and mix-up requirements; §4.1 redirect URI attacks; §4.4 mix-up; §4.5 code injection and nonce; §4.7 CSRF; §4.11 open redirection.</li>
+<li>Karsten Meyer zu Selhausen and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9207">RFC 9207: OAuth 2.0 Authorization Server Issuer Identification</a>, March 2022.</li>
+<li>Torsten Lodderstedt, Brian Campbell, Nat Sakimura, Dave Tonge and Filip Skokan, <a href="https://www.rfc-editor.org/rfc/rfc9126">RFC 9126: OAuth 2.0 Pushed Authorization Requests</a>, September 2021.</li>
+<li>Nat Sakimura, John Bradley and Michael Jones, <a href="https://www.rfc-editor.org/rfc/rfc9101">RFC 9101: The OAuth 2.0 Authorization Framework: JWT-Secured Authorization Request (JAR)</a>, August 2021. §6.3: only the parameters in the request object are used.</li>
+<li>Nat Sakimura et al., <a href="https://openid.net/specs/openid-connect-core-1_0.html">OpenID Connect Core 1.0</a>. The nonce parameter, ID token validation, §15.5.2 nonce implementation notes.</li>
+<li>Dick Hardt (ed.), <a href="https://www.rfc-editor.org/rfc/rfc6749">RFC 6749: The OAuth 2.0 Authorization Framework</a>, October 2012. The state parameter, redirect URI rules, error responses.</li>
+<li>Nat Sakimura, John Bradley and Naveen Agarwal, <a href="https://www.rfc-editor.org/rfc/rfc7636">RFC 7636: Proof Key for Code Exchange by OAuth Public Clients</a>, September 2015. Default method, §7.2 plain.</li>
+<li>William Denniss and John Bradley, <a href="https://www.rfc-editor.org/rfc/rfc8252">RFC 8252: OAuth 2.0 for Native Apps</a>, October 2017. §8.4 exact matching for native apps, §8.9 state, §8.10 mix-up.</li>
+<li>Torsten Lodderstedt, Mark McGloin and Phil Hunt, <a href="https://www.rfc-editor.org/rfc/rfc6819">RFC 6819: OAuth 2.0 Threat Model and Security Considerations</a>, January 2013. §4.4.1.8 CSRF on the redirect URI.</li>
+</ol></section>

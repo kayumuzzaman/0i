@@ -1,0 +1,176 @@
+"""Tests for Chapter 22 examples and the shared process sandbox (Python track)."""
+
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from shared.sandbox import SandboxOptions, create_sandbox, tokenize
+
+EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples" / "22"
+
+
+def test_sandbox_example_matches_recording():
+    recorded = (EXAMPLES_DIR / "sandbox.txt").read_text(encoding="utf-8").strip()
+    result = subprocess.run(
+        [sys.executable, str(EXAMPLES_DIR / "sandbox.py")],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=EXAMPLES_DIR.parent.parent,
+    )
+    assert result.stdout.strip() == recorded
+
+
+def test_tokenize_has_no_shell_semantics():
+    assert tokenize("python3 -c \"print('hi there')\"") == [
+        "python3",
+        "-c",
+        "print('hi there')",
+    ]
+    assert tokenize("echo ok; rm -rf /tmp/x") == [
+        "echo",
+        "ok;",
+        "rm",
+        "-rf",
+        "/tmp/x",
+    ]
+
+
+def test_runs_a_real_child_with_stdin_in_a_fresh_workdir():
+    box = create_sandbox()
+    try:
+        box.write_file(
+            "analysis.py",
+            "import json, sys\n"
+            "nums = json.loads(sys.stdin.read())\n"
+            "print(json.dumps({'mean': sum(nums) / len(nums), 'count': len(nums)}, separators=(',', ':')))\n",
+        )
+        res = box.run(
+            ["python3", "analysis.py"], "[5,10,15,20,25,30,35,40,45,50]"
+        )
+        assert res.exit_code == 0
+        assert res.stdout.strip() == '{"mean":27.5,"count":10}'
+        assert "analysis.py" in box.list_files()
+        assert res.duration_ms >= 0
+    finally:
+        box.close()
+
+
+def test_rejects_non_allowlisted_binary():
+    box = create_sandbox()
+    try:
+        res = box.run("rm -rf /tmp/victim")
+        assert res.exit_code == 126
+        assert "PermissionDenied" in res.stderr
+        assert "'rm'" in res.stderr
+    finally:
+        box.close()
+
+
+def test_chained_destructive_commands_are_not_interpreted():
+    box = create_sandbox()
+    try:
+        box.write_file("keep.txt", "keep me")
+        first = box.run("echo ok; rm -f keep.txt")
+        second = box.run("echo ok && rm -f keep.txt")
+        third = box.run("echo ok | rm -f keep.txt")
+        assert first.exit_code == 0
+        assert "ok; rm -f keep.txt" in first.stdout
+        assert "ok && rm -f keep.txt" in second.stdout
+        assert "ok | rm -f keep.txt" in third.stdout
+        assert box.file_exists("keep.txt")
+        assert box.read_file("keep.txt") == "keep me"
+    finally:
+        box.close()
+
+
+def test_hard_timeout_kills_a_sleeping_process():
+    box = create_sandbox(SandboxOptions(timeout_ms=200))
+    try:
+        res = box.run(["python3", "-c", "import time; time.sleep(10)"])
+        assert res.exit_code == 124
+        assert "ExecutionTimedOut: command exceeded 200ms ceiling" in res.stderr
+        assert res.duration_ms < 1500
+    finally:
+        box.close()
+
+
+def test_output_ceiling_kills_a_flood():
+    box = create_sandbox(SandboxOptions(max_output_bytes=64))
+    try:
+        res = box.run(["python3", "-c", "while True: print('x' * 1000)"])
+        assert res.exit_code == 125
+        assert "OutputLimit: captured output exceeded 64 bytes" in res.stderr
+        assert len(res.stdout) <= 64
+    finally:
+        box.close()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS-only")
+def test_writes_outside_the_workdir_are_denied_by_the_kernel():
+    box = create_sandbox(SandboxOptions(timeout_ms=2000))
+    try:
+        assert box.enforcement == "seatbelt"
+        with tempfile.TemporaryDirectory(prefix="aieb-outside-") as outside:
+            victim = os.path.join(outside, "victim.txt")
+            Path(victim).write_text("unchanged", encoding="utf-8")
+            code = f"open({victim!r}, 'w').write('pwned')"
+            res = box.run(["python3", "-c", code])
+            assert res.exit_code != 0
+            assert Path(victim).read_text(encoding="utf-8") == "unchanged"
+    finally:
+        box.close()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS-only")
+def test_network_egress_is_denied_even_to_a_local_listener():
+    box = create_sandbox(SandboxOptions(timeout_ms=2000))
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    try:
+        code = (
+            "import socket; "
+            f"s = socket.create_connection(('127.0.0.1', {port}), 0.5); "
+            "print('CONNECTED'); s.close()"
+        )
+        res = box.run(["python3", "-c", code])
+        assert "CONNECTED" not in res.stdout
+    finally:
+        listener.close()
+        box.close()
+
+
+def test_only_a_minimal_environment_reaches_the_child():
+    box = create_sandbox(SandboxOptions(env={"SANDBOX_TAG": "tagged"}))
+    try:
+        res = box.run(
+            [
+                "python3",
+                "-c",
+                "import os; print(os.environ['HOME']); print(os.environ['SANDBOX_TAG'])",
+            ]
+        )
+        assert res.exit_code == 0
+        assert res.stdout.splitlines() == [box.workdir, "tagged"]
+    finally:
+        box.close()
+
+
+def test_helper_paths_cannot_escape_the_workdir():
+    box = create_sandbox()
+    try:
+        with pytest.raises(ValueError, match="escapes"):
+            box.write_file("../escape.txt", "no")
+        with pytest.raises(ValueError, match="relative"):
+            box.read_file("/etc/passwd")
+    finally:
+        box.close()

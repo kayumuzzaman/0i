@@ -1,0 +1,490 @@
+<!--meta
+{ "description": "Refresh token rotation traced on the wire, reuse detection and token-family revocation with the concurrency and grace-window problems, RFC 7009 revocation, RFC 7662 introspection, a full comparison of revocation lists, short lifetimes and introspection, and how WorkSphere makes disablement reach every token, with an honest table of what is immediate and what is not.",
+  "lede": "Chapter 22 showed that disabling Omar ended one of his three credentials. This chapter builds the rest: refresh tokens that rotate and betray their own theft, revocation and introspection endpoints, a pushed list of revoked subjects for the endpoints where seconds matter, and the decisions WorkSphere records. It ends with the number every architecture should be able to state: how long access survives after someone presses Disable.",
+  "stage": "stage 5",
+  "updated": "2026-10-27" }
+-->
+
+<h2 id="why">What the identity provider has to know</h2>
+<p><x-ref to="access-id-refresh-tokens"></x-ref> left WorkSphere with four steps of the incident sequence still open: alternatives, criteria, decisions, consequences. The alternatives on the table when the team met:</p>
+<ul>
+  <li><b>Keep the current design</b> and add a runbook: support revokes the grant in the identity provider’s console after every disablement. It costs nothing to build and depends on a person remembering, at 14:02 and at 03:00.</li>
+  <li><b>Make disablement reach the identity provider</b> and revoke refresh tokens there. It stops the chain of refreshes; the last access token still lives out its lifetime.</li>
+  <li><b>Shorten access tokens.</b> Useless alone (<x-ch to="access-id-refresh-tokens"></x-ch>’s prediction), useful with the item above.</li>
+  <li><b>Rotate refresh tokens</b> so a copied one is detected when two parties use it.</li>
+  <li><b>Check revocation at the API</b>: a revocation list, or introspection on every request.</li>
+</ul>
+<p>The criteria Daniel wrote on the board: a stated worst case per endpoint class that Globex and Acme can put in a contract; no new per-request dependency for ordinary reads, which carry most of the 2,000 requests a second; load the identity provider can serve; what each part costs a team of five to run; and RFC 9700, which sets a floor for public clients like <code>ws-mobile</code>.</p>
+<div class="dialogue">
+<p data-who="Daniel">What would make us revisit whatever we pick?</p>
+<p data-who="Nina">A customer asking for seconds on every endpoint. Or an outage at the identity provider that takes the API with it. I want both written down before we decide.</p>
+</div>
+
+<h2 id="rotation">The refresh protocol, with rotation</h2>
+<p>A refresh request is a token request with <code>grant_type=refresh_token</code> (RFC 6749 §6). For a confidential client the server MUST authenticate the client and check that the refresh token was issued to it. <code>ws-mobile</code> is a public client and has no secret, so possession of the refresh token is all it shows. RFC 6749 §10.4 already says that when client authentication is not possible the server SHOULD “deploy other means to detect refresh token abuse”, and names rotation as the example.</p>
+<p><span class="claim req">Requirement</span> RFC 9700 §4.14.2 turns that into a rule: for public clients, authorization servers MUST use sender-constrained refresh tokens or refresh token rotation. WorkSphere chooses rotation now and adds sender-constraining with DPoP in <x-ref to="sender-constrained-tokens"></x-ref>; the two complement each other.</p>
+<p><dfn>Refresh token rotation</dfn> means the authorization server issues a new refresh token with every refresh response and invalidates the one that was presented, while remembering that the two belong to the same grant. The chain of tokens descended from one login is a <b>family</b>. RFC 6749 §6 already allows it: the server MAY issue a new refresh token, and then the client MUST discard the old one.</p>
+<pre data-lang="http" data-kind="trace" data-title="A refresh with rotation (ws-mobile, after Stage 5)">
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=refresh_token&amp;refresh_token=EXAMPLE-rt1-NOT-REAL&amp;client_id=ws-mobile
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{
+  "access_token": "eyJhbGciOiJFUzI1NiIs…EXAMPLE",
+  "token_type": "Bearer",
+  "expires_in": 300,
+  "refresh_token": "EXAMPLE-rt2-NOT-REAL",
+  "scope": "openid offline_access projects:read projects:write"
+}
+</pre>
+<p>Notice what is absent. No <code>scope</code> parameter in the request, so the grant’s original scope applies; a request for more MUST be refused (RFC 6749 §6). No ID token in the response: OpenID Connect Core §12.2 makes it optional, and WorkSphere’s provider omits it. And the new refresh token’s scope MUST equal the old one’s. A reused token gets this instead:</p>
+<pre data-lang="http" data-kind="trace" data-title="The same request a second time, outside the grace window">
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=refresh_token&amp;refresh_token=EXAMPLE-rt1-NOT-REAL&amp;client_id=ws-mobile
+
+HTTP/1.1 400 Bad Request
+Content-Type: application/json
+Cache-Control: no-store
+
+{ "error": "invalid_grant" }
+</pre>
+<p><code>invalid_grant</code> is RFC 6749 §5.2’s answer for a refresh token that is “invalid, expired, revoked … or was issued to another client”. It deliberately does not say which. Step through the four scenes: normal rotation, a replayed copy, two legitimate requests at once, and a response lost on a bad network.</p>
+
+<script type="text/x-seq" data-id="fig-rotation" data-title="Refresh token rotation and reuse detection" data-caption="Rotation makes a copied refresh token detectable the moment both copies are used. The server cannot tell which user was the thief, so it revokes the family. The grace window exists so that ordinary concurrency and lost responses do not look like theft." data-scenes="normal=Normal rotation|replay=Old token replayed|race=Concurrent refresh|lost=Lost response">
+actors: Mobile app | Eve | Identity provider | Token store*
+[normal] Mobile app -> Identity provider : POST /token refresh_token=RT1 @ refresh with RT1 || Five minutes after the last refresh, the access token is about to expire. The app sends the refresh token it holds. ## App holds: RT1; Family F: RT1 active
+[normal] Identity provider -> Token store : RT1 active: mark used, add RT2 @ rotate RT1 to RT2 || One transaction marks RT1 used and records RT2 as its child in family F. The store keeps hashes, never the tokens. ## Family F: RT1 used, RT2 active
+[normal] Identity provider --> Mobile app : AT2 + RT2 {ok} @ AT2 + RT2 || A new access token and a new refresh token. RT1 is now worth nothing to anyone, including the app.
+[normal] note Mobile app : save RT2 in the keystore, then use AT2 || Order matters: if the app crashed after using AT2 but before saving RT2, its next refresh would present RT1 and look like a replay. ## App holds: RT2
+[replay] note Eve : copied RT1 from a crash report {err} || A test build’s crash reporter uploaded a refresh request body. Eve has RT1; the app still has it too. ## Eve holds: RT1; App holds: RT1; Family F: RT1 active
+[replay] Mobile app -> Identity provider : refresh with RT1 @ refresh with RT1 || The app refreshes first, as it does every five minutes while in use.
+[replay] Identity provider --> Mobile app : AT2 + RT2 @ AT2 + RT2 || Normal rotation. Nothing looks wrong yet. ## App holds: RT2; Family F: RT1 used, RT2 active
+[replay] Eve -> Identity provider : refresh with RT1 {err} @ refresh with RT1 || Minutes later Eve tries her copy. RT1 was used long ago, from the store’s point of view.
+[replay] Identity provider -> Token store : RT1 reused: revoke family F {err} @ revoke family F || Reuse of a used token outside the grace window. The server revokes every token in the family and records a security event. ## Family F: revoked
+[replay] Identity provider --> Eve : 400 invalid_grant {ok} @ invalid_grant || Eve gets nothing. Had she refreshed first, she would have got AT2 and RT2, and the app’s next refresh would have triggered the same revocation.
+[replay] Mobile app -> Identity provider : refresh with RT2, refused @ RT2: invalid_grant || The legitimate app is signed out too. The server cannot know which party is legitimate; RFC 9700 accepts that cost. ## App holds: nothing; Eve holds: nothing
+[race] Mobile app -> Identity provider : refresh RT1 (sync task) @ refresh RT1 (A)
+& [race] Mobile app -> Identity provider : refresh RT1 (screen) @ refresh RT1 (B)
+[race] Identity provider -> Token store : A: rotate RT1 to RT2 @ rotate (A) || Two code paths in the same app refreshed at once, before the single-flight fix shown below. Request A reaches the store first. ## Family F: RT1 used, RT2 active
+[race] Identity provider --> Mobile app : A: AT2 + RT2 @ AT2 + RT2 || The sync task gets the new pair and stores RT2.
+[race] note Identity provider : B: RT1 used 0.3 s ago, same client: grace {ok} || Without a grace window, request B is indistinguishable from Eve’s replay, and the family would be revoked for no reason.
+[race] Identity provider --> Mobile app : B: the same AT2 + RT2 again {ok} @ same AT2 + RT2 || Within 20 seconds, the identity provider replays the response it already gave. Both callers end with RT2; no sibling family is created. ## App holds: RT2; Family F: RT2 active
+[lost] Mobile app -> Identity provider : refresh with RT1 @ refresh with RT1 || The user is on a train. The request reaches the server.
+[lost] Identity provider -> Token store : rotate RT1 to RT2 @ rotate RT1 to RT2 || The server rotates and commits. From its point of view the app now holds RT2. ## Family F: RT1 used, RT2 active
+[lost] Identity provider --> Mobile app : AT2 + RT2, lost in a tunnel {err} @ AT2 + RT2 (lost) || The connection drops before the response arrives. The app still holds only RT1. ## App holds: RT1
+[lost] Mobile app -> Identity provider : retry with RT1 after 4 s @ retry with RT1 || The app retries with the only token it has.
+[lost] note Identity provider : within the grace window: replay {ok} || Same client, the immediately previous token, 4 seconds after rotation. Outside the window this would revoke the family and sign the user out.
+[lost] Identity provider --> Mobile app : AT2 + RT2 again {ok} @ AT2 + RT2 || The app recovers without the user noticing. After 20 seconds offline it would have to sign in again. ## App holds: RT2
+</script>
+
+<h2 id="reuse">Reuse detection, families and the grace window</h2>
+<p><dfn>Reuse detection</dfn> is the rule that a refresh token that has already been exchanged must never work again, and that presenting one is treated as evidence of theft: the server revokes the whole family descended from the same login. RFC 9700 describes it in one sentence: when a compromised refresh token “is subsequently used by both the attacker and the legitimate client, one of them will present an invalidated refresh token, which will inform the authorization server of the breach.”</p>
+<p>The store needs only a little. WorkSphere’s identity provider is a product, so this table is a model of what it keeps, not WorkSphere code; the team needs it to write tests and to read the provider’s audit events.</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="What the identity provider does on a refresh (model, not WorkSphere code)">
+interface RefreshRecord {
+  hash: string;            // SHA-256 of the token; the token itself is never stored
+  familyId: string;        // one family per login (per grant, per device)
+  clientId: string;        // 'ws-mobile'
+  sub: string;
+  usedAt: number | null;   // set when exchanged
+  childHash: string | null;
+  familyCreatedAt: number; // for the 90-day absolute limit
+  lastUsedAt: number;      // for the 30-day idle limit
+}
+
+async function refresh(presented: string, clientId: string, now: number) {
+  return db.tx(async (tx) => {
+    const r = await tx.refresh.findForUpdate(sha256(presented));            // row lock: concurrent requests queue here
+    if (!r || r.clientId !== clientId) return invalidGrant();
+    const fam = await tx.families.get(r.familyId);
+    if (fam.revokedAt || await tx.users.isDisabled(r.sub)) return invalidGrant();                // ✓ disablement is read here
+    if (now - r.familyCreatedAt > 90 * DAY || now - r.lastUsedAt > 30 * DAY) return invalidGrant(); // ✓ absolute and idle
+    if (r.usedAt !== null) {
+      if (now - r.usedAt <= 20_000 && await tx.cache.has(r.childHash)) return tx.cache.replay(r.childHash); // ✓ grace: same answer
+      await tx.families.revoke(r.familyId, 'reuse', now);                   // ✓ reuse: the whole family
+      await audit('refresh_token_reuse', { sub: r.sub, familyId: r.familyId });
+      return invalidGrant();
+    }
+    const next = issuePair(r);                                              // new access token + new refresh token
+    await tx.refresh.markUsed(r.hash, now, sha256(next.refresh_token));
+    await tx.cache.put(sha256(next.refresh_token), next, 20_000);           // encrypted, deleted after 20 s
+    return next;
+  });
+}
+</pre>
+<p>Four details decide whether this works in production:</p>
+<ul>
+  <li><b>The lock.</b> Without <code>SELECT … FOR UPDATE</code> (or an equivalent compare-and-set), two concurrent requests can both see <code>usedAt = null</code> and both mint children, forking the family. A forked family breaks detection: each branch looks legitimate.</li>
+  <li><b>The grace window is a weakness on purpose.</b> For 20 seconds after a rotation, the previous token works once more, from the same client. An attacker who replays within those 20 seconds receives the same pair the app received, so the next refresh by either party is a reuse and the family dies a few minutes later. <span class="claim impl">Implementation-specific</span> Products differ in what they return inside the window (the same successor, a sibling, or an error); WorkSphere tested that its product replays the same successor.</li>
+  <li><b>Lost responses longer than the window sign users out.</b> That is the cost of detection. The provider’s metrics show how often it happens; if it rises, look at client retry logic before widening the window.</li>
+  <li><b>Disablement is read on every refresh.</b> This one line, which was effectively missing in the Omar incident, ends the refresh chain even if a family revocation is missed.</li>
+</ul>
+<p>The client’s half is a single flight: one refresh at a time, every caller waits for it, and the new refresh token is saved before the new access token is used.</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="mobile/auth/tokens.ts: one refresh at a time">
+let inFlight: Promise&lt;string&gt; | null = null;
+
+export function accessToken(): Promise&lt;string&gt; {
+  if (memory.at &amp;&amp; memory.atExpiresAt - Date.now() > 30_000) return Promise.resolve(memory.at);
+  inFlight ??= doRefresh().finally(() => { inFlight = null; });   // ✓ concurrent callers share one request
+  return inFlight;
+}
+
+async function doRefresh(): Promise&lt;string&gt; {
+  const rt = await keystore.get('rt');
+  const res = await postForm('https://id.worksphere.example/token', { grant_type: 'refresh_token', refresh_token: rt, client_id: 'ws-mobile' });
+  if (res.status === 400) { await signOutLocally(); throw new NeedsLogin(); }     // invalid_grant: only a new login helps
+  if (!res.ok) throw new RetryLater();                                               // network or 5xx: keep RT, retry with backoff
+  const body = await res.json();
+  await keystore.set('rt', body.refresh_token);                                       // ✓ persist RT2 before using AT2
+  memory.at = body.access_token; memory.atExpiresAt = Date.now() + body.expires_in * 1000;
+  return memory.at;
+}
+</pre>
+<p><b>How to test:</b> fire two refreshes with the same token 100 ms apart and assert both succeed with the same new refresh token; repeat 25 seconds apart and assert the second fails and the family is revoked; kill the app between receiving and saving a pair and check that the restart, within 20 seconds, recovers. <b>Left out:</b> backoff, background refresh scheduling, and DPoP proofs (<x-ch to="sender-constrained-tokens"></x-ch>).</p>
+
+<h3 id="theft">Attack walkthrough: refresh token theft and reuse</h3>
+<ol>
+  <li><b>Vulnerable assumption.</b> “A refresh token stays on the device it was issued to.”</li>
+  <li><b>Preconditions and attacker capability.</b> The attacker obtains a copy of a valid refresh token: from a log, a crash report, a backup, malware on the device. Without sender-constraining, the copy works from anywhere.</li>
+  <li><b>Demonstration.</b> The replay scene above, with fictional tokens.</li>
+  <li><b>Impact.</b> Without rotation: access tokens for the grant’s full scope until the refresh token expires, 30 days in Stage 3. With rotation: until the legitimate client next refreshes, at most about one access token lifetime while the victim uses the app, then the attacker’s last access token runs out.</li>
+  <li><b>How to test.</b> In a test tenant, copy a refresh token, refresh with the original, then with the copy: the copy must fail and the original’s successor must fail next. Then the grace and lost-response cases above.</li>
+  <li><b>Prevention.</b> Keep refresh tokens out of logs and backups (<x-ref to="mobile-and-public-clients"></x-ref>, <x-ref to="testing-and-observability"></x-ref>); sender-constrain them (<x-ref to="sender-constrained-tokens"></x-ref>).</li>
+  <li><b>Detection and response.</b> Rotation is detection, not prevention. Every <code>refresh_token_reuse</code> event is a security signal: alert, show the user a “your session was ended on another device” message, and investigate where the copy came from. Stage 11 (<x-ref to="credential-compromise"></x-ref>) runs this playbook for real.</li>
+  <li><b>Residual risk.</b> Rotation detects <em>two</em> users of one family. It does nothing when the attacker holds the only copy, which is exactly the stolen-phone case, or when the victim never opens the app again. Those need revocation by someone who knows: disablement, “sign out everywhere”, or the idle limit.</li>
+</ol>
+
+<div class="mcq predict" data-qid="refresh-and-revocation-p1" data-answer="a">
+<p class="mcq-q">Suppose rotation with reuse detection had been in place before Omar’s phone was stolen, and nothing else had changed. What would it have done for the stolen-phone incident?</p>
+<ol class="mcq-opts">
+<li data-key="a">Nothing: the thief held the only copy of the family, so there was never a second user to detect.<span class="why">Right. The phone itself was stolen, so every refresh came from the same app, one at a time. Rotation sees a healthy family. Only revocation driven by the disablement stops it.</span></li>
+<li data-key="b">It would have revoked the family at the first refresh after 14:02.<span class="why">Rotation knows nothing about disablement. A refresh after 14:02 presents the current token, which is not a reuse.</span></li>
+<li data-key="c">It would have detected the theft when Omar signed in on his new phone.<span class="why">A new login creates a new family. The old family is not reused, so nothing is detected.</span></li>
+<li data-key="d">It would have shortened the exposure to 15 minutes.<span class="why">Detection needs a reuse, and there was none.</span></li>
+</ol>
+</div>
+
+<h2 id="revoke">Revocation: RFC 7009</h2>
+<p><dfn>Token revocation</dfn> is a client telling the authorization server that a token it holds is no longer needed and must stop working, through the endpoint defined in RFC 7009. It is how “Log out” in the mobile app becomes more than deleting local files.</p>
+<pre data-lang="http" data-kind="trace" data-title="Logout in the mobile app revokes its refresh token">
+POST /revoke HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+
+token=EXAMPLE-rt2-NOT-REAL&amp;token_type_hint=refresh_token&amp;client_id=ws-mobile
+
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Length: 0
+</pre>
+<p>What the specification requires and what it leaves open:</p>
+<ul>
+  <li><span class="claim req">Requirement</span> Implementations MUST support revoking refresh tokens and SHOULD support revoking access tokens (§2). The endpoint MUST be HTTPS. If the server cannot find the token under the hint, it MUST search all types.</li>
+  <li><span class="claim req">Requirement</span> The response is 200 whether the token was revoked or was already invalid (§2.2). Logout should be idempotent, and an attacker learns nothing from the status. The client must not use the token after a 200 (§2.1 says so in prose, not as a BCP 14 keyword); on 503 it must assume the token still exists and retry.</li>
+  <li><span class="claim ctx">Context-dependent</span> Cascades are policy: revoking a refresh token SHOULD also invalidate access tokens from the same grant if the server can revoke access tokens; revoking an access token MAY revoke the refresh token (§2.1). For a self-contained JWT, “the server can revoke access tokens” is not true unless resource servers check something. RFC 7009 §3 says so itself: immediate revocation of self-contained tokens needs “currently non-standardized backend interaction” with resource servers.</li>
+</ul>
+<p>WorkSphere’s logout therefore does three things: revokes the refresh token (which revokes its family), deletes local tokens, and, for the identity provider’s browser session, sends the user through the provider’s logout endpoint. The access token the app was holding is deleted locally; any copy elsewhere lives at most five minutes.</p>
+
+<h2 id="introspect">Introspection: RFC 7662</h2>
+<p><x-ref to="what-a-token-is"></x-ref> introduced introspection as the alternative to local validation. Here is the protocol. The resource server POSTs the token to the authorization server and receives a JSON document whose one REQUIRED member is <code>active</code>.</p>
+<pre data-lang="http" data-kind="trace" data-title="The billing routes ask about Omar’s access token at 14:03">
+POST /oauth2/introspect HTTP/1.1
+Host: id.worksphere.example
+Accept: application/json
+Content-Type: application/x-www-form-urlencoded
+
+token=eyJhbGciOiJFUzI1NiIs…EXAMPLE&amp;token_type_hint=access_token
+&amp;client_id=ws-api&amp;client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer
+&amp;client_assertion=eyJhbGciOiJFUzI1NiIs…EXAMPLE
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{ "active": false }
+</pre>
+<p>The same request at 13:59, before the disablement, would have returned <code>"active": true</code> with <code>sub</code>, <code>client_id</code>, <code>scope</code>, <code>exp</code> and the other optional members. The rules that matter:</p>
+<ul>
+  <li><span class="claim req">Requirement</span> The endpoint MUST require authentication of the resource server (§2.1, §4), to stop it being used to scan for valid tokens. WorkSphere’s API authenticates as <code>ws-api</code> with <code>private_key_jwt</code>.</li>
+  <li><span class="claim req">Requirement</span> For a token that is inactive, unknown, or not for this caller, the server MUST answer <code>active: false</code>, and SHOULD NOT say why (§2.2).</li>
+  <li><span class="claim req">Requirement</span> The authorization server MUST perform every applicable check: expiry, not-before, revocation, signature, audience (§4). Introspection is as good as the server’s knowledge, and no better: before Stage 5, introspecting Omar’s token at 14:03 would have said <code>active: true</code>, because the identity provider did not know he was disabled.</li>
+  <li><span class="claim trade">Trade-off</span> The resource server MAY cache responses; RFC 7662 §4 says a longer cache cuts load “at the risk of stale information” and that highly sensitive environments can disable caching entirely.</li>
+</ul>
+
+<script type="text/x-seq" data-id="fig-introspection" data-title="Local validation and introspection, for a disabled user" data-caption="Local validation answers whether the token is well formed and unexpired. Introspection answers whether the identity provider still stands behind it, and it fails whenever the provider cannot answer. Both are correct; they answer different questions." data-scenes="local=Local validation|intro=Introspection|down=Identity provider unreachable">
+actors: Thief’s app | Billing API | Identity provider
+boundary: Thief’s app
+note Identity provider : 14:02 Omar disabled, families revoked || After Stage 5, disabling reaches the identity provider first. Its records are current; the access token on the thief’s phone is not. ## Identity provider: Omar disabled; Thief holds: AT issued 14:01, exp 14:06
+Thief’s app -> Billing API : POST /v1/billing/payment-method @ change payment method || At 14:03 the thief tries to change the workspace’s card. The bearer token is valid until 14:06.
+[local] note Billing API : signature, typ, iss, aud, exp: all pass {err} || Every check local validation can make succeeds, because they are all checks against the token itself, and the token has not changed.
+[local] Billing API --> Thief’s app : 200 card changed {err} @ 200 || The disablement is invisible here for three more minutes. For a payment change, that is the gap Acme’s contract does not allow.
+[intro] Billing API -> Identity provider : POST /oauth2/introspect token=AT @ introspect AT || After the local checks pass, the billing routes ask the identity provider, with no caching for payment changes.
+[intro] Identity provider --> Billing API : active: false {ok} @ active: false || The provider knows Omar is disabled. It says only that the token is inactive, not why.
+[intro] Billing API --> Thief’s app : 401 invalid_token {ok} @ 401 || Refused within one round trip of the disablement, at the cost of a call on every payment change.
+[down] Billing API -> Identity provider : POST /oauth2/introspect (no answer) {err} @ introspect: timeout || The identity provider is down or unreachable. The call times out after 300 milliseconds.
+[down] note Billing API : no answer: fail closed for this route {ok} || The route cannot keep its promise without an answer, so it refuses. Ordinary routes, which validate locally, keep working.
+[down] Billing API --> Thief’s app : 503 + Retry-After @ 503 || The thief is stopped, and so is every legitimate admin trying to change a card until the provider recovers. That is the trade the route accepted.
+</script>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="api/billing/require-active.ts: introspection for high-value routes">
+export async function requireActive(req: Req, res: Res, next: Next) {
+  // Runs after verifyBearer (Chapter 22): the token is already well formed, for this API, unexpired.
+  let r: Response;
+  try {
+    r = await fetch('https://id.worksphere.example/oauth2/introspect', {
+      method: 'POST', signal: AbortSignal.timeout(300),
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: req.bearer, token_type_hint: 'access_token', ...await clientAssertion('ws-api') }),
+    });
+  } catch { return res.status(503).set('Retry-After', '30').end(); }       // ✓ fail closed: this route promised "never after disable"
+  if (!r.ok) return res.status(503).set('Retry-After', '30').end();
+  const body = await r.json();
+  if (body.active !== true || body.sub !== req.principal.sub) return unauthorized(res);  // ✓ no caching on this route
+  next();
+}
+</pre>
+
+<h2 id="compare">Short lifetimes, revocation lists and introspection</h2>
+<p>These three are often presented as competitors. They are three answers to one question, “how does the resource server learn that a token it can verify should no longer be honored?”, with different costs, and real systems combine them.</p>
+<table>
+<thead><tr><th></th><th>Short lifetimes alone</th><th>Pushed revocation list</th><th>Introspection</th></tr></thead>
+<tbody>
+<tr><th>How the API learns</th><td>It does not; the token expires</td><td>The issuer pushes revoked subjects or token IDs; the API checks a local copy</td><td>It asks the issuer about each token</td></tr>
+<tr><th>Latency to take effect</th><td>Up to the lifetime (5 min) plus clock tolerance</td><td>Push delay plus cache TTL (seconds to 60 s)</td><td>One round trip, or the cache TTL if cached</td></tr>
+<tr><th>Cost per request</th><td>None beyond local validation</td><td>A lookup in memory</td><td>A network call, about 20 ms in-region (<x-ch to="what-a-token-is"></x-ch>’s figure)</td></tr>
+<tr><th>Availability</th><td>No dependency per request; refresh needs the issuer once per lifetime</td><td>Requests keep working when the push channel fails; the list goes stale</td><td>Every checked request depends on the issuer</td></tr>
+<tr><th>Consistency</th><td>Uniform and predictable: everyone waits the same</td><td>Instances can disagree for up to the TTL</td><td>Current, as of the issuer’s knowledge</td></tr>
+<tr><th>Load on the issuer</th><td>Refreshes: devices ÷ lifetime (133/s)</td><td>One event per revocation; a list fetch per instance per TTL</td><td>One call per checked request (2,000/s if everywhere)</td></tr>
+<tr><th>Granularity</th><td>None: the whole token</td><td>What the list holds: subject, family, <code>jti</code></td><td>Per token, with full status</td></tr>
+<tr><th>State</th><td>None at the API</td><td>Small, if entries expire once every older token has</td><td>None at the API; all at the issuer</td></tr>
+<tr><th>Standard</th><td>None needed</td><td>No standard API for resource servers (RFC 7009 §3); OpenID Shared Signals and CAEP define event formats</td><td>RFC 7662</td></tr>
+<tr><th>Fails how</th><td>Long exposure if lifetimes creep up</td><td>Silent staleness if pushes are lost and nobody alerts</td><td>Outage or latency at the issuer becomes outage at the API</td></tr>
+<tr><th>Fits</th><td>Most reads; when minutes are acceptable</td><td>A set of endpoints that need seconds, at high request rates</td><td>Low-rate, high-value operations; opaque tokens</td></tr>
+</tbody>
+</table>
+<p>The consequential differences:</p>
+<ul>
+  <li><b>They are layers, not alternatives.</b> Short lifetimes bound the worst case everywhere. A list tightens it where an endpoint is checked. Introspection tightens it further where every call can afford a round trip. Refresh revocation underlies all three: without it the short lifetime is not a bound at all.</li>
+  <li><b>The list is an accelerator, not the guarantee.</b> If pushes stop, a list-checked endpoint silently falls back to the lifetime bound. That is acceptable only if the lifetime bound is itself acceptable, and only if someone is alerted when the list stops changing.</li>
+  <li><b>Introspection moves availability, not only latency.</b> At 20 ms per call the latency is tolerable; the real cost is that the API inherits the identity provider’s outages. A decision to introspect is a decision about what happens at 03:00 when the provider is down.</li>
+</ul>
+<aside class="sn"><b>Shared Signals and CAEP</b><p><span class="claim emerging">Emerging</span> The OpenID Shared Signals Framework 1.0 and the Continuous Access Evaluation Profile (CAEP) 1.0 became Final Specifications in September 2025. They standardize pushing events such as <code>session-revoked</code> and <code>credential-change</code> between a transmitter and receivers as Security Event Tokens. WorkSphere’s identity provider product emits a proprietary signed webhook today; the revoked-subjects design below is shaped so that a CAEP feed could replace it. Checked October 2026.</p></aside>
+
+<div class="mcq" data-qid="refresh-and-revocation-q1" data-answer="c">
+<p class="mcq-q">The push channel from the identity provider to the API has been silently failing for a day. What is the worst case for a high-risk endpoint after an admin disables a user?</p>
+<ol class="mcq-opts">
+<li data-key="a">60 seconds, the list’s TTL.<span class="why">The TTL bounds how stale a list is relative to its source. If the source never receives the event, refreshing the cache changes nothing.</span></li>
+<li data-key="b">Unbounded: the list never learns about the user.<span class="why">The list does not learn, but the token still expires, and the refresh fails because the family was revoked at the identity provider.</span></li>
+<li data-key="c">The access token lifetime plus clock tolerance: five and a half minutes.<span class="why">Right. The endpoint falls back to the lifetime bound. That is why the lifetime must itself be acceptable, and why “list unchanged for too long” needs an alert.</span></li>
+<li data-key="d">Zero, because high-risk endpoints introspect.<span class="why">In WorkSphere only billing’s payment routes introspect. The other high-risk endpoints use the list.</span></li>
+</ol>
+</div>
+
+<h2 id="propagation">How disablement and deprovisioning propagate</h2>
+<p>The fix to the incident is one rule: <b>disable at the identity provider first, then everywhere else</b>. The identity provider holds the login, the browser session and every refresh token family, and it is the only place that can push an event to the API. The admin console’s <b>Disable user</b>, “sign out everywhere”, SCIM deprovisioning from Globex or Acme (<x-ref to="provisioning-and-linking"></x-ref>), and the support runbook all go through the same path:</p>
+<ol>
+  <li>The identity provider marks the user disabled, ends its browser sessions, and revokes every refresh token family for the subject, including the ones <code>ws-web</code>’s backend holds. Effect: immediate for new logins and refreshes.</li>
+  <li>The web app revokes the user’s rows in <code>sessions</code> and sets <code>users.status</code>, as ADR-002 always did. Effect: next request.</li>
+  <li>The identity provider emits a signed event; WorkSphere’s revocation endpoint writes <code>revoked_subjects(sub, revoked_at, expires_at)</code>. The console path also writes the row itself, so a lost event does not lose the most common case.</li>
+  <li>Each API instance reloads the list at most every 60 seconds. High-risk routes refuse any token whose <code>sub</code> is listed and whose <code>iat</code> is before <code>revoked_at</code>.</li>
+  <li>Everything else waits for the access token to expire: five minutes plus 30 seconds of tolerance.</li>
+</ol>
+<p>The list stays tiny because an entry is needed only until every token issued before it has expired. With five-minute tokens and 30 seconds of tolerance, <code>expires_at</code> is <code>revoked_at</code> plus 5 minutes 30 seconds. Re-enabling Omar later needs no cleanup: his new tokens have an <code>iat</code> after <code>revoked_at</code>.</p>
+
+<script type="text/x-seq" data-id="fig-revoked-push" data-title="Disablement pushed to the API as a revoked subject" data-caption="The family revocation at the identity provider is what ends access for good. The pushed list only shortens the wait on the endpoints that check it, and if the push is lost those endpoints fall back to the token lifetime." data-scenes="high=High-risk endpoint|low=Ordinary endpoint|lost=Event lost">
+actors: Admin console | Identity provider | PostgreSQL* | API | Thief’s app
+Admin console -> Identity provider : disable u_88 @ disable u_88 || At 14:02 the Globex admin presses Disable. The console calls the identity provider’s admin API first, because it is the source of truth for sign-in and refresh. ## Identity provider: Omar active, family F active; Revoked list: empty
+note Identity provider : disable; revoke all families || New logins, refreshes and the provider’s browser sessions end now. The thief’s access token, issued at 14:01, is unaffected. ## Identity provider: Omar disabled, family F revoked
+[high low] Identity provider -> PostgreSQL : event: u_88 revoked 14:02 {async} @ revoked-subject event || A signed event reaches WorkSphere’s revocation endpoint, which writes the row. The row expires at 14:07:30, when every older token is dead. ## Revoked list: u_88 since 14:02:00
+[high low] API -> PostgreSQL : reload the list (60 s TTL) @ reload list || Each API instance keeps the whole list in memory and reloads it at most every 60 seconds. ## API cache: u_88 since 14:02:00
+[high] Thief’s app -> API : GET …/w_9/export @ GET export || A workspace export is on the high-risk list, together with file downloads, membership and role changes, and share-link creation.
+[high] note API : listed, iat 14:01 before 14:02: reject {ok} || The check is one map lookup after normal token validation. A token issued after the revocation would pass, which is what makes re-enabling work.
+[high] API --> Thief’s app : 401 invalid_token {ok} @ 401 || The generic answer, as on every token failure. The decision log records the reason: subject revoked.
+[low] Thief’s app -> API : GET /v1/projects @ GET /v1/projects || An ordinary read. Ordinary routes do not consult the list, by decision, to keep it off the path of most traffic.
+[low] API --> Thief’s app : 200 until 14:06 {err} @ 200 until expiry || The thief can read project lists for at most four more minutes. This is the delay WorkSphere states in writing.
+[low] Thief’s app -> Identity provider : refresh at 14:06, refused {ok} @ refresh: invalid_grant || The family was revoked at 14:02. No new access token; the app is signed out.
+[lost] Identity provider -> PostgreSQL : event delivery fails {err} @ event lost || A deployment of the revocation endpoint drops the event. The provider retries with backoff, but not before the thief’s next request.
+[lost] Thief’s app -> API : GET …/w_9/export @ GET export || The thief tries the export within the first minute.
+[lost] API --> Thief’s app : 200 export {err} @ 200 export || The list has no entry, so the high-risk route is as weak as an ordinary one: bounded by the token’s expiry at 14:06, not by 60 seconds.
+[lost] note API : alert: event lag above 2 min || The relay compares the provider’s event sequence with what it stored. A gap pages the on-call engineer, because the 60-second promise is broken while it lasts.
+</script>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="api/auth/revoked-subjects.ts: the high-risk route check">
+let cache = { loadedAt: 0, revoked: new Map&lt;string, number&gt;() };   // sub -> revoked_at (seconds)
+
+async function current() {
+  if (Date.now() - cache.loadedAt &lt; 60_000) return cache;
+  try {
+    const rows = await db.query('SELECT sub, revoked_at FROM revoked_subjects WHERE expires_at > now()');
+    cache = { loadedAt: Date.now(), revoked: new Map(rows.map((r) => [r.sub, r.revoked_at])) };
+  } catch (e) {
+    if (Date.now() - cache.loadedAt > 330_000) throw new ListUnavailable(); // ✓ older than one token lifetime: cannot keep the promise
+  }
+  return cache;
+}
+
+export async function rejectRevokedSubjects(req: Req, res: Res, next: Next) {   // mounted on high-risk routes only
+  let c;
+  try { c = await current(); } catch { return res.status(503).set('Retry-After', '30').end(); }
+  const at = c.revoked.get(req.principal.sub);
+  if (at !== undefined &amp;&amp; req.principal.iat &lt; at) return unauthorized(res); // ✓ tokens issued after revocation pass
+  next();
+}
+</pre>
+<p><b>Assumptions:</b> <code>verifyBearer</code> from <x-ch to="access-id-refresh-tokens"></x-ch> ran first and exposed <code>iat</code>; issuer clocks are within the 30 seconds of tolerance. <b>Failure behavior:</b> if the list cannot be reloaded, the cached copy is used until it is older than a token lifetime, after which high-risk routes fail closed; ordinary routes never depend on it. <b>Left out:</b> the revocation endpoint that verifies the provider’s signed events, the sequence-gap alert, and metrics on list size and age.</p>
+
+<h2 id="honest">What is immediate and what is not</h2>
+<p>Nina’s question from <x-ch to="meet-worksphere"></x-ch>, answered for Stage 5. Support disables Omar at 14:02:00:</p>
+<table>
+<thead><tr><th>What</th><th>When it stops</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>New logins and the identity provider’s browser sessions</td><td>Immediately</td><td>The user is disabled at the provider</td></tr>
+<tr><td>Refreshes, mobile and <code>ws-web</code>’s server-held tokens</td><td>Immediately: the next refresh fails</td><td>Families revoked; disablement read on every refresh</td></tr>
+<tr><td>Web app sessions</td><td>The next request</td><td>Session revocation and the status check (ADR-002)</td></tr>
+<tr><td>Billing payment changes</td><td>The next request</td><td>Introspection without caching, failing closed</td></tr>
+<tr><td>Exports, downloads, membership and role changes, share links</td><td>Within 60 s, usually a few seconds</td><td>Pushed list, 60 s reload</td></tr>
+<tr><td>The same, if the event is lost</td><td>Within 5 min 30 s</td><td>Falls back to token expiry; an alert fires</td></tr>
+<tr><td>All other API routes</td><td>Within 5 min 30 s</td><td>Token lifetime plus clock tolerance</td></tr>
+<tr><td>Requests already in progress, data already downloaded</td><td>Never</td><td>Nothing recalls bytes already sent</td></tr>
+<tr><td>Upstream disable at Globex without a SCIM call</td><td>Only when SCIM reaches WorkSphere, or at the family’s 30-day idle limit</td><td>Refresh does not consult the upstream provider (<x-ch to="access-id-refresh-tokens"></x-ch>)</td></tr>
+</tbody>
+</table>
+<p>That last row is the one to state out loud to enterprise customers: same-day removal depends on their SCIM integration working, and WorkSphere alerts when a tenant’s SCIM traffic stops.</p>
+
+<h2 id="adrs">The Stage 5 decisions</h2>
+<div class="note brief"><p><span class="label">ADR-TOKENS-1: Access token lifetime for the mobile API.</span> <b>Context:</b> the Omar incident; 40,000 active devices at peak; an identity provider with a 99.9% target. <b>Decision:</b> access tokens for <code>https://api.worksphere.example</code> live 5 minutes (was 15), validated locally per RFC 9068 with ES256 allowlisted; API clock tolerance 30 s. <b>Alternatives:</b> 15 minutes (fails the 5-minute promise), 1 minute (667 refreshes a second and one minute of outage tolerance), introspection everywhere (2,000 calls a second and shared fate with the provider). <b>Consequences:</b> 133 refreshes a second; the app survives at most about 5 minutes of identity provider outage; the RS256-support clause of RFC 9068 is knowingly not configured. <b>Revisit when:</b> a customer needs seconds everywhere, the provider’s availability falls short of the API’s, or DPoP (<x-ch to="sender-constrained-tokens"></x-ch>) makes stolen tokens unusable enough to lengthen lifetimes.</p></div>
+<div class="note brief"><p><span class="label">ADR-TOKENS-2: Refresh token rotation and family limits.</span> <b>Context:</b> RFC 9700 requires rotation or sender-constraining for public clients; a test build once leaked tokens in a crash report. <b>Decision:</b> rotate on every refresh; reuse outside a 20-second grace window, from any client, revokes the family and raises a security event; inside it, the provider replays the same successor. Families expire after 30 days idle or 90 days from login, whichever comes first. DPoP is added in <x-ch to="sender-constrained-tokens"></x-ch>. <b>Alternatives:</b> no rotation (fails RFC 9700 for <code>ws-mobile</code> until DPoP exists), strict rotation with no grace (signs users out on every lost response), longer grace (widens the replay window). <b>Consequences:</b> a copied token is detected at the next refresh by either party; some users on poor networks sign in again; the absolute limit is longer than before (90 days instead of 30) but now revocable. <b>Revisit when:</b> reuse events caused by clients exceed a few a day, or DPoP proves reliable enough to rely on it alone.</p></div>
+<div class="note brief"><p><span class="label">ADR-TOKENS-3: Disablement and deprovisioning propagation.</span> <b>Context:</b> disabling reached only the web app. <b>Decision:</b> every disable path goes through the identity provider first, which revokes all refresh token families immediately; the provider pushes a revoked subject that the API reloads every 60 s; only high-risk routes check it; entries expire 5 min 30 s after revocation; high-risk routes fail closed when the list is older than one token lifetime. <b>Alternatives:</b> the list on every route (puts it on the path of 2,000 requests a second for a promise nobody asked for), no list (exports for up to 5 minutes after disable). <b>Consequences:</b> stated worst cases of 60 s and 5 min 30 s; one new table, one endpoint, one alert. <b>Revisit when:</b> customers ask for seconds on every route, or a standard CAEP feed can replace the proprietary webhook.</p></div>
+<div class="note brief"><p><span class="label">ADR-TOKENS-4: Introspection only for high-value billing operations.</span> <b>Context:</b> Acme’s contract: a disabled admin must never change payment details. <b>Decision:</b> payment-method and subscription changes introspect every token at <code>/oauth2/introspect</code> as <code>ws-api</code>, no caching, 300 ms timeout, fail closed with 503. The rule moves with these routes into the billing service in Stage 10. <b>Alternatives:</b> the revoked list (60 s is not “never”), step-up only (proves recent authentication, not current status). <b>Consequences:</b> about five calls a second; card changes are unavailable during an identity provider outage. <b>Revisit when:</b> billing request rates grow by orders of magnitude, or the provider’s availability makes 503s on billing a support burden.</p></div>
+<p><b>Consequences overall.</b> Easier: stating revocation guarantees per endpoint class, investigating token theft from reuse events. Harder: the identity provider is now on the path of every disablement and more refreshes, so its availability matters more (<x-ref to="key-rotation"></x-ref> treats outages). More expensive: three times the refresh load, one new table, one webhook, two alerts. <b>When the choice would differ:</b> an API with a few requests a second would introspect everywhere and skip the list; an API in many regions far from the issuer would lengthen tokens and push the list to every route; a product with no high-value operations would stop at short lifetimes and refresh revocation.</p>
+
+<h2 id="guide">Decision guide: an API that must respond to compromise</h2>
+<div class="dtree">
+<h4>An API that needs immediate or near-immediate response to account compromise</h4>
+<script type="application/json">{"start":"a","nodes":{
+"a":{"q":"Can refresh tokens, sessions and new logins be revoked at the issuer the moment you disable an account?","opts":[["Yes","b"],["No, or not yet","r0"]]},
+"b":{"q":"Must every endpoint stop accepting a compromised user within seconds?","opts":[["Yes, every endpoint","c"],["No, only some high-impact endpoints","d"],["No, minutes are acceptable everywhere","r1"]]},
+"c":{"q":"Is the request rate low and the issuer close and at least as available as the API?","opts":[["Yes","r2"],["No: high rate, many regions, or a less available issuer","r3"]]},
+"d":{"q":"Are those endpoints low-rate and high-value, such as payments?","opts":[["Yes, low rate","r4"],["No, they carry real traffic, such as exports and downloads","r5"]]},
+"r0":{"r":"Fix revocation at the issuer first","body":"<p>Every other measure is bounded by a refresh chain that never ends. Route every disable and deprovisioning path through the identity provider, revoke refresh token families, and read account status on every refresh. Then come back to this tree.</p>"},
+"r1":{"r":"Short-lived access tokens, validated locally","body":"<p>A few minutes of lifetime is the worst case, stated in writing. Rotate refresh tokens and revoke families on disable. No per-request dependency. Changes when a customer or regulator asks for seconds.</p>"},
+"r2":{"r":"Introspection on every request","body":"<p>Opaque tokens or JWTs plus introspection give revocation within one round trip. Size the endpoint, decide fail-closed behavior in advance, and accept that an issuer outage is an API outage.</p>"},
+"r3":{"r":"Short tokens plus a pushed revocation list on every route","body":"<p>The list is an in-memory lookup, so it scales; its TTL is the guarantee. Alert on event lag, fail closed on high-risk routes when the list is older than a token lifetime, and remember the token lifetime is the fallback.</p>"},
+"r4":{"r":"Introspection for those operations only","body":"<p>A handful of calls a second buys current status where it matters. Do not cache; fail closed. Everything else stays local. This is WorkSphere’s billing decision.</p>"},
+"r5":{"r":"A pushed revocation list for those routes only","body":"<p>Seconds where the impact is, no dependency on the rest. Entries expire once older tokens have expired. This is WorkSphere’s choice for exports, downloads and admin actions.</p>"}}}</script>
+<p class="dt-static">First make disablement revoke refresh tokens and logins at the issuer. Then: if minutes are acceptable everywhere, use short-lived locally validated tokens; if a few low-rate, high-value operations need current status, introspect only those; if busier high-impact routes need seconds, push a revocation list to those routes; if every route needs seconds, introspect everywhere when the rate is low and the issuer close, otherwise check a pushed list on every route.</p>
+</div>
+
+<h2 id="lab">Try it: the revocation window</h2>
+<div class="widget" data-widget="revocation-window">
+<h4>How long a stolen token keeps working</h4>
+<p>The worst case after an account is disabled, per endpoint class, how long a stolen refresh token could keep minting tokens if nobody disables anything, and the refresh load on the identity provider. Assumes disable revokes refresh token families at the provider and the API allows 30 seconds of clock skew.</p>
+<div class="controls">
+  <label>Access token lifetime, minutes<input type="number" name="atl" value="5" min="1" max="120" step="1"></label>
+  <label>Revoked-list reload interval, seconds<input type="number" name="ttl" value="60" min="1" max="3600" step="1"></label>
+  <label>Endpoints that check the list
+    <select name="scope"><option value="0">None</option><option value="1" selected>High-risk only</option><option value="2">All</option></select>
+  </label>
+  <label>Refresh token rotation
+    <select name="rot"><option value="1" selected>On, with reuse detection</option><option value="0">Off</option></select>
+  </label>
+  <label>Family idle limit, days<input type="number" name="idle" value="30" min="1" max="365" step="1"></label>
+  <label>Family absolute limit, days<input type="number" name="abs" value="90" min="1" max="730" step="1"></label>
+  <label>Devices active at peak<input type="number" name="devices" value="40000" min="1" max="100000000" step="1"></label>
+</div>
+<dl class="results">
+  <div><dt>After disable: high-risk endpoints</dt><dd data-out="hi">60 s</dd></div>
+  <div><dt>After disable: ordinary endpoints</dt><dd data-out="lo">5.5 min</dd></div>
+  <div><dt>Copied refresh token, victim still using the app</dt><dd data-out="copy">10.5 min</dd></div>
+  <div><dt>Whole device stolen, nobody disables it</dt><dd data-out="device">90 days</dd></div>
+  <div><dt>Refresh calls a second at the identity provider</dt><dd data-out="rps">133</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">After a disable, high-risk endpoints stop the user within 60 s and everything else within 5.5 min. Rotation caps a copied refresh token at about 10.5 min, because the next refresh by either party exposes the copy. A stolen device is the only copy, so rotation cannot see it: the family lives until its absolute limit of 90 days unless someone disables the account or signs it out. The identity provider serves 133 refreshes a second.</p>
+</div>
+<p>Things to try: switch rotation off and the copied-token row jumps to the absolute limit. Set the list to “None” and high-risk endpoints fall back to the token lifetime. Set the lifetime to 1 minute and watch the refresh load quintuple. Lower the absolute limit and the stolen-device row shrinks, at the price of everyone signing in more often.</p>
+
+<div class="exercise" data-best="b">
+<h4>Design logout and revocation with explicit latency and availability requirements</h4>
+<p>Acme’s security questionnaire asks WorkSphere to commit to: (1) after “sign out everywhere” or an admin disable, all API access ends within 5 minutes and exports, downloads and admin actions within 1 minute; (2) a disabled admin can never change payment details; (3) ordinary reads stay available at 99.95% even when the identity provider is not; (4) the design must be operable by a team of five. Peak load is 2,000 requests a second from 40,000 devices; billing sees about five a second.</p>
+<ol class="ex-options">
+<li data-key="a">Opaque access tokens and introspection on every request, no caching.<div class="ex-note">Meets (1) and (2) with the simplest story. Fails (3): every read depends on the identity provider, at 2,000 calls a second. Caching to save load reintroduces delay on every route.</div></li>
+<li data-key="b">5-minute JWTs validated locally; refresh rotation with family revocation on disable; a pushed revoked-subjects list with a 60 s reload on high-risk routes only; introspection without caching on payment changes.<div class="ex-note">Each requirement is met by the cheapest mechanism that meets it. Ordinary reads have no per-request dependency. Costs: 133 refreshes a second, a list, a webhook, two alerts, and card changes unavailable during a provider outage.</div></li>
+<li data-key="c">1-minute JWTs and family revocation, nothing else.<div class="ex-note">Meets (1) without new components but fails (2): a disabled admin has up to a minute. 667 refreshes a second, and one minute of outage slack, which strains (3).</div></li>
+<li data-key="d">60-minute JWTs with the revoked list checked on every route.<div class="ex-note">Meets (1) while the list works and lowers refresh load to 11 a second. When pushes fail, the fallback is 60 minutes, and the list is now on the path of every request, so (3) depends on it.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>The requirements differ by endpoint class, so the mechanisms do too. The token lifetime gives a bound that holds even when everything else fails; the list tightens it where 60 seconds is promised; introspection gives current status where “never” is promised and the rate is tiny. Logout in the app revokes its refresh token through RFC 7009; “sign out everywhere” and disable revoke every family at the identity provider and push the subject.</p>
+<h5>When this changes</h5>
+<p>With an identity provider colocated with the API and a few hundred requests a second, A becomes the simplest correct design. If customers asked for seconds on every route at this load, D’s list-everywhere would be the base, but with short tokens, not long ones, so the fallback stays acceptable. Once DPoP (<x-ch to="sender-constrained-tokens"></x-ch>) binds tokens to device keys, a stolen token copied off the device is far less useful, which might justify longer lifetimes; a stolen unlocked device is not helped by it.</p>
+<h5>Common interview mistakes</h5>
+<p>Promising “instant revocation” for self-contained tokens; forgetting that refresh must be revoked or short tokens bound nothing; introspecting everywhere without stating the availability consequence; adding a list without saying what happens when it goes stale.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I’d state the guarantee per endpoint class. Disable goes to the identity provider first, which revokes refresh token families, so no new tokens are minted. Access tokens live five minutes: that’s the floor that holds even if everything else fails. High-risk routes check a pushed revoked-subjects list reloaded every minute and fail closed if it goes stale; payment changes introspect with no cache and fail closed. Ordinary reads never call the identity provider, so they stay up when it doesn’t.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="refresh-and-revocation-q2" data-answer="b">
+<p class="mcq-q">The mobile app calls RFC 7009 revocation for its refresh token at logout and receives 200. What has been achieved?</p>
+<ol class="mcq-opts">
+<li data-key="a">Every token of the grant, including the access token in the app’s memory, stops working at once.<span class="why">The identity provider cannot recall a JWT already issued. Only APIs that check a list or introspect would refuse it early.</span></li>
+<li data-key="b">The refresh token and its family can no longer mint tokens; the current access token works until it expires unless an API checks.<span class="why">Right. The 200 means the refresh side is done. The app deletes its access token too, and any copy elsewhere lives at most five minutes.</span></li>
+<li data-key="c">Nothing certain: a 200 is also returned for invalid tokens.<span class="why">Either way the token no longer works, which is the purpose. That is why RFC 7009 answers 200 for both.</span></li>
+<li data-key="d">The user is logged out of the web app too.<span class="why">The web app’s session is separate state. “Sign out everywhere” revokes all families and sessions; one device’s logout does not.</span></li>
+</ol>
+</div>
+
+<div class="mcq" data-qid="refresh-and-revocation-q3" data-answer="d">
+<p class="mcq-q">Why do entries in <code>revoked_subjects</code> expire 5 minutes 30 seconds after <code>revoked_at</code>?</p>
+<ol class="mcq-opts">
+<li data-key="a">To keep the table under a size limit of the database.<span class="why">Size is a side benefit, not the reason for this particular number.</span></li>
+<li data-key="b">Because the user is re-enabled automatically after that time.<span class="why">Disablement is permanent until someone re-enables the account. The list entry is not the disablement.</span></li>
+<li data-key="c">So that the push channel has time to retry.<span class="why">Retries do not depend on the entry’s expiry.</span></li>
+<li data-key="d">After that, every token issued before the revocation has expired, and refreshes already fail at the identity provider.<span class="why">Right. The lifetime plus clock tolerance bounds the oldest token that could still verify. After it, the entry protects nothing.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="access-id-refresh-tokens"></x-ref>: the three tokens, lifetimes in numbers and the incident this chapter closes.</li>
+<li><x-ref to="what-a-token-is"></x-ref>: local validation versus introspection, first form, and the JWT decision this chapter keeps.</li>
+<li><x-ref to="provisioning-and-linking"></x-ref>: SCIM deprovisioning, which now goes through the same propagation path.</li>
+<li><x-ref to="sender-constrained-tokens"></x-ref>: DPoP, which makes copied refresh and access tokens useless without the device’s key.</li>
+<li><x-ref to="key-rotation"></x-ref>: what happens when the identity provider these decisions depend on is unavailable.</li>
+<li><x-ref to="credential-compromise"></x-ref>: Stage 11 runs these controls in a real containment.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>RFC 9700 requires public clients’ refresh tokens to be sender-constrained or rotated. Rotation detects a copy when two parties use it, and the server then revokes the whole family.</li>
+<li>Rotation needs a lock, a short grace window for concurrency and lost responses, and a single-flight client that saves the new token before using the new access token.</li>
+<li>Rotation does nothing when the attacker holds the only copy, as with a stolen phone. Revocation driven by disablement is what ends that.</li>
+<li>RFC 7009 revocation stops refresh tokens; it cannot recall a self-contained access token. RFC 7662 introspection gives current status at the cost of a call and a dependency.</li>
+<li>Short lifetimes, a pushed revocation list and introspection are layers. The lifetime is the bound that holds when everything else fails.</li>
+<li>Disable at the identity provider first. Then state, per endpoint class, how long access survives: WorkSphere says 60 seconds for high-risk routes, 5 minutes 30 seconds for the rest, and immediately for logins, refreshes, web sessions and payment changes.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why does reuse detection revoke the whole family instead of only the reused token?</summary><p>The server cannot tell which party presented the reused token. If it revoked only that token, an attacker who refreshed first would keep the live branch. Revoking the family stops both, at the cost of signing the legitimate user out, which RFC 9700 explicitly accepts.</p></details>
+<details><summary>Two refreshes with the same token arrive 300 ms apart and both mint a new refresh token. What breaks, and what prevents it?</summary><p>The family forks into two live branches, each of which looks legitimate, so a later replay of either cannot be told from normal use and detection is lost. A row lock or compare-and-set on the presented token’s record serializes the requests; the grace window then answers the second with the same successor.</p></details>
+<details><summary>Introspecting Omar’s token at 14:03 before Stage 5 would have returned <code>active: true</code>. Why, and what does it teach?</summary><p>The identity provider had not been told he was disabled, so by its records the token was fine. Introspection reports the issuer’s knowledge; it does not create any. Propagation to the source of truth comes first.</p></details>
+<details><summary>Why are ordinary reads deliberately left off the revoked-subjects check?</summary><p>They carry most of the 2,000 requests a second, nobody asked for faster than five minutes on them, and leaving them off means a list or push failure can never affect them. The list costs little per request, but every dependency on the main path is one more way to fail.</p></details>
+<details><summary>The absolute family limit went from 30 days to 90. Is that a security regression?</summary><p>It lengthens how long an unrevoked family can live, but in Stage 3 there was no way to end one short of expiry, while now disablement, sign-out-everywhere and reuse all revoke families immediately, and the 30-day idle limit ends families nobody uses. The 90-day cap bounds the case nobody notices, such as a stolen device that keeps refreshing; customers who need shorter can ask for a per-workspace limit.</p></details>
+<details><summary>When should the high-risk routes fail closed because of the list, and why not earlier?</summary><p>When the cached list is older than one token lifetime plus tolerance. Until then the stale cache is still at least as good as the lifetime bound those routes would fall back to anyway. After it, they can no longer keep any promise better than ordinary routes, and returning 503 makes the failure visible instead of silent.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Dick Hardt (ed.), <a href="https://www.rfc-editor.org/rfc/rfc6749">RFC 6749: The OAuth 2.0 Authorization Framework</a>, October 2012. §5.2 <code>invalid_grant</code>, §6 refresh and new refresh tokens, §10.4 refresh token protection and rotation.</li>
+<li>Torsten Lodderstedt, John Bradley, Andrey Labunets and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025. §2.2.2 and §4.14: sender-constrained or rotated refresh tokens for public clients, revocation on security events, idle expiry.</li>
+<li>Torsten Lodderstedt, Stefanie Dronia and Marius Scurtescu, <a href="https://www.rfc-editor.org/rfc/rfc7009">RFC 7009: OAuth 2.0 Token Revocation</a>, August 2013. §2 request and 200 response, §3 self-contained tokens.</li>
+<li>Justin Richer (ed.), <a href="https://www.rfc-editor.org/rfc/rfc7662">RFC 7662: OAuth 2.0 Token Introspection</a>, October 2015. §2 request and response, §4 checks, authentication and caching trade-offs.</li>
+<li>OpenID Foundation, <a href="https://openid.net/specs/openid-connect-core-1_0.html">OpenID Connect Core 1.0</a>. §12 refresh responses and <code>auth_time</code>.</li>
+<li>OpenID Foundation, <a href="https://openid.net/specs/openid-sharedsignals-framework-1_0-final.html">OpenID Shared Signals Framework 1.0</a> and <a href="https://openid.net/specs/openid-caep-1_0-final.html">Continuous Access Evaluation Profile 1.0</a>, Final Specifications, September 2025. Checked October 2026.</li>
+<li>Vittorio Bertocci, <a href="https://www.rfc-editor.org/rfc/rfc9068">RFC 9068: JSON Web Token (JWT) Profile for OAuth 2.0 Access Tokens</a>, October 2021.</li>
+</ol></section>

@@ -1,0 +1,460 @@
+<!--meta
+{ "description": "Why a query that was instant on 30 rows crawls on 200,000: sequential scans, B-tree indexes, how to read EXPLAIN, when PostgreSQL ignores an index, composite, covering, partial and expression indexes, and what indexes cost. With plans you can run.",
+  "lede": "The order-history page was instant while Jhuri had 30 orders. With 200,000 it crawls, and nothing in the query changed. This chapter shows what the database does to find your rows, what an index changes about that, and how to read the plan it prints, so that you can tell why a query is slow before you guess.",
+  "level": "Intermediate",
+  "updated": "2026-11-17" }
+-->
+
+<h2 id="slow">The page that got slower every month</h2>
+<p>Jhuri’s order-history page shows a customer’s orders, newest first. On the sample shop, with 30 orders, it was instant. The big tables in this chapter are what the shop looks like a few years later: <code>big_customers</code> with 20,000 rows and <code>big_orders</code> with 200,000. Customer 4242 has ten orders. Here is the query.</p>
+
+<pre data-lang="sql" data-run="big" data-title="Orders of customer 4242">
+SELECT id, status, placed_at, total
+FROM big_orders
+WHERE customer_id = 4242
+ORDER BY placed_at DESC;
+</pre>
+
+<p>Ten rows come back. The question is what the database did to find them. You ask it with <code>EXPLAIN</code>: the command that prints the database’s plan for a query instead of running it. <dfn>EXPLAIN</dfn> is the first tool to reach for when a query is slow, because it replaces guessing with a description.</p>
+
+<pre data-lang="sql" data-run="big" data-title="The plan, without running the query">
+EXPLAIN
+SELECT id, status, placed_at, total
+FROM big_orders
+WHERE customer_id = 4242;
+</pre>
+
+<p>A <dfn>query plan</dfn> is the list of steps the database will take to answer a query. You wrote <em>what</em> you want, and SQL is declarative (<x-ref to="why-databases"></x-ref>), so a part of the server called the <dfn>query planner</dfn> chooses <em>how</em>: it works out several ways to get the rows, estimates what each would cost, and picks the cheapest. Your query has one step here, <code>Seq Scan</code>. A <dfn>sequential scan</dfn> reads every row of the table in order and keeps those that pass the filter.</p>
+
+<h2 id="read-plan">Reading a plan, line by line</h2>
+<p>Add <code>ANALYZE</code> and <code>EXPLAIN</code> runs the query and prints what it did next to what it expected. The options in brackets keep the output the same on every run: no timings, no buffer counts.</p>
+
+<pre data-lang="sql" data-run="big" data-title="The plan, with what it did">
+EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id, status, placed_at, total
+FROM big_orders
+WHERE customer_id = 4242;
+</pre>
+
+<p>Read it from the inside out; each indented line is a step that feeds the line above it. Here is what the pieces mean.</p>
+<ul>
+<li><code>Seq Scan on big_orders</code> is the <em>node</em>: one step, and its method.</li>
+<li><code>cost=0.00..4133.00</code> is the planner’s estimate in arbitrary units, as <em>startup..total</em>. Startup is the work before the first row can come out; total is the work to finish. The units are built from page reads and per-row work. They are <strong>not</strong> milliseconds, and you can only compare them with other costs from the same database.</li>
+<li><code>rows=10</code> is the estimated number of rows this step produces, and <code>actual rows=10.00</code> is the real number. When these two differ by a lot, the planner is working from wrong information, which comes up below.</li>
+<li><code>Filter: (customer_id = 4242)</code> is the test applied to each row, and <code>Rows Removed by Filter: 199990</code> is the part to look at. To return 10 rows, the database looked at 200,000 and threw 199,990 away.</li>
+</ul>
+<p>The work grows with the size of the table, not the answer: ten times the orders means ten times the work for the same ten rows.</p>
+
+<pre data-lang="sql" data-run="big" data-title="How big the table is, in pages">
+SELECT relname, relpages, pg_size_pretty(pg_relation_size(oid)) AS size
+FROM pg_class
+WHERE relname IN ('big_orders', 'big_orders_pkey')
+ORDER BY relname;
+</pre>
+
+<p>The table occupies 1,633 pages, the units in which PostgreSQL reads and writes. A sequential scan reads all of them. The second row is an index that already exists, which is the next topic.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> An admin page lists “recent orders” and takes a quarter of a second in the first month. Nobody touches it. Six months later it takes two seconds, and a year later the request times out. The query never changed. The table grew, and a sequential scan grows with it. Slow pages that get a little worse every month are the usual sign of a missing index.</p></div>
+
+<h2 id="index">What an index is</h2>
+<p>Think of the index at the back of a book. You do not read the book to find “photosynthesis”: you look it up in a sorted list that gives page numbers. A database <dfn>index</dfn> is the same: a separate, sorted structure that maps column values to the places in the table where those rows live. It turns “read everything and filter” into “look up and fetch”.</p>
+<p>PostgreSQL’s default index is a <dfn>B-tree</dfn>: a tree of sorted pages. A page near the top holds a few keys and says which child page covers which range. The bottom level, the <em>leaves</em>, holds the keys in order, each with a pointer to a row in the table. A lookup starts at the root, picks one child at each level, and reaches one leaf. It never reads the rest.</p>
+<p>The primary key of <code>big_orders</code> already has an index: 200,000 entries in 551 pages, so each page holds a few hundred. Roughly, each extra level multiplies the rows the tree can reach by a few hundred, so a few levels are enough for millions of rows. The figure uses a tiny tree to show the path.</p>
+
+<figure class="fig wide" id="fig-btree">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-labelledby="fig-btree-t fig-btree-d">
+<title id="fig-btree-t">Looking up customer 4242 in a B-tree index</title>
+<desc id="fig-btree-d">A three-level tree. The root page sends the search to the internal page for keys below 8,000. That page sends it to one leaf page holding keys around 4,242. The leaf holds ten pointers to rows in the table. Neighboring leaf pages are linked, so a range of keys can be read by walking sideways.</desc>
+<rect class="n store" x="280" y="20" width="160" height="50" rx="6"/><text class="tb mid" x="360" y="42">Root page</text><text class="ts mid" x="360" y="59">splits at 8,000 and 16,000</text>
+<rect class="n ghost" x="40" y="120" width="190" height="50" rx="6"/><text class="tb mid" x="135" y="142">Internal page</text><text class="ts mid" x="135" y="159">keys below 8,000</text>
+<rect class="n ghost" x="265" y="120" width="190" height="50" rx="6"/><text class="tb mid" x="360" y="142">Internal page</text><text class="ts mid" x="360" y="159">8,000 to 15,999</text>
+<rect class="n ghost" x="490" y="120" width="190" height="50" rx="6"/><text class="tb mid" x="585" y="142">Internal page</text><text class="ts mid" x="585" y="159">16,000 and up</text>
+<path class="e dash" d="M360 70V95H360V120"/>
+<path class="e dash" d="M400 70V95H585V120"/>
+<g data-s="1"><path class="e sig" d="M320 70V95H135V120"/><rect class="n sig" x="40" y="120" width="190" height="50" rx="6"/><text class="tb mid" x="135" y="142">Internal page</text><text class="ts mid" x="135" y="159">keys below 8,000</text></g>
+<rect class="n ghost" x="265" y="220" width="190" height="50" rx="6"/><text class="tb mid" x="360" y="242">Leaf page</text><text class="ts mid" x="360" y="259">keys 8,000 and up…</text>
+<g data-s="2"><path class="e sig" d="M135 170V220"/><rect class="n sig" x="40" y="220" width="190" height="50" rx="6"/><text class="tb mid" x="135" y="242">Leaf page</text><text class="ts mid" x="135" y="259">…4,241 4,242 4,243…</text></g>
+<g data-s="3"><path class="e store" d="M135 270V300"/><rect class="n store" x="40" y="300" width="190" height="34" rx="6"/><text class="tb mid" x="135" y="322">10 rows of customer 4242</text></g>
+<g data-s="4" data-packet="none"><path class="e sig" d="M230 245H265"/><text class="ts" x="480" y="248">Leaves are linked in key order: a</text><text class="ts" x="480" y="264">range such as 4,241 to 4,243 reads</text><text class="ts" x="480" y="280">along the leaf level.</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-state="Pages read: 1">The search starts at the root. 4,242 is below 8,000, so only the left branch matters. The other two branches are never read.</li>
+  <li data-msg="none" data-state="Pages read: 2">The internal page narrows the range again and points to one leaf page. Leaves hold the keys in sorted order.</li>
+  <li data-msg="none" data-state="Pages read: 3, then table pages">The leaf holds ten entries for 4,242, each pointing to a row in the table. Those ten rows are the only table rows read.</li>
+  <li data-msg="none" data-state="Pages read: 3, then table pages">Neighboring leaves point at each other. That is why one index also serves ranges, and “next in order”, without another lookup from the root.</li>
+</ol>
+<figcaption>A lookup reads one page per level, not the whole index. This tree is drawn with three branches per page to fit on screen; real pages hold hundreds.</figcaption>
+</figure>
+
+<p>Now compare the two ways to find customer 4242, row by row, on seven real rows of <code>big_orders</code>.</p>
+
+<script type="text/x-rows" data-id="fig-scan-vs-index" data-title="Scanning every row, or following the index" data-caption="The scan checks every row and cannot stop early, so its work grows with the table. The index goes straight to the entry for 4,242 and then to the one table row it points at.">
+table orders "big_orders": id | customer_id
+16636 | 485
+16637 | 8404
+16638 | 16323
+16639 | 4242
+16640 | 12161
+16641 | 80
+16642 | 7999
+
+table idx "Index on customer_id": customer_id | row id
+80 | 16641
+485 | 16636
+4242 | 16639
+7999 | 16642
+8404 | 16637
+12161 | 16640
+16323 | 16638
+
+result out "Result": id | customer_id
+16639 | 4242
+
+layout: orders | idx | out
+step !orders.1..3 || Without an index the database reads the table from the top and tests each row. Customers 485, 8,404 and 16,323 are not 4,242. ## Scan, rows read: 3; Index, entries read: 0
+step +orders.4 || The fourth row matches. But any later row might match as well, so the scan cannot stop. ## Scan, rows read: 4; Index, entries read: 0
+step !orders.5..7 -> out.1 || It reads the rest and rejects them. Seven rows read for one result; on the real table it is 200,000 rows read for 10. ## Scan, rows read: 7; Index, entries read: 0
+step idx.3 || With the index, the database walks the tree to the entry for 4,242. The entries are sorted, so it does not look at the others. ## Scan, rows read: 7; Index, entries read: 1
+step +idx.3 +orders.4 || The entry points at one table row. The database reads that row and nothing else. The work follows the answer, not the table. ## Scan, rows read: 7; Index, entries read: 1; Table rows fetched: 1
+</script>
+
+<h2 id="create">Creating the index and reading the new plan</h2>
+<pre data-lang="sql" data-run="big" data-title="Index the column you filter on">
+CREATE INDEX big_orders_customer_id_idx ON big_orders (customer_id);
+</pre>
+
+<pre data-lang="sql" data-run="big" data-title="The same query, with the index">
+EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id, status, placed_at, total
+FROM big_orders
+WHERE customer_id = 4242;
+</pre>
+
+<p>The estimated cost fell from 4,133 to about 42. The plan now has two nodes, and the inner one runs first. The <code>Bitmap Index Scan</code> searches the index and collects the locations of the matching rows. The <code>Bitmap Heap Scan</code> then visits those table pages (the “heap” is the table’s own storage). <code>Heap Blocks: exact=10</code> says it read ten table pages for ten rows. <code>Index Searches: 1</code> says the index was entered from the root once. <code>Recheck Cond</code> is the condition the scan re-applies if the bitmap had to shrink to whole pages (“lossy”). Here every block is <code>exact</code>, so nothing needed rechecking.</p>
+<p>Two index-based methods can fetch rows, and the planner chooses between them by cost.</p>
+<ul>
+<li>An <dfn>index scan</dfn> walks the index in key order and visits the table row for each entry. It suits a handful of rows, or a case where the index order is the order you need.</li>
+<li>A <dfn>bitmap scan</dfn> first collects all matching locations from the index, sorts them into table order, then reads each table page once. It suits a modest number of rows, possibly spread over many pages, which is the case here: ten rows scattered through 1,633 pages.</li>
+</ul>
+<p>You can see a plain index scan on the primary key, where one row matches:</p>
+
+<pre data-lang="sql" data-run="big" data-title="One row by primary key">
+EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT * FROM big_orders WHERE id = 150000;
+</pre>
+
+<p>Try changing <code>id = 150000</code> to <code>id BETWEEN 150000 AND 150200</code> and run it again. More rows, so a different method may win.</p>
+
+<table>
+<thead><tr><th>Scan type</th><th>How it finds rows</th><th>It wins when</th></tr></thead>
+<tbody>
+<tr><td>Sequential scan</td><td>Reads the whole table in order</td><td>A large part of the table is needed, or the table is small</td></tr>
+<tr><td>Index scan</td><td>Walks the index, fetches each row in turn</td><td>A handful of rows, or the index order saves a sort</td></tr>
+<tr><td>Bitmap scan</td><td>Collects locations, then reads table pages in order</td><td>A moderate share of rows, spread across pages</td></tr>
+<tr><td>Index-only scan</td><td>Answers from the index alone</td><td>The index holds every column the query needs (see below)</td></tr>
+</tbody>
+</table>
+<p>Sequential reading is cheap per page; index lookups are cheap per row. The planner looks for where they cross over, and most of the rest of this chapter is about that crossover.</p>
+
+<div class="mcq" data-qid="indexes-explain-q1" data-answer="c">
+<p class="mcq-q">The plan for a query shows <code>cost=0.00..4133.00</code> on the top node. What does that tell you?</p>
+<ol class="mcq-opts">
+<li data-key="a">The query will take about 4 seconds.<span class="why">Cost is in arbitrary units based on page reads and per-row work. It is not time, and it has no fixed relation to milliseconds.</span></li>
+<li data-key="b">The query reads 4,133 rows.<span class="why">The row estimate is a separate number, <code>rows=</code>. Cost combines pages read and rows processed.</span></li>
+<li data-key="c">The planner’s estimate of total work, useful for comparing this plan with other plans for the same query.<span class="why">Right. The planner picks the lowest total. A cost number on its own means little; two costs on the same database are comparable.</span></li>
+<li data-key="d">The first row appears after 4,133 units of work.<span class="why">That is the second number. The first number, 0.00, is the startup cost, and the second is the total.</span></li>
+</ol>
+</div>
+
+<h2 id="not-used">When the planner ignores your index</h2>
+<p>Adding an index does not oblige the planner to use it. If it expects a sequential scan to be cheaper, it will scan. Most “I added an index and nothing changed” stories fall into a few cases.</p>
+
+<h3 id="selectivity">Most of the table matches</h3>
+<p>Operations wants every delivered order. Before looking at the plan, look at what the planner knows about the column. <dfn>Table statistics</dfn> are the facts the database samples about each column (here, every row was read, because the book’s server samples up to 300,000 rows; a default server reads a sample of 30,000 rows, so its estimates are close but not exact) and stores for the planner: the most common values, how often they occur, and how many distinct values there are. <code>ANALYZE</code> refreshes them, and autovacuum normally does it for you.</p>
+
+<pre data-lang="sql" data-run="big" data-title="What the planner knows about status">
+SELECT attname, n_distinct, most_common_vals, most_common_freqs
+FROM pg_stats
+WHERE tablename = 'big_orders' AND attname = 'status';
+</pre>
+
+<p>Two ideas fit here. <dfn>Cardinality</dfn> is the number of distinct values in a column: <code>status</code> has 4, <code>customer_id</code> has 20,000. <dfn>Selectivity</dfn> is the fraction of rows a condition keeps. <code>customer_id = 4242</code> keeps 10 in 200,000, which is highly selective. <code>status = 'delivered'</code> keeps most of the table, which is not. An index pays off on selective conditions.</p>
+
+<div class="mcq predict" data-qid="indexes-explain-p1" data-answer="b">
+<p class="mcq-q">You create an index on <code>big_orders (status)</code> and ask for <code>WHERE status = 'delivered'</code>, which is 70% of the rows. What will the plan use?</p>
+<ol class="mcq-opts">
+<li data-key="a">An index scan on the new index.<span class="why">The planner would have to fetch 140,000 rows one by one through the index, which costs more than reading the table straight through.</span></li>
+<li data-key="b">A sequential scan, ignoring the new index.<span class="why">Right. When most rows are needed, reading every page once in order is cheaper than going through an index. The index is not wrong, only useless for this value.</span></li>
+<li data-key="c">A bitmap scan on the new index.<span class="why">A bitmap scan still has to visit nearly every table page here, and adds the index work on top. The planner finds that more expensive.</span></li>
+<li data-key="d">An error, because the index is too large to use.<span class="why">There is no such limit. The planner chooses the cheapest plan it can see, and nothing breaks.</span></li>
+</ol>
+</div>
+
+<pre data-lang="sql" data-run="big" data-title="An index on a low-selectivity column">
+CREATE INDEX big_orders_status_idx ON big_orders (status);
+</pre>
+
+<pre data-lang="sql" data-run="big" data-title="Delivered orders">
+EXPLAIN
+SELECT * FROM big_orders WHERE status = 'delivered';
+</pre>
+
+<p>The estimate <code>rows=140000</code> is exactly right, because the statistics say 70% of rows are delivered. Change <code>'delivered'</code> to <code>'paid'</code> and run again: with 10% of the rows, the planner now thinks the index is worth using. Nobody needs this index, so drop it.</p>
+
+<pre data-lang="sql" data-run="big" data-show="none" data-title="Drop it">
+DROP INDEX big_orders_status_idx;
+</pre>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Indexing a column such as <code>status</code>, <code>active</code> or a yes/no flag and expecting speed. A column with a few distinct values is rarely worth an index on its own, because most queries on it keep a large share of the table. Look at selectivity first. The exception is the rare value, which the partial index below handles.</p></div>
+
+<h3 id="function">A function wraps the column</h3>
+<p>The login page looks a customer up by email. Emails are compared in lower case, so the query calls <code>lower()</code>. First an ordinary index on <code>email</code>:</p>
+
+<pre data-lang="sql" data-run="big" data-show="none" data-title="An ordinary index on email">
+CREATE INDEX big_customers_email_idx ON big_customers (email);
+</pre>
+
+<pre data-lang="sql" data-run="big" data-kind="slow" data-title="A function around the column">
+EXPLAIN
+SELECT id, email
+FROM big_customers
+WHERE lower(email) = 'user4242@mail.example';
+</pre>
+
+<p>The index sorts raw <code>email</code> values. It knows nothing about the order of <code>lower(email)</code>, so it cannot be searched, and the planner scans. This is the same reason <code>WHERE total + 0 = 500</code> or <code>WHERE date(placed_at) = …</code> skips an index on <code>total</code> or <code>placed_at</code>. The fix is an <dfn>expression index</dfn>: an index built on the result of an expression, so that the stored, sorted values are the ones the query asks for.</p>
+
+<pre data-lang="sql" data-run="big" data-show="none" data-title="Index the expression">
+CREATE INDEX big_customers_lower_email_idx ON big_customers (lower(email));
+</pre>
+
+<pre data-lang="sql" data-run="big" data-kind="fast" data-title="The same query, now indexed">
+EXPLAIN
+SELECT id, email
+FROM big_customers
+WHERE lower(email) = 'user4242@mail.example';
+</pre>
+
+<p>The plan now uses the new index. Notice <code>rows=100</code>: that is a guess, since the database has gathered no statistics on <code>lower(email)</code> yet, and the real answer is one row. The plan is the right one anyway; a fresh <code>ANALYZE</code> would tighten the estimate.</p>
+<p>The expression must match the query’s exactly: index <code>lower(email)</code>, query <code>upper(email)</code>, and you scan again. The other fix is to rewrite the query so the column stands alone, as <code>placed_at >= '2026-07-01' AND placed_at < '2026-07-02'</code> does instead of <code>date(placed_at) = '2026-07-01'</code>.</p>
+
+<h3 id="wildcard">A leading wildcard</h3>
+<p>Support searches for emails that end in <code>4242@mail.example</code>.</p>
+
+<pre data-lang="sql" data-run="big" data-kind="slow" data-title="A pattern that starts with a wildcard">
+EXPLAIN
+SELECT id, email
+FROM big_customers
+WHERE email LIKE '%4242@mail.example';
+</pre>
+
+<p>A sorted list is good at “starts with” and useless for “ends with”: the entries that end the same way are scattered all over it, the same way a dictionary cannot help you find words that end in “-tion”. <code>LIKE 'user4242@%'</code>, a pattern that starts with fixed characters, can use a B-tree index in this database (see the note below for other locales).</p>
+<aside class="sn"><b>LIKE and locales</b><p>The PostgreSQL documentation says a plain B-tree index serves left-anchored <code>LIKE</code> patterns only in the C locale. Otherwise create the index with a pattern operator class, such as <code>text_pattern_ops</code>. Check your database before you rely on it.</p></aside>
+
+<h3 id="small">The table is small</h3>
+<p>Jhuri’s real <code>orders</code> table has 30 rows and a primary key, so an index exists on <code>id</code>.</p>
+
+<pre data-lang="sql" data-run="big" data-title="A primary key lookup on 30 rows">
+EXPLAIN
+SELECT * FROM orders WHERE id = 1017;
+</pre>
+
+<p>The table fits in one page, and reading one page costs less than the index plus the page. The planner is right to scan. This is why a query can be fast on a laptop and slow in production: with 30 rows every plan is fast, so a missing index stays hidden until the data grows.</p>
+
+<h2 id="composite">Two columns in one index</h2>
+<p>The order-history page shows the latest five orders, newest first. The plan so far finds rows through the index and then sorts them. One index can do both jobs: a <dfn>composite index</dfn> is an index on more than one column, sorted by the first, then by the second within each first value. This one replaces the single-column index, so drop that first.</p>
+
+<pre data-lang="sql" data-run="big" data-show="none" data-title="One index for the filter and the sort">
+DROP INDEX big_orders_customer_id_idx;
+CREATE INDEX big_orders_customer_placed_idx ON big_orders (customer_id, placed_at DESC);
+</pre>
+
+<pre data-lang="sql" data-run="big" data-title="The latest five orders of one customer">
+EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id, status, placed_at, total
+FROM big_orders
+WHERE customer_id = 4242
+ORDER BY placed_at DESC
+LIMIT 5;
+</pre>
+
+<p>There is no <code>Sort</code> node. The index already lists customer 4242’s entries newest first, so the database reads five entries and stops, and <code>actual rows=5.00</code> shows it fetched five rows. Change <code>LIMIT 5</code> to <code>LIMIT 10</code> and run again: with every row wanted, the planner may prefer a bitmap scan and a sort of ten rows, because the difference in cost is small. An index that saves a sort pays off most when <code>LIMIT</code> lets the query stop early.</p>
+<p>Column order matters. The index is sorted by <code>customer_id</code> first, so entries for one customer sit together and, inside that group, in date order. It can serve a condition on <code>customer_id</code> alone, or on both columns. It cannot serve a condition on <code>placed_at</code> alone, because the dates are scattered across all customers. That is the leftmost-prefix rule: the index helps queries that constrain the leading columns, in order.</p>
+
+<pre data-lang="sql" data-run="big" data-kind="slow" data-title="Only the second column in the condition">
+EXPLAIN
+SELECT id
+FROM big_orders
+WHERE placed_at >= '2026-07-01' AND placed_at < '2026-07-02';
+</pre>
+
+<p>The plan scans the table. PostgreSQL 18 can sometimes skip over the leading column, but the documentation says the planner does that only when the leading column has few distinct values, and customers have 20,000. Put the column you test with <code>=</code> first, then the one you range over or sort by.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Creating one index per column and expecting any combination of filters to be fast. Separate indexes on <code>customer_id</code> and <code>placed_at</code> are not one index on both: you lose the sorted output and the early stop. Design the index from the query: equality columns first, then the sort or range column.</p></div>
+
+<div class="mcq" data-qid="indexes-explain-q2" data-answer="d">
+<p class="mcq-q">You have an index on <code>(customer_id, placed_at)</code>. Which query can use it well?</p>
+<ol class="mcq-opts">
+<li data-key="a"><code>WHERE placed_at &gt; '2026-10-01'</code><span class="why">The leading column is missing. Dates for one customer are grouped together, but the dates of all customers are mixed, so the index cannot narrow the search.</span></li>
+<li data-key="b"><code>WHERE total &gt; 20000</code><span class="why"><code>total</code> is not in the index at all.</span></li>
+<li data-key="c"><code>WHERE lower(status) = 'paid'</code><span class="why">Neither indexed column appears, and a function wraps the column anyway.</span></li>
+<li data-key="d"><code>WHERE customer_id = 4242 ORDER BY placed_at</code><span class="why">Right. It uses the leading column for the search, and the second column gives the sort order for free.</span></li>
+</ol>
+</div>
+
+<h2 id="covering">Answering from the index alone</h2>
+<p>A query that needs only <code>customer_id</code> and <code>placed_at</code> does not need the table rows at all: both values are already in the composite index. An <dfn>index-only scan</dfn> answers a query from the index without visiting the table. An index that holds every column a query needs is a <dfn>covering index</dfn> for that query. You can also add extra payload columns to an index with <code>INCLUDE</code>, so that they are stored but not sorted.</p>
+
+<pre data-lang="sql" data-run="big" data-title="Columns that are all in the index">
+EXPLAIN
+SELECT customer_id, placed_at
+FROM big_orders
+WHERE customer_id = 4242;
+</pre>
+
+<p>This is still a bitmap scan on the table. The index holds the columns, but it does not say whether each row is visible to every transaction (<x-ref to="transactions"></x-ref> explains why that varies). PostgreSQL keeps that fact in the table pages and in a small <em>visibility map</em> that records which pages are known to be clean. Until a <code>VACUUM</code> has marked the pages, the database has to visit the table to check. Vacuum the table and ask again.</p>
+
+<pre data-lang="sql" data-run="big" data-show="none" data-title="Mark the pages as clean">
+VACUUM big_orders;
+</pre>
+
+<pre data-lang="sql" data-run="big" data-title="Now an index-only scan">
+EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT customer_id, placed_at
+FROM big_orders
+WHERE customer_id = 4242;
+</pre>
+
+<p>The node is now <code>Index Only Scan</code>, and <code>Heap Fetches: 0</code> says it never touched the table. Add <code>total</code> to the <code>SELECT</code> list and run it again: <code>total</code> is not in the index, so the plan goes back to visiting the table. On a table that changes constantly, the visibility map is cleared on every changed page, so index-only scans help most on tables that change slowly.</p>
+
+<h2 id="partial">Indexing only the rows you ask for</h2>
+<p>Operations has a screen that lists the oldest <code>paid</code> orders, the ones waiting to be shipped. Only 10% of orders are in that state at any time, and those are the only rows the screen ever reads.</p>
+
+<pre data-lang="sql" data-run="big" data-kind="slow" data-title="The oldest paid orders, no index for it">
+EXPLAIN
+SELECT id, placed_at, total
+FROM big_orders
+WHERE status = 'paid'
+ORDER BY placed_at
+LIMIT 20;
+</pre>
+
+<p>The plan scans the table, picks out the paid rows and sorts them. A <dfn>partial index</dfn> contains entries only for rows that satisfy a condition you write in the index definition, so it is small, and it is exactly the index this screen needs.</p>
+
+<pre data-lang="sql" data-run="big" data-show="none" data-title="An index of the paid orders only">
+CREATE INDEX big_orders_paid_idx ON big_orders (placed_at) WHERE status = 'paid';
+</pre>
+
+<pre data-lang="sql" data-run="big" data-kind="fast" data-title="The same query with the partial index">
+EXPLAIN
+SELECT id, placed_at, total
+FROM big_orders
+WHERE status = 'paid'
+ORDER BY placed_at
+LIMIT 20;
+</pre>
+
+<p>An index scan, no sort, and it stops after 20 entries. The query’s own <code>WHERE status = 'paid'</code> is what lets the planner use it: it can use a partial index only when it can see that the query’s condition implies the index’s condition. Change <code>'paid'</code> to <code>'shipped'</code> and the plan goes back to the table scan and sort, because the index holds no shipped orders.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> A job queue or an order pipeline keeps a status column. Nearly all rows are in the final state, “done”, and a small number are “pending”. The worker only asks for pending rows, so an index on only those stays tiny and fast however large the history grows. The same shape appears for “unread notifications” and “unprocessed webhooks”.</p></div>
+
+<h2 id="cost">What an index costs</h2>
+<p>An index is a second, ordered copy of some of your data, and the database must keep it in step with the table. The PostgreSQL documentation says an index adds overhead to data manipulation operations: each <code>INSERT</code> adds an entry to every index, and an <code>UPDATE</code> of an indexed column changes them. Building an index on a large table also blocks writes to it by default. The space is easy to measure:</p>
+
+<pre data-lang="sql" data-run="big" data-title="The table and its indexes, by size">
+SELECT relname AS name, pg_size_pretty(pg_relation_size(oid)) AS size
+FROM pg_class
+WHERE relname LIKE 'big_orders%'
+ORDER BY pg_relation_size(oid) DESC, relname;
+</pre>
+
+<p>The two-column index is about half the size of the table. The primary key, one integer column, is about a third. The partial index is a tenth of the primary key, since it holds one row in ten. So the rule of thumb is: index for the queries you have, not for the ones you might have. Look for indexes that no query uses and drop them.</p>
+<p>Two facts about real schemas. A <code>UNIQUE</code> constraint is enforced by a unique B-tree index, which is how the database finds an existing duplicate quickly. And PostgreSQL does not index foreign key columns for you.</p>
+
+<pre data-lang="sql" data-run="big" data-title="Indexes on customers and orders">
+SELECT tablename, indexname
+FROM pg_indexes
+WHERE tablename IN ('customers', 'orders')
+ORDER BY tablename, indexname;
+</pre>
+
+<p>The list shows <code>customers_email_key</code>, the unique index behind the <code>UNIQUE</code> constraint on email, next to the primary keys. The <code>orders</code> table has only its primary key. Its foreign key <code>customer_id</code> has no index, because, as the documentation puts it, a foreign key declaration does not automatically create one on the referencing columns. If you look up orders by customer, as the history page does, you create the index yourself.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Assuming that a foreign key makes joins and lookups on that column fast. It makes the <em>referenced</em> side fast, since that column is a primary key or unique. The referencing column, such as <code>orders.customer_id</code>, stays unindexed, and deleting a customer also scans <code>orders</code> to check for rows that still point at it.</p></div>
+
+<h2 id="joins">Indexes and joins</h2>
+<p>The same index changes how a join is done. Support wants the email and orders for customers 4240 to 4244.</p>
+
+<pre data-lang="sql" data-run="big" data-title="A join, with an index on the join column">
+EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT c.email, o.id, o.total
+FROM big_customers AS c
+JOIN big_orders AS o ON o.customer_id = c.id
+WHERE c.id BETWEEN 4240 AND 4244;
+</pre>
+
+<p>A <code>Nested Loop</code> takes the five customers and, for each one, looks up that customer’s orders in the index (<code>loops=5</code> on the inner side). Five small lookups. Now the same query with the index taken away. The block drops it and rolls the change back, so later blocks are not affected.</p>
+
+<pre data-lang="sql" data-run="big" data-title="The same join without the index">
+BEGIN;
+DROP INDEX big_orders_customer_placed_idx;
+EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT c.email, o.id, o.total
+FROM big_customers AS c
+JOIN big_orders AS o ON o.customer_id = c.id
+WHERE c.id BETWEEN 4240 AND 4244;
+ROLLBACK;
+</pre>
+
+<p>The plan becomes a <code>Hash Join</code>. It builds a hash table of the five customers and then reads all 200,000 orders, probing the table for each. That is the sequential scan again, now inside a join. Both methods give the same rows; they differ in what they read. <x-ref to="joins"></x-ref> showed what a join means, and this is how it is carried out.</p>
+
+<div class="exercise" data-best="c">
+<h4>One index for three queues</h4>
+<p>The operations screen has three tabs: <code>paid</code>, <code>shipped</code> and <code>cancelled</code> orders, each showing the oldest 20 by <code>placed_at</code>. Each status is about 10% of <code>big_orders</code>. Which index do you create?</p>
+<ol class="ex-options">
+<li data-key="a">An index on <code>(status)</code>.<div class="ex-note">Cheap and it narrows to one tenth, but the planner still has to fetch those 20,000 rows and sort them to find the oldest 20. Low cardinality, so it saves little.</div></li>
+<li data-key="b">An index on <code>(placed_at)</code>.<div class="ex-note">The planner can read orders oldest first and filter on status. That works while the status is common, but it reads many entries to find 20 matches for a rare status, and it ignores the status when ordering.</div></li>
+<li data-key="c">An index on <code>(status, placed_at)</code>.<div class="ex-note">Each status has its own run of entries in date order. Every tab goes to its run and reads 20 entries: no sort, an early stop. Costs the space of a full two-column index.</div></li>
+<li data-key="d">Three partial indexes, one for each status.<div class="ex-note">Each is small and fast, but you maintain three index definitions and a fourth tab means a new index. Better when only one status matters, as with the paid-only screen above.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>The three tabs share one shape: equality on <code>status</code>, then order by <code>placed_at</code>. That is the composite pattern, equality column first and sort column second, and one index serves all three. Check it with <code>EXPLAIN</code> on each tab before shipping.</p>
+<h5>When this changes</h5>
+<p>If only <code>paid</code> is queried, the partial index is smaller and cheaper to maintain.</p>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="joins"></x-ref>: the join conditions that an index on the foreign key makes cheap.</li>
+<li><x-ref to="transactions"></x-ref>: why index-only scans need to know which rows are visible.</li>
+<li><x-ref to="mongodb"></x-ref>: MongoDB has its own indexes, with the same trade-offs.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>Without an index, finding a few rows means reading the whole table. The cost grows with the table, not with the answer.</li>
+<li><code>EXPLAIN</code> shows the plan. Read the node type, the estimated and actual rows, and “Rows Removed by Filter”. Cost is in arbitrary units, not time.</li>
+<li>A B-tree index is a sorted tree of pages: a lookup reads one page per level, so a few levels reach millions of rows.</li>
+<li>The planner ignores an index when most rows match, when a function wraps the column, when a pattern starts with a wildcard, or when the table is small.</li>
+<li>Put equality columns first in a composite index, then the sort or range column. The index helps only queries that use its leading columns.</li>
+<li>Covering, partial and expression indexes solve specific problems. Every index costs space and slows writes, and foreign key columns are not indexed for you.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>A query on a 30-row table uses a sequential scan even though the column has an index. Is something wrong?</summary><p>No. The whole table fits in one page, so reading it costs less than walking the index and then fetching the page. The planner compares estimated costs, and for tiny tables the scan wins. This is also why indexing mistakes only show up when the data grows.</p></details>
+<details><summary>Why does <code>WHERE lower(email) = 'x'</code> not use an index on <code>email</code>, and what are two ways to fix it?</summary><p>The index is sorted by the stored <code>email</code> values, so it cannot be searched by the result of <code>lower()</code>. Fix one: create an expression index on <code>lower(email)</code>. Fix two: store emails in lower case and query the column directly, so the plain index applies.</p></details>
+<details><summary>An index on <code>(customer_id, placed_at)</code> exists. Why can <code>WHERE customer_id = 7 ORDER BY placed_at DESC LIMIT 5</code> skip the sort?</summary><p>Within one <code>customer_id</code> the entries are already in <code>placed_at</code> order, and the index can be read in either direction. The database finds the customer’s entries, reads the first five and stops.</p></details>
+<details><summary>The estimate says <code>rows=10</code> and the actual count is <code>rows=48000</code>. What does that suggest?</summary><p>The planner’s statistics do not match the data, for example after a big load or a change in how values are spread. It may have chosen an index plan that suits 10 rows but is poor for 48,000. Running <code>ANALYZE</code> refreshes the statistics, and then you check the plan again.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/using-explain.html">PostgreSQL documentation: Using EXPLAIN</a>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/indexes-intro.html">PostgreSQL documentation: Indexes, Introduction</a>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/indexes-types.html">PostgreSQL documentation: Index types</a>, on B-trees and left-anchored <code>LIKE</code>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/indexes-multicolumn.html">PostgreSQL documentation: Multicolumn indexes</a>, including skip scan.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/indexes-partial.html">PostgreSQL documentation: Partial indexes</a> and <a href="https://www.postgresql.org/docs/current/indexes-expressional.html">Indexes on expressions</a>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/indexes-index-only-scans.html">PostgreSQL documentation: Index-only scans and covering indexes</a>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/planner-stats.html">PostgreSQL documentation: Statistics used by the planner</a>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/ddl-constraints.html">PostgreSQL documentation: Constraints</a>, on unique indexes and foreign keys; <a href="https://www.postgresql.org/docs/current/indexes-opclass.html">Operator classes</a>, on <code>LIKE</code> and locales.</li>
+</ol></section>

@@ -1,0 +1,537 @@
+<!--meta
+{ "description": "JWT, JWS and JWE explained for engineers: the compact format, registered claims (iss, sub, aud, exp, nbf, iat, jti), signature validation versus claim validation, the alg none, algorithm confusion, kid injection and missing audience attacks with tests, and validating tokens with the maintained jose library.",
+  "lede": "Chapter 12 chose self-contained tokens for WorkSphere’s new API. This chapter opens one up. A JWT is a small JSON document with a signature, and almost every famous token vulnerability comes from a verifier that read the document before it checked who wrote it, or checked who wrote it and never asked whether it was meant for this API. You will be able to read any JWT, explain what each part protects, write the validation an API needs with a maintained library, and test it against the classic forgeries.",
+  "stage": "stage 3",
+  "updated": "2026-10-21" }
+-->
+
+<h2 id="why">The API has to trust a string it did not issue</h2>
+<p>Until Stage 3 every WorkSphere request carried a session cookie, and the app looked the session up in its own database. The mobile app changes that. Its requests go to <code>https://api.worksphere.example</code> with an access token in the <code>Authorization</code> header, and that token was issued by someone else: <code>id.worksphere.example</code>, the identity provider introduced in <x-ref to="oauth2"></x-ref>. <x-ref to="what-a-token-is"></x-ref> decided that these access tokens are self-contained, so that the API can check them without a network call on every request. The API now holds a string and must decide, on its own, whether to believe it.</p>
+<p>Maya wrote the first version of the API’s middleware the afternoon the IdP’s test tenant came up.</p>
+<div class="dialogue">
+<p data-who="Maya">The token is three chunks of base64. The middle one has the user ID and an expiry. I decode it, check <code>exp</code>, and put <code>sub</code> on the request.</p>
+<p data-who="Nina">Who wrote the middle chunk?</p>
+<p data-who="Maya">The IdP.</p>
+<p data-who="Nina">Or me, in a text editor, thirty seconds ago. Your code cannot tell the difference. Decoding is not checking.</p>
+</div>
+<p>Nina is right, and the gap between reading a token and trusting it is what this chapter is about. A token proves something only after two separate checks pass: a cryptographic check that a key the API trusts produced it and nothing changed since, and a set of claim checks that it was issued by the expected party, for this API, and is valid now. Skipping either one has produced real vulnerabilities in widely used libraries and applications. The first half of the chapter takes the format apart. The second half breaks four verifiers on purpose and then writes one that holds.</p>
+
+<h2 id="anatomy">JWT, JWS and JWE: one format name, two protections</h2>
+<p>Three acronyms are used as if they were interchangeable. They are not, and the difference decides what a token protects.</p>
+<ul>
+  <li>A <dfn>JWS</dfn> (JSON Web Signature, RFC 7515) is a container that protects <em>integrity</em>: any sequence of bytes, plus a digital signature or a MAC over it, plus a header that names the algorithm. The payload is encoded, not hidden. RFC 7515 says the payload “can contain an arbitrary sequence of octets”: a JWS does not have to carry JSON at all.</li>
+  <li>A <dfn>JWE</dfn> (JSON Web Encryption, RFC 7516) is a container that protects <em>confidentiality</em> as well as integrity: the content is encrypted with authenticated encryption, so only holders of the right key can read it, and tampering is detected.</li>
+  <li>A <dfn>JWT</dfn> (JSON Web Token, RFC 7519) is a set of claims, a JSON object of statements about a subject, carried <em>inside</em> a JWS or a JWE. JWT names the content and its rules. JWS or JWE names the envelope.</li>
+</ul>
+<p>So “JWT” on its own does not say whether the claims are signed, encrypted or both. In practice almost every JWT you will meet is a JWS with a JSON payload, and that is what people mean. WorkSphere’s access tokens and ID tokens are JWS-protected JWTs and are not encrypted. Step through the anatomy of one of the API’s access tokens, a fictional token issued to Dana’s phone.</p>
+
+<figure class="fig wide" id="fig-jwt-anatomy">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 336" role="img" aria-labelledby="fig-jwt-anatomy-t fig-jwt-anatomy-d">
+<title id="fig-jwt-anatomy-t">The three parts of a signed JWT and what each protects</title>
+<desc id="fig-jwt-anatomy-d">A compact JWT is drawn as three base64url segments joined by dots: header, payload and signature. Under each segment its decoded content is shown. The header names the algorithm ES256, the type at+jwt and the key identifier. The payload holds the issuer, subject, audience, expiry and scope. A bracket under the header and payload marks them together as the signing input, and an arrow shows the identity provider’s private key producing the signature over that input. A warning box says anyone holding the token can decode every claim, and a second box says changing one byte of the header or payload makes the signature check fail.</desc>
+<text class="ts" x="20" y="22">compact serialization: BASE64URL(header) . BASE64URL(payload) . BASE64URL(signature)</text>
+<g data-s="1">
+<rect class="n sig" x="20" y="32" width="170" height="40" rx="6"/>
+<text class="ts mid mono" x="105" y="57">eyJhbGciOiJFUzI1NiIs…</text>
+<path class="e none" d="M105 72V100"/>
+<rect class="n sunk" x="20" y="100" width="170" height="125" rx="6"/>
+<text class="tb" x="32" y="122">Header</text>
+<text class="ts mono" x="32" y="146">alg: ES256</text>
+<text class="ts mono" x="32" y="166">typ: at+jwt</text>
+<text class="ts mono" x="32" y="186">kid: ws-2026-10</text>
+<text class="ts" x="32" y="210">how to verify it</text>
+</g>
+<text class="tl mid" x="200" y="60">.</text>
+<g data-s="2">
+<rect class="n store" x="210" y="32" width="290" height="40" rx="6"/>
+<text class="ts mid mono" x="355" y="57">eyJpc3MiOiJodHRwczovL2lkLndv…</text>
+<path class="e none" d="M355 72V100"/>
+<rect class="n sunk" x="210" y="100" width="290" height="125" rx="6"/>
+<text class="tb" x="222" y="122">Payload (the claims)</text>
+<text class="ts mono" x="222" y="144">iss: https://id.worksphere.example</text>
+<text class="ts mono" x="222" y="162">sub: u_42   client_id: ws-mobile</text>
+<text class="ts mono" x="222" y="180">aud: https://api.worksphere.example</text>
+<text class="ts mono" x="222" y="198">iat … exp: 15 minutes apart</text>
+<text class="ts mono" x="222" y="216">scope: projects:read projects:write</text>
+</g>
+<text class="tl mid" x="510" y="60">.</text>
+<g data-s="3" data-packet="none">
+<path class="e none" d="M20 236V246H500V236"/>
+<text class="ts mid" x="260" y="266">signing input: ASCII(header . payload)</text>
+</g>
+<g data-s="4">
+<rect class="n" x="520" y="32" width="180" height="40" rx="6"/>
+<text class="ts mid mono" x="610" y="57">EXAMPLE-R‖S… (64 bytes)</text>
+<path class="e none" d="M610 72V100"/>
+<rect class="n sunk" x="520" y="100" width="180" height="125" rx="6"/>
+<text class="tb" x="532" y="122">Signature</text>
+<text class="ts" x="532" y="146">ECDSA P-256 with SHA-256</text>
+<text class="ts" x="532" y="166">covers header and payload</text>
+<text class="ts" x="532" y="186">checked with the public key</text>
+<text class="ts" x="532" y="206">named by kid</text>
+<path class="e sig" d="M500 246H610V228"/>
+<text class="ts" x="520" y="266">signed with the IdP’s private key</text>
+</g>
+<g data-s="5" data-packet="none">
+<rect class="n fault" x="20" y="284" width="480" height="40" rx="6"/>
+<text class="ts mid" x="260" y="309">Base64url is encoding: anyone holding the token reads every claim</text>
+</g>
+<g data-s="6" data-packet="none">
+<rect class="n fault" x="520" y="284" width="180" height="44" rx="6"/>
+<text class="ts mid" x="610" y="302">edit one byte and the</text>
+<text class="ts mid" x="610" y="319">signature check fails</text>
+</g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="none">The header is JSON, base64url-encoded. It tells the verifier which algorithm was used and which key, by its <code>kid</code>. It is written by whoever made the token.</li>
+  <li data-msg="none">The payload is the JWT proper: the claims. Here it says who issued the token, for which user, for which API, until when, and with what scope.</li>
+  <li>The bytes that get signed are the two encoded segments joined by a dot. The signature therefore protects the header as well as the claims.</li>
+  <li data-msg="ES256 sign">The IdP signs the signing input with its private key. Any holder of the matching public key, published in the IdP’s JWKS, can check the result.</li>
+  <li>Nothing is hidden. Pasting the token into any decoder shows every claim, so a JWS must never carry secrets or more personal data than the receiver needs.</li>
+  <li>What the signature gives is tamper evidence. Change a scope, an expiry or the algorithm name, and verification with the issuer’s key fails.</li>
+</ol>
+<figcaption>A signed JWT is readable by anyone and alterable by no one without the private key. Its header is part of the signed bytes, but the verifier still must not let the header choose how it is verified.</figcaption>
+</figure>
+
+<p>Two details in the figure matter later. First, the header is attacker-controlled input until the signature has been verified, even though it is covered by the signature. A verifier that reads <code>alg</code> or <code>kid</code> from the header and lets it decide <em>how</em> to verify has already handed control to whoever wrote the token. Second, the signature uses the issuer’s private key and the API holds only the public key, so the API can check tokens but can never mint them. That asymmetry was the reason for choosing ES256 in <x-ref to="keys-and-jwks"></x-ref>.</p>
+
+<h3 id="jwe">When encryption is needed: JWE</h3>
+<p>A JWE in compact form has five parts instead of three: a protected header, an encrypted content-encryption key, an initialization vector, the ciphertext and an authentication tag. Its header names two algorithms: <code>alg</code> says how the content-encryption key is protected for the recipient (for example ECDH-ES key agreement or RSA-OAEP), and <code>enc</code> says how the content is encrypted (for example A256GCM). A token that must be both signed by its issuer and confidential is usually a <em>nested JWT</em>: a JWS placed inside a JWE, signed first and then encrypted, which is the order OpenID Connect requires for encrypted ID tokens.</p>
+<p>WorkSphere does not encrypt its access tokens. The claims are an opaque user identifier, a client identifier, scopes and times. None of them is secret, the tokens travel only over TLS, and encryption would mean every resource server needs a decryption key, which is a harder key to distribute than a public one. <span class="claim ctx">Context-dependent</span> The choice changes when a token must carry personal data through a party that should not read it, for example a token that passes through a client on its way to an API and contains an email address or a national identifier. The usual first answer is still to remove the data from the token, or to use an opaque token that the API introspects (<x-ref to="what-a-token-is"></x-ref>), and only then to reach for JWE.</p>
+
+<table>
+<thead><tr><th></th><th>JWS</th><th>JWE</th><th>JWT</th></tr></thead>
+<tbody>
+<tr><th>What it is</th><td>A signed or MACed container for any bytes</td><td>An encrypted, integrity-protected container for any bytes</td><td>A JSON claims set and its processing rules, carried in a JWS or a JWE</td></tr>
+<tr><th>Defined in</th><td>RFC 7515 (algorithms in RFC 7518)</td><td>RFC 7516 (algorithms in RFC 7518)</td><td>RFC 7519</td></tr>
+<tr><th>Protects</th><td>Integrity and origin</td><td>Confidentiality and integrity</td><td>Whatever its envelope protects</td></tr>
+<tr><th>Compact form</th><td>3 parts</td><td>5 parts</td><td>3 or 5 parts</td></tr>
+<tr><th>Who can read the content</th><td>Anyone holding it</td><td>Only holders of the decryption key</td><td>Depends on the envelope</td></tr>
+<tr><th>Key the receiver needs</th><td>The issuer’s public key (or a shared MAC key)</td><td>Its own private key (or a shared key)</td><td>Both, for a nested JWT</td></tr>
+<tr><th>Typical use</th><td>Access tokens, ID tokens, signed requests, client assertions</td><td>Tokens that carry data an intermediary must not read</td><td>Any of the above, when the content is claims</td></tr>
+<tr><th>Common misconception</th><td>“It is encrypted.” It is encoded.</td><td>“Encryption proves who sent it.” With public-key encryption anyone can encrypt to you; sign first.</td><td>“A JWT is an access token.” It is a format; ID tokens, DPoP proofs and logout tokens are JWTs too.</td></tr>
+</tbody>
+</table>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Treating “JWT” as a synonym for “access token”. A JWT is a format; an access token is a role. WorkSphere’s IdP issues JWTs that are access tokens (audience: the API), JWTs that are ID tokens (audience: an app, <x-ref to="openid-connect"></x-ref>), and refresh tokens that are not JWTs at all. Access tokens elsewhere are often opaque strings. Code that accepts “any valid JWT from our IdP” accepts all of them for every purpose.</p></div>
+
+<div class="mcq" data-qid="jwt-jws-jwe-q1" data-answer="b">
+<p class="mcq-q">A colleague says WorkSphere’s access tokens are safe to log because “they are encrypted JWTs”. The header shows <code>"alg":"ES256"</code> and the token has three parts. What is true?</p>
+<ol class="mcq-opts">
+<li data-key="a">They are encrypted with ES256, so logging them exposes nothing.<span class="why">ES256 is a signature algorithm. Nothing in a three-part token is encrypted.</span></li>
+<li data-key="b">They are signed, not encrypted: anyone who reads the log can decode the claims and can also replay the token until it expires.<span class="why">Right, on both counts. Encoding hides nothing, and a bearer token in a log is a working credential for its remaining lifetime. Tokens must be redacted from logs whatever their format.</span></li>
+<li data-key="c">They are encrypted because the API needs a key to verify them.<span class="why">The API needs a public key to verify the signature. Verification does not decrypt anything.</span></li>
+<li data-key="d">They would be safe to log if they were JWE.<span class="why">A JWE would hide the claims, but the logged token would still work as a bearer credential. Encryption does not stop replay.</span></li>
+</ol>
+</div>
+
+<h2 id="claims">Claims: what the token says, and who must check it</h2>
+<p>A <dfn>claim</dfn> is a name and value in the JWT’s JSON object: a statement the issuer makes about the subject or about the token itself. RFC 7519 registers seven claim names so that different systems mean the same thing by them. It makes none of them mandatory: “None of the claims defined below are intended to be mandatory to use or implement in all cases.” Profiles built on JWT then make the ones they need required. RFC 9068, the JWT profile for OAuth access tokens, requires <code>iss</code>, <code>exp</code>, <code>aud</code>, <code>sub</code>, <code>client_id</code>, <code>iat</code> and <code>jti</code>, and OpenID Connect requires its own set for ID tokens. WorkSphere’s IdP follows RFC 9068 for API tokens.</p>
+
+<table>
+<thead><tr><th>Claim</th><th>Meaning (RFC 7519)</th><th>What the verifier does with it</th><th>In WorkSphere’s access token</th></tr></thead>
+<tbody>
+<tr><th><code>iss</code></th><td>The principal that issued the token</td><td>Compare to the configured issuer, exactly. Also use it to choose which keys are allowed.</td><td><code>https://id.worksphere.example</code></td></tr>
+<tr><th><code>sub</code></th><td>The principal the claims are about; unique within the issuer</td><td>Map to a local account. Only <code>iss</code> plus <code>sub</code> together are a stable identity.</td><td><code>u_42</code> (Dana)</td></tr>
+<tr><th><code>aud</code></th><td>The recipients the token is intended for; a string or an array</td><td><span class="claim req">Requirement</span> If present and the recipient is not in it, the token MUST be rejected.</td><td><code>https://api.worksphere.example</code></td></tr>
+<tr><th><code>exp</code></th><td>Time on or after which the token MUST NOT be accepted</td><td>Reject when now ≥ exp, allowing a small skew.</td><td>15 minutes after issue (Stage 3)</td></tr>
+<tr><th><code>nbf</code></th><td>Time before which the token MUST NOT be accepted</td><td>Reject when now &lt; nbf, allowing a small skew.</td><td>Not used</td></tr>
+<tr><th><code>iat</code></th><td>Time the token was issued</td><td>Optionally reject tokens older than a maximum age, or issued in the future.</td><td>Present</td></tr>
+<tr><th><code>jti</code></th><td>A unique identifier for this token</td><td>Usable for replay detection or revocation lists, if the verifier keeps state.</td><td>Present, unused by the API for now</td></tr>
+</tbody>
+</table>
+<p>Times are NumericDate values: seconds since 1970 in UTC, not milliseconds. A verifier that compares <code>exp</code> with <code>Date.now()</code> without dividing by 1,000 compares seconds to milliseconds and rejects every token as expired. The opposite mistake is worse: an issuer that writes <code>Date.now()</code> into <code>exp</code> produces tokens that a correct verifier accepts for the next fifty thousand years. Here is the decoded content of the token in the figure, with fictional values:</p>
+<pre data-lang="js" data-kind="illustrative" data-title="Decoded header and payload of an API access token (example, not a real token)">
+{ "alg": "ES256", "typ": "at+jwt", "kid": "ws-2026-10" }
+
+{
+  "iss": "https://id.worksphere.example",
+  "sub": "u_42",
+  "aud": "https://api.worksphere.example",
+  "client_id": "ws-mobile",
+  "scope": "projects:read projects:write",
+  "iat": 1792486800,
+  "exp": 1792487700,
+  "jti": "at_EXAMPLE_6c1f0b2e"
+}
+</pre>
+<p>Notice what is <em>not</em> there: no workspace roles, no list of projects, no email address. Authorization in WorkSphere depends on memberships and project grants that change while a token is alive (<x-ref to="roles-and-ownership"></x-ref>). A role copied into a token stays in it for fifteen minutes after an admin removes it. The API reads <code>sub</code> and the scopes from the token and reads memberships from the database, as the web app always has.</p>
+
+<div class="note interview"><p><span class="label">In an interview.</span> “The registered claims are all optional in RFC 7519; the profile makes them required. For an access token I’d follow RFC 9068: <code>iss</code>, <code>aud</code>, <code>exp</code>, <code>sub</code>, <code>client_id</code>, <code>iat</code>, <code>jti</code>, and a <code>typ</code> of <code>at+jwt</code>. I’d keep authorization data that changes quickly out of the token and look it up, because whatever is in the token is frozen until it expires.”</p></div>
+
+<h2 id="validation">Signature validation and claim validation are different questions</h2>
+<p>Validation answers two questions in a fixed order, and confusing them is the root of most token bugs.</p>
+<ul>
+  <li><b>Signature validation: did a key I trust produce exactly these bytes?</b> It establishes origin and integrity. It says nothing about whether the token is meant for you, or still valid.</li>
+  <li><b>Claim validation: is this token for me, from the issuer I expect, and valid now?</b> It is only meaningful after the signature check, because before it every claim is only text that anyone could have written.</li>
+</ul>
+<p>The <dfn>issuer</dfn> is the party that created and signed the token, identified by the <code>iss</code> claim and, cryptographically, by the keys it publishes. The <dfn>audience</dfn> is the set of recipients the issuer intended, identified by <code>aud</code>. A valid signature with the wrong audience is a perfectly genuine token that was issued for someone else. Accepting it is like a bank cashing a cheque because the signature is real, without reading the name of the payee.</p>
+
+<div class="mcq predict" data-qid="jwt-jws-jwe-p1" data-answer="c">
+<p class="mcq-q">The API receives a token signed by <code>id.worksphere.example</code> with a key from its JWKS. The signature verifies, <code>iss</code> is correct and it expires in ten minutes. Its <code>aud</code> is <code>ws-mobile</code>. Before reading on, what should the API do?</p>
+<ol class="mcq-opts">
+<li data-key="a">Accept it: the signature proves the IdP issued it.<span class="why">The signature proves origin, not purpose. The IdP issues tokens for several audiences with the same keys.</span></li>
+<li data-key="b">Accept it, because <code>ws-mobile</code> is a WorkSphere client and the request came from the mobile app.<span class="why">The audience names who the token is for, and it is not the API. Where the request came from is not something the API can verify from the token.</span></li>
+<li data-key="c">Reject it with 401: the API is not in the audience, so the token was issued for someone else.<span class="why">Right. A token whose audience is a client ID is an ID token, made for the app to learn who signed in. RFC 7519 requires rejection when the recipient is not in <code>aud</code>. The next section shows the attack this prevents.</span></li>
+<li data-key="d">Accept it only for read requests.<span class="why">The token was never meant for this API at any privilege level. Partial acceptance is still acceptance.</span></li>
+</ol>
+</div>
+
+<p>Step through the order in which the API checks a token. Each stage can stop the request, and the stage that stops it decides what the API logs.</p>
+
+<figure class="fig wide" id="fig-validate">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 262" role="img" aria-labelledby="fig-validate-t fig-validate-d">
+<title id="fig-validate-t">The order of checks for a JWT access token</title>
+<desc id="fig-validate-d">Six stages from left to right: parse the three parts, check the header’s type and algorithm against an allow-list, select the key by kid from the cached JWKS, verify the signature, validate the claims issuer, audience, expiry and not-before, and finally authorize the request with scope and membership. The first four stages are grouped as signature validation, the fifth as claim validation, the sixth as authorization. Each of the first five stages has a path down to a rejection box labelled 401 invalid_token. The authorization stage has its own rejection box labelled 403 or 404.</desc>
+<text class="ts" x="8" y="24">Signature validation: who signed it, and is it unchanged?</text>
+<text class="ts" x="494" y="24">Claim validation</text>
+<text class="ts" x="618" y="24">Authorization</text>
+<rect class="grp" x="4" y="32" width="484" height="72" rx="8"/>
+<rect class="grp" x="492" y="32" width="116" height="72" rx="8"/>
+<rect class="n" x="10" y="40" width="100" height="56" rx="6"/>
+<text class="tb mid" x="60" y="63">Parse</text>
+<text class="ts mid" x="60" y="81">3 parts, JSON</text>
+<rect class="n sig" x="126" y="40" width="110" height="56" rx="6"/>
+<text class="tb mid" x="181" y="63">Header</text>
+<text class="ts mid" x="181" y="81">typ, alg allow-list</text>
+<rect class="n store" x="252" y="40" width="110" height="56" rx="6"/>
+<text class="tb mid" x="307" y="63">Key</text>
+<text class="ts mid" x="307" y="81">kid in cached JWKS</text>
+<rect class="n sig" x="378" y="40" width="104" height="56" rx="6"/>
+<text class="tb mid" x="430" y="63">Signature</text>
+<text class="ts mid" x="430" y="81">ES256 verify</text>
+<rect class="n sig" x="498" y="40" width="104" height="56" rx="6"/>
+<text class="tb mid" x="550" y="63">Claims</text>
+<text class="ts mid" x="550" y="81">iss, aud, exp, nbf</text>
+<rect class="n" x="618" y="40" width="96" height="56" rx="6"/>
+<text class="tb mid" x="666" y="63">Authorize</text>
+<text class="ts mid" x="666" y="81">scope, membership</text>
+<rect class="n fault" x="230" y="202" width="260" height="46" rx="6"/>
+<text class="tb mid" x="360" y="222">401 invalid_token</text>
+<text class="ts mid" x="360" y="239">same answer for every failure</text>
+<rect class="n fault" x="590" y="202" width="124" height="46" rx="6"/>
+<text class="tb mid" x="652" y="222">403 or 404</text>
+<text class="ts mid" x="652" y="239">Part II decides</text>
+<g data-s="1"><path class="e fault" d="M60 96V170H250V202"/><text class="ts" x="16" y="128">1. not three parts,</text><text class="ts" x="16" y="143">bad base64url or JSON</text></g>
+<g data-s="2"><path class="e sig" d="M110 68H126"/><path class="e fault" d="M181 96V156H290V202"/><text class="ts" x="128" y="186">2. alg not ES256</text></g>
+<g data-s="3"><path class="e sig" d="M236 68H252"/><path class="e fault" d="M307 96V202"/><text class="ts" x="313" y="128">3. unknown kid</text></g>
+<g data-s="4"><path class="e sig" d="M362 68H378"/><path class="e fault" d="M430 96V202"/><text class="ts" x="436" y="128">4. bad signature</text></g>
+<g data-s="5"><path class="e sig" d="M482 68H498"/><path class="e fault" d="M550 96V170H470V202"/><text class="ts" x="500" y="128">5. wrong iss or aud,</text><text class="ts" x="500" y="143">expired</text></g>
+<g data-s="6"><path class="e sig" d="M602 68H618"/><path class="e fault" d="M666 96V202"/><text class="ts" x="620" y="160">6. denied</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="malformed">Malformed input is rejected before any cryptography. A verifier that is tolerant here, for example accepting padding or extra segments, gives attackers room to play.</li>
+  <li data-msg="alg: HS256">The algorithm comes from the verifier’s configuration, not the token. A header naming anything other than ES256 is rejected before a key is chosen.</li>
+  <li data-msg="kid: ?">The <code>kid</code> selects a public key from the issuer’s cached JWKS. An unknown <code>kid</code> may trigger one rate-limited refetch, then rejection.</li>
+  <li data-msg="signature ✗">The signature is checked over the exact bytes received. Only now may any claim be read as a statement from the issuer.</li>
+  <li data-msg="aud ✗">Issuer exact match, audience contains the API, expiry and not-before with a small clock tolerance. A genuine token for someone else stops here.</li>
+  <li data-msg="403">The token is valid, so the caller is known. Whether this caller may do this action on this project is the separate authorization decision from Part II.</li>
+</ol>
+<figcaption>The first five checks decide whether the token is a trustworthy statement for this API. Only the sixth decides what the caller may do, and a valid token never answers that question on its own.</figcaption>
+</figure>
+
+<p>Clock skew deserves a sentence. RFC 7519 allows “some small leeway, usually no more than a few minutes, to account for clock skew” on <code>exp</code> and <code>nbf</code>. <span class="claim bp">Best practice</span> Keep it small: WorkSphere uses 30 seconds, with NTP on every server. Every second of tolerance extends the life of every token, so a five-minute tolerance on a five-minute token doubles its useful life to an attacker.</p>
+
+<h2 id="attacks">Four ways to break a verifier</h2>
+<p>Each of these attacks has appeared in real libraries or applications. All four exploit the same habit: letting the token decide how it is checked, or checking less than the token’s purpose requires. Tim McLean’s 2015 disclosure of the first two in several JWT libraries is the classic reference, and RFC 8725, the JWT Best Current Practices, was written largely in response.</p>
+
+<h3 id="alg-none">Attack 1: <code>alg: none</code></h3>
+<p>JWA (RFC 7518) defines an “Unsecured JWS” with <code>alg</code> set to <code>none</code> and an empty signature. It exists for cases where integrity is protected some other way. A verifier that reads <code>alg</code> from the header and dispatches on it will find that “none” needs no key and no work, and will report success.</p>
+<p><span class="claim req">Requirement</span> RFC 7518 is explicit: “Implementations MUST NOT accept Unsecured JWSs by default,” and applications “MUST NOT signal acceptance of Unsecured JWSs at a global level.” RFC 9068 adds that resource servers MUST reject any JWT access token whose <code>alg</code> is <code>none</code>.</p>
+
+<h3 id="alg-confusion">Attack 2: algorithm confusion</h3>
+<p>The API verifies ES256 signatures with the IdP’s <em>public</em> key, which anyone can download. The vulnerable assumption is that the header may choose the algorithm. Some older libraries exposed a single <code>verify(token, key)</code> call that dispatched on the header’s <code>alg</code> and treated the key as plain bytes. When such a verifier is told that a token uses a symmetric MAC algorithm instead of a signature algorithm, it can end up using the published public key as a shared secret, which means a key that was never meant to be secret is now doing a secret key’s job. The details depend on the library; the lesson does not.</p>
+<p><span class="claim req">Requirement</span> RFC 8725 §3.1 puts the duty on libraries and callers: libraries “MUST enable the caller to specify a supported set of algorithms and MUST NOT use any other algorithms,” and “each key MUST be used with exactly one algorithm.” Modern libraries enforce this through key types: in <code>jose</code>, an EC public key cannot be used for an HMAC, and the <code>algorithms</code> option rejects anything outside the list before a key is touched.</p>
+
+<h3 id="kid-injection">Attack 3: <code>kid</code> injection</h3>
+<p>The <code>kid</code> header is, in RFC 7515’s words, “a hint indicating which key was used,” and its structure “is unspecified.” It is chosen by whoever wrote the token. Verifiers that store keys in a database table or on disk sometimes build a query or a file path from it. The vulnerable assumption is that a header value is a trusted identifier. If it reaches a SQL string or a path unescaped, the attacker can influence which key, or which bytes, the verifier uses as the key, and the problem becomes injection or path traversal inside the authentication path. RFC 8725 §3.10 names exactly this: applications “should ensure that this does not create SQL or LDAP injection vulnerabilities.” Its sibling headers <code>jku</code> and <code>x5u</code> carry a URL for the keys; following them lets the token choose its own trust anchor and turns the verifier into a request-forgery tool.</p>
+<p>WorkSphere’s API never builds anything from <code>kid</code>. It looks the value up as a key in the in-memory JWKS fetched from the one configured issuer, rejects values outside a short character set, and ignores <code>jku</code>, <code>x5u</code>, <code>jwk</code> and <code>x5c</code> in incoming tokens.</p>
+
+<h3 id="missing-aud">Attack 4: the missing audience check</h3>
+<p>This one needs no cryptographic weakness at all. The IdP signs several kinds of token with the same keys: access tokens for the API and ID tokens for the web and mobile apps. A verifier that checks the signature, the issuer and the expiry but not <code>aud</code> accepts every one of them. Play both scenes: a fictional crash-reporting bug in a test build of the mobile app attached Dana’s ID token to a report, and someone with access to the reports tried it against the API.</p>
+
+<script type="text/x-seq" data-id="fig-aud" data-title="A genuine token for the wrong audience" data-caption="Nothing was forged. The token is real, correctly signed and unexpired, and was issued to the mobile app to tell it who signed in. Only the audience and type checks reveal that it was never meant for the API." data-scenes="vuln=No audience check|fixed=Audience and type checked">
+actors: Crash report | Eve | api.worksphere.example
+boundary: Eve
+note Crash report : Dana’s ID token, aud: ws-mobile {err} || A test build logged the ID token returned at login together with a crash. ID tokens are JWTs signed with the same keys as access tokens. ## Eve holds: nothing yet; API accepts: any token it can verify
+Crash report -> Eve : report export (with ID token) {err} @ ID token copied || Anyone who can read the reports now holds a signed, unexpired token about Dana. ## Eve holds: Dana’s ID token (aud ws-mobile)
+Eve -> api.worksphere.example : GET /v1/projects + Bearer ID token {err} @ Bearer: ID token || The request looks like any other mobile API call. The token’s header names ES256 and a known <code>kid</code>.
+[vuln] note api.worksphere.example : signature ✓ iss ✓ exp ✓ {err} || The verifier checks what it was configured to check and nothing more. No rule says what kind of token this is or whom it is for.
+[vuln] api.worksphere.example --> Eve : 200 Dana’s project list {err} @ 200 Dana’s projects || Eve acts as Dana until the ID token expires. Scope checks may not help: some code treats a missing scope claim as no restriction.
+[fixed] note api.worksphere.example : typ is JWT, not at+jwt {ok} || The verifier requires the RFC 9068 type for access tokens, so an ID token fails before its claims are trusted. ## Eve holds: Dana’s ID token (useless at the API); API accepts: at+jwt with aud = API
+[fixed] note api.worksphere.example : aud lacks the API {ok} || Even without the type check, the audience is <code>ws-mobile</code>, so RFC 7519 requires rejection. Two independent rules make the two token kinds mutually exclusive.
+[fixed] api.worksphere.example --> Eve : 401 invalid_token {ok} @ 401 invalid_token || The response says only that the token is not acceptable. The log records the reason, the <code>jti</code> hash and a request ID, and an alert counts wrong-audience attempts.
+</script>
+
+<p>The vulnerable verifier and the correct one differ by two lines of configuration. The same scene plays out in other shapes: a token issued for one internal service replayed at another (the Stage 10 services each get their own audience for this reason), or a token for a partner integration replayed at the main API. <span class="claim req">Requirement</span> RFC 8725 §3.9: when one issuer issues JWTs for more than one relying party, the JWT MUST contain <code>aud</code> and the relying party MUST validate it. §3.12 adds that when one issuer issues several kinds of JWT, “the validation rules for those JWTs MUST be written such that they are mutually exclusive”; distinct <code>typ</code> values and distinct audiences are the usual way.</p>
+
+<p>The same verifier mistakes, played side by side. The first scene is a verifier that lets the header decide; the second is the pinned configuration WorkSphere uses.</p>
+
+<script type="text/x-seq" data-id="fig-verifier" data-title="A verifier that trusts the header, and one that does not" data-caption="In the vulnerable scene the token chooses the algorithm and the key lookup; in the pinned scene the verifier’s configuration chooses both, and the header is only allowed to select among keys the issuer published." data-scenes="trust=Header decides|pinned=Configuration decides">
+actors: Eve | API verifier | Key store*
+boundary: Eve
+note Eve : edits a copy of her own token {err} || Eve has an ordinary token for her own account. She changes claims in the payload, which breaks the original signature, and changes header fields too. ## Token: altered payload, original signature invalid
+Eve -> API verifier : Bearer altered token {err} @ altered token || The header now names an algorithm, or a <code>kid</code> value, that the issuer never used for API tokens.
+[trust] API verifier -> Key store : look up key named in kid {err} @ kid from header || The vulnerable verifier passes the header’s <code>kid</code> into its key query and lets the header’s <code>alg</code> pick the verification routine.
+[trust] Key store --> API verifier : some key material {err} @ key material || What comes back depends on input the attacker wrote, which is the whole problem.
+[trust] note API verifier : verification routine chosen by alg {err} || Depending on the library, an unsecured token or a misused public key can make the check report success.
+[trust] API verifier --> Eve : 200 with altered claims {err} @ 200 || The API now trusts claims nobody issued. Impact ranges from reading another user’s projects to acting with scopes Dana never granted.
+[pinned] note API verifier : alg must be ES256, typ at+jwt {ok} || The allow-list comes from configuration. Anything else is rejected before any key is chosen or any claim is read.
+[pinned] API verifier -> Key store : kid as a map key, issuer JWKS only {ok} @ JWKS lookup || The <code>kid</code> can only select among public keys published by the one configured issuer. Unknown values fail.
+[pinned] API verifier --> Eve : 401 invalid_token {ok} @ 401 || Whichever field was altered, verification fails. The rejection reason goes to the log and to a counter, never to the client.
+</script>
+
+<p>Each of the four attacks, in the book’s attack format:</p>
+<table>
+<thead><tr><th></th><th><code>alg: none</code></th><th>Algorithm confusion</th><th><code>kid</code> injection</th><th>Missing <code>aud</code></th></tr></thead>
+<tbody>
+<tr><th>Vulnerable assumption</th><td>The header may say no signature is needed</td><td>The header may choose the algorithm for a key</td><td>A header value is safe to put in a query or path</td><td>Signed by our IdP means meant for us</td></tr>
+<tr><th>Preconditions</th><td>Library that honors <code>none</code> by default</td><td>Verifier that does not bind keys to algorithms</td><td>Keys looked up by string building</td><td>One issuer, several audiences or token kinds</td></tr>
+<tr><th>Attacker needs</th><td>Any token to copy</td><td>The public key, which is public</td><td>Any token to copy</td><td>A genuine token issued to someone else</td></tr>
+<tr><th>Impact</th><td>Arbitrary claims accepted</td><td>Arbitrary claims accepted</td><td>Arbitrary claims, or injection inside authentication</td><td>Impersonation of the token’s subject</td></tr>
+<tr><th>Test</th><td>Fixture with <code>alg</code> set to <code>none</code>: expect 401</td><td>Fixture whose header names a MAC algorithm: expect 401</td><td>Fixtures with quotes, slashes and long <code>kid</code> values: expect 401, no query</td><td>Valid ID token and valid token for another audience: expect 401</td></tr>
+<tr><th>Prevention</th><td>Algorithm allow-list</td><td>Allow-list plus typed keys</td><td>Map lookup in the issuer’s JWKS; format check</td><td>Require <code>aud</code> and <code>typ</code></td></tr>
+<tr><th>Detection and response</th><td colspan="4">Count 401s by reason; alert on any disallowed <code>alg</code> or unknown <code>kid</code> burst and on wrong-audience tokens, which point to a leak somewhere upstream. Investigate the source of a leaked genuine token and revoke the user’s sessions and refresh tokens (<x-ref to="refresh-and-revocation"></x-ref>).</td></tr>
+<tr><th>Residual risk</th><td colspan="4">None of these checks helps if the IdP’s private key leaks (that is <x-ref to="key-rotation"></x-ref>), or if a genuine token for the right audience is stolen: it stays usable until it expires unless it is sender-constrained (<x-ref to="sender-constrained-tokens"></x-ref>).</td></tr>
+</tbody>
+</table>
+
+<div class="mcq" data-qid="jwt-jws-jwe-q2" data-answer="d">
+<p class="mcq-q">Which single change most reduces the risk of all three header-based attacks (<code>none</code>, algorithm confusion, <code>kid</code> injection)?</p>
+<ol class="mcq-opts">
+<li data-key="a">Encrypting the tokens with JWE.<span class="why">Encryption hides claims. It does not stop a verifier from trusting a header it should not.</span></li>
+<li data-key="b">Shortening token lifetimes to five minutes.<span class="why">Forged tokens can be minted with any expiry the attacker likes. Lifetime limits stolen genuine tokens, not forgeries.</span></li>
+<li data-key="c">Checking that <code>iss</code> matches.<span class="why">The attacker writes <code>iss</code> too. Claim checks only mean something after the signature is verified correctly.</span></li>
+<li data-key="d">Taking the algorithm and the candidate keys from configuration, never from the token.<span class="why">Right. With a pinned algorithm and keys looked up only in the issuer’s published set, the header can at most select among keys the verifier already trusts.</span></li>
+</ol>
+</div>
+
+<h2 id="library">Validating with a maintained library</h2>
+<p>None of this should be written by hand in production. The validation rules are short, but the parsing, the constant-time comparisons, the key handling and the edge cases are where libraries have historically failed, and a maintained library gets fixes when the next issue is found. For Node and TypeScript, WorkSphere uses <code>jose</code> (version 6.2 at the time of writing, checked October 2026), which implements JWS, JWE, JWT and JWKS on the Web Crypto API and runs in Node, browsers and edge runtimes.</p>
+<p>Maya’s first draft, in full:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="api/middleware/bearer.ts: first draft">
+export function bearer(req: Req, res: Res, next: Next) {
+  const token = (req.headers.authorization ?? '').replace(/^Bearer /, '');
+  const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()); // ✗ decodes, verifies nothing
+  if (payload.exp * 1000 &lt; Date.now()) return res.status(401).end();                  // ✗ the only check
+  req.principal = { sub: payload.sub, scopes: String(payload.scope).split(' ') };       // ✗ claims anyone could write
+  next();
+}
+</pre>
+<p>Anyone can produce a payload that passes this. The second draft used the library, and is the version that ships in more codebases than anyone would like:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="api/middleware/bearer.ts: second draft">
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+const JWKS = createRemoteJWKSet(new URL('https://id.worksphere.example/.well-known/jwks.json'));
+
+const { payload } = await jwtVerify(token, JWKS); // ✗ signature and expiry only: any token this IdP signs is accepted
+</pre>
+<p>The signature check is real now, and <code>jose</code> refuses <code>none</code> and binds keys to algorithms by type. But with no <code>issuer</code>, <code>audience</code> or <code>typ</code> the verifier is exactly the vulnerable scene in <x-fig to="fig-aud"></x-fig>. The library can only check what it is told to check. The corrected version:</p>
+<pre data-lang="ts" data-kind="fixed" data-title="api/auth/verify-access-token.ts">
+import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey, type JWTPayload } from 'jose';
+
+const ISSUER = 'https://id.worksphere.example';        // from configuration, never from the token
+const AUDIENCE = 'https://api.worksphere.example';
+
+// Fetches and caches the IdP's public keys; refetches when an unknown kid appears (rate-limited).
+const remoteKeys = createRemoteJWKSet(new URL(`${ISSUER}/.well-known/jwks.json`));
+
+export interface AccessClaims extends JWTPayload { sub: string; client_id: string; scope?: string }
+
+export function makeVerifier(keys: JWTVerifyGetKey = remoteKeys) {
+  return async function verifyAccessToken(token: string): Promise&lt;AccessClaims&gt; {
+    const { payload } = await jwtVerify(token, keys, {
+      algorithms: ['ES256'],      // ✓ allow-list: none, HS256, RS256 rejected before any key is used
+      typ: 'at+jwt',              // ✓ RFC 9068 type: an ID token is not an access token
+      issuer: ISSUER,             // ✓ exact match, and the claim must be present
+      audience: AUDIENCE,         // ✓ must be present and contain this API
+      clockTolerance: 30,         // ✓ seconds of skew on exp and nbf; keep it small
+      requiredClaims: ['sub', 'exp', 'iat', 'jti', 'client_id'],
+    });
+    return payload as AccessClaims;
+  };
+}
+export const verifyAccessToken = makeVerifier();
+</pre>
+<p>Every option above is documented in the library’s <code>JWTVerifyOptions</code>: <code>issuer</code>, <code>audience</code>, <code>subject</code> and <code>maxTokenAge</code> each make their claim required, <code>clockTolerance</code> applies to <code>nbf</code> and <code>exp</code> (and to <code>iat</code> when <code>maxTokenAge</code> is set), and unsecured <code>none</code> tokens are never accepted. Then the middleware, which turns any failure into the RFC 6750 response and keeps the reason out of it:</p>
+<pre data-lang="ts" data-kind="fixed" data-title="api/middleware/bearer.ts">
+import { verifyAccessToken } from '../auth/verify-access-token';
+
+export async function bearer(req: Req, res: Res, next: Next) {
+  const m = /^Bearer ([A-Za-z0-9._~+\/-]+=*)$/.exec(req.headers.authorization ?? '');
+  if (!m || m[1].length &gt; 4096) return challenge(res);                          // no or absurd token: no crypto work
+  try {
+    const claims = await verifyAccessToken(m[1]);
+    req.principal = { userKey: `${claims.iss}|${claims.sub}`, clientId: claims.client_id,
+                      scopes: new Set((claims.scope ?? '').split(' ').filter(Boolean)) };
+    return next();                                                               // authorization happens later, per route
+  } catch (err) {
+    log.info('token_rejected', { reason: (err as { code?: string }).code, requestId: req.id }); // ✓ never the token
+    return challenge(res, 'invalid_token');
+  }
+}
+
+function challenge(res: Res, error?: string) {
+  res.setHeader('WWW-Authenticate', error ? `Bearer realm="api", error="${error}"` : 'Bearer realm="api"');
+  return res.status(401).json({ error: 'unauthorized' });
+}
+</pre>
+<p><b>Assumptions.</b> One issuer, one audience, ES256 only, NTP-synchronized clocks. <b>Configuration required.</b> The issuer and audience come from deployment configuration and are the same values the IdP was set up with. <b>Left out on purpose:</b> the revoked-subjects check added in Stage 5, DPoP proof validation (<x-ref to="sender-constrained-tokens"></x-ref>), the per-route scope and membership checks (<x-ref to="authorization-decisions"></x-ref>), and metrics on JWKS fetch latency and failures. <span class="claim impl">Implementation-specific</span> In current versions of <code>jose</code>, a remote key set whose cache is older than its maximum age waits for a refetch, and verification fails if that fetch fails. Keeping a last-known-good key set through an IdP outage is a deliberate design choice, covered with the fail-open versus fail-closed question in <x-ref to="key-rotation"></x-ref>.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Reading claims with <code>decodeJwt</code> “only for logging” or to route the request, and then using them for a decision. Decode functions do not verify anything, by design. Any decision, including choosing a tenant, a key or a code path, must use claims returned by the verify call.</p></div>
+
+<h3 id="testing">How to test it</h3>
+<p>The verifier is a security boundary, so it gets a table of negative tests. Fixtures come from a test issuer with its own key pair, never from the production IdP, and <code>makeVerifier</code> takes a local key set so that tests run offline. The test issuer helper (not shown) produces a valid token and named variants of it.</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="api/auth/verify-access-token.test.ts">
+import { describe, it, expect } from 'vitest';
+import { createLocalJWKSet } from 'jose';
+import { testIssuer } from './test-issuer';     // test-only key pair and token factory
+import { makeVerifier } from './verify-access-token';
+
+const verify = makeVerifier(createLocalJWKSet(testIssuer.jwks));
+
+describe('access token verifier', () => {
+  it('accepts a valid token', async () => {
+    await expect(verify(await testIssuer.token())).resolves.toMatchObject({ sub: 'u_42' });
+  });
+  it.each([
+    'unsecured',                  // alg: none
+    'macAlgorithmInHeader',       // header names a MAC algorithm instead of ES256
+    'unknownKid', 'kidWithQuote', 'kidWithSlash',
+    'idTokenForMobile',           // genuine, signed, typ JWT, aud ws-mobile
+    'otherAudience',              // typ at+jwt, aud of another service
+    'wrongIssuer', 'issuerWithTrailingSlash',
+    'expired31sAgo', 'notBefore31sAhead', 'missingJti', 'payloadEditedAfterSigning',
+  ])('rejects %s', async (variant) => {
+    await expect(verify(await testIssuer.token({ variant }))).rejects.toThrow();
+  });
+  it('allows 30 seconds of skew, not more', async () => {
+    await expect(verify(await testIssuer.token({ variant: 'expired29sAgo' }))).resolves.toBeTruthy();
+  });
+});
+</pre>
+<p>Run the same list against the deployed API in a pre-production environment, asserting a 401 with <code>error="invalid_token"</code> and no detail in the body. The boundary tests (29 and 31 seconds) catch both a missing tolerance and a unit mix-up between seconds and milliseconds.</p>
+
+<h2 id="lab">Try it: a JWT inspector over fictional tokens</h2>
+<p>The lab below makes its own fictional identity provider in your browser: it generates an ES256 key pair with the Web Crypto API when the page loads, signs a token with it, and runs a verifier configured exactly like <code>makeVerifier</code> above. Pick a starting token, edit the header or the claims, move the verifier’s clock, and watch which check fails and why. Edits change the token’s bytes without re-signing, the way an attacker’s edits would; the button re-signs with the page’s key, the way only the real issuer could.</p>
+
+<div class="widget" data-widget="jwt-lab">
+<h4>JWT inspector and validation checklist</h4>
+<p>Fictional tokens only. This lab has no field for pasting a token, never reads one from anywhere, and sends nothing over the network. The key pair exists only in this page’s memory and disappears when you leave.</p>
+<div class="controls">
+  <label>Start from<select name="preset">
+    <option value="valid" selected>A valid access token</option>
+    <option value="expired">Expired 2 minutes ago</option>
+    <option value="nbf">Not valid for another 2 minutes</option>
+    <option value="idtoken">An ID token for ws-mobile</option>
+    <option value="otheraud">An access token for another service</option>
+    <option value="issuer">Issuer with a trailing slash</option>
+    <option value="algnone">Header changed to alg none</option>
+    <option value="algmac">Header changed to a MAC algorithm</option>
+    <option value="kid">Unknown kid</option>
+    <option value="tamper">Scope edited after signing</option>
+  </select></label>
+  <label>Verifier clock offset <output data-for="skew">0 s</output><input type="range" name="skew" min="-300" max="300" step="15" value="0"></label>
+  <label>Clock tolerance, seconds<input type="number" name="tol" value="30" min="0" max="600" step="5"></label>
+</div>
+<div class="jl-edit">
+  <label>Header (JSON)<textarea name="hdr" rows="4" spellcheck="false" placeholder="The header JSON appears here when the lab runs."></textarea></label>
+  <label>Payload (JSON)<textarea name="pay" rows="10" spellcheck="false" placeholder="The payload JSON appears here when the lab runs."></textarea></label>
+  <p class="jl-buttons"><button type="button" class="btn small" data-act="sign">Re-sign as the issuer</button> <button type="button" class="btn small ghost" data-act="reset">Reset this preset</button></p>
+</div>
+<p class="jl-token" data-out="token"><span class="jl-h">eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIs…</span>.<span class="jl-p">eyJpc3MiOiJodHRwczovL2lkLndvcmtzcGhlcmUu…</span>.<span class="jl-s">EXAMPLE-signature-made-in-your-browser</span></p>
+<ol class="jl-checks" data-out="checks">
+  <li class="ok"><b>Format</b> Three base64url parts, each decodes, header and payload are JSON.</li>
+  <li class="ok"><b>Type and algorithm</b> <code>typ</code> is <code>at+jwt</code> and <code>alg</code> is ES256, the only algorithm configured.</li>
+  <li class="ok"><b>Key</b> <code>kid</code> names a key in the issuer’s published set.</li>
+  <li class="ok"><b>Signature</b> ES256 signature verifies over the header and payload bytes.</li>
+  <li class="ok"><b>Issuer</b> Exactly <code>https://id.worksphere.example</code>.</li>
+  <li class="ok"><b>Audience</b> Contains <code>https://api.worksphere.example</code>.</li>
+  <li class="ok"><b>Time</b> Inside the validity window, allowing 30 seconds of skew.</li>
+</ol>
+<p class="verdict" data-out="verdict">Accepted. The API now knows who the caller is and which scopes the client holds. Whether Dana may open a particular project is still a separate decision.</p>
+</div>
+
+<p>Things to try: choose the expired token and drag the clock offset to −150 seconds, which is what a verifier with a slow clock sees; choose the ID token and notice that it is rejected at the type check, before any key is used; edit <code>scope</code> in a valid token and watch the signature fail, then re-sign and watch it pass, which is why the private key is the thing to protect.</p>
+
+<h2 id="when-not">When a JWT is the wrong tool</h2>
+<p>A JWT is a good fit when many requests must be checked by a party that should not call the issuer each time, and when the claims are small, not secret, and acceptable to freeze for the token’s lifetime. That describes WorkSphere’s mobile API. It does not describe everything:</p>
+<ul>
+  <li><b>Browser sessions.</b> The web app keeps its server-side session after Stage 3 (<x-ref to="openid-connect"></x-ref>). A JWT in a cookie would add a signing key and lose immediate revocation, for no gain at two app servers.</li>
+  <li><b>Refresh tokens.</b> They are looked up at the IdP anyway, so self-containment buys nothing and costs revocability. WorkSphere’s are opaque.</li>
+  <li><b>Anything that must end immediately.</b> A JWT is valid until <code>exp</code> unless the verifier keeps state. Part V measures that delay and adds the state it needs.</li>
+  <li><b>Data the holder must not read.</b> Use an opaque token and introspection, or JWE when encryption is unavoidable.</li>
+</ul>
+
+<div class="exercise" data-best="c">
+<h4>The mobile team wants to send one token, not two</h4>
+<p>The mobile app receives an ID token and an access token at login. To simplify the client, Leo proposes that the app send its ID token to the API, since both are JWTs signed by the same IdP and the ID token already contains the user’s <code>sub</code>. Constraints: one IdP, one API today, more services planned for Stage 10, a security review before launch. What do you configure?</p>
+<ol class="ex-options">
+<li data-key="a">Accept both kinds at the API: verify the signature and issuer, and read <code>sub</code> from either.<div class="ex-note">Simple for the client, but it removes the distinction between “this app learned who signed in” and “this client may call this API”. Any leaked ID token becomes an API credential, and ID tokens carry no scopes.</div></li>
+<li data-key="b">Accept ID tokens only when <code>aud</code> is <code>ws-mobile</code>, and treat them as full access.<div class="ex-note">It names the audience, but the wrong one: the API is accepting tokens addressed to someone else. Every future client would need its own exception, and scope-based least privilege disappears.</div></li>
+<li data-key="c">The app sends only its access token; the API requires <code>typ</code> <code>at+jwt</code>, its own audience and ES256, and rejects ID tokens by two independent rules.<div class="ex-note">One more value for the client to keep, which it already receives. The API’s rules are mutually exclusive with ID token rules as RFC 8725 §3.12 requires, and each later service gets its own audience.</div></li>
+<li data-key="d">Switch the API to introspecting every token at the IdP so that the type does not matter.<div class="ex-note">Introspection tells the API whether a token is active and what it is for, so it also solves the confusion, at the cost of a network call per request and an IdP dependency on the hot path. It is a heavier answer to a configuration problem.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>The ID token is addressed to the app; the access token is addressed to the API. Keeping them apart costs the client nothing it does not already have, and makes a whole class of confusion impossible by configuration. It also sets the pattern Stage 10 needs: one audience per service.</p>
+<h5>When this changes</h5>
+<p>If the API needed immediate revocation for every request, introspection (option D) would become attractive for other reasons. If the client and the API were the same server-side application, as with the web app, there would be no API token at all: the app consumes the ID token once and creates its own session.</p>
+<h5>Common interview mistakes</h5>
+<p>Saying “it’s fine because both are signed”; checking <code>aud</code> against the client ID at the API; treating a missing <code>scope</code> claim as unrestricted.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “ID tokens are for the client to learn who logged in; access tokens are for the resource server. I’d make the API’s validation rules mutually exclusive with ID token rules: <code>typ</code> <code>at+jwt</code>, the API’s own <code>aud</code>, a pinned algorithm. Then a leaked ID token is not an API credential, and each new service gets its own audience.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="jwt-jws-jwe-q3" data-answer="a">
+<p class="mcq-q">A verifier uses a clock tolerance of 300 seconds on WorkSphere’s 15-minute access tokens. What is the most accurate description of the effect?</p>
+<ol class="mcq-opts">
+<li data-key="a">A token remains acceptable for up to 20 minutes after issue, so a stolen token is useful for a third longer than designed.<span class="why">Right. Tolerance extends every token’s window on the <code>exp</code> side (and on <code>nbf</code>). Small tolerances with synchronized clocks are the better trade.</span></li>
+<li data-key="b">No effect, because tolerance only applies to <code>iat</code>.<span class="why">In <code>jose</code> and in RFC 7519’s wording, leeway applies to <code>exp</code> and <code>nbf</code>; it affects <code>iat</code> only when a maximum age is checked.</span></li>
+<li data-key="c">It makes tokens immune to replay.<span class="why">Tolerance has nothing to do with replay; it only widens the time window.</span></li>
+<li data-key="d">It violates RFC 7519, which forbids any leeway.<span class="why">RFC 7519 explicitly allows “some small leeway, usually no more than a few minutes”. Five minutes is at the edge of that, and costly with short tokens.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="encoding-hashing-signing-encryption"></x-ref>: base64url, signatures and authenticated encryption, which this chapter uses without re-teaching.</li>
+<li><x-ref to="keys-and-jwks"></x-ref>: ES256 key pairs, <code>kid</code> and the JWKS document the verifier reads keys from.</li>
+<li><x-ref to="what-a-token-is"></x-ref>: why WorkSphere chose self-contained access tokens and opaque refresh tokens.</li>
+<li><x-ref to="oauth2"></x-ref>: who issues these tokens, to whom, and what the scopes mean.</li>
+<li><x-ref to="openid-connect"></x-ref>: the ID token, a JWT with different rules and a different audience.</li>
+<li><x-ref to="oauth-token-failures"></x-ref>: the full catalog of token implementation failures, including these four.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>JWS protects integrity, JWE adds confidentiality, and a JWT is a claims set inside either. Most JWTs are signed and readable by anyone who holds them.</li>
+<li>A JWT is a format, not a role. Access tokens, ID tokens and many other artifacts are JWTs, and access tokens may be opaque.</li>
+<li>Signature validation answers “who wrote these bytes”; claim validation answers “is it for me, from whom I expect, and valid now”. Claims mean nothing before the signature passes.</li>
+<li>Never let the token choose its own verification: algorithm and keys come from configuration; <code>kid</code> only selects among keys the issuer published.</li>
+<li>Require <code>aud</code> and a distinct <code>typ</code> so that token kinds from one issuer are mutually exclusive.</li>
+<li>Use a maintained library and pass it everything it needs: issuer, audience, algorithms, type and a small clock tolerance. Then test the negative cases.</li>
+<li>Keep fast-changing authorization data out of tokens; whatever is in a JWT is frozen until it expires.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>The header is covered by the signature. Why is it still dangerous to read <code>alg</code> from it before verifying?</summary><p>Because the signature can only be checked once you know the algorithm and key, and if those come from the header, the attacker chooses how their own token is checked. The header becomes trustworthy only after verification with an algorithm and key the verifier chose independently.</p></details>
+<details><summary>A JWT has no <code>aud</code> claim at all. RFC 7519 only requires rejection when <code>aud</code> is present and does not include the recipient. Should WorkSphere’s API accept it?</summary><p>No. RFC 8725 says that when one issuer serves several relying parties, JWTs MUST contain <code>aud</code> and recipients MUST validate it, and RFC 9068 makes <code>aud</code> required for access tokens. Passing <code>audience</code> to <code>jose</code> also makes the claim required.</p></details>
+<details><summary>Why does an expired-token test at 29 and 31 seconds catch more bugs than a test with a token that expired yesterday?</summary><p>Yesterday’s token fails even with a large tolerance or a seconds-versus-milliseconds mix-up in some directions. Boundary tests on both sides of the configured tolerance prove the tolerance is what you think it is and that the units are right.</p></details>
+<details><summary>When would you choose JWE for a token rather than removing data from it?</summary><p>When a party that relays the token must not read it, and the receiving service cannot or should not look the data up itself, for example a token that must carry personal data through a client to a downstream service. Removing the data or using an opaque token with introspection is usually simpler and should be considered first.</p></details>
+<details><summary>An attacker steals a genuine, unexpired access token for the right audience. Which of this chapter’s checks stop them?</summary><p>None. Every check passes because the token is real. Short lifetimes limit the window, revocation state and sender-constraining (DPoP) are the controls for this case, and they are the subject of Part V.</p></details>
+<details><summary>Why does the middleware log the rejection reason but return the same 401 for every failure?</summary><p>Distinct responses would tell an attacker which forgery got further, for example that the algorithm passed but the audience failed. Operators need the reason, so it goes to the log with a request ID; the client only needs to know the token was not accepted.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Michael Jones, John Bradley and Nat Sakimura, <a href="https://www.rfc-editor.org/rfc/rfc7519">RFC 7519: JSON Web Token (JWT)</a>, May 2015. Registered claims (§4.1), validation (§7.2).</li>
+<li>Michael Jones, John Bradley and Nat Sakimura, <a href="https://www.rfc-editor.org/rfc/rfc7515">RFC 7515: JSON Web Signature (JWS)</a>, May 2015. Compact serialization, signing input, <code>kid</code>.</li>
+<li>Michael Jones and Joe Hildebrand, <a href="https://www.rfc-editor.org/rfc/rfc7516">RFC 7516: JSON Web Encryption (JWE)</a>, May 2015.</li>
+<li>Michael Jones, <a href="https://www.rfc-editor.org/rfc/rfc7518">RFC 7518: JSON Web Algorithms (JWA)</a>, May 2015. §3.6 on unsecured JWS.</li>
+<li>Yaron Sheffer, Dick Hardt and Michael Jones, <a href="https://www.rfc-editor.org/rfc/rfc8725">RFC 8725: JSON Web Token Best Current Practices</a> (BCP 225), February 2020. §3.1, §3.9, §3.10, §3.11, §3.12.</li>
+<li>Vittorio Bertocci, <a href="https://www.rfc-editor.org/rfc/rfc9068">RFC 9068: JSON Web Token (JWT) Profile for OAuth 2.0 Access Tokens</a>, October 2021. Required claims, <code>at+jwt</code>, resource server validation (§4).</li>
+<li>Michael Jones and Dick Hardt, <a href="https://www.rfc-editor.org/rfc/rfc6750">RFC 6750: The OAuth 2.0 Authorization Framework: Bearer Token Usage</a>, October 2012. <code>WWW-Authenticate</code> and <code>invalid_token</code>.</li>
+<li>Filip Skokan, <a href="https://github.com/panva/jose">jose</a>, JWA, JWS, JWE, JWT, JWK and JWKS for JavaScript runtimes. <code>jwtVerify</code> options documented in <a href="https://github.com/panva/jose/blob/main/docs/jwt/verify/interfaces/JWTVerifyOptions.md">JWTVerifyOptions</a>. Version 6.2, checked October 2026.</li>
+<li>Tim McLean, <a href="https://auth0.com/blog/critical-vulnerabilities-in-json-web-token-libraries/">Critical vulnerabilities in JSON Web Token libraries</a>, March 2015. The original disclosure of the <code>none</code> and algorithm confusion issues.</li>
+</ol></section>

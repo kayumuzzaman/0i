@@ -1,0 +1,386 @@
+<!--meta
+{ "description": "Symmetric and asymmetric keys for token signing: why a shared HMAC key lets every verifier mint tokens, HS256 versus RS256 versus ES256 versus EdDSA, public keys published as a JWK Set, key identifiers, and how verifiers fetch and cache keys safely.",
+  "lede": "Chapter 10 settled that the mobile API should trust signed claims. Signatures move the hard problem to keys: who holds which key, how a verifier gets the right public key, and what happens when keys change. This chapter compares shared secrets with key pairs across several services, chooses a signing algorithm for WorkSphere, and shows how a key set published at a URL and a key identifier in every token let verifiers find the right key without a deploy.",
+  "stage": "stage 3",
+  "updated": "2026-10-21" }
+-->
+
+<h2 id="why">One issuer, several verifiers</h2>
+<p>The exercise at the end of <x-ref to="encoding-hashing-signing-encryption"></x-ref> chose signed claims for the mobile API. Before anyone writes code, Leo shares the roadmap: the API is one service today, but search and notifications become separate services within a year, and each will need to check the same tokens.</p>
+<div class="dialogue">
+<p data-who="Maya">HMAC is faster and simpler. We put one 256-bit key in the secret manager and every service loads it.</p>
+<p data-who="Nina">Then the notifications service, which renders email templates from customer data, holds a key that can mint an owner token for any workspace. If it leaks its environment once, I have to assume every token in the system could be forged.</p>
+<p data-who="Daniel">And keeping the lookup? The API could ask the issuer about every token. What does that cost us, and what would make us choose it anyway?</p>
+</div>
+<p>Daniel’s alternative stays open: <x-ref to="what-a-token-is"></x-ref> weighs lookups against self-contained tokens. This chapter assumes self-contained tokens and answers three questions about them. Which kind of key should sign them? How does each verifier get the right key, with integrity, and keep it current? And what does each choice cost when a key changes or leaks?</p>
+
+<h2 id="symmetric-asymmetric">Symmetric and asymmetric keys</h2>
+<p>A <b>symmetric</b> key is one secret value used for both directions of an operation: the same key computes and checks an HMAC, and the same key encrypts and decrypts with AES-GCM. An <b>asymmetric</b> key is a pair generated together: a private key that stays with its owner and a public key that can be given to anyone. The two are mathematically linked, but the private key cannot be computed from the public one. For signatures, the private key signs and the public key verifies.</p>
+<table>
+<thead><tr><th></th><th>Symmetric (shared secret)</th><th>Asymmetric (key pair)</th></tr></thead>
+<tbody>
+<tr><th>Keys</th><td>One secret, held by every party</td><td>One private key at the owner, one public key for everyone</td></tr>
+<tr><th>Operations for tokens</th><td>MAC (<code>HS256</code>), or authenticated encryption</td><td>Signature (<code>RS256</code>, <code>ES256</code>, <code>Ed25519</code>), or public-key encryption</td></tr>
+<tr><th>Distribution needs</th><td>Confidentiality and integrity: the key must reach each party secretly</td><td>Integrity only: the public key may be seen by anyone, but must not be swapped</td></tr>
+<tr><th>Compromise of one verifier</th><td>Attacker can create valid tokens for everyone who trusts the key</td><td>Attacker gains a public key; nothing new</td></tr>
+<tr><th>Rotation</th><td>Every holder must switch, coordinated with the issuer</td><td>Issuer publishes the new public key; verifiers pick it up from a URL</td></tr>
+<tr><th>Size and speed</th><td>Small keys and tags, fastest</td><td>Larger keys and signatures, slower, still cheap per request</td></tr>
+<tr><th>Fits</th><td>Producer and verifier are the same system, or exactly two parties who trust each other</td><td>One producer, many verifiers, or verifiers you do not control</td></tr>
+</tbody>
+</table>
+<p>Neither family is newer or stronger. They have different trust shapes: a symmetric key makes all holders equal, a key pair makes one holder special. The question for a design is how many parties hold the key and whether they should all be able to produce what they check.</p>
+<p>One rule applies to both. <span class="claim bp">Best practice</span> NIST SP 800-57 says that “in general, a single key shall be used for only one purpose”, for example signing or encryption but not both, because combined uses can weaken each other and widen the damage of a compromise. A key that signs access tokens should not also sign ID tokens for another product or decrypt anything.</p>
+
+<div class="mcq predict" data-qid="keys-and-jwks-p1" data-answer="c">
+<p class="mcq-q">Suppose WorkSphere signs tokens with <code>HS256</code> and the key is loaded by the issuer, the API, search and notifications. An attacker reads the notifications service’s environment variables. Which tokens can the attacker now create that the API will accept?</p>
+<ol class="mcq-opts">
+<li data-key="a">None, because the API’s copy of the key is in a different process.<span class="why">All copies are the same value. A tag made with any copy verifies with every copy.</span></li>
+<li data-key="b">Only tokens for users of the notifications service.<span class="why">A MAC carries no notion of which holder made it. The key does not know about services or users.</span></li>
+<li data-key="c">Tokens for any user, workspace and role, accepted by every service that holds the key.<span class="why">Right. With a shared key, verifying and minting are the same capability. Step through the figure below.</span></li>
+<li data-key="d">Only tokens that expire within the original token lifetime.<span class="why">The attacker writes the expiry claim too, and can set it to anything the API accepts.</span></li>
+</ol>
+</div>
+
+<h2 id="shared-keys">Shared signing keys across services</h2>
+<p>Play both scenes. The services and the attacker do not move; only the kind of key changes.</p>
+
+<figure class="fig wide swap" id="fig-hmac-three">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-labelledby="fig-hmac-three-t fig-hmac-three-d">
+<title id="fig-hmac-three-t">A shared HMAC key compared with an asymmetric key pair when one verifier is compromised</title>
+<desc id="fig-hmac-three-d">A token issuer at the top left issues tokens that three services on the right verify: the API, search and notifications. In the first scene every service holds the same HMAC key. Eve steals the key from the notifications service, creates a token claiming the owner role, and the API accepts it. In the second scene the issuer holds a private key and the services hold only the public key. Eve steals the public key from notifications, cannot create a valid signature, and the API rejects her token.</desc>
+<rect class="n sig" x="20" y="22" width="160" height="58" rx="6"/>
+<text class="tb mid" x="100" y="45">Token issuer</text>
+<rect class="n" x="500" y="20" width="180" height="56" rx="6"/>
+<text class="tb mid" x="590" y="43">API</text>
+<rect class="n" x="500" y="117" width="180" height="56" rx="6"/>
+<text class="tb mid" x="590" y="140">Search</text>
+<rect class="n" x="500" y="214" width="180" height="56" rx="6"/>
+<text class="tb mid" x="590" y="237">Notifications</text>
+<rect class="n fault" x="20" y="214" width="160" height="56" rx="6"/>
+<text class="tb mid" x="100" y="237">Eve</text>
+<text class="ts mid" x="100" y="254">attacker</text>
+<g data-scene="shared">
+<g data-s="1"><path class="e sig" d="M180 44H500"/><text class="ts mid" x="340" y="36">1. tokens tagged with key K</text><text class="ts mid" x="100" y="63">holds K</text></g>
+<g data-s="2" data-packet="none"><text class="ts mid" x="590" y="60">holds K</text><text class="ts mid" x="590" y="157">holds K</text><text class="ts mid" x="590" y="254">holds K</text><text class="ts" x="196" y="110">2. the same K is copied</text><text class="ts" x="196" y="125">to every verifier</text></g>
+<g data-s="3"><path class="e fault" d="M500 250H180"/><text class="ts mid" x="340" y="242">3. Eve reads K from its config</text></g>
+<g data-s="4"><path class="e fault" d="M180 222L500 70"/><text class="ts" x="350" y="178">4. forged owner token:</text><text class="ts" x="350" y="193">API accepts it</text></g>
+</g>
+<g data-scene="pair" class="alt">
+<g data-s="1"><path class="e sig" d="M180 44H500"/><text class="ts mid" x="340" y="36">1. tokens signed, private key</text><text class="ts mid" x="100" y="63">holds private key</text></g>
+<g data-s="2" data-packet="none"><text class="ts mid" x="590" y="60">holds public key</text><text class="ts mid" x="590" y="157">holds public key</text><text class="ts mid" x="590" y="254">holds public key</text><text class="ts" x="196" y="110">2. only the public key is</text><text class="ts" x="196" y="125">published to verifiers</text></g>
+<g data-s="3"><path class="e fault" d="M500 250H180"/><text class="ts mid" x="340" y="242">3. Eve reads the public key</text></g>
+<g data-s="4"><path class="e fault" d="M180 222L500 70"/><text class="ts" x="350" y="178">4. forged owner token:</text><text class="ts" x="350" y="193">signature fails, 401</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="shared" data-label="Shared HMAC key">
+  <li data-msg="HS256 token" data-state="Can mint tokens: issuer; Can verify: API">The issuer creates tokens and tags them with HMAC-SHA-256 under key K. The API checks the tag with its own copy of K.</li>
+  <li data-state="Can mint tokens: issuer, API, search, notifications; Can verify: API, search, notifications">Search and notifications need to verify the same tokens, so they get K too. Every verifier is now also a potential issuer.</li>
+  <li data-msg="K" data-state="Can mint tokens: issuer, three services, Eve; Can verify: three services, Eve">A template bug exposes the notifications service’s environment. Eve copies K. Nothing about K records which service it came from.</li>
+  <li data-msg="role: owner, any ws" data-state="Can mint tokens: issuer, three services, Eve; API decision: accepted">Eve writes claims for an owner of any workspace, tags them with K, and calls the API. The tag is valid, so the API accepts it.</li>
+</ol>
+<ol class="steps" data-scene="pair" data-label="Key pair">
+  <li data-msg="ES256 token" data-state="Can mint tokens: issuer; Can verify: API">The issuer signs tokens with a private key that never leaves it. The API verifies with the matching public key.</li>
+  <li data-state="Can mint tokens: issuer; Can verify: API, search, notifications">Search and notifications receive the same public key, published at a URL. Adding a verifier adds nobody who can mint.</li>
+  <li data-msg="public key" data-state="Can mint tokens: issuer; Can verify: three services, Eve">The same template bug exposes the notifications configuration. Eve gets the public key, which was never secret.</li>
+  <li data-msg="role: owner, any ws" data-state="Can mint tokens: issuer; API decision: rejected">Eve writes owner claims but cannot produce a signature that the issuer’s public key verifies. The API answers 401.</li>
+</ol>
+<figcaption>With a shared key, the number of parties who can mint tokens grows with every verifier you add. With a key pair it stays at one, whatever happens to the verifiers.</figcaption>
+</figure>
+
+<p>The attack as a walkthrough:</p>
+<ol>
+<li><b>Vulnerable assumption.</b> “Our services are all ours, so they can share the signing secret.” The trust you place in a service’s code is not the trust you can place in every place its configuration ends up: logs, crash dumps, CI variables, a debugging session.</li>
+<li><b>Preconditions.</b> HMAC-signed tokens verified by more than one service, and read access to any one service’s key.</li>
+<li><b>Demonstration.</b> The first scene, in a test environment with fictional workspaces: take the key from the least sensitive service and mint a token for an owner of another workspace.</li>
+<li><b>Impact.</b> Forged identity for any user in any tenant, at every service that trusts the key, for as long as the key is accepted. Tokens look legitimate in every log.</li>
+<li><b>How to test.</b> List every process and pipeline that can read the signing key. If any of them does not need to mint tokens, the design is exposed. Confirm in a test environment that a token minted from that copy is accepted elsewhere.</li>
+<li><b>Prevention.</b> Asymmetric signing whenever there is more than one verifier, or any verifier that is not the issuer itself. Where a shared key is unavoidable (a legacy partner), one key per pair of parties, never one key for everyone.</li>
+<li><b>Detection and response.</b> A forged token is indistinguishable from a real one by signature. Signals are indirect: tokens with no matching issuance record at the issuer, or claims that contradict the membership database. Response is rotating the key everywhere and invalidating everything signed with it, which logs out every client.</li>
+<li><b>Residual risk.</b> Asymmetric signing moves all the risk to the private key. Its theft has the same impact, so it lives in one place with the strongest protection (<a href="#custody">below</a>).</li>
+</ol>
+
+<table>
+<thead><tr><th></th><th>One shared HMAC key</th><th>One HMAC key per verifier</th><th>Asymmetric key pair</th></tr></thead>
+<tbody>
+<tr><th>Who can mint</th><td>Issuer and every verifier</td><td>Issuer, plus each verifier for tokens addressed to it</td><td>Issuer only</td></tr>
+<tr><th>Issuer’s work per token</th><td>One tag</td><td>One tag per audience, or one token per audience</td><td>One signature for all verifiers</td></tr>
+<tr><th>Adding a service</th><td>Copy the secret</td><td>Create and distribute a new secret</td><td>Point it at the public key URL</td></tr>
+<tr><th>Rotation</th><td>Everyone at once</td><td>Per pair</td><td>Publish, wait, switch (<x-ch to="key-rotation"></x-ch>)</td></tr>
+<tr><th>Third-party verifiers</th><td>Impossible without giving them minting power</td><td>Each partner can mint tokens for itself</td><td>Natural: publish the key</td></tr>
+<tr><th>Reasonable when</th><td>Issuer and verifier are one system</td><td>Two fixed parties, such as one webhook receiver</td><td>Any other case</td></tr>
+</tbody>
+</table>
+
+<h2 id="algorithms">HS256, RS256, ES256 and EdDSA</h2>
+<p>The names come from JSON Web Algorithms (RFC 7518) and RFC 8037. Each names a complete recipe: the primitive, the hash, and for elliptic curves the curve. The <code>alg</code> header of a token says which recipe was used, and the verifier decides which recipes it accepts.</p>
+<table>
+<thead><tr><th></th><th>HS256</th><th>RS256</th><th>ES256</th><th>EdDSA (Ed25519)</th></tr></thead>
+<tbody>
+<tr><th>Primitive</th><td>HMAC with SHA-256</td><td>RSASSA-PKCS1-v1_5 with SHA-256</td><td>ECDSA on P-256 with SHA-256</td><td>Ed25519 (EdDSA, SHA-512 inside)</td></tr>
+<tr><th>Key</th><td>Shared secret, at least 256 bits (MUST, RFC 7518)</td><td>RSA pair, modulus at least 2048 bits (MUST, RFC 7518)</td><td>P-256 pair</td><td>Ed25519 pair</td></tr>
+<tr><th>Who can mint</th><td>Every key holder</td><td colspan="3">Only the private-key holder</td></tr>
+<tr><th>Signature size</th><td>32 bytes (43 characters)</td><td>256 bytes at 2048 bits (342 characters), 384 at 3072</td><td>64 bytes (86 characters)</td><td>64 bytes (86 characters)</td></tr>
+<tr><th>Public key size</th><td>No public key</td><td>256-byte modulus at 2048 bits</td><td>Two 32-byte coordinates</td><td>32 bytes</td></tr>
+<tr><th>Security strength</th><td>Depends on key entropy</td><td>112 bits at 2048, 128 at 3072 (NIST SP 800-57)</td><td>128 bits (NIST SP 800-57)</td><td>About 128 bits, its designers’ target (RFC 7748)</td></tr>
+<tr><th>Randomness per signature</th><td>None</td><td>None</td><td>Fresh secret value each time; reuse leaks the key</td><td>None: deterministic (RFC 8037)</td></tr>
+<tr><th>Cost profile</th><td>Fastest</td><td>Cheap to verify, expensive to sign</td><td>Cheap to sign; verification costs more than RSA</td><td>Fast to sign and verify</td></tr>
+<tr><th>JOSE requirement level</th><td>Required</td><td>Recommended</td><td>Recommended+</td><td><code>EdDSA</code> deprecated in favor of <code>Ed25519</code> (RFC 9864, October 2025)</td></tr>
+<tr><th>Support</th><td>Universal</td><td>Universal, including old libraries and hardware</td><td>Universal in current libraries, cloud KMS and HSMs</td><td>Good in current libraries; Web Crypto in Chrome 137+, Firefox 129+, Safari 17+ (checked October 2026)</td></tr>
+</tbody>
+</table>
+<p>A few rows need comment:</p>
+<ul>
+<li><b>Requirement levels are about interoperability, not strength.</b> HS256 is “Required” in RFC 7518 because every implementation must support it, not because it is the best choice. The “+” on ES256 means the requirement is expected to increase.</li>
+<li><b>EdDSA has two names.</b> RFC 8037 defined the polymorphic <code>alg</code> value <code>EdDSA</code>, where the curve comes from the key. RFC 9864 (October 2025) deprecated it and registered fully specified values, <code>Ed25519</code> and <code>Ed448</code>. <span class="claim ctx">Context-dependent</span> Deprecated in the registry sense means a preferred replacement exists, not that existing deployments are broken. Check that your issuer and every verifier library support the new identifier before switching.</li>
+<li><b>RSA has two padding schemes.</b> <code>RS256</code> uses PKCS #1 v1.5 padding; <code>PS256</code> uses PSS, which has a stronger security proof and is randomized. Both are acceptable for JOSE signatures. Many issuers default to RS256 because of its breadth of support.</li>
+<li><b>Cost per request is rarely the deciding factor.</b> All three asymmetric options verify in well under the latency budget of an API call on current servers. Measure on your own hardware (for example with <code>openssl speed</code>) rather than relying on published figures.</li>
+</ul>
+
+<figure class="fig" id="fig-sig-sizes">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-labelledby="fig-sig-sizes-t fig-sig-sizes-d">
+<title id="fig-sig-sizes-t">Signature size in a token, in Base64URL characters, by algorithm</title>
+<desc id="fig-sig-sizes-d">A horizontal bar chart. HS256 adds 43 characters to every token, ES256 and Ed25519 add 86, RS256 with a 2048-bit key adds 342, and RS256 with a 3072-bit key adds 512.</desc>
+<line class="axis" x1="170" y1="24" x2="170" y2="222"/>
+<line class="grid" x1="287" y1="24" x2="287" y2="222"/><line class="grid" x1="404" y1="24" x2="404" y2="222"/><line class="grid" x1="521" y1="24" x2="521" y2="222"/><line class="grid" x1="638" y1="24" x2="638" y2="222"/>
+<text class="ts mid" x="170" y="238">0</text><text class="ts mid" x="287" y="238">128</text><text class="ts mid" x="404" y="238">256</text><text class="ts mid" x="521" y="238">384</text><text class="ts mid" x="638" y="238">512 characters</text>
+<text class="tb end" x="160" y="45">HS256</text><rect class="bar mute" x="170" y="30" width="39" height="22" data-tip="HS256|32-byte tag, 43 characters|shared key: every verifier can mint"/><text class="ts" x="217" y="45">43</text>
+<text class="tb end" x="160" y="85">ES256</text><rect class="bar store" x="170" y="70" width="79" height="22" data-tip="ES256|64-byte signature, 86 characters|P-256 key pair"/><text class="ts" x="257" y="85">86</text>
+<text class="tb end" x="160" y="125">Ed25519</text><rect class="bar store" x="170" y="110" width="79" height="22" data-tip="Ed25519|64-byte signature, 86 characters|deterministic signing"/><text class="ts" x="257" y="125">86</text>
+<text class="tb end" x="160" y="165">RS256, 2048-bit</text><rect class="bar" x="170" y="150" width="313" height="22" data-tip="RS256, 2048-bit key|256-byte signature, 342 characters|112-bit security strength"/><text class="ts" x="491" y="165">342</text>
+<text class="tb end" x="160" y="205">RS256, 3072-bit</text><rect class="bar" x="170" y="190" width="468" height="22" data-tip="RS256, 3072-bit key|384-byte signature, 512 characters|128-bit security strength"/><text class="ts" x="646" y="205">512</text>
+</svg>
+</div>
+<figcaption>At 128-bit strength, an RSA signature is six times the size of an elliptic-curve one. Every request carries it, which matters for headers on mobile networks more than for CPU.</figcaption>
+</figure>
+
+<div class="mcq" data-qid="keys-and-jwks-q1" data-answer="b">
+<p class="mcq-q">A partner company wants to verify WorkSphere access tokens in its own service. Which algorithm family lets it verify without being able to create tokens?</p>
+<ol class="mcq-opts">
+<li data-key="a">HS256, if WorkSphere gives the partner a key different from its own.<span class="why">Then the partner can mint tokens that its own service accepts, and WorkSphere must tag every token with every partner’s key. It still gives verifying and minting together.</span></li>
+<li data-key="b">Any asymmetric signature: RS256, PS256, ES256 or Ed25519.<span class="why">Right. The partner gets the public key, which verifies but cannot sign.</span></li>
+<li data-key="c">HS512, because a longer hash makes the tag harder to forge.<span class="why">Hash length does not change who holds the key. Every holder can still compute valid tags.</span></li>
+<li data-key="d">None: third parties can only use introspection.<span class="why">Introspection is one option, but public-key verification is designed for exactly this case.</span></li>
+</ol>
+</div>
+
+<h2 id="jwk">JWK: a key written as JSON</h2>
+<p>A verifier needs the public key in a form it can parse. A <dfn>JWK</dfn> (JSON Web Key, RFC 7517) is a JSON object that represents one cryptographic key, with members whose names depend on the key type. The only member every JWK MUST have is <code>kty</code>, the key type. For an ES256 public key:</p>
+<pre data-lang="js" data-kind="illustrative" data-title="An EC public key as a JWK (fictional values)">
+{
+  "kty": "EC",                     // key type: EC, RSA, OKP (Ed25519) or oct (symmetric)
+  "crv": "P-256",                  // curve; required for EC keys
+  "x": "EXAMPLE-x-coordinate-not-a-real-key-0001",   // Base64URL of the 32-byte x coordinate
+  "y": "EXAMPLE-y-coordinate-not-a-real-key-0002",   // Base64URL of the 32-byte y coordinate
+  "kid": "ws-2026-10",              // key identifier: which key this is (optional in RFC 7517)
+  "use": "sig",                    // intended use: signatures, not encryption
+  "alg": "ES256"                   // the one algorithm this key may be used with
+}
+</pre>
+<ul>
+<li><b>Public and private members.</b> The private part of an EC or OKP key is the member <code>d</code>; RSA private keys add <code>d</code>, <code>p</code>, <code>q</code> and more. A published key must contain none of them. <span class="claim req">Requirement</span> RFC 7517 says “private and symmetric keys MUST be protected from disclosure to unintended parties”. A symmetric key as a JWK (<code>kty: "oct"</code>) is entirely secret and never belongs in a published set.</li>
+<li><b><code>use</code> and <code>key_ops</code></b> restrict what the key is for. RFC 7517 says the two SHOULD NOT be used together; publish <code>use: "sig"</code> for signing keys.</li>
+<li><b><code>alg</code> on the key</b> pins the algorithm. A verifier that honors it rejects a token whose header asks to use the key with a different algorithm, which closes the door to the algorithm-confusion attacks in <x-ref to="jwt-jws-jwe"></x-ref>.</li>
+<li><b>Thumbprints.</b> RFC 7638 defines a JWK thumbprint: the SHA-256 of the key’s required members in a fixed order. It is a stable, computed name for a key, and some issuers use it as the <code>kid</code>.</li>
+</ul>
+
+<p>The lab below generates a real key pair in this tab and shows its public half as a JWK. The private key is created as non-extractable: the page itself cannot read it, and nothing is sent anywhere.</p>
+
+<div class="widget" data-widget="jwk-lab">
+<h4>Generate a key pair and see its public JWK</h4>
+<p>Runs locally with Web Crypto. The kid shown is the RFC 7638 thumbprint. The defaults below show an ES256 key with fictional coordinates until you press the button.</p>
+<div class="controls">
+  <label>Algorithm<select name="alg"><option value="ES256" selected>ES256 (ECDSA P-256)</option><option value="RS256">RS256 (RSA 2048)</option><option value="Ed25519">Ed25519 (EdDSA)</option></select></label>
+  <div><button type="button" class="btn ghost" data-act="gen">Generate a key pair</button></div>
+</div>
+<dl class="results">
+  <div><dt>Public key material</dt><dd data-out="pub">64 bytes</dd></div>
+  <div><dt>Signature size</dt><dd data-out="sig">64 bytes</dd></div>
+  <div><dt>Signature in a token</dt><dd data-out="chars">86 characters</dd></div>
+</dl>
+<dl class="results" style="grid-template-columns:1fr">
+  <div><dt>Public JWK, ready to publish in a JWK Set</dt><dd data-out="jwk" style="font:500 .78rem/1.45 var(--mono);white-space:pre-wrap;word-break:break-all">{"kty":"EC","crv":"P-256","x":"EXAMPLE-x-coordinate-not-a-real-key-0001","y":"EXAMPLE-y-coordinate-not-a-real-key-0002","kid":"EXAMPLE-thumbprint","use":"sig","alg":"ES256"}</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">The private key never appears: it stays inside the browser’s crypto engine, marked non-extractable. Press the button to generate a real one.</p>
+</div>
+
+<h2 id="jwks">JWK Sets and key identifiers</h2>
+<p>An issuer rarely has exactly one key. During a rotation it has the current key and the next one, or the current and the previous. A <dfn>JWKS</dfn> (JSON Web Key Set) is a JSON object with a <code>keys</code> member, an array of JWKs; RFC 7517 says the object MUST have that member. An issuer publishes its public signing keys as a JWK Set at an HTTPS URL, and verifiers fetch it.</p>
+<p>Which key in the set verifies a given token? Each token’s header carries a <dfn>key identifier</dfn>, the <code>kid</code>: a string naming the key that produced the signature. RFC 7515 calls it “a hint indicating which key was used”, says its structure is unspecified and that it MUST be a case-sensitive string. RFC 7517 says that with JWS the value “is used to match” the <code>kid</code> member of a JWK. The verifier looks up the <code>kid</code> in its trusted set; it never fetches a key from wherever the token suggests.</p>
+<pre data-lang="http" data-kind="trace" data-title="Fetching WorkSphere’s signing keys (fictional values)">
+GET /.well-known/jwks.json HTTP/1.1
+Host: id.worksphere.example
+Accept: application/json
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: public, max-age=300
+
+{"keys":[
+  {"kty":"EC","crv":"P-256","kid":"ws-2026-10","use":"sig","alg":"ES256",
+   "x":"EXAMPLE-x-coordinate-not-a-real-key-0001","y":"EXAMPLE-y-coordinate-not-a-real-key-0002"},
+  {"kty":"EC","crv":"P-256","kid":"ws-2027-01","use":"sig","alg":"ES256",
+   "x":"EXAMPLE-x-coordinate-not-a-real-key-0003","y":"EXAMPLE-y-coordinate-not-a-real-key-0004"}
+]}
+</pre>
+<p>The second key is published before it signs anything. That lets every verifier cache it in advance, so that the first token signed with it verifies everywhere. <x-ref to="key-rotation"></x-ref> turns this into the full rotation procedure.</p>
+<p>What the trace shows, and what it does not:</p>
+<ul>
+<li><b>The URL is the trust anchor.</b> Integrity of the set comes from TLS and from the verifier being configured with this exact URL (or discovering it from the issuer’s metadata, as <x-ref to="openid-connect"></x-ref> shows). Anyone who can change the URL in a verifier’s configuration, or the set at the source, can make it trust their key.</li>
+<li><b>The kid is a label, not a credential.</b> Choosing a <code>kid</code> grants nothing. An attacker can put any <code>kid</code> in a token; if it matches no trusted key, verification fails. The danger is only in verifiers that use the <code>kid</code> as a file path, a database query or a URL, which is the <code>kid</code> injection in <x-ref to="jwt-jws-jwe"></x-ref>.</li>
+<li><b>Never take the key from the token.</b> JOSE headers can carry <code>jku</code> (a URL to a key set), <code>x5u</code>, <code>x5c</code> and <code>jwk</code> (a key embedded in the token). A verifier that trusts any of them lets the token choose the key it is checked with, as Eve did in the third scene of the signing figure in <x-ch to="encoding-hashing-signing-encryption"></x-ch>. Resource servers should ignore them and use their configured set.</li>
+<li><b>Caching is the verifier’s choice.</b> <code>Cache-Control</code> here is the issuer’s hint. JOSE does not define a caching rule; libraries apply their own defaults.</li>
+</ul>
+
+<div class="mcq" data-qid="keys-and-jwks-q2" data-answer="a">
+<p class="mcq-q">A token arrives with header <code>{"alg": "ES256", "kid": "ws-2026-10", "jku": "https://keys.mallory.example/jwks.json"}</code>. What should the API do with the <code>jku</code>?</p>
+<ol class="mcq-opts">
+<li data-key="a">Ignore it and look up <code>ws-2026-10</code> in the configured set from <code>id.worksphere.example</code>.<span class="why">Right. The verifier decides where keys come from. A header written by whoever made the token cannot be a source of trust.</span></li>
+<li data-key="b">Fetch it, because RFC 7515 requires TLS for <code>jku</code> and the URL is HTTPS.<span class="why">TLS proves you reached <code>keys.mallory.example</code>. It says nothing about whether that host should be trusted to sign WorkSphere tokens.</span></li>
+<li data-key="c">Fetch it only if the <code>kid</code> is not found locally.<span class="why">That turns an unknown <code>kid</code> into “trust Eve’s key”, the worst possible fallback.</span></li>
+<li data-key="d">Reject the token because <code>jku</code> is forbidden by the JWS specification.<span class="why">It is a defined header parameter, not forbidden. Rejecting tokens that carry it is an acceptable policy; trusting it is not.</span></li>
+</ol>
+</div>
+
+<h2 id="caching">Distributing and caching keys</h2>
+<p>Fetching the set on every request would put the identity provider on the critical path of every API call, which is the cost signed tokens were meant to avoid. Fetching it once at startup would break on the first rotation. Verifiers cache the set, and refetch when it is old or when a token names a <code>kid</code> they do not have, with a limit on how often an unknown <code>kid</code> may trigger a fetch.</p>
+
+<script type="text/x-seq" data-id="fig-jwks-cache" data-title="Verifying with a cached JWK Set, including a new key and an unknown one" data-caption="The cache makes the common case local. A new kid costs one fetch and then becomes the common case. An unknown kid cannot make the API fetch more than once per cooldown period, so a flood of bogus kids does not turn into a flood of requests to the identity provider." data-scenes="hit=Known kid|rotated=New kid after rotation|bogus=Unknown kid">
+actors: Mobile app | API | Key cache* | id.worksphere.example
+[hit] Mobile app -> API : Bearer token, kid ws-2026-10 @ kid ws-2026-10 || The app calls the API with a token signed by the current key. ## Cache holds: ws-2026-10 (fetched 4 min ago)
+[rotated] Mobile app -> API : Bearer token, kid ws-2027-01 @ kid ws-2027-01 || The issuer switched signing to its next key this morning. This API instance cached the set before the new key was published. ## Cache holds: ws-2026-10 (fetched 4 min ago)
+[bogus] Mobile app -> API : Bearer token, kid evil-1 {err} @ kid evil-1 || Eve sends tokens with made-up kids, hoping to make the API fetch keys on every request or accept an unknown key. ## Cache holds: ws-2026-10, ws-2027-01 (fetched 12 s ago)
+API -> Key cache : look up kid @ look up kid || The API reads the kid from the header and checks its in-process cache. It has not yet trusted anything in the token.
+[hit] Key cache --> API : key found, set is fresh {ok} @ key found || The set is younger than the cache limit, and the kid matches a key with <code>alg: ES256</code> and <code>use: sig</code>.
+[hit] note API : verify ES256 signature: valid {ok} || A local computation, no network. Claim validation (issuer, audience, expiry) follows, as Chapter 13 describes.
+[hit] API --> Mobile app : 200 {ok} @ 200 || The identity provider was not contacted. This is the path almost every request takes.
+[rotated] Key cache --> API : no key with this kid @ miss || A miss on a fresh cache is the signal that keys may have changed since the last fetch.
+[rotated] API -> id.worksphere.example : GET /.well-known/jwks.json @ GET jwks.json || The last fetch was minutes ago, outside the cooldown, so one refetch is allowed.
+[rotated] id.worksphere.example --> API : keys ws-2026-10, ws-2027-01 @ JWK Set || The new key was published days ago, so the set already contains it.
+[rotated] API -> Key cache : store the new set @ store set || The cache now holds both keys, and the fetch time resets. ## Cache holds: ws-2026-10, ws-2027-01 (fetched now)
+[rotated] API --> Mobile app : 200 after one extra fetch {ok} @ 200 || One request paid for a round trip; later ones with the new kid hit the cache.
+[bogus] Key cache --> API : no key with this kid @ miss || No trusted key has this identifier.
+[bogus] note API : last fetch 12 s ago: inside cooldown {err} || The 30-second cooldown has not passed, so the API does not refetch. An unknown kid shortly after a fetch means the key is not real.
+[bogus] API --> Mobile app : 401 invalid_token {err} @ 401 || Rejected with no network call. Eve can make the API refetch at most once per cooldown, however many tokens she sends.
+</script>
+
+<p>With the <code>jose</code> library, all of this is one call. <span class="claim impl">Implementation-specific</span> In <code>jose</code> 6.x (checked October 2026), <code>createRemoteJWKSet</code> caches the set for 10 minutes by default (<code>cacheMaxAge</code>), refetches on an unknown <code>kid</code> only when 30 seconds have passed since the last fetch (<code>cooldownDuration</code>), times out a fetch after 5 seconds, and selects a key by the header’s <code>alg</code> and <code>kid</code>, honoring the key’s <code>use</code> and <code>key_ops</code>. Exactly one key must match.</p>
+
+<pre data-lang="ts" data-kind="flawed" data-title="api/verify-token.ts: first draft">
+import { importJWK, jwtVerify, decodeProtectedHeader } from 'jose';
+
+export async function verify(token: string) {
+  const { kid, alg } = decodeProtectedHeader(token);
+  const res = await fetch('https://id.worksphere.example/.well-known/jwks.json'); // ✗ a network call on every request
+  const { keys } = await res.json();
+  const jwk = keys.find((k: { kid: string }) => k.kid === kid) ?? keys[0];          // ✗ unknown kid falls back to "some key"
+  const key = await importJWK(jwk, alg);                                              // ✗ the token chooses the algorithm
+  return jwtVerify(token, key);                                                       // ✗ no issuer, audience or algorithm list
+}
+</pre>
+<p>Four separate problems: the identity provider becomes a dependency of every API call (and an outage there is an outage here); a token with any <code>kid</code> is checked against the first key, which hides misconfiguration; the algorithm comes from the token instead of the configuration; and the claims that say who the token is for are not checked at all.</p>
+<pre data-lang="ts" data-kind="fixed" data-title="api/verify-token.ts: one cached key set, configured expectations">
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+
+// Created once per process. The resolver caches the set and rate-limits refetches.
+const JWKS = createRemoteJWKSet(new URL('https://id.worksphere.example/.well-known/jwks.json'), {
+  cacheMaxAge: 10 * 60_000,   // refetch at most every 10 minutes when kids are known
+  cooldownDuration: 30_000,   // an unknown kid may trigger a refetch at most every 30 s
+  timeoutDuration: 5_000,
+});
+
+export async function verifyAccessToken(token: string) {
+  const { payload } = await jwtVerify(token, JWKS, {
+    algorithms: ['ES256'],                          // ✓ the configuration, not the token, picks the algorithm
+    issuer: 'https://id.worksphere.example',        // ✓ tokens from any other issuer fail
+    audience: 'https://api.worksphere.example',     // ✓ tokens minted for other services fail
+  });
+  return payload;                                    // claims are trusted only after all checks pass
+}
+</pre>
+<p><b>Assumptions:</b> the JWKS URL is configuration reviewed like code, and the API never reads <code>jku</code>, <code>x5u</code> or embedded keys. <b>Required configuration:</b> the issuer and audience strings agreed with the identity provider, and outbound HTTPS from every API instance to it. <b>Left out:</b> mapping errors to 401 with a <code>WWW-Authenticate</code> challenge, metrics for fetches and failures, and the decision about what to do when the identity provider is unreachable and the cache is stale, which is a fail-open or fail-closed choice that <x-ref to="key-rotation"></x-ref> makes explicitly. <b>How to test:</b> a token signed by a key not in the set (401); a token with an unknown <code>kid</code> (401, and no more than one fetch for a burst of them); an HS256 token whose “key” is the public key bytes (401); a token for another audience (401); a valid token after the set adds a key (200 after one fetch).</p>
+
+<div class="note production"><p><span class="label">In production.</span> Cache per process, not per request, and pre-warm the cache at startup so the first requests after a deploy do not all wait on a fetch. Alert on JWKS fetch failures and on the rate of unknown-<code>kid</code> rejections: the first predicts an outage when the cache expires, the second is either a rotation that went wrong or someone probing.</p></div>
+
+<h2 id="custody">Where the private key lives</h2>
+<p>Asymmetric signing concentrates risk in one private key. Its protection is the issuer’s job, and for WorkSphere the issuer will be the identity provider introduced in <x-ref to="oauth2"></x-ref>. Three options, in increasing order of protection and cost:</p>
+<ul>
+<li><b>A key file or secret loaded into the issuer’s memory.</b> Simple, and the key can be copied by anyone who can read that memory or the secret store.</li>
+<li><b>A cloud key management service.</b> The issuer sends the bytes to sign and receives a signature; the private key never leaves the service and every use is logged. Costs a network call per signature, which is acceptable because signing happens once per token, not once per request.</li>
+<li><b>A hardware security module</b> operated by the team. Strongest isolation, highest operational cost.</li>
+</ul>
+<p>NIST SP 800-57 suggests a maximum cryptoperiod of about one to three years for a private signature key. Shorter is common and cheap when rotation is automated, and WorkSphere adopts a 90-day rotation in Stage 5 (<x-ref to="key-rotation"></x-ref>). Rotation limits how long a stolen key is useful only if the old key is removed from the published set afterwards.</p>
+
+<div class="note brief"><p><span class="label">Decision record: signing keys for tokens the API accepts.</span> <b>Context:</b> one API now, search and notifications later, mobile clients on cellular networks, an off-the-shelf identity provider planned (<x-ch to="oauth2"></x-ch>). <b>Decision:</b> asymmetric signing with ES256; public keys published at <code>https://id.worksphere.example/.well-known/jwks.json</code>; every token carries a <code>kid</code>; verifiers use a maintained library with a fixed algorithm list, issuer and audience, and a cached key set. The private key stays inside the identity provider, backed by the cloud KMS where the product supports it. HMAC remains in use only where producer and verifier are the same system (CSRF tokens, signed cookies). <b>Alternatives:</b> HS256 with a shared key (rejected: every verifier could mint); RS256 (acceptable, larger tokens); Ed25519 (attractive, but identifier and library support across all planned verifiers must be confirmed first, given RFC 9864’s renaming). <b>Consequences:</b> verification without a network call on the hot path; a dependency on JWKS availability when keys change; rotation becomes a procedure. <b>Revisit when:</b> a verifier cannot support ES256, Ed25519 support is confirmed everywhere, or a regulator or customer requires a specific algorithm.</p></div>
+
+<div class="exercise" data-best="b">
+<h4>Keys for the Stage 10 services</h4>
+<p>Constraints: five services (gateway, projects, billing, notifications, search) will verify user tokens. Billing is subject to a customer’s audit, which asks who can create credentials accepted by billing. A partner integration may verify tokens in the future. The team can run one identity provider and has a cloud KMS.</p>
+<ol class="ex-options">
+<li data-key="a">One HS256 key in the secret manager, readable by all five services.<div class="ex-note">Simplest to start. The audit answer is “the issuer and all five services”, and the partner can never verify without being able to mint. One leaked environment compromises everything.</div></li>
+<li data-key="b">ES256 signing at the identity provider with the private key in KMS; all services and any partner verify with the published JWK Set.<div class="ex-note">The audit answer is “the identity provider”. Services hold no secret for verification. Costs: JWKS caching and rotation discipline, and claims that remain valid until expiry, which <x-ch to="what-a-token-is"></x-ch> addresses.</div></li>
+<li data-key="c">A separate HS256 key per service, with the issuer adding one tag per service to each token.<div class="ex-note">Limits each service to forging tokens for itself, but tokens grow with every service, the issuer manages five secrets, and the partner case still gives minting power. It reinvents what signatures provide.</div></li>
+<li data-key="d">Opaque tokens and introspection from every service.<div class="ex-note">No signing keys on the verifier side at all, and revocation is immediate. Every request costs a call to the identity provider, which becomes the availability bottleneck for all five services. Reasonable for low-volume, high-value endpoints only.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>It gives a single answer to “who can mint”, adds verifiers without adding risk, and fits third parties. The operational burden it adds, key publication and caching, is handled by libraries and the identity provider product.</p>
+<h5>When this changes</h5>
+<p>If one service must react to revocation within seconds for a few operations, add introspection or a revocation list for those operations only (WorkSphere does this for billing in Stage 10). If tokens never leave a single service that also issues them, HMAC is enough.</p>
+<h5>Common interview mistakes</h5>
+<p>Choosing HS256 because it is “Required” in RFC 7518; saying RSA is more secure than elliptic curves without naming key sizes; forgetting that the JWKS URL itself must be trusted configuration; letting the token choose its algorithm or key.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “With several verifiers I sign asymmetrically, usually ES256, so only the issuer can mint and every service verifies with a public key. Keys are published as a JWK Set at a configured HTTPS URL; tokens carry a kid; verifiers cache the set, refetch on an unknown kid with a cooldown, and fix the algorithm, issuer and audience in configuration. The private key lives in a KMS at the issuer and rotates with overlap.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="keys-and-jwks-q3" data-answer="c">
+<p class="mcq-q">Ten seconds after a rotation, one API instance rejects tokens with the new <code>kid</code> while others accept them. Its cache was refreshed 20 seconds ago, before the identity provider published the new key. With a 30-second cooldown, what is the likely sequence?</p>
+<ol class="mcq-opts">
+<li data-key="a">The instance’s clock is wrong, so the signature check fails.<span class="why">Signature verification does not depend on time. Expiry checks do, but they would not single out the new kid.</span></li>
+<li data-key="b">The new key is corrupt, and the other instances are skipping verification.<span class="why">Possible in theory, but the timing points to caching, and other instances accepting it means it verifies.</span></li>
+<li data-key="c">The instance cannot refetch until its cooldown passes, so it rejects the new kid for up to about 10 more seconds.<span class="why">Right. This is why issuers must publish new keys well before signing with them: the procedure in <x-ch to="key-rotation"></x-ch> makes this window never happen.</span></li>
+<li data-key="d">The instance fetched the set from a different issuer.<span class="why">The URL is configuration shared by all instances; nothing here suggests it differs.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="encoding-hashing-signing-encryption"></x-ref>: MACs and signatures, the primitives these keys drive.</li>
+<li><x-ref to="what-a-token-is"></x-ref>: whether the API should verify self-contained tokens at all, or look them up.</li>
+<li><x-ref to="jwt-jws-jwe"></x-ref>: where <code>alg</code> and <code>kid</code> sit in a token, and the attacks on them: alg none, algorithm confusion, kid injection.</li>
+<li><x-ref to="openid-connect"></x-ref>: discovering the JWKS URL from the issuer’s metadata.</li>
+<li><x-ref to="key-rotation"></x-ref>: the rotation procedure, emergency rotation, and failing open or closed when the key set is unavailable.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A symmetric key makes every holder able to produce what it verifies. A key pair separates the two.</li>
+<li>With more than one verifier, or any verifier you do not fully control, sign tokens asymmetrically.</li>
+<li>HS256, RS256, ES256 and Ed25519 differ in who can mint, key and signature size, and support. RFC 7518’s requirement levels are about interoperability, not strength.</li>
+<li>A JWK is one key as JSON; a JWK Set at a configured HTTPS URL is how an issuer publishes its public keys. Private members never appear in it.</li>
+<li>The <code>kid</code> picks a key from the verifier’s trusted set. The token must never supply the key, its URL or its algorithm.</li>
+<li>Cache the set per process, refetch on an unknown <code>kid</code> with a cooldown, and publish new keys before signing with them.</li>
+<li>Asymmetric signing concentrates risk in one private key, so it lives in the issuer, ideally in a KMS, and rotates.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why does adding a fourth service to an HS256 design increase risk, while adding it to an ES256 design does not?</summary><p>With HS256 the new service holds the key that creates valid tokens, so the set of parties who can mint grows by one, along with every place its configuration is copied. With ES256 it holds only a public key, so the set of minters stays at one.</p></details>
+<details><summary>An engineer publishes the identity provider’s full JWK, including <code>d</code>, in the JWK Set because “the library needed it”. What is the impact, and what is the response?</summary><p><code>d</code> is the private key. Anyone who fetched the set can now sign tokens that every verifier accepts. The response is an emergency rotation: generate a new key, publish only its public part, stop signing with the old key, remove it from the set, and treat every token signed with it as suspect until it expires. Verifiers never need private members.</p></details>
+<details><summary>What does the <code>kid</code> header prove about a token?</summary><p>Nothing. It is a hint chosen by whoever made the token. Its only job is to select a candidate key from the verifier’s own trusted set; the signature check with that key provides the proof.</p></details>
+<details><summary>Why should a verifier pin the algorithm in configuration even when the JWK carries <code>alg</code>?</summary><p>Not every key in every set carries <code>alg</code>, and not every library honors it in every code path. A fixed list (here only ES256) means a token cannot ask to be verified with a different, weaker or confusable algorithm, such as HS256 using the public key bytes as a secret.</p></details>
+<details><summary>The identity provider is down for 20 minutes. Which API requests fail, given a 10-minute cache?</summary><p>Requests with known kids keep working while the cached set is in use, since verification is local. When the cache reaches its maximum age and cannot be refreshed, the behavior depends on the library and configuration: some keep using the stale set, some fail. Requests with a new kid fail either way. Deciding which behavior you want is part of <x-ch to="key-rotation"></x-ch>.</p></details>
+<details><summary>Why is ES256 a reasonable default for mobile API tokens when RS256 is supported everywhere?</summary><p>At comparable or better strength, an ES256 signature adds 86 characters to every token against 342 for RS256 at 2048 bits, and P-256 keys are supported by current libraries, cloud KMS products and HSMs. RS256 remains a good choice when a verifier cannot handle elliptic curves.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Michael B. Jones, <a href="https://www.rfc-editor.org/rfc/rfc7517">RFC 7517: JSON Web Key (JWK)</a>, May 2015. <code>kty</code>, <code>use</code>, <code>key_ops</code>, <code>kid</code>, JWK Sets, protection of private keys.</li>
+<li>Michael B. Jones, <a href="https://www.rfc-editor.org/rfc/rfc7518">RFC 7518: JSON Web Algorithms (JWA)</a>, May 2015. Algorithm identifiers, requirement levels, key-size requirements, EC and RSA key parameters.</li>
+<li>Michael B. Jones, John Bradley and Nat Sakimura, <a href="https://www.rfc-editor.org/rfc/rfc7515">RFC 7515: JSON Web Signature (JWS)</a>, May 2015. <code>kid</code>, <code>jku</code>, and the application’s choice of acceptable algorithms.</li>
+<li>Ilari Liusvaara, <a href="https://www.rfc-editor.org/rfc/rfc8037">RFC 8037: CFRG Elliptic Curve Diffie-Hellman (ECDH) and Signatures in JOSE</a>, January 2017. OKP keys and EdDSA.</li>
+<li>Michael B. Jones and Orie Steele, <a href="https://www.rfc-editor.org/rfc/rfc9864">RFC 9864: Fully-Specified Algorithms for JOSE and COSE</a>, October 2025. Deprecation of <code>EdDSA</code> in favor of <code>Ed25519</code> and <code>Ed448</code>.</li>
+<li>Michael B. Jones and Nat Sakimura, <a href="https://www.rfc-editor.org/rfc/rfc7638">RFC 7638: JSON Web Key (JWK) Thumbprint</a>, September 2015.</li>
+<li>Adam Langley, Mike Hamburg and Sean Turner, <a href="https://www.rfc-editor.org/rfc/rfc7748">RFC 7748: Elliptic Curves for Security</a>, January 2016. The intended security level of Curve25519.</li>
+<li>Elaine Barker, <a href="https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final">NIST SP 800-57 Part 1 Rev. 5: Recommendation for Key Management</a>, May 2020. Comparable security strengths, one key one purpose, cryptoperiods.</li>
+<li>Filip Skokan, <a href="https://github.com/panva/jose">jose</a>, JavaScript library for JWT, JWS and JWK; <code>createRemoteJWKSet</code> defaults read from the 6.x source. Checked October 2026.</li>
+<li>MDN Web Docs, <a href="https://github.com/mdn/browser-compat-data">browser-compat-data</a>, <code>SubtleCrypto</code> Ed25519 support. Checked October 2026.</li>
+</ol></section>

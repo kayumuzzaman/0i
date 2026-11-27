@@ -1,0 +1,476 @@
+<!--meta
+{ "description": "SELECT, WHERE, ORDER BY, LIMIT, DISTINCT and CASE on a small shop, with the traps that return wrong rows without an error: missing parentheses, NULL, end-of-day timestamps, paging. Then the order a query runs in.",
+  "lede": "A storefront needs to filter products, sort them and show them a page at a time. You can already read a SELECT, but small mistakes in it return the wrong rows without any error. This chapter builds the product list clause by clause, shows each trap on real rows, and ends with the order a query runs in, which explains most of the errors.",
+  "level": "Basic",
+  "updated": "2026-11-17" }
+-->
+
+<h2 id="list">The product list</h2>
+<p>Jhuri’s storefront needs a product page: show what is for sale, let the customer filter it, put the cheapest first, and cut the result into pages. Each of those is a clause of one statement, <code>SELECT</code>. This chapter takes the clauses in the order a customer would ask for them. It ends with the order the database runs them in, which explains most of the errors.</p>
+<p>Start with what to show. The items after the word <code>SELECT</code> are the <dfn>SELECT list</dfn>: they decide which columns each result row has. Every item is an <dfn>expression</dfn>, anything the database can compute into a value: a column, a literal like <code>5</code>, arithmetic, a function call. You can name a computed item with <code>AS</code>. That name is an <dfn>alias</dfn>, a label for a column (or for a table, as in <x-ref to="joins"></x-ref>) that exists only inside this one query.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="The product list, with one computed column">
+SELECT id, name, price, price * stock AS stock_value
+FROM products
+WHERE active
+ORDER BY stock_value DESC, id
+LIMIT 5;
+</pre>
+
+<p><code>stock_value</code> is the money sitting on the shelf for each product. Without <code>AS</code>, PostgreSQL would label the column <code>?column?</code>.</p>
+<p>You will see <code>SELECT *</code> (“every column”) in many examples. In application code, name the columns instead. When someone adds a column next year, <code>SELECT *</code> changes what your code receives, and the TypeScript type you wrote no longer describes the rows.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Dividing integers. Prices are whole taka stored as <code>integer</code>, and <code>/</code> between two integers throws the fraction away: <code>950 / 100</code> is <code>9</code>, while <code>950 / 100.0</code> is <code>9.5000000000000000</code>. A “10 percent off” or “price per 100 g” column computed on integers rounds down without a warning. Make one side a decimal, as in <code>price * 0.9</code>.</p></div>
+
+<h2 id="where">WHERE: keep the rows that pass</h2>
+<p>The storefront should list only products that are on sale and in stock. A <dfn>predicate</dfn> is an expression that is true, false or unknown for a row, and <code>WHERE</code> keeps exactly the rows for which its predicate is true. The comparison operators are <code>=</code>, <code>&lt;&gt;</code> (not equal), <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code> and <code>&gt;=</code>. You combine predicates with <code>AND</code>, <code>OR</code> and <code>NOT</code>. “Unknown” comes from <code>NULL</code>; <x-ref to="tables-keys-types"></x-ref> introduced three-valued logic, and it comes back in a moment.</p>
+
+<h3 id="precedence">AND binds tighter than OR</h3>
+<p>The warehouse wants a clearance page: active products that are either out of stock or cheaper than 1,000 taka. Written in the order you would say it, with no parentheses, the condition is <code>stock = 0 OR price &lt; 1000 AND active</code>.</p>
+
+<div class="mcq predict" data-qid="select-p1" data-answer="b">
+<p class="mcq-q">Before you run it: Jhuri has 7 active products that are out of stock or under 1,000 taka. Product 15, the pressure cooker, has <code>stock = 0</code> and <code>active = false</code>. What does <code>WHERE stock = 0 OR price &lt; 1000 AND active</code> return?</p>
+<ol class="mcq-opts">
+<li data-key="a">The same 7 products. <code>active</code> applies to the whole condition.<span class="why">It does not. A condition applies to the whole expression only if you wrap the rest in parentheses.</span></li>
+<li data-key="b">8 products, including the discontinued pressure cooker.<span class="why">Right. <code>AND</code> binds tighter than <code>OR</code>, so the condition means <code>stock = 0 OR (price &lt; 1000 AND active)</code>. Any product with stock 0 passes on the left side, active or not.</span></li>
+<li data-key="c">An error, because the condition is ambiguous.<span class="why">SQL has fixed precedence rules, so it is never ambiguous to the database. Only to the person reading it.</span></li>
+<li data-key="d">Only the two products with <code>stock = 0</code>.<span class="why">The right side still matches the active products under 1,000 taka.</span></li>
+</ol>
+</div>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="The clearance page without parentheses">
+SELECT id, name, price, stock, active
+FROM products
+WHERE stock = 0 OR price &lt; 1000 AND active   -- ✗ means: stock = 0 OR (price &lt; 1000 AND active)
+ORDER BY id;
+</pre>
+
+<p>Row 15 is there, and nothing warned you. The precedence is fixed: <code>NOT</code> first, then <code>AND</code>, then <code>OR</code>, as the PostgreSQL manual’s operator table lists it. Put <code>active AND (stock = 0 OR price &lt; 1000)</code> in its place and you get the 7 products you meant. Press <b>Edit</b>, add the parentheses, and watch row 15 disappear.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> A shop’s filter sidebar: the customer ticks “Audio” and “Cookware” (an <code>OR</code>), “in stock only” (an <code>AND</code>), and a price range. The code that builds the <code>WHERE</code> text must wrap each group of ticks in parentheses, or a filter that should narrow the list quietly widens it.</p></div>
+
+<h3 id="in-between">IN and BETWEEN</h3>
+<p><code>IN</code> tests membership in a list, a shorter way to write several <code>OR</code>s on one column. <code>BETWEEN a AND b</code> is the same as <code>&gt;= a AND &lt;= b</code>: both ends are included, as the manual states.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Between 900 and 1,800 taka, in three categories">
+SELECT id, name, category_id, price
+FROM products
+WHERE price BETWEEN 900 AND 1800
+  AND category_id IN (2, 3, 6)
+ORDER BY price, id;
+</pre>
+
+<p>The scarf at exactly 900 and the earbuds at exactly 1,800 are both in the result.</p>
+
+<h3 id="dates">The end-of-day trap</h3>
+<p>Support wants every order placed on 14 October. <code>placed_at</code> is a <code>timestamptz</code>, a date and a time. A date written alone, such as <code>'2026-10-14'</code>, means the start of that day. So “between the 14th and the 14th” is a range of zero length.</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="BETWEEN with a timestamp column">
+SELECT id, placed_at
+FROM orders
+WHERE placed_at BETWEEN '2026-10-14' AND '2026-10-14'   -- ✗ the end is midnight at the start of the day
+ORDER BY id;
+</pre>
+
+<p>Order 1025 was placed at 19:30 on the 14th and is missing. Writing <code>'2026-10-14 23:59'</code> as the end is a common patch, and it loses an order placed at 23:59:30. Treat the day as a half-open range: from the start of the day, up to but not including the start of the next day.</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="fixed" data-title="One day as a half-open range">
+SELECT id, placed_at
+FROM orders
+WHERE placed_at &gt;= '2026-10-14'
+  AND placed_at &lt;  '2026-10-15'   -- ✓ every moment of the 14th, nothing from the 15th
+ORDER BY id;
+</pre>
+
+<p>The same shape works for a month and leaves no gaps or overlaps between neighbors. Dates also depend on the session time zone: this book’s sessions use Asia/Dhaka, so “the 14th” is Dhaka’s 14th, not the UTC one.</p>
+
+<h3 id="like">Text patterns: LIKE and ILIKE</h3>
+<p>The search box on the storefront matches part of a product name. <dfn>Pattern matching</dfn> compares text to a pattern instead of to an exact value. In a <code>LIKE</code> pattern, <code>%</code> stands for any run of characters, including none, and <code>_</code> for exactly one character. The pattern must match the <em>whole</em> string, so to find a word anywhere inside a name you put <code>%</code> at both ends. <code>LIKE</code> is case-sensitive. <code>ILIKE</code> ignores case; it is a PostgreSQL extension, not standard SQL.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="LIKE and ILIKE side by side">
+SELECT id, name,
+       name LIKE  '%COOKER%' AS like_hit,
+       name ILIKE '%COOKER%' AS ilike_hit
+FROM products
+WHERE id IN (5, 6, 15)
+ORDER BY id;
+</pre>
+
+<p>Change <code>COOKER</code> to <code>cooker</code> and the first column turns true too. To match a literal <code>%</code> or <code>_</code>, put the escape character, a backslash by default, in front of it. <code>LIKE</code> knows nothing about words, spelling or relevance, so a real search box needs more than this.</p>
+
+<h3 id="null">NULL never equals anything</h3>
+<p>Marketing wants the customers with no phone number. The obvious query compares the column to <code>NULL</code>.</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="Comparing to NULL with =">
+SELECT id, name, phone
+FROM customers
+WHERE phone = NULL      -- ✗ never true, for any row
+ORDER BY id;
+</pre>
+
+<p>Zero rows, though three customers have no phone. <code>phone = NULL</code> asks “is this unknown value equal to that unknown value?”, and the answer is unknown, not true. <code>WHERE</code> keeps only true. The test for a missing value is <code>IS NULL</code>: change the query to <code>WHERE phone IS NULL</code> and you get Nusrat, Sadia and Joy. <code>IS NOT NULL</code> is the opposite, and <code>IS DISTINCT FROM</code> is a comparison that treats <code>NULL</code> as an ordinary value.</p>
+<p>The same unknown spreads into other tests. <code>phone NOT LIKE '0170%'</code> returns 6 of the 12 customers. Three phone numbers start with 0170, so where did the other three go?</p>
+
+<div class="mcq" data-qid="select-q1" data-answer="c">
+<p class="mcq-q">Where are the three missing customers in <code>WHERE phone NOT LIKE '0170%'</code>?</p>
+<ol class="mcq-opts">
+<li data-key="a">They have phone numbers that start with 0170 after all.<span class="why">Only three numbers start with 0170, and those are the three excluded by <code>NOT LIKE</code>. The missing three are different rows.</span></li>
+<li data-key="b">The database skips rows it cannot read.<span class="why">Nothing is unreadable. Every row is tested.</span></li>
+<li data-key="c">Their phone is <code>NULL</code>, so <code>NOT LIKE</code> is unknown and <code>WHERE</code> drops the row.<span class="why">Right. <code>NULL NOT LIKE '0170%'</code> is unknown, not true. Add <code>OR phone IS NULL</code> to keep them: that query returns 9 rows.</span></li>
+<li data-key="d">Cities with fewer than three customers are hidden.<span class="why">Cities play no part in this query.</span></li>
+</ol>
+</div>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Writing a “not” filter and forgetting that it also discards <code>NULL</code> rows. <code>&lt;&gt;</code>, <code>NOT IN</code> and <code>NOT LIKE</code> all return unknown for a <code>NULL</code>. If the rows with no value should stay, say so: <code>OR phone IS NULL</code>.</p></div>
+
+<h2 id="order">ORDER BY: without it, there is no order</h2>
+<p>A table is a set of rows, and a set has no first row. If you do not write <code>ORDER BY</code>, the manual says the rows come back “in an unspecified order” that depends on the plan and the layout on disk and “must not be relied on”. On a 16-row table they usually look sorted by id. That is an accident, and it stops being true as tables grow and get updated. The storefront’s sort order has to be written down.</p>
+<p>You can sort by several expressions. Later ones only break ties among rows equal on the earlier ones. Each key has its own direction: <code>ASC</code> (the default) or <code>DESC</code>. <code>ORDER BY city, joined_on DESC</code> means city ascending and, inside each city, the newest customer first. It is not the same as <code>DESC, DESC</code>.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Customers by city, newest first inside each city">
+SELECT id, city, joined_on
+FROM customers
+ORDER BY city, joined_on DESC, id;
+</pre>
+
+<p>Why the final <code>, id</code>? Two rows can tie on every key you gave. <dfn>Sort stability</dfn> would mean that tied rows keep the order they had before the sort. PostgreSQL makes no such promise: the manual says rows equal on all the sort expressions come back “in an implementation-dependent order”. So <code>ORDER BY status LIMIT 4</code> on orders would return the two <code>cancelled</code> orders and then two of the 23 delivered ones, and which two is not defined. End every <code>ORDER BY</code> that feeds a page with a column that is unique, usually the primary key.</p>
+
+<h3 id="null-order">Where NULL sorts</h3>
+<p>For ordering, PostgreSQL treats <code>NULL</code> as larger than every value. So <code>ASC</code> puts it last and <code>DESC</code> puts it first. That matters on the order-tracking screen, where an order that has not been delivered has <code>delivered_at</code> set to <code>NULL</code>.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Newest delivery first: NULLs come first too">
+SELECT id, status, delivered_at
+FROM orders
+WHERE id &gt; 1024
+ORDER BY delivered_at DESC, id;
+</pre>
+
+<p>The one order that was delivered is at the bottom, below five that were not. Add <code>NULLS LAST</code> after <code>DESC</code> and run it again; <code>NULLS FIRST</code> does the opposite for <code>ASC</code>.</p>
+
+<h2 id="rows">One query, row by row</h2>
+<p>Put the pieces together for the storefront’s “budget picks”: active products that are in stock and cost under 2,000 taka, the two cheapest.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="The two cheapest products that can be bought">
+SELECT id, name, price
+FROM products
+WHERE active AND stock &gt; 0 AND price &lt; 2000
+ORDER BY price
+LIMIT 2;
+</pre>
+
+<p><code>LIMIT 2</code> keeps the first two rows of the sorted result. The figure plays the same query on six of the 16 products, chosen so that every reason to be rejected appears once.</p>
+
+<figure class="fig wide rowflow" id="fig-where-limit">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 224" role="group" aria-labelledby="fig-where-limit-t fig-where-limit-d">
+<title id="fig-where-limit-t">WHERE crosses rows out, then ORDER BY and LIMIT choose</title>
+<desc id="fig-where-limit-d">Table products with columns id, name, price, stock, active and 6 rows. Result table Result with columns id, name, price and 2 rows. 6 steps show how rows are read and where they go; the steps are listed after the figure.</desc>
+<g class="iso iso-role-data"><polygon class="iso-top" points="74,38 399,38 407,208 82,208"/><polygon class="iso-left" points="82,208 407,208 407,220 82,220"/><polygon class="iso-right" points="399,38 407,208 407,220 399,50"/></g>
+<g class="iso iso-role-data"><polygon class="iso-top" points="463,38 647,38 655,112 471,112"/><polygon class="iso-left" points="471,112 655,112 655,124 471,124"/><polygon class="iso-right" points="647,38 655,112 655,124 647,50"/></g>
+<path class="rt-line" d="M75 88H398"/>
+<path class="rt-line" d="M75 112H398"/>
+<path class="rt-line" d="M75 136H398"/>
+<path class="rt-line" d="M75 160H398"/>
+<path class="rt-line" d="M75 184H398"/>
+<path class="rt-line" d="M464 88H646"/>
+<g data-s="1" data-e="1"><g class="iso iso-role-client"><polygon class="iso-top" points="76.0,68.0 385.0,68.0 397.0,136.0 385.0,204.0 76.0,204.0 88.0,136.0"/></g></g>
+<g data-s="2" data-e="2"><g class="iso iso-role-fault"><polygon class="iso-top" points="76.0,68.0 385.0,68.0 397.0,76.0 385.0,84.0 76.0,84.0 88.0,76.0"/></g></g>
+<g data-s="3" data-e="3"><g class="iso iso-role-fault"><polygon class="iso-top" points="76.0,92.0 385.0,92.0 397.0,100.0 385.0,108.0 76.0,108.0 88.0,100.0"/></g></g>
+<g data-s="3" data-e="3"><g class="iso iso-role-fault"><polygon class="iso-top" points="76.0,188.0 385.0,188.0 397.0,196.0 385.0,204.0 76.0,204.0 88.0,196.0"/></g></g>
+<g data-s="4" data-e="4"><g class="iso iso-role-data"><polygon class="iso-top" points="76.0,116.0 385.0,116.0 397.0,124.0 385.0,132.0 76.0,132.0 88.0,124.0"/></g></g>
+<g data-s="4" data-e="4"><g class="iso iso-role-data"><polygon class="iso-top" points="76.0,140.0 385.0,140.0 397.0,148.0 385.0,156.0 76.0,156.0 88.0,148.0"/></g></g>
+<g data-s="4" data-e="4"><g class="iso iso-role-data"><polygon class="iso-top" points="76.0,164.0 385.0,164.0 397.0,172.0 385.0,180.0 76.0,180.0 88.0,172.0"/></g></g>
+<g data-s="5" data-e="5"><g class="iso iso-role-client"><polygon class="iso-top" points="76.0,164.0 385.0,164.0 397.0,172.0 385.0,180.0 76.0,180.0 88.0,172.0"/></g></g>
+<g data-s="5" data-e="5"><g class="iso iso-role-client"><polygon class="iso-top" points="76.0,140.0 385.0,140.0 397.0,148.0 385.0,156.0 76.0,156.0 88.0,148.0"/></g></g>
+<g data-s="5" data-e="5"><g class="iso iso-role-client"><polygon class="iso-top" points="76.0,116.0 385.0,116.0 397.0,124.0 385.0,132.0 76.0,132.0 88.0,124.0"/></g></g>
+<g data-s="6" data-e="6"><g class="iso iso-role-data"><polygon class="iso-top" points="76.0,164.0 385.0,164.0 397.0,172.0 385.0,180.0 76.0,180.0 88.0,172.0"/></g></g>
+<g data-s="6" data-e="6"><g class="iso iso-role-data"><polygon class="iso-top" points="76.0,140.0 385.0,140.0 397.0,148.0 385.0,156.0 76.0,156.0 88.0,148.0"/></g></g>
+<g data-s="6" data-e="6"><g class="iso iso-role-fault"><polygon class="iso-top" points="76.0,116.0 385.0,116.0 397.0,124.0 385.0,132.0 76.0,132.0 88.0,124.0"/></g></g>
+<g data-s="6" data-e="6"><g class="iso iso-role-data"><polygon class="iso-top" points="465.0,68.0 633.0,68.0 645.0,88.0 633.0,108.0 465.0,108.0 477.0,88.0"/></g></g>
+<g class="pill-tag"><rect x="72" y="16" width="76" height="20" rx="10"/><text class="tb rt-name" x="110" y="26" dominant-baseline="central">products</text></g>
+<text class="rt-th end" x="101" y="55">id</text>
+<text class="rt-th" x="119" y="55">name</text>
+<text class="rt-th end" x="277" y="55">price</text>
+<text class="rt-th end" x="330" y="55">stock</text>
+<text class="rt-th" x="348" y="55">active</text>
+<text class="rt-td end" x="101" y="80">6</text>
+<text class="rt-td" x="119" y="80">Frying pan</text>
+<text class="rt-td end" x="277" y="80">1250</text>
+<text class="rt-td end" x="330" y="80">0</text>
+<text class="rt-td" x="348" y="80">true</text>
+<text class="rt-td end" x="101" y="104">8</text>
+<text class="rt-td" x="119" y="104">Handloom saree</text>
+<text class="rt-td end" x="277" y="104">4200</text>
+<text class="rt-td end" x="330" y="104">1</text>
+<text class="rt-td" x="348" y="104">true</text>
+<text class="rt-td end" x="101" y="128">9</text>
+<text class="rt-td" x="119" y="128">Black tea</text>
+<text class="rt-td end" x="277" y="128">380</text>
+<text class="rt-td end" x="330" y="128">120</text>
+<text class="rt-td" x="348" y="128">true</text>
+<text class="rt-td end" x="101" y="152">10</text>
+<text class="rt-td" x="119" y="152">Mustard oil</text>
+<text class="rt-td end" x="277" y="152">290</text>
+<text class="rt-td end" x="330" y="152">75</text>
+<text class="rt-td" x="348" y="152">true</text>
+<text class="rt-td end" x="101" y="176">11</text>
+<text class="rt-td" x="119" y="176">Notebook</text>
+<text class="rt-td end" x="277" y="176">240</text>
+<text class="rt-td end" x="330" y="176">200</text>
+<text class="rt-td" x="348" y="176">true</text>
+<text class="rt-td end" x="101" y="200">15</text>
+<text class="rt-td" x="119" y="200">Pressure cooker</text>
+<text class="rt-td end" x="277" y="200">2900</text>
+<text class="rt-td end" x="330" y="200">0</text>
+<text class="rt-td" x="348" y="200">false</text>
+<g class="pill-tag"><rect x="465" y="16" width="68" height="20" rx="10"/><text class="tb rt-name" x="499" y="26" dominant-baseline="central">Result</text></g>
+<text class="rt-th end" x="490" y="55">id</text>
+<text class="rt-th" x="508" y="55">name</text>
+<text class="rt-th end" x="638" y="55">price</text>
+<g data-s="6" class="hide"><text class="rt-td end" x="490" y="80">11</text><text class="rt-td" x="508" y="80">Notebook</text><text class="rt-td end" x="638" y="80">240</text></g>
+<g data-s="6" class="hide"><text class="rt-td end" x="490" y="104">10</text><text class="rt-td" x="508" y="104">Mustard oil</text><text class="rt-td end" x="638" y="104">290</text></g>
+<g data-s="2"><rect class="rt-dim" x="75" y="65" width="323" height="22"/><path class="rt-strike" d="M80 76H393"/></g>
+<g data-s="3"><rect class="rt-dim" x="75" y="89" width="323" height="22"/><path class="rt-strike" d="M80 100H393"/></g>
+<g data-s="3"><rect class="rt-dim" x="75" y="185" width="323" height="22"/><path class="rt-strike" d="M80 196H393"/></g>
+<g data-s="6" data-e="6"><path class="e flow-path store" d="M399 172C430 172 430 88 461 88"/></g>
+<g data-s="6" data-e="6"><path class="e flow-path store" d="M399 148C430 148 430 88 461 88"/></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="none" data-state="Rows alive: 6; Rows out: 0">FROM supplies the rows: here six products. Nothing has been tested yet.</li>
+  <li data-msg="none" data-state="Rows alive: 5; Rows out: 0">WHERE tests each row. The pan is active and cheap enough, but its stock is 0, so it is crossed out.</li>
+  <li data-msg="none" data-state="Rows alive: 3; Rows out: 0">The saree costs 4200, not under 2000. The pressure cooker is inactive, so it fails as well.</li>
+  <li data-msg="none" data-state="Rows alive: 3; Rows out: 0">Tea, oil and notebook pass all three tests. WHERE is finished and three rows are left.</li>
+  <li data-msg="none" data-state="Rows alive: 3; Rows out: 0">ORDER BY price sorts the three survivors: notebook 240, oil 290, tea 380. Rows already crossed out are not sorted.</li>
+  <li data-msg="none" data-state="Rows alive: 3; Rows out: 2">LIMIT 2 keeps the first two sorted rows, notebook and oil. The tea is cut.</li>
+</ol>
+<figcaption>WHERE removes rows for three different reasons. ORDER BY sorts only the survivors. LIMIT then keeps the first two of the sorted rows, so the tea, which passed WHERE, is still left out.</figcaption></figure>
+
+<h2 id="paging">Pages: LIMIT, OFFSET and what goes wrong</h2>
+<p>The full list is long, so the storefront shows four products per page. <dfn>Pagination</dfn> cuts a sorted result into pages with two clauses: <code>LIMIT</code> says how many rows to return, and <code>OFFSET</code> says how many rows to skip first. Page <em>p</em> of size <em>n</em> is <code>LIMIT n OFFSET (p - 1) * n</code>.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Page 2 of the product list, four per page">
+SELECT id, name, price
+FROM products
+WHERE active
+ORDER BY price DESC, id DESC
+LIMIT 4 OFFSET 4;
+</pre>
+
+<p>Change <code>OFFSET 4</code> to <code>OFFSET 0</code> and you get page 1: the smartphone, saree, rice cooker and router. The <code>ORDER BY</code> has a unique last key, as above. Without it the manual warns that you “will get an unpredictable subset” of the rows. Two things go wrong even with a perfect <code>ORDER BY</code>.</p>
+<p><b>Skipped rows are still produced.</b> The manual says rows skipped by <code>OFFSET</code> “still have to be computed inside the server; therefore a large <code>OFFSET</code> might be inefficient.” Page 1 costs the work of 4 rows. Page 5,000 costs the work of 20,000 rows, then throws 19,996 away. <x-ref to="indexes-explain"></x-ref> shows how to see that work in a plan.</p>
+<p><b>The data moves between pages.</b> A customer reads page 1. A new product, a 12,000 taka tablet, is added. Then they open page 2. The new product pushes every later product down by one place.</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="A product arrives between page 1 and page 2">
+BEGIN;
+INSERT INTO products (sku, name, category_id, price, stock, active)
+VALUES ('PH-TAB-01', 'Tablet 10 inch', 2, 12000, 5, true);
+
+SELECT id, name, price                      -- page 2 as the customer now sees it
+FROM products
+WHERE active
+ORDER BY price DESC, id DESC
+LIMIT 4 OFFSET 4;                           -- ✗ row 1 was the last row of page 1
+ROLLBACK;
+</pre>
+
+<p>The Pocket Wi-Fi router, the fourth row of page 1, is back as the first row of page 2. A deletion in between would make a row vanish instead. The block ends in <code>ROLLBACK</code>, so the shop’s data is unchanged.</p>
+<p><dfn>Keyset pagination</dfn> avoids both problems. Instead of “skip 4”, the next page says “start after the last row you saw”. The client sends back the sort values of the last row, here price 3200 and id 1, and the query asks for rows that sort after them. <code>(price, id) &lt; (3200, 1)</code> compares the pair left to right: price first, id only when the prices are equal.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Keyset: the page after the router (price 3200, id 1)">
+SELECT id, name, price
+FROM products
+WHERE active
+  AND (price, id) &lt; (3200, 1)
+ORDER BY price DESC, id DESC
+LIMIT 4;
+</pre>
+
+<p>It returns the same four rows as <code>OFFSET 4</code> did, but a product inserted above the cursor cannot shift them. With an index that matches the sort, the database can start at that point instead of counting rows from the top (<x-ref to="indexes-explain"></x-ref>).</p>
+
+<table>
+<thead><tr><th></th><th><code>LIMIT … OFFSET</code></th><th>Keyset (<code>WHERE (key) &lt; last seen</code>)</th></tr></thead>
+<tbody>
+<tr><td>Next page is found by</td><td>Counting and skipping rows</td><td>Comparing to the last row of the previous page</td></tr>
+<tr><td>Cost of a deep page</td><td>Grows with the offset</td><td>Does not depend on how deep you are</td></tr>
+<tr><td>Rows inserted while reading</td><td>Repeated or skipped rows</td><td>Stable</td></tr>
+<tr><td>“Jump to page 40”</td><td>Easy</td><td>Not possible; you only move forward or back</td></tr>
+</tbody>
+</table>
+
+<p>Use <code>OFFSET</code> for small results and numbered pages. Use keyset for “load more” buttons and anything a program walks through page by page.</p>
+
+<div class="mcq" data-qid="select-q2" data-answer="b">
+<p class="mcq-q">A customer is on page 2 (<code>OFFSET 4</code>) when a product that sorts first is deleted. They press “next” and get page 3 (<code>OFFSET 8</code>). What do they see?</p>
+<ol class="mcq-opts">
+<li data-key="a">Page 3 exactly as it would have been.<span class="why">The deletion shifted every later row up one place, so what sits at offset 8 is different.</span></li>
+<li data-key="b">A page that starts one row later than expected: one product is never shown.<span class="why">Right. Every row moved up by one, so the row that would have opened page 3 now sits at the end of page 2, which the customer has already passed.</span></li>
+<li data-key="c">An error, because the table changed.<span class="why">There is no error. The query is valid each time it runs; it answers a slightly different question.</span></li>
+<li data-key="d">The last row of page 2 again.<span class="why">That is what an <em>insert</em> does. A delete moves rows the other way.</span></li>
+</ol>
+</div>
+
+<div class="note production"><p><span class="label">In real life.</span> “Page 2” of search results and a mail inbox sorted by date are the same problem. New mail or new listings arrive while you read, and page 2 shows a message you already saw on page 1.</p></div>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> <code>LIMIT</code> without <code>ORDER BY</code>, as a way to “get one example row”. The manual says repeated runs of the same <code>LIMIT</code> query may return different rows when there is no <code>ORDER BY</code>.</p></div>
+
+<h2 id="distinct-case">DISTINCT and CASE</h2>
+<p><dfn>DISTINCT</dfn> removes duplicate rows from the result. Two rows are duplicates when every selected column is equal, and two <code>NULL</code>s count as equal here. The operations team asks which combinations of ship city and order status exist.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Which city and status combinations exist?">
+SELECT DISTINCT ship_city, status
+FROM orders
+ORDER BY ship_city, status;
+</pre>
+
+<p>Thirty orders collapse into 10 combinations. <code>DISTINCT</code> looks at the whole row you selected, not at one column.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Adding <code>DISTINCT</code> to make a surprising number of rows go away. It hides duplicates; it does not explain them, and it removes real rows that happen to look alike. If a query returns more rows than you expected, find out why first. The next chapter, <x-ref to="joins"></x-ref>, shows the most common cause.</p></div>
+
+<aside class="sn"><b>DISTINCT ON</b><p>PostgreSQL has an extension, <code>SELECT DISTINCT ON (ship_city) …</code>, that keeps the first row of each city. Which row is “first” is decided by <code>ORDER BY</code>, and the manual says it is unpredictable without one. With <code>ORDER BY ship_city, placed_at DESC</code> it gives the latest order of each city. Many other databases do not have it; they use <code>ROW_NUMBER()</code> instead (see <x-ref to="window-functions"></x-ref>).</p></aside>
+
+<p>A <dfn>CASE expression</dfn> turns a condition into a value: it returns the result of the first <code>WHEN</code> whose test is true, then stops. If no test is true and there is no <code>ELSE</code>, the result is <code>NULL</code>. The product page wants a label instead of a stock number.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="A stock label for the product page">
+SELECT id, price,
+       CASE
+         WHEN stock = 0 THEN 'sold out'
+         WHEN stock &lt;= 5 THEN 'last few'
+         ELSE 'in stock'
+       END AS availability
+FROM products
+WHERE id IN (6, 8, 9, 15)
+ORDER BY id;
+</pre>
+
+<p>Product 6 has stock 0 and would also satisfy <code>stock &lt;= 5</code>. It gets “sold out” because that test comes first. Delete the <code>ELSE</code> line and run it again: the tea gets <code>NULL</code> instead of “in stock”.</p>
+
+<h2 id="logical-order">The order a query runs in</h2>
+<p>You write <code>SELECT</code> first, but the database does not start there. The <dfn>logical query order</dfn> is the order in which the clauses of a <code>SELECT</code> are applied to the rows: <code>FROM</code>, <code>WHERE</code>, <code>GROUP BY</code>, <code>HAVING</code>, <code>SELECT</code>, <code>DISTINCT</code>, <code>ORDER BY</code>, <code>LIMIT</code>. “Logical” matters: PostgreSQL may do the work in any order that gives the same answer. It may even compute output expressions after sorting and limiting, as long as nothing earlier refers to them. But the result is always as if the steps ran in this order. <code>GROUP BY</code> and <code>HAVING</code> get their own chapter, <x-ref to="group-by"></x-ref>; here they only mark their place.</p>
+
+<figure class="fig wide" id="fig-query-order">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-labelledby="fig-query-order-t fig-query-order-d">
+<title id="fig-query-order-t">The clauses of a query in written order and in running order</title>
+<desc id="fig-query-order-d">The top row shows the clauses in the order you write them: SELECT, FROM, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT. The bottom row shows the order they run in: FROM, WHERE, GROUP BY, HAVING, SELECT, DISTINCT, ORDER BY, LIMIT. Curved arrows join each written clause to its place in the running order. Notes mark that aliases do not exist at WHERE, are created at SELECT, and can be used at ORDER BY.</desc>
+<text class="ts" x="6" y="22">As you write it</text>
+<text class="ts" x="6" y="254">As it runs (bottom row)</text>
+<rect class="n ghost" x="6" y="40" width="84" height="36" rx="6"/><text class="tb mid" x="48" y="63">SELECT</text>
+<rect class="n ghost" x="110" y="40" width="84" height="36" rx="6"/><text class="tb mid" x="152" y="63">FROM</text>
+<rect class="n ghost" x="214" y="40" width="84" height="36" rx="6"/><text class="tb mid" x="256" y="63">WHERE</text>
+<rect class="n ghost" x="318" y="40" width="84" height="36" rx="6"/><text class="tb mid" x="360" y="63">GROUP BY</text>
+<rect class="n ghost" x="422" y="40" width="84" height="36" rx="6"/><text class="tb mid" x="464" y="63">HAVING</text>
+<rect class="n ghost" x="526" y="40" width="84" height="36" rx="6"/><text class="tb mid" x="568" y="63">ORDER BY</text>
+<rect class="n ghost" x="630" y="40" width="84" height="36" rx="6"/><text class="tb mid" x="672" y="63">LIMIT</text>
+
+<g data-s="1"><path class="e sig" d="M152 76C152 120 45 126 45 170"/><rect class="n sig" x="5" y="170" width="80" height="36" rx="6"/><text class="tb mid" x="45" y="193">FROM</text></g>
+<g data-s="2"><path class="e sig" d="M256 76C256 120 135 126 135 170"/><rect class="n sig" x="95" y="170" width="80" height="36" rx="6"/><text class="tb mid" x="135" y="193">WHERE</text><text class="ts mid" x="135" y="226">no aliases yet</text></g>
+<g data-s="3"><path class="e sig" d="M360 76C360 120 225 126 225 170"/><rect class="n sig" x="185" y="170" width="80" height="36" rx="6"/><text class="tb mid" x="225" y="193">GROUP BY</text></g>
+<g data-s="4"><path class="e sig" d="M464 76C464 120 315 126 315 170"/><rect class="n sig" x="275" y="170" width="80" height="36" rx="6"/><text class="tb mid" x="315" y="193">HAVING</text></g>
+<g data-s="5"><path class="e store" d="M48 76C48 120 405 126 405 170"/><rect class="n store" x="365" y="170" width="80" height="36" rx="6"/><text class="tb mid" x="405" y="193">SELECT</text><text class="ts mid" x="405" y="226">aliases born</text></g>
+<g data-s="6"><path class="e sig" d="M60 76C60 120 495 126 495 170"/><rect class="n sig" x="455" y="170" width="80" height="36" rx="6"/><text class="tb mid" x="495" y="193">DISTINCT</text></g>
+<g data-s="7"><path class="e sig" d="M568 76C568 120 585 126 585 170"/><rect class="n sig" x="545" y="170" width="80" height="36" rx="6"/><text class="tb mid" x="585" y="193">ORDER BY</text><text class="ts mid" x="585" y="226">aliases visible</text></g>
+<g data-s="8"><path class="e sig" d="M672 76C672 120 675 126 675 170"/><rect class="n sig" x="635" y="170" width="80" height="36" rx="6"/><text class="tb mid" x="675" y="193">LIMIT</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-state="Rows: 16">FROM runs first. The database needs rows before it can test, group or show anything. Here the products table supplies 16 rows.</li>
+  <li data-state="Rows: 9">WHERE tests each row against <code>active AND stock &gt; 0 AND price &lt; 2000</code>. Nine pass. No alias exists yet, so a name defined in SELECT cannot be used here.</li>
+  <li data-state="Rows: 9">This query has no GROUP BY, so the rows pass straight through. With one, rows would be bundled into groups here, before SELECT runs.</li>
+  <li data-state="Rows: 9">HAVING filters groups, so it also runs before SELECT. With no GROUP BY there is nothing for it to do in this query.</li>
+  <li data-state="Rows: 9; Columns: name, sale">SELECT computes the output columns, including <code>price * 0.9 AS sale</code>. This is the first moment the alias <code>sale</code> exists.</li>
+  <li data-state="Rows: 9">DISTINCT removes duplicate output rows. It runs after SELECT because it compares output rows. This query has no DISTINCT, so nothing changes.</li>
+  <li data-state="Rows: 9, sorted">ORDER BY sorts the output rows. The alias exists by now, so <code>ORDER BY sale</code> works.</li>
+  <li data-state="Rows: 2">LIMIT runs last and keeps the first two sorted rows. It has to come after the sort, or “first” would mean nothing.</li>
+</ol>
+<figcaption>The lines cross because the written order and the running order differ. SELECT is written first and runs fifth; FROM is written second and runs first.</figcaption>
+</figure>
+
+<p>This order explains the errors that confuse people most. The first one: the shop wants products whose sale price is under 1,000, and the query uses the alias in <code>WHERE</code>.</p>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-kind="flawed" data-title="An alias in WHERE">
+SELECT id, name, price * 0.9 AS sale
+FROM products
+WHERE sale &lt; 1000     -- ✗ WHERE runs before SELECT: no column called sale exists yet
+ORDER BY id;
+</pre>
+
+<p>When <code>WHERE</code> ran, <code>sale</code> had not been computed. Write the expression out again: <code>WHERE price * 0.9 &lt; 1000</code>. A subquery or CTE can name a step first (<x-ref to="subqueries-ctes"></x-ref>). The same query with <code>ORDER BY sale</code> works, as the first query of this chapter did, because <code>ORDER BY</code> runs after <code>SELECT</code>.</p>
+
+<table>
+<thead><tr><th>Step</th><th>Clause</th><th>Question it answers</th><th>Can it use an alias from SELECT?</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>FROM</code></td><td>Which rows to start with?</td><td>No</td></tr>
+<tr><td>2</td><td><code>WHERE</code></td><td>Which rows stay?</td><td>No: it runs before SELECT</td></tr>
+<tr><td>3, 4</td><td><code>GROUP BY</code>, <code>HAVING</code></td><td>How to bundle rows, and which bundles stay</td><td>HAVING no; GROUP BY yes, as a PostgreSQL convenience</td></tr>
+<tr><td>5</td><td><code>SELECT</code></td><td>What does each output row contain?</td><td>Creates the aliases</td></tr>
+<tr><td>6</td><td><code>DISTINCT</code></td><td>Which output rows are duplicates?</td><td>Works on the output rows</td></tr>
+<tr><td>7</td><td><code>ORDER BY</code></td><td>In what order?</td><td>Yes, when the alias stands alone</td></tr>
+<tr><td>8</td><td><code>LIMIT</code>, <code>OFFSET</code></td><td>Which part of the sorted rows?</td><td>Not applicable</td></tr>
+</tbody>
+</table>
+
+<p>The last column comes from the manual: an output column’s name can be used in <code>ORDER BY</code> and <code>GROUP BY</code> but “not in the <code>WHERE</code> or <code>HAVING</code> clauses”. “When the alias stands alone” is a real limit. <code>ORDER BY sale + 1</code> fails with <code>column "sale" does not exist</code>, because an expression in <code>ORDER BY</code> is built from input columns; only a bare name is looked up among the output names. Write <code>ORDER BY price * 0.9 + 1</code>.</p>
+<p>The order also explains a second error. <code>SELECT DISTINCT ship_city FROM orders ORDER BY placed_at</code> fails with “for SELECT DISTINCT, ORDER BY expressions must appear in select list”. <code>DISTINCT</code> already collapsed the rows to one per city, so there is no single <code>placed_at</code> left to sort by. And it explains the cheapest-two query above: <code>LIMIT</code> is last, so it cuts a list that is already sorted.</p>
+
+<div class="mcq" data-qid="select-q3" data-answer="d">
+<p class="mcq-q">Which statement about <code>SELECT name, price * 0.9 AS sale FROM products WHERE active ORDER BY sale LIMIT 3</code> is true?</p>
+<ol class="mcq-opts">
+<li data-key="a">It fails, because <code>sale</code> is used before it is defined.<span class="why"><code>ORDER BY</code> runs after <code>SELECT</code>, so the alias exists by then. A bare alias is allowed there.</span></li>
+<li data-key="b">The database takes the first 3 rows of <code>products</code>, then sorts them.<span class="why"><code>LIMIT</code> is the last step. It cuts the sorted rows, not the table.</span></li>
+<li data-key="c">The inactive products are sorted and then removed.<span class="why"><code>WHERE</code> runs before <code>ORDER BY</code>, so inactive products never reach the sort.</span></li>
+<li data-key="d">The sale price is computed for rows that passed <code>WHERE</code>, then sorted, then the first 3 are kept.<span class="why">Right. That is the logical order: <code>FROM</code>, <code>WHERE</code>, <code>SELECT</code>, <code>ORDER BY</code>, <code>LIMIT</code>.</span></li>
+</ol>
+</div>
+
+<div class="note interview"><p><span class="label">In an interview.</span> “Why can’t I use a column alias in WHERE? Because WHERE is applied before the SELECT list is computed, so the alias does not exist yet. ORDER BY runs after SELECT, so it can use it.”</p></div>
+
+<div class="exercise" data-best="c">
+<h4>The orders page for support</h4>
+<p>Support opens a page of the newest orders, 20 per page, with “Next” and “Previous” buttons. Orders arrive all day, and the table will grow to millions of rows. Which query does the “Next” button run?</p>
+<ol class="ex-options">
+<li data-key="a"><code>ORDER BY placed_at DESC LIMIT 20 OFFSET 20 * page</code>.<div class="ex-note">Orders placed in the same second tie, so rows can repeat or vanish between pages. New orders shift every page, and deep pages get slower.</div></li>
+<li data-key="b"><code>ORDER BY placed_at DESC, id DESC LIMIT 20 OFFSET 20 * page</code>.<div class="ex-note">Ties are fixed, but a new order still moves every row down and repeats one across pages, and deep pages cost more.</div></li>
+<li data-key="c"><code>WHERE (placed_at, id) &lt; (last_placed_at, last_id) ORDER BY placed_at DESC, id DESC LIMIT 20</code>, with the last row’s values sent back by the client.<div class="ex-note">Stable while orders arrive, and a deep page costs the same as the first when an index matches the sort. It cannot jump to page 40, which this screen does not need.</div></li>
+<li data-key="d">Select all orders and slice the pages in the application.<div class="ex-note">Fine at 30 rows. At millions, every click moves the whole table over the network and into memory.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>The screen only moves forward and back through a list that changes all day. That is the case keyset pagination is built for. The sort ends in <code>id</code>, which is unique, so the pair (<code>placed_at</code>, <code>id</code>) identifies exactly one position.</p>
+<h5>When this changes</h5>
+<p>If support needs “page 3 of 120” or a jump to any page, use <code>OFFSET</code> (option B) and accept its costs. If the list stays at a few hundred rows, B is simpler and fine.</p>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="tables-keys-types"></x-ref>: <code>NULL</code> and three-valued logic decide what <code>WHERE</code> keeps.</li>
+<li><x-ref to="joins"></x-ref>: <code>WHERE</code> and <code>ON</code> run at different moments, and <code>DISTINCT</code> cannot repair a fan-out.</li>
+<li><x-ref to="group-by"></x-ref>: <code>GROUP BY</code> and <code>HAVING</code> sit between <code>WHERE</code> and <code>SELECT</code> in the logical order.</li>
+<li><x-ref to="indexes-explain"></x-ref>: why a deep <code>OFFSET</code> is expensive and how an index helps a keyset page.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A query runs in this logical order: <code>FROM</code>, <code>WHERE</code>, <code>GROUP BY</code>, <code>HAVING</code>, <code>SELECT</code>, <code>DISTINCT</code>, <code>ORDER BY</code>, <code>LIMIT</code>. An alias exists only from <code>SELECT</code> onward, so <code>WHERE</code> cannot use it and <code>ORDER BY</code> can.</li>
+<li><code>AND</code> binds tighter than <code>OR</code>. Put parentheses around every <code>OR</code> that you combine with <code>AND</code>.</li>
+<li><code>NULL</code> is never equal to anything. Use <code>IS NULL</code>. Filters such as <code>&lt;&gt;</code> and <code>NOT LIKE</code> drop <code>NULL</code> rows unless you add <code>OR … IS NULL</code>.</li>
+<li><code>BETWEEN</code> includes both ends, which makes it wrong for timestamps. Use <code>&gt;= start AND &lt; next start</code>.</li>
+<li>No <code>ORDER BY</code> means no order. End every sort with a unique column so that ties cannot reorder rows between runs.</li>
+<li><code>OFFSET</code> work grows with the page number and rows shift between pages. Keyset conditions give stable pages for “next” and “previous”.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why does <code>WHERE price * 0.9 &lt; 1000</code> work when <code>WHERE sale &lt; 1000</code> does not, if both are written in the same query?</summary><p><code>WHERE</code> runs before the select list is computed, so the name <code>sale</code> has not been created. The expression written out only uses the input column <code>price</code>, which exists from <code>FROM</code> onward.</p></details>
+<details><summary>A customer filter produces <code>WHERE category_id = 3 OR category_id = 5 AND active</code>. Which products does it return, and what is the fix?</summary><p>It means <code>category_id = 3 OR (category_id = 5 AND active)</code>: every audio product, active or not, plus the active cookware. The fix is <code>active AND (category_id = 3 OR category_id = 5)</code>, or <code>active AND category_id IN (3, 5)</code>.</p></details>
+<details><summary>Orders 1026 and 1027 have <code>delivered_at</code> set to <code>NULL</code>. A report runs <code>WHERE delivered_at &lt;&gt; '2026-10-18'</code>. Do these orders appear, and why?</summary><p>No. <code>NULL &lt;&gt; '2026-10-18'</code> is unknown, and <code>WHERE</code> keeps only rows where the test is true. Use <code>delivered_at IS DISTINCT FROM '2026-10-18'</code>, or add <code>OR delivered_at IS NULL</code>, to keep them.</p></details>
+<details><summary>You sort by <code>status</code> only and take <code>LIMIT 4</code>. Two runs return different orders. Is that a bug in PostgreSQL?</summary><p>No. Two orders are <code>cancelled</code> and 23 are <code>delivered</code>, so rows tie on <code>status</code>, and the manual says tied rows come back in an implementation-dependent order. <code>LIMIT 4</code> picks two of 23 equal rows. Add a unique column, <code>ORDER BY status, id</code>.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/sql-select.html">PostgreSQL documentation: SELECT</a>, the description of evaluation order, output names, <code>ORDER BY</code>, <code>NULLS FIRST</code> and <code>LAST</code>, <code>DISTINCT ON</code>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/queries-order.html">PostgreSQL documentation: Sorting Rows (ORDER BY)</a>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/queries-limit.html">PostgreSQL documentation: LIMIT and OFFSET</a>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/functions-comparison.html">PostgreSQL documentation: Comparison Functions and Operators</a>, <code>BETWEEN</code>, <code>IS NULL</code>, <code>IS DISTINCT FROM</code>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/functions-comparisons.html">PostgreSQL documentation: Row and Array Comparisons</a>, row constructor comparison.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/functions-matching.html">PostgreSQL documentation: Pattern Matching</a>, <code>LIKE</code> and <code>ILIKE</code>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/sql-syntax-lexical.html">PostgreSQL documentation: Lexical Structure</a>, the operator precedence table.</li>
+</ol></section>

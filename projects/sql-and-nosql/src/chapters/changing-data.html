@@ -1,0 +1,363 @@
+<!--meta
+{ "description": "How to change data in SQL: INSERT with defaults, identity columns and RETURNING, UPDATE and the missing WHERE, DELETE and foreign keys, soft delete, upsert with ON CONFLICT, and NOT NULL, UNIQUE and CHECK constraints as the last line of defense.",
+  "lede": "Reading data is safe; writing it is where shops lose money. This chapter shows how a checkout adds rows, how to fix a wrong price without touching other rows, what happens when you delete a row that others point at, and how the database itself refuses data that should never exist.",
+  "level": "Basic",
+  "updated": "2026-11-17" }
+-->
+
+<h2 id="insert">What checkout writes: INSERT</h2>
+<p>Until now you only read Jhuri’s data. A shop also has to write it: at checkout it adds an order row, one row per product in the cart, and later a payment. A new customer signing up is the smallest case, so start there.</p>
+<p>The statement that adds rows is <dfn>INSERT</dfn>. With <code>UPDATE</code> and <code>DELETE</code>, it forms the family that changes data, often called <dfn>DML</dfn> (data manipulation language). You name the table, the columns you are filling, and the values.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="One new customer">
+INSERT INTO customers (name, email, city, joined_on)
+VALUES ('Laila Begum', 'laila@mail.example', 'Barishal', '2026-10-29')
+RETURNING id, name, phone, referred_by;
+</pre>
+
+<p>Three things happened that the statement did not spell out.</p>
+<ul>
+<li><b>The id appeared by itself.</b> <code>customers.id</code> is an <dfn>identity column</dfn>: a column whose value the database fills in from a counter when you do not supply one. The counter is a <dfn>sequence</dfn>, an object that hands out the next number and never hands the same one out twice. Jhuri’s customers stop at 12, so Laila gets 13.</li>
+<li><b>Two columns are <code>NULL</code>.</b> You did not list <code>phone</code> or <code>referred_by</code>. A column left out of the list gets its <dfn>default value</dfn>: the value declared for it in the table definition, or <code>NULL</code> when none was declared. Neither column has a declared default, so both are <code>NULL</code>, which is correct: she gave no phone and nobody referred her.</li>
+<li><b>You got the new row back.</b> <dfn>RETURNING</dfn> makes <code>INSERT</code>, <code>UPDATE</code> and <code>DELETE</code> return the rows they wrote, the way <code>SELECT</code> returns rows. It is how the application learns the id the database chose, without a second query that could race with other customers signing up.</li>
+</ul>
+<p>Always write the column list. <code>INSERT INTO customers VALUES (…)</code> works until someone adds a column to the table, and then your statement either fails or puts the values in the wrong places.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> A checkout is a short chain of writes. Insert the order and read back its id with <code>RETURNING</code>. Insert one line per cart item using that id. Insert a payment row when the payment provider answers. The app never invents ids; it asks the database to, and takes the answer from <code>RETURNING</code>.</p></div>
+
+<h2 id="insert-many">Several rows, and rows from a SELECT</h2>
+<p>Jhuri is adding two grocery products. One statement can carry several rows: list them after <code>VALUES</code>, separated by commas. It is one statement, so either both rows go in or neither does.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Two products in one statement">
+INSERT INTO products (sku, name, category_id, price, stock)
+VALUES ('GR-HNY-01', 'Sundarbans honey 500 g', 7, 650, 40),
+       ('GR-RCE-01', 'Chinigura rice 1 kg', 7, 160, 60)
+RETURNING id, sku, active;
+</pre>
+
+<p>The new products are active without being told so: <code>products.active</code> is declared <code>DEFAULT true</code>. The ids are 17 and 18, the next two numbers in the sequence.</p>
+<p>Now an order. Ayesha wants to buy again what she bought in order 1001. The order row comes first, because the lines need its id.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="A new order, and its id">
+INSERT INTO orders (customer_id, status, placed_at, ship_city)
+VALUES (1, 'placed', '2026-10-29 09:30+06', 'Dhaka')
+RETURNING id, customer_id, status;
+</pre>
+
+<p>The id is 1031. Application code reads it from the <code>RETURNING</code> result and uses it for the lines. The lines come from another query, not from typed values. <code>INSERT … SELECT</code> inserts whatever rows a <code>SELECT</code> produces, and the <code>SELECT</code> can join other tables.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Reorder: copy the lines of order 1001">
+INSERT INTO order_items (order_id, product_id, quantity, unit_price)
+SELECT 1031, oi.product_id, oi.quantity, p.price
+FROM order_items AS oi
+JOIN products AS p ON p.id = oi.product_id
+WHERE oi.order_id = 1001
+RETURNING order_id, product_id, quantity, unit_price;
+</pre>
+
+<p>Look at <code>unit_price</code>: it comes from <code>products.price</code>, today’s price, not from the old line. Tea cost 350 in order 1001 and costs 380 now, so the new line says 380. A line keeps the price at the moment of purchase, as the <x-ref to="joins"></x-ref> chapter showed. Change <code>1001</code> to <code>1011</code> and run it again: you get three lines.</p>
+
+<div class="mcq" data-qid="changing-data-q1" data-answer="c">
+<p class="mcq-q">A deploy adds a column <code>gift_note</code> to <code>orders</code>. Old code runs <code>INSERT INTO orders VALUES (1031, 1, 'placed', '2026-10-29 09:30+06', NULL, 'Dhaka')</code> with no column list. What happens?</p>
+<ol class="mcq-opts">
+<li data-key="a">It works. The new column gets <code>NULL</code>.<span class="why">That is what happens when you name your columns. Without a list, <code>VALUES</code> must supply a value for every column.</span></li>
+<li data-key="b">It works, and the values shift into the wrong columns.<span class="why">This risk is real when the counts still match, for example if a column is added and another removed. Here there are fewer values than columns.</span></li>
+<li data-key="c">It fails: the row has six values and the table now has seven columns.<span class="why">Right. Without a column list, the statement depends on the exact count and order of columns. The list is what lets it survive schema changes.</span></li>
+<li data-key="d">It works, and the database ignores the extra column.<span class="why">The database does not ignore a column. Left-out columns get defaults only when you name the columns you are filling.</span></li>
+</ol>
+</div>
+
+<h2 id="update">UPDATE: change rows, and only those rows</h2>
+<p>Grocery prices rise by 20 taka. <dfn>UPDATE</dfn> changes columns of rows that already exist. It has two halves: <code>SET</code> says what to write, and <code>WHERE</code> says which rows get it. The figure runs the statement on five products.</p>
+
+<pre data-lang="sql" data-kind="illustrative" data-title="The statement the figure plays">
+UPDATE products
+SET price = price + 20      -- what to write: an expression that reads the old value
+WHERE category_id = 7;      -- which rows: only Groceries
+</pre>
+
+<script type="text/x-rows" data-id="fig-update" data-title="UPDATE: WHERE picks the rows, SET writes them" data-caption="WHERE is tested on every row, and SET runs only on the rows where it is true. The other rows are never written. The count at the end, UPDATE 2, is your check that you changed what you meant to change.">
+table products: id | name | category_id | price | new_price
+9 | Tea | 7 | 380 | ?400
+10 | Mustard oil | 7 | 290 | ?310
+11 | Notebook | 8 | 240 | same
+12 | Dictionary | 8 | 650 | same
+13 | Desk lamp | 9 | 1100 | same
+
+layout: products
+step products.* || UPDATE reads the rows and tests WHERE category_id = 7 on each one. Nothing has been written yet. ## Rows matched: 0; Rows written: 0
+step +products.1 -> products.1.new_price || Tea is in category 7, so WHERE is true. SET price = price + 20 reads the old price, 380, and writes 400. ## Rows matched: 1; Rows written: 1
+step +products.2 -> products.2.new_price || Mustard oil matches too: 290 plus 20 is 310. The expression is evaluated separately for each row, from that row’s own old value. ## Rows matched: 2; Rows written: 2
+step !products.3 || The notebook is in category 8. WHERE is false, so the row is left exactly as it was. ## Rows matched: 2; Rows written: 2
+step !products.4..5 || The dictionary and the lamp are in other categories and are skipped as well. ## Rows matched: 2; Rows written: 2
+step +products.1..2 || The command reports UPDATE 2. Your driver gives you the same count. If you expected two rows and see 16, stop. ## Rows matched: 2; Rows written: 2; Reported: UPDATE 2
+</script>
+
+<pre data-lang="sql" data-run="shop" data-reset="1" data-title="Grocery prices up by 20">
+UPDATE products
+SET price = price + 20
+WHERE category_id = 7
+RETURNING id, name, price;
+</pre>
+
+<p>Tea is now 400 and mustard oil 310. <code>RETURNING</code> shows the values <em>after</em> the update.</p>
+<p>The same idea matters for stock. Suppose Jhuri takes stock off the shelf when it packs an order, and order 1030 is being packed. Its lines name the products, so the change needs values from another table. <code>UPDATE … FROM</code> joins the target to other tables and lets <code>SET</code> use their columns.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Take stock for order 1030">
+UPDATE products AS p
+SET stock = p.stock - oi.quantity
+FROM order_items AS oi
+WHERE oi.product_id = p.id
+  AND oi.order_id = 1030
+RETURNING p.id, p.name, p.stock;
+</pre>
+
+<p>The charger goes from 40 to 39 and the earbuds from 25 to 24. Write <code>stock = stock - 1</code> and let the database do the subtraction. The alternative is to read the stock in your application, subtract, and write the result back. Two checkouts that read 25 at the same moment both write 24, and one sale vanishes. Why that happens, and the tools against it, belong to <x-ref to="transactions"></x-ref>.</p>
+<p>One rule for <code>UPDATE … FROM</code>: each target row must join to at most one row of the other table. If it joins to two, PostgreSQL uses one of them and does not say which. Here it holds because <code>order_items</code> has a primary key on <code>(order_id, product_id)</code>: an order has one line per product.</p>
+
+<h3 id="no-where">The UPDATE with no WHERE</h3>
+<p>Now the mistake every database engineer has made, or cleaned up after. Someone wants to change the price of one product and leaves the <code>WHERE</code> line out. The statement is valid. The database does not ask whether you are sure.</p>
+
+<pre data-lang="sql" data-kind="illustrative" data-title="Before you run it: how many rows?">
+UPDATE products
+SET price = 100;
+</pre>
+
+<div class="mcq predict" data-qid="changing-data-p1" data-answer="d">
+<p class="mcq-q">Jhuri’s <code>products</code> table has 16 rows. What does the statement above change?</p>
+<ol class="mcq-opts">
+<li data-key="a">Nothing. Without <code>WHERE</code> the database refuses.<span class="why">Missing WHERE is not an error. It means “every row”. That is why the mistake is so easy to make.</span></li>
+<li data-key="b">Only the first row.<span class="why">There is no “first row” rule. The statement has no condition, so no row is excluded.</span></li>
+<li data-key="c">Only the active products.<span class="why">Nothing in the statement mentions <code>active</code>. A discontinued pressure cooker is not spared.</span></li>
+<li data-key="d">All 16 rows. The smartphone, the saree and the tea now cost 100 taka.<span class="why">Right. Every row matches when there is no condition, and the command reports UPDATE 16.</span></li>
+</ol>
+</div>
+
+<p>Run it safely. <code>BEGIN</code> opens a transaction, a group of statements that can be undone together; <code>ROLLBACK</code> undoes everything since <code>BEGIN</code>. The query below wraps the update in a data-changing <code>WITH</code>, so the output is a count of the rows the update touched. Read <x-ref to="subqueries-ctes"></x-ref> for <code>WITH</code>; here it means “run the update, then count its rows”.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="UPDATE with no WHERE, rolled back">
+BEGIN;
+WITH changed AS (
+  UPDATE products SET price = 100 RETURNING id
+)
+SELECT count(*) AS rows_updated FROM changed;
+ROLLBACK;
+</pre>
+
+<p>16 rows. Had you meant to change one product, that number would have told you before the damage became permanent. Check that the rollback left the prices alone: the table should still hold 16 different prices.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Nothing was changed">
+SELECT count(DISTINCT price) AS different_prices FROM products;
+</pre>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Running an <code>UPDATE</code> or <code>DELETE</code> typed from memory, with the <code>WHERE</code> on a second line you have not selected, or with a <code>WHERE</code> that is broader than you think (<code>WHERE category_id = 7 OR active</code> is every active product). The habit that prevents it: write a <code>SELECT</code> with the same <code>WHERE</code> first, read the rows and their count, then change <code>SELECT …</code> into <code>UPDATE …</code>. Some database clients can be set to refuse an <code>UPDATE</code> or <code>DELETE</code> without <code>WHERE</code>. Turn that on where you have it.</p></div>
+
+
+<h2 id="delete">DELETE, and the rows that refuse to go</h2>
+<p>A customer wants to leave, and the support team tries to remove Kamal, customer 8. <dfn>DELETE</dfn> removes the rows that match its <code>WHERE</code>, and without a <code>WHERE</code> it removes them all, exactly like <code>UPDATE</code>.</p>
+
+<pre data-lang="sql" data-run="shop" data-reset="1" data-expect="error" data-kind="flawed" data-title="Delete a customer who has orders">
+DELETE FROM customers
+WHERE id = 8;
+</pre>
+
+<p>The database refuses. Two orders still point at Kamal through <code>orders.customer_id</code>, and the foreign key says every order must have a customer. The database will not leave orders pointing at a row that does not exist (<x-ref to="tables-keys-types"></x-ref> calls this referential integrity). By default a foreign key refuses the delete; that is its <code>ON DELETE NO ACTION</code> default.</p>
+<p>A foreign key can be told to act instead. <code>order_items.order_id</code> was declared <code>ON DELETE CASCADE</code>. A <dfn>cascade</dfn> carries the delete along: when the referenced row goes, the rows that point at it go with it. Order 1015 has no payment, so it can go. It has one line.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Delete an order: its lines go too">
+DELETE FROM orders WHERE id = 1015;
+SELECT count(*) AS lines_left FROM order_items WHERE order_id = 1015;
+</pre>
+
+<p>No line is left. Cascade is convenient where the child rows have no life of their own: a line is part of its order. Use it carefully, because one statement can then delete many rows in several tables, and the row count you see counts only the first table. Order 1006 shows the other behavior: it has a payment row (a refunded card payment), and <code>payments.order_id</code> has no cascade, so <code>DELETE FROM orders WHERE id = 1006</code> fails. Money records should not vanish as a side effect.</p>
+
+<h3 id="soft-delete">Why shops rarely delete: soft delete</h3>
+<p>Jhuri’s pressure cooker (product 15) is discontinued, yet it is in order 1007. Delete the product and the old order loses what was bought; the foreign key from <code>order_items</code> refuses it anyway. So the shop marks it instead. A <dfn>soft delete</dfn> keeps the row and sets a flag that says it no longer counts. That is what <code>products.active</code> is for.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Retire a product without deleting it">
+UPDATE products
+SET active = false
+WHERE id = 16
+RETURNING id, name, active;
+</pre>
+
+<p>The silk scarf is hidden from the catalog and its row, its ids and its history stay. The price of that choice is that every query that lists products for sale must now say <code>WHERE active</code>. Forget it once and discontinued products are for sale again.</p>
+
+<table>
+<thead><tr><th></th><th>Hard delete (<code>DELETE</code>)</th><th>Soft delete (<code>UPDATE … SET active = false</code>)</th></tr></thead>
+<tbody>
+<tr><td>The row afterwards</td><td>Gone</td><td>Still there, flagged</td></tr>
+<tr><td>Old orders that refer to it</td><td>Blocked by the foreign key, or lost if the key cascades</td><td>Unaffected: names and joins still work</td></tr>
+<tr><td>Undo</td><td>Needs a backup</td><td>Set the flag back</td></tr>
+<tr><td>What goes wrong</td><td>A bad <code>WHERE</code> destroys data</td><td>A query that forgets the flag shows retired rows; the table only grows</td></tr>
+<tr><td>Use it for</td><td>Rows nobody refers to: a cart left behind, a test row</td><td>Anything that history refers to: products, customers with orders</td></tr>
+</tbody>
+</table>
+
+<div class="note production"><p><span class="label">In real life.</span> “Delete my account” in a shop almost never runs <code>DELETE FROM customers</code>. The customer’s orders, invoices and payments have to stay, and they point at the customer row. So the product marks the account closed, or overwrites the personal columns (name, email, phone) with placeholders and keeps the row so the orders still join. Which data you must keep, and for how long, is a legal and business question to settle before you pick the technique.</p></div>
+
+<p>A last statement for completeness: <dfn>TRUNCATE</dfn> removes every row of a table at once, much faster than <code>DELETE</code> on a large table, and has no <code>WHERE</code>. PostgreSQL refuses it on a table that other tables reference unless you truncate those too, and <code>CASCADE</code> will do that for you without asking twice. It is for staging tables and test data, not for a shop’s live tables.</p>
+
+<h2 id="upsert">Insert or update: the upsert</h2>
+<p>Jhuri allows one review per customer per product: <code>reviews</code> has <code>UNIQUE (product_id, customer_id)</code>. Ayesha reviewed the tea in July. In October the review form is submitted again for the same tea. If the code runs a plain <code>INSERT</code>, it fails on the unique pair. If it first reads to see whether a row exists and then picks <code>INSERT</code> or <code>UPDATE</code>, two quick clicks can both read “no row” and both insert.</p>
+<p>An <dfn>upsert</dfn> asks the database to decide, in one atomic statement: insert the row, and if it collides with an existing one, update that one instead. In PostgreSQL it is <code>INSERT … ON CONFLICT … DO UPDATE</code>. The conflict is named by the columns of the unique rule. In <code>SET</code>, <code>EXCLUDED</code> is the row you tried to insert.</p>
+
+<pre data-lang="sql" data-run="shop" data-reset="1" data-title="One review changes, one is new">
+INSERT INTO reviews (product_id, customer_id, rating, body, created_at)
+VALUES (9, 1,  4, 'Still good, a bit pricey now.', '2026-10-29 09:00+06'),
+       (9, 11, 5, 'Fresh and strong.',             '2026-10-29 09:05+06')
+ON CONFLICT (product_id, customer_id)
+DO UPDATE SET rating = EXCLUDED.rating, body = EXCLUDED.body
+RETURNING id, product_id, customer_id, rating;
+</pre>
+
+<p>Two rows were proposed and two came back. Ayesha’s row is id 1: the same review, now rated 4. Shirin’s is a new row. PostgreSQL documents that <code>DO UPDATE</code> guarantees one of the two outcomes, insert or update, even when many sessions run at once.</p>
+
+<script type="text/x-seq" data-id="fig-upsert" data-title="An upsert takes one of two paths" data-caption="The same statement produces an insert when the pair (product, customer) is free and an update when it is taken. The application sends one request and never has to know which path ran." data-scenes="new=New reviewer|again=Reviewer again">
+actors: Jhuri app | PostgreSQL*
+Jhuri app -> PostgreSQL : INSERT … ON CONFLICT @ INSERT … ON CONFLICT || The review form sends one statement. It carries product 9, the customer, and the rating, with DO UPDATE as the plan for a collision. ## Statements sent: 1
+[new] note PostgreSQL : pair (9, 11) free {ok} || PostgreSQL looks for an existing review by customer 11 for product 9. There is none, so the unique rule is not in the way. ## Existing rows for the pair: 0
+[new] note PostgreSQL : row stored as new {ok} || The insert path runs. The row gets the next id from the sequence and is added to the reviews table. ## Path taken: insert
+[new] PostgreSQL --> Jhuri app : 1 row inserted {ok} || RETURNING gives back the new row with its id. ## Review rows changed: 1
+[again] note PostgreSQL : pair (9, 1) taken {err} || PostgreSQL finds review 1: customer 1 already reviewed product 9. A plain INSERT would fail here with a unique violation. ## Existing rows for the pair: 1
+[again] note PostgreSQL : DO UPDATE on review 1 {ok} || The conflict does not raise an error. The update path runs instead: rating and body are replaced by EXCLUDED, the values you proposed. ## Path taken: update
+[again] PostgreSQL --> Jhuri app : 1 row updated {ok} || RETURNING gives back review 1 with the new rating. No second review exists. ## Review rows changed: 1
+</script>
+
+<p>The other action is <code>DO NOTHING</code>: when the row collides, leave the existing row alone and say nothing. It suits writes that only need to happen once, such as recording that a customer has seen a notice.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="DO NOTHING keeps the first review">
+INSERT INTO reviews (product_id, customer_id, rating, created_at)
+VALUES (9, 1, 1, '2026-10-29 09:10+06')
+ON CONFLICT (product_id, customer_id) DO NOTHING
+RETURNING id;
+</pre>
+
+<p>Zero rows come back. Rows that were skipped are not returned, so an empty <code>RETURNING</code> is how your code can tell that nothing was written. The same pattern is behind a “like” button: <code>UNIQUE (post, user)</code> and a <code>DO NOTHING</code> insert make a double click harmless. Change <code>DO NOTHING</code> to <code>DO UPDATE SET rating = EXCLUDED.rating</code> and review 1 changes.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Treating ids as gapless. The upsert above proposed two rows, and Shirin’s review got id 18, not 17. Id 17 was drawn from the sequence for Ayesha’s row before the conflict was found, then thrown away.</p></div>
+
+<aside class="sn"><b>Why ids have gaps</b><p>PostgreSQL does not give a sequence value back after a transaction aborts, because that would make every writer wait for the others. So gaps follow errors, rollbacks and upserts, and the documentation says sequences cannot give gapless numbers. An id is a key, not a count of orders. If an auditor needs invoice numbers without holes, that is a separate design problem.</p></aside>
+
+<h2 id="constraints">The last line of defense: constraints</h2>
+<p>Your application checks that a price is positive and an email is not already taken. Then someone runs a script, a second service writes to the same table, or two requests arrive together, and the check in the app is bypassed. A <x-ref to="tables-keys-types"></x-ref> constraint is a rule the database enforces itself, on every write, from any source. Four kinds matter every day.</p>
+
+<table>
+<thead><tr><th>Constraint</th><th>Refuses</th><th>Jhuri example</th></tr></thead>
+<tbody>
+<tr><td><dfn>NOT NULL constraint</dfn></td><td>A <code>NULL</code> in the column</td><td><code>customers.name</code> must always be filled</td></tr>
+<tr><td><dfn>UNIQUE constraint</dfn></td><td>A second row with the same value (or the same combination)</td><td>One account per <code>email</code>; one review per product and customer</td></tr>
+<tr><td><dfn>CHECK constraint</dfn></td><td>A row for which a condition is false</td><td><code>stock >= 0</code>, <code>price > 0</code>, <code>rating BETWEEN 1 AND 5</code></td></tr>
+<tr><td>Foreign key</td><td>A pointer to a row that does not exist, and a delete or key change that would leave one</td><td>An order for customer 99, or deleting Kamal while he has orders</td></tr>
+</tbody>
+</table>
+
+<p>Here they are being tested. First a second account with Ayesha’s email.</p>
+
+<pre data-lang="sql" data-run="shop" data-reset="1" data-expect="error" data-kind="flawed" data-title="UNIQUE refuses a duplicate email">
+INSERT INTO customers (name, email, city, joined_on)
+VALUES ('Another Ayesha', 'ayesha@mail.example', 'Dhaka', '2026-10-29');
+</pre>
+
+<p>The error names the constraint and the value. The statement changed nothing. Now the oversell: the Steel frying pan (product 6) has stock 0, and a checkout tries to sell one.</p>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-kind="flawed" data-title="CHECK refuses an oversell">
+UPDATE products
+SET stock = stock - 1
+WHERE id = 6;
+</pre>
+
+<p>The failing row is shown in the error: stock would be -1. The application should have checked the stock too, so the customer sees a friendly message. But this check cannot be skipped, however the write arrives. Change <code>id = 6</code> to <code>id = 9</code> and the update goes through.</p>
+<p>A <code>CHECK</code> is satisfied when its condition is true <em>or null</em>. <code>CHECK (stock >= 0)</code> passes a <code>NULL</code> stock, which is why <code>stock</code> is declared <code>NOT NULL</code> as well. Likewise a unique rule treats <code>NULL</code>s as different from each other by default, so a unique column that allows <code>NULL</code> can hold many of them.</p>
+
+<h3 id="add-constraint">Adding a constraint to a table that has rows</h3>
+<p>Constraints are easiest on an empty table. On a live table the database must check the rows that are already there. Suppose Jhuri decides every customer needs a phone number for delivery calls.</p>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-kind="flawed" data-title="Make phone required">
+ALTER TABLE customers
+  ALTER COLUMN phone SET NOT NULL;
+</pre>
+
+<p>It fails: three customers (3, 7 and 12) have no phone, and a rule cannot be added while existing rows break it. The way out is to find the offenders with a query like <code>SELECT id, name FROM customers WHERE phone IS NULL</code>, fix or decide about each row, and then add the constraint. On a table with many millions of rows, the check is a full scan of the table. For <code>CHECK</code> and foreign-key constraints PostgreSQL has an option that adds the rule for new writes first and checks old rows later:</p>
+
+<pre data-lang="sql" data-kind="illustrative" data-title="Add a rule without scanning old rows at once">
+ALTER TABLE orders
+  ADD CONSTRAINT delivered_needs_date
+  CHECK (status <> 'delivered' OR delivered_at IS NOT NULL) NOT VALID;  -- new writes are checked now
+
+ALTER TABLE orders VALIDATE CONSTRAINT delivered_needs_date;            -- old rows are checked later
+</pre>
+
+<p>Until the second statement succeeds, the database does not assume the rule holds for old rows. The locks involved belong to <x-ref to="transactions"></x-ref>.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Leaving rules only in application code because “the app always does it that way”. The app is one writer among several: scripts, imports, a second service, the person with a database console. A rule that matters belongs in the database as well, where no writer can skip it.</p></div>
+
+<h2 id="habits">Habits for changing data</h2>
+<p>A small slip in a write can be permanent. Five habits make most slips visible first.</p>
+<ol>
+<li><b>Select first.</b> Write the <code>SELECT</code> with the same <code>WHERE</code>. Read the rows and count them. Only then change the first word.</li>
+<li><b>Read the row count.</b> <code>UPDATE 2</code> or <code>DELETE 1</code> is the database telling you how much it did. Compare it with what you expected.</li>
+<li><b>Use <code>RETURNING</code>.</b> See the rows you changed, with their new values, in the same statement.</li>
+<li><b>Wrap risky changes in a transaction.</b> <code>BEGIN</code>, run the statement, check, then <code>COMMIT</code> or <code>ROLLBACK</code>, as you did above. <x-ref to="transactions"></x-ref> explains what a transaction guarantees.</li>
+<li><b>Prefer the soft option.</b> If history refers to a row, flag it.</li>
+</ol>
+
+<div class="exercise" data-best="c">
+<h4>A customer asks to close their account</h4>
+<p>Mitu (customer 9) writes to support: close my account and delete my data. She has three orders (1013, 1020 and 1029) with payments, and 1029 is still open. The finance team needs the order and payment history intact. What does the shop do?</p>
+<ol class="ex-options">
+<li data-key="a"><code>DELETE FROM customers WHERE id = 9</code>.<div class="ex-note">The database refuses: orders point at her. It also refuses for good reason, since finance needs those orders.</div></li>
+<li data-key="b">Change <code>orders.customer_id</code> to <code>ON DELETE CASCADE</code> and delete her.<div class="ex-note">The cascade would try to delete her orders, but her payments and reviews still point at her and at those orders, so the delete is still refused unless every one of those tables cascades as well. If it did go through, revenue reports for months already closed would change.</div></li>
+<li data-key="c">Overwrite her name, email and phone with placeholders in an <code>UPDATE</code>, and keep the row so her orders still join.<div class="ex-note">History stays, personal details go, and the change can run inside a transaction. The email must stay unique, so the placeholder needs her id in it. Check what must be kept and what must be erased with whoever owns that decision.</div></li>
+<li data-key="d">Do nothing until the open order is delivered, then delete everything with a script.<div class="ex-note">Waiting for the open order is reasonable. The delete at the end has the same problems as options A and B.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>The customer’s wish is that the shop stops holding her personal data. The shop’s duty is to keep its own records. Anonymizing the customer row satisfies both, and it is one reversible-until-commit <code>UPDATE … WHERE id = 9</code>.</p>
+<h5>When this changes</h5>
+<p>If a regulation requires the order rows themselves to be erased after some period, or the shop keeps personal data in other places too (logs, backups, a mailing tool), the work is larger than one statement. A customer table with an <code>active</code> flag would be the right addition if closed accounts must also be hidden from searches.</p>
+</div>
+</div>
+
+<div class="mcq" data-qid="changing-data-q3" data-answer="a">
+<p class="mcq-q">A product import inserts a row with <code>stock</code> set to <code>NULL</code>. The table has <code>CHECK (stock >= 0)</code> and the column is declared without <code>NOT NULL</code>. What happens?</p>
+<ol class="mcq-opts">
+<li data-key="a">The row is accepted. A <code>CHECK</code> passes when its condition is true or null, and <code>NULL >= 0</code> is null.<span class="why">Right. To forbid <code>NULL</code>, add <code>NOT NULL</code> to the column. Jhuri has both on <code>stock</code>.</span></li>
+<li data-key="b">The row is rejected, because null is not at least zero.<span class="why">Null is neither at least nor less than zero. The comparison is null, and <code>CHECK</code> lets null through.</span></li>
+<li data-key="c">The database replaces <code>NULL</code> with 0.<span class="why">It never rewrites a value you supplied. Only a column you leave out gets its default.</span></li>
+<li data-key="d">The import fails with a syntax error.<span class="why">The statement is valid; the question is whether the data is allowed.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="tables-keys-types"></x-ref>: primary keys, foreign keys and <code>NULL</code> are what the constraints in this chapter enforce.</li>
+<li><x-ref to="schema-design"></x-ref>: why the data is split into tables, so that each fact has one place to change.</li>
+<li><x-ref to="transactions"></x-ref>: <code>BEGIN</code> and <code>ROLLBACK</code> in depth, and what happens when two sessions change the same row.</li>
+<li><x-ref to="sql-from-code"></x-ref>: sending these statements from application code with parameters, never with string concatenation.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li><code>INSERT</code> adds rows. Name the columns, let defaults and identity columns fill the rest, and use <code>RETURNING</code> to get the new id back.</li>
+<li><code>UPDATE</code> and <code>DELETE</code> without <code>WHERE</code> act on every row. Select first, read the row count, and run risky changes inside a transaction you can roll back.</li>
+<li>Write <code>stock = stock - 1</code> and let the database do the arithmetic, instead of reading a value, changing it in the app and writing it back.</li>
+<li>A foreign key refuses to delete a row that others point at, unless it was declared with <code>ON DELETE CASCADE</code>. Where history refers to a row, flag it as inactive instead of deleting it.</li>
+<li><code>INSERT … ON CONFLICT</code> makes insert-or-update one atomic statement, but ids from sequences can have gaps.</li>
+<li><code>NOT NULL</code>, <code>UNIQUE</code>, <code>CHECK</code> and foreign keys are enforced for every writer. A constraint cannot be added while existing rows break it.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>An <code>INSERT</code> fails on a unique email, and the next customer gets id 15 instead of 14. Did the database lose a row?</summary><p>No. The failed statement had already taken 14 from the identity sequence, and sequence values are not given back, so 14 was never used by any row. Ids are unique and increasing, not gapless. Never use the highest id as a count of rows.</p></details>
+<details><summary>Why is <code>UPDATE products SET stock = stock - 1 WHERE id = 9</code> safer than reading the stock in your app and writing back stock minus one?</summary><p>The database does the read and the write for the row as one operation, so two checkouts cannot both start from the same old value and overwrite each other. With read-modify-write in the app, both can read 120 and both write 119, losing one sale. <x-ref to="transactions"></x-ref> covers the details.</p></details>
+<details><summary>You must delete product 6 (the frying pan) from the catalog, but it appears in orders 1003, 1023 and 1026. What do you do?</summary><p>You cannot delete it: <code>order_items.product_id</code> is a foreign key without cascade, and cascading would erase old order lines. Set <code>active = false</code> so the catalog hides it, and keep the row so those orders still show what was bought.</p></details>
+<details><summary>What is the difference between <code>ON CONFLICT DO NOTHING</code> and <code>DO UPDATE</code>, and how can your code tell which happened?</summary><p><code>DO NOTHING</code> leaves the existing row alone; <code>DO UPDATE</code> changes it with the proposed values. In both cases a row that was skipped is not returned by <code>RETURNING</code>. With <code>DO NOTHING</code> an empty result tells you the row already existed; with <code>DO UPDATE</code> you always get a row back, whether it was inserted or updated.</p></details>
+<details><summary>You add <code>CHECK (price >= 300)</code> to <code>products</code> and the statement fails. What does that tell you, and what are your options?</summary><p>Some existing rows have a price under 300: the mustard oil (290) and the notebook (240). The database checks the old rows when you add a constraint. You can correct those rows if the rule is right, drop the rule if it is wrong, or add it as <code>NOT VALID</code> so only new writes are checked until you have cleaned up the old rows.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/sql-insert.html">PostgreSQL documentation: INSERT</a>, including <code>ON CONFLICT</code>, <code>EXCLUDED</code>, <code>RETURNING</code> and identity columns.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/sql-update.html">PostgreSQL documentation: UPDATE</a>, on <code>FROM</code>, the row count and <code>RETURNING</code>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/sql-truncate.html">PostgreSQL documentation: TRUNCATE</a>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/ddl-constraints.html">PostgreSQL documentation: Constraints</a>, on <code>CHECK</code>, <code>NOT NULL</code>, <code>UNIQUE</code> and foreign key actions.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/sql-altertable.html">PostgreSQL documentation: ALTER TABLE</a>, on <code>NOT VALID</code> and <code>VALIDATE CONSTRAINT</code>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/functions-sequence.html">PostgreSQL documentation: Sequence manipulation functions</a>, on gaps in sequence values.</li>
+</ol></section>

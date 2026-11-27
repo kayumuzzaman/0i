@@ -1,0 +1,45 @@
+# Zero Index
+
+One GitHub Pages site that publishes five free, illustrated projects at
+<https://kayumuzzaman.github.io/0i/>:
+
+The table is derived from the `project.json` file in each project, sorted by its
+`order` field. Those files are also what `scripts/build-site.mjs` uses to build the
+site and generate the home-page cards.
+
+| Order | Path | Title | Subtitle | Kind |
+|---|---|---|---|---|
+| 1 | [`ai-engineering/`](projects/ai-engineering/) | From Zero to AI Engineer | A book for developers who want to become AI engineers | static-book |
+| 2 | [`system-design/`](projects/system-design/) | The System Design Fieldbook | High-level and low-level design, explained from first principles | node-book |
+| 3 | [`sql-and-nosql/`](projects/sql-and-nosql/) | SQL and NoSQL | From the first query to the data model | node-book |
+| 4 | [`authentication-and-security/`](projects/authentication-and-security/) | Behind the Login | An engineer's story of tokens, authentication, authorization and secure systems | node-book |
+| 5 | [`url-to-pixels/`](projects/url-to-pixels/) | What Happens When | A visual walk from a URL to pixels on the screen | page |
+
+SQL and NoSQL was formerly titled *Rows and Documents*.
+
+## Local commands
+
+- `make site` — build every project into `public/` and check every link and canonical URL.
+- `make serve` — serve `public/` at <http://127.0.0.1:8000/0i/> (localhost only).
+- `make test` — run each project's own checks (book builds, AI Engineering tooling, TypeScript and Python lab suites).
+
+`public/` is generated and git-ignored; never edit it by hand.
+
+## Deployment
+
+`.github/workflows/zero-index.yml` is the only workflow GitHub runs. It builds the
+site on every push and pull request, and deploys to GitHub Pages on pushes to
+`main`. The AI Engineering checks run only when `projects/ai-engineering/**`
+changes (or on a manual `workflow_dispatch`). When `LABS_PUSH_TOKEN` is set, the
+workflow also mirrors `projects/ai-engineering` to
+`kayumuzzaman/ai-engineering-labs`.
+
+Chapter 3's `agent-review.yml` remains under `projects/ai-engineering/.github/`
+as lab material; GitHub does not run nested workflows.
+
+## Labs
+
+Readers can either fork `kayumuzzaman/ai-engineering-labs` (recommended) or open a
+Codespace directly from this repository using
+`.devcontainer/ai-engineering/devcontainer.json`.
+

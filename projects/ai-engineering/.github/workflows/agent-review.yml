@@ -1,0 +1,89 @@
+# Chapter 3 lab: a static-analysis gate on every pull request, plus an optional
+# headless agent review that runs only when the AGENT_REVIEW_KEY secret is set.
+#
+# - Forks and copies without the secret: the review job is skipped, which GitHub
+#   reports as success, and nothing calls a model provider.
+# - With the secret: Claude Code runs headless (print mode) with a turn cap, a
+#   dollar cap and a job timeout, reads the diff only, and writes its review to
+#   the job summary. It never pushes, comments or approves.
+# The tests in code/{ts,py}/labs/03/tests read this file; keep its shape.
+name: Agent review
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  semgrep:
+    name: Static analysis gate (Semgrep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.7"
+      # --config auto fetches rules from the Semgrep registry and reports
+      # pseudonymous usage metrics; --error fails the job on any finding.
+      - name: Scan with Semgrep
+        run: uvx semgrep@1.183.0 scan --config auto --error
+
+  key-check:
+    name: Is the review key set?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      present: ${{ steps.check.outputs.present }}
+    steps:
+      # Secrets cannot appear in an if: condition, so test them here instead.
+      - id: check
+        name: Check for AGENT_REVIEW_KEY
+        env:
+          AGENT_REVIEW_KEY: ${{ secrets.AGENT_REVIEW_KEY }}
+        run: |
+          if [ -n "$AGENT_REVIEW_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "AGENT_REVIEW_KEY is not set, so the agent review is skipped and costs nothing."
+          fi
+
+  review:
+    name: Headless agent review (Claude Code)
+    needs: key-check
+    if: needs.key-check.outputs.present == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MAX_BUDGET_USD: "1.00"
+      MAX_TURNS: "8"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - name: Install Claude Code
+        run: npm install --global @anthropic-ai/claude-code@2.1.318
+      - name: Save the pull request diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git diff "origin/$BASE_REF...HEAD" > pr.diff
+      - name: Review the diff
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.AGENT_REVIEW_KEY }}
+        run: |
+          claude -p "Read pr.diff. Review it for correctness bugs, missing tests, leaked secrets and packages that are not in a lockfile. List each finding with its file and line. Do not modify any file." \
+            --permission-mode dontAsk \
+            --allowedTools "Read" \
+            --max-turns "$MAX_TURNS" \
+            --max-budget-usd "$MAX_BUDGET_USD" \
+            --output-format text > review.md
+          cat review.md >> "$GITHUB_STEP_SUMMARY"

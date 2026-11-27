@@ -1,0 +1,415 @@
+<!--meta
+{ "description": "Transactions in PostgreSQL explained on a shop's checkout: BEGIN, COMMIT and ROLLBACK, ACID, the lost update when two buyers want the last item, four ways to fix it, isolation levels, MVCC, locks and deadlocks. Real two-session transcripts.",
+  "lede": "A checkout writes an order, its lines, a stock change and a payment, and two customers want the last saree. Until now every statement you ran was alone in the world. This chapter shows how to make several statements succeed or fail together, what goes wrong when two sessions touch the same row, and which fix costs what.",
+  "level": "Intermediate",
+  "updated": "2026-11-17" }
+-->
+
+<h2 id="need">One checkout, four writes</h2>
+<p>When a customer presses “Place order”, Jhuri has to write an order row, one row per line in <code>order_items</code>, a lower <code>stock</code> on each product, and later a payment row. These are changes to three tables, and they only make sense together. An order without its lines is an empty box. A stock decrease without an order makes a product vanish from the shelf.</p>
+<p>Until now each statement succeeded or failed alone. Real programs run many statements as one job, and many programs run at the same moment against the same rows. A <dfn>transaction</dfn> is a group of statements that the database treats as one unit of work: all of its changes become permanent, or none of them do. The first half of this chapter is about “one unit”. The second is about “at the same moment”.</p>
+
+<h2 id="begin">BEGIN, COMMIT, ROLLBACK</h2>
+<p>You mark a transaction with three commands. <code>BEGIN</code> opens it. A <dfn>commit</dfn> (<code>COMMIT</code>) ends it and makes every change permanent and visible to others. A <dfn>rollback</dfn> (<code>ROLLBACK</code>) ends it and throws every change away, as if none of the statements had run. Here is a checkout that goes as far as taking the last saree off the shelf, then changes its mind.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="A checkout, rolled back" data-max="3">
+BEGIN;
+WITH new_order AS (
+  INSERT INTO orders (customer_id, status, placed_at, ship_city)
+  VALUES (12, 'placed', '2026-10-29 09:00+06', 'Chattogram')
+  RETURNING id
+)
+INSERT INTO order_items (order_id, product_id, quantity, unit_price)
+SELECT id, 8, 1, 4200 FROM new_order;
+UPDATE products SET stock = stock - 1 WHERE id = 8;
+SELECT (SELECT count(*) FROM orders) AS orders,
+       (SELECT stock FROM products WHERE id = 8) AS saree_stock;
+ROLLBACK;
+</pre>
+
+<p>Inside the transaction the session saw 31 orders and a saree stock of 0. Now look after the <code>ROLLBACK</code>.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="After the rollback">
+SELECT (SELECT count(*) FROM orders)                              AS orders,
+       (SELECT count(*) FROM order_items WHERE order_id > 1030)   AS lines,
+       (SELECT stock FROM products WHERE id = 8)                  AS saree_stock;
+</pre>
+
+<p>Thirty orders, no lines for any order after 1030, and the saree is back at stock 1. The block reads the new id from the insert because a rollback does not give ids back. The figure plays the same story with a failing payment.</p>
+
+<script type="text/x-rows" data-id="fig-rollback" data-title="A checkout that fails halfway" data-caption="Three changes were made and each looked fine on its own. When the fourth step fails, ROLLBACK removes all three together, so the shop never shows half an order.">
+result neworder "orders": id | status
+1031 | placed
+
+result newline "order_items": order_id | product_id
+1031 | 8
+
+result newstock "products": id | stock
+8 | 0
+
+layout: neworder | newline | newstock
+step -> neworder.1 || INSERT the order. Inside the transaction the new row exists for this session only. ## Changes pending: 1; Committed: 0
+step -> newline.1 || INSERT the line for the saree, product 8. ## Changes pending: 2; Committed: 0
+step -> newstock.1 || UPDATE the stock from 1 to 0. All three tables now show the sale to this session. ## Changes pending: 3; Committed: 0
+step !neworder.1 !newline.1 !newstock.1 || The payment step fails. The application issues ROLLBACK, and the order, the line and the stock change all disappear together. ## Changes pending: 0; Committed: 0
+</script>
+
+<p>This property is <dfn>atomicity</dfn>: a transaction is all or nothing. Atomicity is the reason a half-finished checkout never has to be cleaned up by hand.</p>
+
+<h3 id="abort">An error aborts the transaction</h3>
+<p>If any statement inside a transaction fails, PostgreSQL marks the whole transaction as failed and refuses every later statement until you end it. Here the checkout reduces the stock of the frying pan (product 6), which is already 0. The table has <code>CHECK (stock >= 0)</code>, so the statement fails.</p>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-title="A statement fails inside a transaction">
+BEGIN;
+INSERT INTO orders (customer_id, status, placed_at, ship_city)
+VALUES (12, 'placed', '2026-10-29 09:00+06', 'Chattogram');
+UPDATE products SET stock = stock - 1 WHERE id = 6;
+ROLLBACK;
+</pre>
+
+<p>The page cleans up for you. A real session on a PostgreSQL 16 server shows what comes next.</p>
+
+<pre data-lang="text" data-kind="session" data-title="One session, PostgreSQL 16">
+A> BEGIN
+BEGIN
+A> INSERT INTO orders (customer_id, status, placed_at, ship_city) VALUES (12, 'placed', '2026-10-29 09:00+06', 'Chattogram') RETURNING id
+ id
+------
+ 1031
+A> UPDATE products SET stock = stock - 1 WHERE id = 6
+ERROR:  new row for relation "products" violates check constraint "products_stock_check"
+DETAIL:  Failing row contains (6, CK-PAN-01, Steel frying pan 26 cm, 5, 1250, -1, t).
+A> SELECT count(*) FROM orders
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+A> ROLLBACK
+ROLLBACK
+A> SELECT count(*) FROM orders
+ count
+-------
+    30
+</pre>
+
+<p>A <code>ROLLBACK</code> ends the transaction, and the order row from the first statement goes with it. (A <code>COMMIT</code> would also end it, as a rollback.) Application code must do the same: on any error, roll back, then decide whether to retry.</p>
+
+<h3 id="autocommit">Outside BEGIN, every statement is its own transaction</h3>
+<p>You never typed <code>BEGIN</code> in <x-ref to="changing-data"></x-ref>, yet changes stuck. When no transaction is open, PostgreSQL wraps each statement in its own and commits at once (autocommit, the default in <code>psql</code> and most drivers). One <code>UPDATE</code> on 500 rows is already all or nothing. A job of several statements is not: after the first commits, a crash before the second leaves the shop half-changed.</p>
+
+<div class="mcq" data-qid="transactions-q1" data-answer="c">
+<p class="mcq-q">A script sends three statements one at a time with autocommit on: insert the order, insert the lines, reduce the stock. The server crashes after the second finishes. What is in the database after restart?</p>
+<ol class="mcq-opts">
+<li data-key="a">Nothing, because the script did not finish.<span class="why">The database does not know there was a script. It only knows that two statements were committed.</span></li>
+<li data-key="b">Only the order row.<span class="why">The lines were also committed, since each statement was its own transaction.</span></li>
+<li data-key="c">The order and its lines, with the stock unchanged.<span class="why">Right. Each earlier statement was committed on its own. Wrapping all three in one transaction is what would have removed the order too.</span></li>
+<li data-key="d">The database rolls back to the start of the script.<span class="why">Rollback only undoes a transaction that was not yet committed. Committed work stays.</span></li>
+</ol>
+</div>
+
+<div class="note production"><p><span class="label">In real life.</span> A bank transfer subtracts 5,000 from one account and adds it to another. If the program died between the two statements, money would vanish. Both updates go in one transaction, so a crash leaves the old balances or the new ones.</p></div>
+
+<h2 id="acid">ACID: four promises</h2>
+<p>Transactions are described by four properties, with the name <dfn>ACID</dfn>. You have met the first.</p>
+<p><b>Atomicity</b> is all or nothing, as above. <dfn>Consistency</dfn> (the C in ACID) means a transaction takes the database from one valid state to another: every constraint holds when it commits. If the checkout would push the pan’s stock below zero, the <code>CHECK</code> constraint refuses it and the transaction cannot commit. The database enforces only rules you declared. <dfn>Isolation</dfn> means that transactions running at the same time do not see each other’s unfinished work in ways that would break their logic; the second half of this chapter is about how much isolation you get and what it costs. <dfn>Durability</dfn> means that once <code>COMMIT</code> has returned, the change survives a crash or a power cut, because the database has written it to a log on disk first. The mechanism is for <a href="../system-design/">The System Design Fieldbook</a>.</p>
+<p>A program that commits after each statement has atomicity for each statement and nothing more.</p>
+
+<h2 id="lost-update">Two buyers, one saree</h2>
+<p>Jhuri has one handloom saree left (product 8, stock 1). Two customers press “Buy” in the same second. A typical first version reads the stock, checks it, and writes the new value.</p>
+
+<pre data-lang="ts" data-kind="flawed" data-title="checkout.ts, read then write">
+const { stock } = await db.one("SELECT stock FROM products WHERE id = 8");
+if (stock &lt; 1) throw new Error("Sold out");
+await db.none("UPDATE products SET stock = $1 WHERE id = 8", [stock - 1]);   // ✗ writes a number computed from an old read
+await db.none("INSERT INTO order_items …");
+</pre>
+
+<p>Each request is correct alone. Together they interleave. This is a <dfn>lost update</dfn>: two sessions read the same value, both compute a new one from it, and the second write silently overwrites the first, so one session’s change is lost. Recorded on a real server, both sessions inside a transaction:</p>
+
+<pre data-lang="text" data-kind="session" data-title="Session A and Session B, PostgreSQL 16: read, then write">
+A> BEGIN
+B> BEGIN
+A> SELECT stock FROM products WHERE id = 8
+ stock
+-------
+     1
+B> SELECT stock FROM products WHERE id = 8
+ stock
+-------
+     1
+A> UPDATE products SET stock = 0 WHERE id = 8
+UPDATE 1
+A> COMMIT
+B> UPDATE products SET stock = 0 WHERE id = 8
+UPDATE 1
+B> COMMIT
+A> SELECT stock FROM products WHERE id = 8
+ stock
+-------
+     0
+</pre>
+
+<p>Both sessions saw stock 1 and both sold it. The stock reads 0, which looks right, but two orders exist for one saree, with no error and no broken constraint.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Believing that <code>BEGIN … COMMIT</code> alone fixes this. A transaction makes your statements atomic. It does not stop another transaction from reading the same old value between your <code>SELECT</code> and your <code>UPDATE</code>.</p></div>
+
+<div class="note production"><p><span class="label">In real life.</span> The last ticket for a concert is this problem with a bigger crowd. Thousands read “1 seat left” at once, so “is it available?” and “now it is taken” must happen as one step.</p></div>
+
+<h2 id="fixes">Four ways to fix it</h2>
+<h3 id="fix-atomic">1. One atomic UPDATE, and read the row count</h3>
+<p>Put the condition inside the statement, so the database checks and changes the row in one step.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Take one saree only if one is left" data-max="3">
+BEGIN;
+UPDATE products SET stock = stock - 1 WHERE id = 8 AND stock > 0 RETURNING id, stock;
+UPDATE products SET stock = stock - 1 WHERE id = 8 AND stock > 0 RETURNING id, stock;
+ROLLBACK;
+</pre>
+
+<p>The page shows the last statement only: no rows. The first <code>UPDATE</code> took the saree, so the second changed nothing. The program tells them apart by the <strong>row count</strong>: 1 means “you got it”, 0 means “sold out”. Change both ids to 3 (stock 6) and run again.</p>
+<p>With two sessions at once, the second <code>UPDATE</code> meets a row the first has changed but not committed, so it waits, then re-checks <code>stock > 0</code> on the new row.</p>
+
+<div class="mcq predict" data-qid="transactions-p1" data-answer="b">
+<p class="mcq-q">Before you read the transcript: A and B both run <code>UPDATE products SET stock = stock - 1 WHERE id = 8 AND stock > 0</code> inside their own transactions. A runs first, B right after, then A commits. What does B’s statement report?</p>
+<ol class="mcq-opts">
+<li data-key="a">UPDATE 1, then the stock goes to -1.<span class="why">The <code>CHECK</code> constraint would refuse -1, and the <code>WHERE</code> clause stops it before that.</span></li>
+<li data-key="b">It waits for A, then reports UPDATE 0.<span class="why">Right. B cannot change a row that A has changed and not yet committed. After A commits, B re-evaluates <code>stock > 0</code> on the new row.</span></li>
+<li data-key="c">It reports UPDATE 1, because B started after A read the row.<span class="why">B’s statement sees the committed value at the moment it can proceed, and by then the stock is 0.</span></li>
+<li data-key="d">It fails immediately with an error.<span class="why">Only a deadlock or a higher isolation level produces an error here. By default B waits.</span></li>
+</ol>
+</div>
+
+<pre data-lang="text" data-kind="session" data-title="Session A and Session B, PostgreSQL 16: the atomic UPDATE">
+A> BEGIN
+B> BEGIN
+A> UPDATE products SET stock = stock - 1 WHERE id = 8 AND stock > 0
+UPDATE 1
+B> UPDATE products SET stock = stock - 1 WHERE id = 8 AND stock > 0
+   (B waits: the row is changed by A and not yet committed)
+A> COMMIT
+COMMIT
+   (B continues)
+UPDATE 0
+B> COMMIT
+COMMIT
+</pre>
+
+<p>B’s program reads <code>UPDATE 0</code> and shows “Sold out”. The pattern also guards state changes: <code>UPDATE orders SET status = 'paid' WHERE id = 1030 AND status = 'placed'</code> changes the row once, so a customer who double-clicks “Pay” gets 0 rows the second time. It only works when the whole decision fits in one statement.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="The double click on Pay" data-max="3">
+BEGIN;
+UPDATE orders SET status = 'paid' WHERE id = 1030 AND status = 'placed' RETURNING id, status;
+UPDATE orders SET status = 'paid' WHERE id = 1030 AND status = 'placed' RETURNING id, status;
+ROLLBACK;
+</pre>
+
+<p>Delete the second <code>UPDATE</code> and run it again: the one row comes back.</p>
+
+<h3 id="fix-check">2. A CHECK constraint as a backstop</h3>
+<p>The <code>CHECK (stock >= 0)</code> from <x-ref to="changing-data"></x-ref> is a last line of defense: without the <code>AND stock > 0</code> guard, the second decrement would fail instead of overselling.</p>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-title="The constraint refuses a negative stock">
+UPDATE products SET stock = stock - 1 WHERE id = 6;
+</pre>
+
+<p>It protects the data, but it turns a normal event (sold out) into an exception that aborts the whole transaction. Keep it as a backstop and write the <code>WHERE</code> guard so the normal path never reaches it.</p>
+
+<h3 id="fix-lock">3. Lock the row first: pessimistic locking</h3>
+<p>A <dfn>lock</dfn> is a claim on data that makes other sessions wait; a <dfn>row lock</dfn> claims one row. <code>SELECT … FOR UPDATE</code> reads the row and holds its lock until the transaction ends. This is <dfn>pessimistic locking</dfn>: expect a conflict and make others wait before you decide.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Read the saree and keep it" data-max="3">
+BEGIN;
+SELECT id, name, stock FROM products WHERE id = 8 FOR UPDATE;
+UPDATE products SET stock = stock - 1 WHERE id = 8 RETURNING id, stock;
+ROLLBACK;
+</pre>
+
+<p>In a two-session recording, B’s <code>FOR UPDATE</code> waited until A committed, then returned stock 0, so B’s program saw “sold out” before writing. The gain over the atomic update is that you can read, think, then write: check a customer’s limit or a discount rule in code. The cost is that competing sessions queue for as long as your transaction lasts. Plain <code>SELECT</code>s are not blocked; only writers and other lockers wait.</p>
+
+<h3 id="fix-version">4. A version column: optimistic locking</h3>
+<p><dfn>Optimistic locking</dfn> holds no lock while the program works. It assumes conflicts are rare, remembers a version number from the read, and makes the write conditional on that version: <code>UPDATE products SET stock = 0, version = version + 1 WHERE id = 8 AND version = 0</code>, after <code>ALTER TABLE products ADD COLUMN version integer NOT NULL DEFAULT 0</code>. In a recording, both sessions read version 0; A’s update reported <code>UPDATE 1</code> and B’s reported <code>UPDATE 0</code>, so B reloads and decides again.</p>
+
+<p>It fits when the time between read and write is long, such as an admin editing a product page for ten minutes: you cannot hold a lock that long, but you can detect that the page changed.</p>
+
+<script type="text/x-seq" data-id="fig-two-buyers" data-title="Two buyers, one saree" data-caption="The naive version sells the saree twice. The atomic UPDATE and FOR UPDATE both make the second buyer see stock 0." data-scenes="naive=Read then write|atomic=Atomic UPDATE|lock=FOR UPDATE">
+actors: App A | App B | PostgreSQL*
+[naive] App A -> PostgreSQL : read stock @ SELECT stock || A reads the stock of product 8. ## Stock: 1; A sees: 1; B sees: none; Orders: 0
+[naive] App B -> PostgreSQL : read stock @ SELECT stock || B reads it too, before A writes. ## Stock: 1; A sees: 1; B sees: 1; Orders: 0
+[naive] App A -> PostgreSQL : write stock = 0 @ SET stock = 0 || A writes 0 and sells the saree. ## Stock: 0; A sees: 1; B sees: 1; Orders: 1
+[naive] App B -> PostgreSQL : write stock = 0 {err} @ SET stock = 0 || B writes 0 too. Two orders, one saree. ## Stock: 0; A sees: 1; B sees: 1; Orders: 2
+[atomic] App A -> PostgreSQL : UPDATE … stock > 0 @ UPDATE … stock > 0 || A takes one saree only if stock is above 0. ## Stock: 1; A rows: none; B rows: none; Orders: 0
+[atomic] PostgreSQL --> App A : UPDATE 1 {ok} || One row changed. A got the saree. ## Stock: 0; A rows: 1; B rows: none; Orders: 1
+[atomic] App B -> PostgreSQL : UPDATE … stock > 0 @ UPDATE … stock > 0 || B sends the same statement and waits: A’s open transaction holds the row. ## Stock: 0; A rows: 1; B rows: waiting; Orders: 1
+[atomic] PostgreSQL --> App B : UPDATE 0 {err} || A committed. B re-checks stock > 0, finds it false and changes nothing: “Sold out”. ## Stock: 0; A rows: 1; B rows: 0; Orders: 1
+[lock] App A -> PostgreSQL : SELECT … FOR UPDATE @ FOR UPDATE || A reads the row and locks it. ## Stock: 1; A holds lock: yes; B sees: none; Orders: 0
+[lock] App B -> PostgreSQL : SELECT … FOR UPDATE @ FOR UPDATE || B asks for the same lock and waits. ## Stock: 1; A holds lock: yes; B sees: waiting; Orders: 0
+[lock] App A -> PostgreSQL : UPDATE, then COMMIT @ UPDATE + COMMIT || A writes 0, commits, and the lock is released. ## Stock: 0; A holds lock: no; B sees: waiting; Orders: 1
+[lock] PostgreSQL --> App B : stock = 0 {err} || B reads the committed 0 and stops before writing. ## Stock: 0; A holds lock: no; B sees: 0; Orders: 1
+</script>
+
+<table>
+<thead><tr><th>Fix</th><th>How the loser finds out</th><th>Cost</th><th>Use it when</th></tr></thead>
+<tbody>
+<tr><td>Atomic <code>UPDATE … WHERE stock > 0</code></td><td>Row count 0</td><td>Almost none. Others wait only for the length of one statement.</td><td>The whole decision fits in one statement: counters, stock, status changes.</td></tr>
+<tr><td><code>CHECK</code> constraint</td><td>An error that aborts the transaction</td><td>An exception on a normal event</td><td>Always, as a backstop behind another fix.</td></tr>
+<tr><td><code>SELECT … FOR UPDATE</code></td><td>It waits, then reads fresh data</td><td>Competing sessions queue for as long as you hold the lock</td><td>You must read, run program logic, then write, within a short transaction.</td></tr>
+<tr><td>Version column</td><td>Row count 0 on the write</td><td>An extra column, and a retry path in the program</td><td>The time between read and write is long or includes a person.</td></tr>
+</tbody>
+</table>
+
+<div class="mcq" data-qid="transactions-q2" data-answer="d">
+<p class="mcq-q">Jhuri adds a <code>version</code> column to <code>products</code>. An admin opens the edit form (version 4) and saves 10 minutes later. Meanwhile a customer bought one and the stock changed (version 5). The save runs <code>UPDATE … WHERE id = 8 AND version = 4</code>. What should the program do when it reports 0 rows?</p>
+<ol class="mcq-opts">
+<li data-key="a">Run it again without the version condition so the save goes through.<span class="why">That is the lost update again, and it overwrites the customer’s stock change.</span></li>
+<li data-key="b">Ignore it, because 0 rows means nothing was wrong.<span class="why">0 rows means the admin’s changes were not saved.</span></li>
+<li data-key="c">Increase the version to 5 and retry the same update.<span class="why">The version only proves that nobody changed the row after the admin read it. Retrying with a number copied from the new row skips that proof.</span></li>
+<li data-key="d">Reload the row, show the admin the current values, and let them re-apply their change.<span class="why">Right. The conflict is reported to the person, who decides what should win.</span></li>
+</ol>
+</div>
+
+<h2 id="isolation">What other sessions can see: isolation levels</h2>
+<p>How much of other transactions’ work can yours see while it runs? The SQL standard answers with <dfn>isolation levels</dfn>, each defined by which strange results it allows. Three to know:</p>
+<ul>
+<li>A <dfn>dirty read</dfn> reads data another transaction has changed but not committed. If it rolls back, you acted on something that never existed.</li>
+<li>A <dfn>non-repeatable read</dfn> reads the same row twice in one transaction and gets different values, because another transaction committed in between.</li>
+<li>A <dfn>phantom read</dfn> runs the same query twice and gets different rows, because another transaction committed a matching insert or delete.</li>
+</ul>
+<p>The table is from the PostgreSQL documentation. A serialization anomaly is a result that no one-at-a-time order of the transactions could produce.</p>
+
+<table>
+<thead><tr><th>Isolation level</th><th>Dirty read</th><th>Non-repeatable read</th><th>Phantom read</th><th>Serialization anomaly</th></tr></thead>
+<tbody>
+<tr><td>Read uncommitted</td><td>Not possible in PostgreSQL</td><td>Possible</td><td>Possible</td><td>Possible</td></tr>
+<tr><td><dfn>Read committed</dfn> (the default)</td><td>Not possible</td><td>Possible</td><td>Possible</td><td>Possible</td></tr>
+<tr><td><dfn>Repeatable read</dfn></td><td>Not possible</td><td>Not possible</td><td>Not possible in PostgreSQL</td><td>Possible</td></tr>
+<tr><td><dfn>Serializable</dfn></td><td>Not possible</td><td>Not possible</td><td>Not possible</td><td>Not possible</td></tr>
+</tbody>
+</table>
+
+<p>Read it as PostgreSQL does. In read committed, each statement sees the data committed before that statement began. In repeatable read, the whole transaction sees one snapshot, taken at its first statement. In serializable, PostgreSQL behaves as if transactions ran one after another, and it stops one when it cannot keep that promise. Read uncommitted is accepted but behaves as read committed. <code>SHOW transaction_isolation</code> reports the level in use.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Choose a level for one transaction" data-max="3">
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SHOW transaction_isolation;
+ROLLBACK;
+</pre>
+
+<p>Run <code>SHOW transaction_isolation;</code> alone first: it says <code>read committed</code>. Then try <code>SERIALIZABLE</code> in the first line. In a recording, a session at <code>READ UNCOMMITTED</code> still read the old stock while another session’s update was uncommitted: no dirty reads in PostgreSQL.</p>
+
+<h3 id="rc-rr">Read committed against repeatable read</h3>
+<p>Session A reads the tea stock twice, with Session B selling five packs between the reads.</p>
+
+<script type="text/x-seq" data-id="fig-isolation" data-title="Read committed against repeatable read" data-caption="Under read committed the second read sees B’s sale. Under repeatable read A keeps its snapshot, and a later write to the changed row fails." data-scenes="rc=Read committed|rr=Repeatable read">
+actors: Session A | PostgreSQL* | Session B
+[rc rr] Session A -> PostgreSQL : BEGIN, SELECT stock @ SELECT stock || A opens a transaction and reads the tea stock. ## Stock committed: 120; A reads: 120
+[rc rr] Session B -> PostgreSQL : sell 5 tea @ UPDATE, COMMIT || B sells five packs and commits while A’s transaction is open. ## Stock committed: 115; A reads: 120
+[rc] Session A -> PostgreSQL : SELECT stock again @ SELECT stock || A reads again. A new statement sees everything committed so far. ## Stock committed: 115; A reads: 115
+[rc] PostgreSQL --> Session A : 115 {ok} || Same transaction, same query, a different answer: a non-repeatable read. ## Stock committed: 115; A reads: 115
+[rr] Session A -> PostgreSQL : SELECT stock again @ SELECT stock || A reads again, from the snapshot it took at its first statement. ## Stock committed: 115; A reads: 120
+[rr] PostgreSQL --> Session A : 120 {ok} || The same answer as before, although 115 is now committed. A’s view is stable. ## Stock committed: 115; A reads: 120
+[rr] Session A -> PostgreSQL : reduce stock @ UPDATE stock || A tries to write to the row that B changed after A’s snapshot. ## Stock committed: 115; A reads: 120
+[rr] PostgreSQL --> Session A : could not serialize {err} @ ERROR 40001 || The write is refused. A must roll back and run the whole transaction again. ## Stock committed: 115; A reads: 120
+</script>
+
+<p>In the recording, A’s write failed with <code>could not serialize access due to concurrent update</code>. This is a <dfn>serialization failure</dfn>: PostgreSQL refuses to continue a transaction whose outcome could not match any one-at-a-time order. It is a normal event at repeatable read and serializable, not a bug. The documentation says applications must be prepared to roll back and run the whole transaction again (SQLSTATE <code>40001</code>).</p>
+
+<p>Which level? Read committed with the guards above is enough for most checkout code. Repeatable read suits a report that must read several tables as of one moment, so a sales total and an order count agree; a read-only transaction never fails this way. Serializable also catches conflicts where two transactions each read something, then write different rows based on it: no row is changed twice, so no lock stops it. In a recording, two such sessions both read “pan 6 and cooker 15 are both at 0” and each restocked one; at <code>COMMIT</code> the second failed with “could not serialize access due to read/write dependencies among transactions”. The price is that any transaction may fail and must be retried.</p>
+
+<p></p>
+
+<h2 id="mvcc">How readers and writers avoid each other: MVCC</h2>
+<p>Why was A’s plain <code>SELECT</code> never blocked by B’s open update? PostgreSQL uses <dfn>MVCC</dfn>, multiversion concurrency control: an <code>UPDATE</code> writes a new version of the row and keeps the old one until no transaction can still see it. Each transaction (in read committed, each statement) gets a snapshot, a rule for which versions are visible, and a reader looks only at those.</p>
+<p>As the PostgreSQL documentation puts it, “reading never blocks writing and writing never blocks reading”. A long report does not stop checkouts. Writers still wait for writers of the same row, as B did above.</p>
+
+<h2 id="deadlock">Locks that wait for each other: deadlock</h2>
+<p>Two carts hold the same two products in opposite order. Cart A reduces the saree (product 8), then the tea (9). Cart B reduces the tea, then the saree.</p>
+
+<p>Each <code>UPDATE</code> keeps its row lock until the transaction ends. A holds 8 and wants 9; B holds 9 and wants 8. This is a <dfn>deadlock</dfn>: a cycle of sessions, each waiting for a lock another holds.</p>
+
+<script type="text/x-seq" data-id="fig-deadlock" data-title="A deadlock between two carts" data-caption="Each session holds one lock and asks for the other’s. PostgreSQL notices the cycle and aborts one session; the other finishes." data-scenes="dl=Deadlock">
+actors: Session A | PostgreSQL* | Session B
+Session A -> PostgreSQL : UPDATE product 8 @ UPDATE product 8 || A reduces the saree’s stock and holds row 8. ## A holds: 8; B holds: none
+Session B -> PostgreSQL : UPDATE product 9 @ UPDATE product 9 || B reduces the tea’s stock and holds row 9. ## A holds: 8; B holds: 9
+Session A -> PostgreSQL : UPDATE product 9 @ UPDATE product 9 || A needs row 9, which B holds, so A waits. ## A holds: 8; B holds: 9; A: waiting for B
+Session B -> PostgreSQL : UPDATE product 8 @ UPDATE product 8 || B needs row 8, which A holds. Now A waits for B and B waits for A. ## A holds: 8; B holds: 9; A: waiting for B; B: waiting for A
+PostgreSQL --> Session B : deadlock detected {err} @ ERROR: deadlock || PostgreSQL finds the cycle after a short wait and aborts B, releasing its locks. ## A holds: 8, 9; B holds: none; B: aborted
+PostgreSQL --> Session A : UPDATE 1 {ok} || A gets row 9 and continues. It can now commit. ## A holds: 8, 9; B holds: none
+</script>
+
+<pre data-lang="text" data-kind="session" data-title="Session A and Session B, PostgreSQL 16: a deadlock">
+A> BEGIN
+B> BEGIN
+A> UPDATE products SET stock = stock - 1 WHERE id = 8
+UPDATE 1
+B> UPDATE products SET stock = stock - 1 WHERE id = 9
+UPDATE 1
+A> UPDATE products SET stock = stock - 1 WHERE id = 9
+   (A waits for B)
+B> UPDATE products SET stock = stock - 1 WHERE id = 8
+ERROR:  deadlock detected
+DETAIL:  Process 820 waits for ShareLock on transaction 1056; blocked by process 819.
+Process 819 waits for ShareLock on transaction 1057; blocked by process 820.
+HINT:  See server log for query details.
+CONTEXT:  while updating tuple (0,8) in relation "products"
+   (A's statement now completes)
+UPDATE 1
+B> SELECT 1
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+B> ROLLBACK
+A> COMMIT
+</pre>
+
+<p>PostgreSQL checks for cycles and aborts one transaction with <code>deadlock detected</code>; which one is not for you to predict. B’s transaction is aborted as before, so B must roll back and try again. Two defenses:</p>
+<ul>
+<li><b>Take locks in a consistent order.</b> If every checkout updates products by ascending id, both carts ask for 8 first, one waits, and no cycle forms. Sort the cart lines before the loop.</li>
+<li><b>Retry.</b> Catch the deadlock error, roll back and run the transaction again.</li>
+</ul>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Holding a transaction open across a slow step: a payment gateway call, an email, a person on a confirmation page. Row locks last until the transaction ends, so everyone who needs those rows waits for the network or the person. Do slow work before <code>BEGIN</code> or after <code>COMMIT</code>.</p></div>
+
+<div class="note interview"><p><span class="label">In an interview.</span> “A transaction makes statements atomic, but it does not stop two sessions reading the same old value. For a counter I use one atomic <code>UPDATE</code> with a guard and check the row count. For read-then-decide I use <code>FOR UPDATE</code> or a version column, and I retry on serialization failures and deadlocks.”</p></div>
+
+<div class="exercise" data-best="b">
+<h4>The flash sale on mustard oil</h4>
+<p>Jhuri runs a one-hour sale on mustard oil (product 10, stock 75) with hundreds of orders a minute, one to four bottles each. Stock must never go below zero, and customers should see “sold out”, not an error page. Which design?</p>
+<ol class="ex-options">
+<li data-key="a">Read the stock in the program, check it, write the new value, all inside one transaction at read committed.<div class="ex-note">The lost update recorded above: the sale oversells.</div></li>
+<li data-key="b">One atomic <code>UPDATE products SET stock = stock - $1 WHERE id = 10 AND stock >= $1</code>. Row count 1 means the order goes ahead; 0 means sold out. Keep the <code>CHECK</code> as a backstop.<div class="ex-note">The cost: every order for this product still takes turns on that one row.</div></li>
+<li data-key="c"><code>SELECT … FOR UPDATE</code> on the product, then compute and write in the program, with the payment gateway called in between.<div class="ex-note">Correct but slow: orders queue behind the lock, and a gateway call inside it makes the sale as slow as the gateway.</div></li>
+<li data-key="d">Run every checkout at serializable and retry on error.<div class="ex-note">Safe, but every pair of overlapping checkouts can fail. Under a sale most work would be thrown away and retried.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>“Enough stock?” fits in one statement. The loser gets a row count of 0 and the lock is brief. Call the payment gateway outside the stock transaction so no lock waits on the network.</p>
+<h5>When this changes</h5>
+<p>If each order must also check other tables first (a per-customer limit), use <code>FOR UPDATE</code> on the row that decides and keep the transaction short. If one row cannot take the load, see a counter outside the database (<x-ref to="redis"></x-ref>) or <a href="../system-design/">The System Design Fieldbook</a>.</p>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="changing-data"></x-ref>: <code>UPDATE</code>, <code>RETURNING</code> and the <code>CHECK</code> constraint that backs up the stock guard.</li>
+<li><x-ref to="sql-from-code"></x-ref>: how a driver and a connection pool start, commit and retry transactions from TypeScript.</li>
+<li><x-ref to="why-nosql"></x-ref>: what changes when data is spread over several machines, where transactions are harder to keep.</li>
+<li><x-ref to="redis"></x-ref>: atomic commands as another way to protect a counter such as <code>stock:{product_id}</code>.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A transaction groups statements so they all commit or all roll back. Outside <code>BEGIN</code>, each statement is its own transaction.</li>
+<li>An error inside a transaction aborts it. Roll back, then decide whether to retry.</li>
+<li>Read, compute in the program, write is a lost update waiting to happen. Make the check and the write one atomic statement and read the row count.</li>
+<li><code>FOR UPDATE</code> makes others wait; a version column lets them proceed and detects the conflict. Keep a <code>CHECK</code> constraint as a backstop.</li>
+<li>PostgreSQL defaults to read committed. Repeatable read gives one snapshot and can fail with a serialization error; serializable can cancel any transaction. Both require retry code.</li>
+<li>MVCC means readers do not block writers. Writers still wait for writers of the same row, and sessions that take locks in opposite order deadlock.</li>
+<li>Keep transactions short. Never hold one across a network call or a person’s decision.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why does <code>UPDATE products SET stock = stock - 1 WHERE id = 8 AND stock > 0</code> not oversell, even though it contains a check and a write?</summary><p>The check and the write happen inside one statement, on one row, under that row’s lock. A second session running it at the same time waits for the first to commit, then re-checks <code>stock > 0</code> against the committed row and changes nothing.</p></details>
+<details><summary>Session A runs at repeatable read, reads a row, and Session B then updates and commits that row. A updates the same row. What happens and what must the program do?</summary><p>A fails with “could not serialize access due to concurrent update” (SQLSTATE 40001). It rolls back and runs the whole transaction again, which then starts from a new snapshot that includes B’s change.</p></details>
+<details><summary>Why do two sessions that both want products 8 and 9 deadlock in opposite order, and not when both ask for 8 first?</summary><p>In opposite order each holds a lock the other needs: a cycle. When both start with 8, the second waits for the first at product 8 and holds nothing the first needs, so no cycle forms and the first finishes, then the second.</p></details>
+<details><summary>Why is it a mistake to call the payment gateway between <code>BEGIN</code> and <code>COMMIT</code>?</summary><p>The row locks taken so far are held while the program waits on the network. Every other order for those rows waits too, and a slow or hung gateway stops the shop for those products. Call it before or after, and keep the transaction short.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/transaction-iso.html">PostgreSQL documentation: Transaction Isolation</a>, the isolation table and the retry rules.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/explicit-locking.html">PostgreSQL documentation: Explicit Locking</a>, row-level locks, <code>FOR UPDATE</code> and deadlocks.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/mvcc-intro.html">PostgreSQL documentation: Concurrency Control, Introduction</a>, on MVCC.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/tutorial-transactions.html">PostgreSQL documentation: Transactions</a> (tutorial).</li>
+</ol></section>

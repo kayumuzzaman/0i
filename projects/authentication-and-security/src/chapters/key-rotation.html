@@ -1,0 +1,393 @@
+<!--meta
+{ "description": "Rotating JWT signing keys without outages: the publish, wait, switch, retire protocol, how JWKS caches decide the waits, emergency rotation after a key compromise, and how local validation and introspection behave when the identity provider is down, including fail-open and fail-closed choices.",
+  "lede": "WorkSphere’s first signing key is due to rotate in January. Done in one step, rotation is an outage: every API whose cached key set predates the change rejects every new token. This chapter works out the waits from the caches and token lifetimes, rehearses the emergency version for a compromised key, and decides what each authentication dependency should do when the identity provider is unreachable.",
+  "stage": "stage 5",
+  "updated": "2026-10-27" }
+-->
+
+<h2 id="why">The first rotation</h2>
+<p>Every access token the identity provider has issued since Stage 3 is signed with one ES256 key, <code>kid</code> <code>ws-2026-10</code>, whose private half lives in the cloud key management service. The public half is in the key set at <code>https://id.worksphere.example/.well-known/jwks.json</code>, and every API instance verifies tokens locally against a cached copy, as <x-ref to="keys-and-jwks#caching"></x-ref> set up. Stage 5 adopted a 90-day rotation period, so <code>ws-2027-01</code> takes over in January. Maya wrote the first runbook.</p>
+<div class="dialogue">
+<p data-who="Maya">Generate <code>ws-2027-01</code> in the KMS, point the signer at it, replace the key in the JWKS. Three commands, one change window.</p>
+<p data-who="Nina">At the moment you point the signer at the new key, who already has its public key?</p>
+<p data-who="Maya">Every API refetches the set when it sees an unknown <code>kid</code>. <x-ch to="keys-and-jwks"></x-ch> showed that.</p>
+<p data-who="Daniel">It refetches from where? The key set goes through the CDN, and the response says it may be cached for an hour. And when you replace the key, what happens to the tokens signed a minute earlier? What would make us need this runbook at three in the morning, with no change window?</p>
+</div>
+<p><dfn>Key rotation</dfn> is replacing a signing key with a new one on a schedule or after a suspected compromise, in a way that keeps every token that should be valid verifiable throughout. Two things make it more than a configuration change. Verifiers learn about keys from caches, so a new public key reaches them late. Tokens outlive the moment they were signed, so an old public key must stay available after the private key stops signing.</p>
+
+<h3 id="why-rotate">Why rotate at all</h3>
+<p>An ES256 key does not wear out in 90 days. The reasons are operational:</p>
+<ul>
+  <li><b>Cryptoperiods.</b> <span class="claim bp">Best practice</span> NIST SP 800-57 Part 1 Rev. 5 suggests a maximum cryptoperiod of about one to three years for a private signature key, and says it shall be destroyed at the end of its cryptoperiod. A cryptoperiod limits how much is signed with one key and how long an undetected compromise can last.</li>
+  <li><b>Blast radius of an undetected leak.</b> If signing access to the key leaked without anyone noticing, rotation ends it on a known date.</li>
+  <li><b>Practice.</b> A procedure run every 90 days works when it is needed in an emergency. One run every three years is rediscovered each time, usually under pressure.</li>
+</ul>
+<p><span class="claim ctx">Context-dependent</span> Ninety days is WorkSphere’s choice, not a standard. It is well inside NIST’s range, frequent enough to keep the runbook warm, and cheap because the protocol below is automated. A team without automation might reasonably rotate yearly and rehearse the emergency procedure separately.</p>
+<p><b>What existed before.</b> With a shared HMAC secret, rotation means delivering a new secret to every verifier before any token uses it, with each verifier holding a credential that could also mint tokens (<x-ref to="keys-and-jwks#shared-keys"></x-ref>). With asymmetric keys and a published key set, only the public half travels, verifiers pull it themselves, and the <code>kid</code> header tells them which key to use. That is why WorkSphere’s rotation can be a timing problem instead of a distribution problem.</p>
+
+<h2 id="protocol">Publish, wait, switch, retire</h2>
+<p>OpenID Connect Core 1.0 §10.1.1 describes the mechanism: the signer publishes its keys at its <code>jwks_uri</code>, includes the <code>kid</code> of the signing key in each JOSE header, adds new keys to the set, and may start using a new key at its discretion; verifiers go back to the <code>jwks_uri</code> when they see an unfamiliar <code>kid</code>. <span class="claim bp">Best practice</span> The set SHOULD retain recently decommissioned signing keys for a reasonable period. <span class="claim req">Requirement</span> When the set holds more than one key, the <code>kid</code> MUST be in the header (OIDC Core §10.1); the <code>jwks_uri</code> MUST use HTTPS and the set MUST NOT contain private or symmetric keys (OIDC Discovery §3).</p>
+<p>The specification leaves the waits to the operator. Turned into a protocol with explicit waits:</p>
+<ol>
+  <li><b>Publish.</b> Add the new public key to the set. Keep signing with the old one. Nothing that verifiers do changes yet.</li>
+  <li><b>Wait for caches.</b> Wait until no verifier can still hold a copy of the set from before step 1. That is the sum of every cache layer between the identity provider and the verifying code, plus a margin for clock differences.</li>
+  <li><b>Switch.</b> Start signing with the new key. Every verifier already has its public key, so the first new token verifies everywhere.</li>
+  <li><b>Retire.</b> Remove the old public key once every token it signed has expired, plus the verifiers’ clock tolerance. Its private key is then destroyed.</li>
+</ol>
+<p>Measured from publication, “retire the old key after the cache TTL plus the maximum token lifetime” is steps 2 to 4 added up. Play both scenes below. The first follows the protocol; the second is Maya’s three-command runbook.</p>
+
+<div class="mcq predict" data-qid="key-rotation-p1" data-answer="b">
+<p class="mcq-q">Maya’s runbook publishes <code>ws-2027-01</code> and switches signing to it in the same minute. The APIs use <code>jose</code> with a 10-minute cache and refetch on an unknown <code>kid</code> (30-second cooldown). The key set is served through the CDN with <code>Cache-Control: max-age=3600</code>. What do mobile users see?</p>
+<ol class="mcq-opts">
+<li data-key="a">Nothing: the first unknown <code>kid</code> triggers a refetch and the new key arrives.<span class="why">The refetch goes to the CDN, which may still hold the copy from before the change, for up to an hour.</span></li>
+<li data-key="b">On API instances whose refetch hits a stale CDN copy, every newly issued token is rejected, for up to an hour, while tokens signed before the switch keep working until they expire.<span class="why">Right. The refetch-on-unknown-kid rule is only as fresh as the HTTP cache it reads through. Users who refresh their token after the switch get a token that some instances cannot verify, and the failures look random because they depend on which instance and which CDN node answered.</span></li>
+<li data-key="c">All tokens fail, old and new, because the old key was replaced.<span class="why">Caches still hold the old key, so old tokens keep verifying where the cache is stale. Where the cache is fresh, old tokens fail instead, because the runbook removed the old key at once. Both failures happen, on different instances.</span></li>
+<li data-key="d">Only the web app is affected, because its tokens live longer.<span class="why">Every client that receives new tokens is affected. The mobile app refreshes most often, so it notices first.</span></li>
+</ol>
+</div>
+
+<figure class="fig wide swap" id="fig-rotation">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="fig-rotation-t fig-rotation-d">
+<title id="fig-rotation-t">Signing-key rotation on a timeline, done in order and done too early</title>
+<desc id="fig-rotation-d">Five lanes over time, not to scale: which key the identity provider signs with, what the published key set contains, what the CDN copy contains, what an API instance has cached, and what happens to requests. In the safe scene the new key is published first, caches pick it up, signing switches, the old tokens expire, the old key is retired and a standby key is published. In the early scene the key is published and signing switches at the same moment; the CDN and the API keep serving the old set for up to an hour, so new tokens are rejected until the CDN copy expires or is purged.</desc>
+<text class="tb" x="10" y="64">IdP signs with</text>
+<text class="tb" x="10" y="114">Published set</text>
+<text class="tb" x="10" y="164">CDN copy</text>
+<text class="tb" x="10" y="214">API cache</text>
+<text class="tb" x="10" y="264">Requests</text>
+<line class="grid" x1="140" y1="84" x2="710" y2="84"/><line class="grid" x1="140" y1="134" x2="710" y2="134"/><line class="grid" x1="140" y1="184" x2="710" y2="184"/><line class="grid" x1="140" y1="234" x2="710" y2="234"/>
+<g data-scene="safe">
+<rect class="n sig" x="140" y="48" width="230" height="24" rx="4"/><text class="ts mid" x="300" y="64">ws-2026-10</text>
+<rect class="n store" x="140" y="98" width="80" height="24" rx="4"/><text class="ts mid" x="180" y="114">2026-10</text>
+<rect class="n store" x="140" y="148" width="160" height="24" rx="4"/><text class="ts mid" x="180" y="164">2026-10</text>
+<rect class="n store" x="140" y="198" width="180" height="24" rx="4"/><text class="ts mid" x="180" y="214">2026-10</text>
+<rect class="n" x="140" y="248" width="230" height="24" rx="4"/><text class="ts mid" x="300" y="264">kid ws-2026-10: 200</text>
+<g data-s="1"><rect class="n store" x="220" y="98" width="290" height="24" rx="4"/><text class="ts mid" x="295" y="114">2026-10 + 2027-01</text><path class="e dash" d="M220 40V284"/><text class="ts" x="224" y="36">1. publish</text></g>
+<g data-s="2"><rect class="n store" x="300" y="148" width="210" height="24" rx="4"/><text class="ts mid" x="405" y="164">both keys</text><rect class="n store" x="320" y="198" width="190" height="24" rx="4"/><text class="ts mid" x="415" y="214">both keys</text></g>
+<g data-s="3"><rect class="n sig" x="370" y="48" width="340" height="24" rx="4"/><text class="ts mid" x="540" y="64">ws-2027-01</text><rect class="n" x="370" y="248" width="340" height="24" rx="4"/><text class="ts mid" x="540" y="264">kid ws-2027-01: 200</text><path class="e dash" d="M370 40V284"/><text class="ts" x="374" y="36">3. switch</text></g>
+<g data-s="4" data-packet="none"><path class="e dash" d="M450 40V284"/><text class="ts" x="454" y="36">4. last old token expires</text></g>
+<g data-s="5"><rect class="n store" x="510" y="98" width="100" height="24" rx="4"/><text class="ts mid" x="560" y="114">2027-01</text><rect class="n store" x="510" y="148" width="100" height="24" rx="4"/><text class="ts mid" x="560" y="164">2027-01</text><rect class="n store" x="510" y="198" width="100" height="24" rx="4"/><text class="ts mid" x="560" y="214">2027-01</text></g>
+<g data-s="6"><rect class="n store" x="610" y="98" width="100" height="24" rx="4"/><text class="ts mid" x="660" y="114">+ 2027-04</text><rect class="n store" x="610" y="148" width="100" height="24" rx="4"/><text class="ts mid" x="660" y="164">+ 2027-04</text><rect class="n store" x="610" y="198" width="100" height="24" rx="4"/><text class="ts mid" x="660" y="214">+ 2027-04</text></g>
+</g>
+<g data-scene="early" class="alt">
+<rect class="n sig" x="140" y="48" width="100" height="24" rx="4"/><text class="ts mid" x="190" y="64">ws-2026-10</text>
+<rect class="n store" x="140" y="98" width="100" height="24" rx="4"/><text class="ts mid" x="190" y="114">2026-10</text>
+<rect class="n store" x="140" y="148" width="100" height="24" rx="4"/><text class="ts mid" x="190" y="164">2026-10</text>
+<rect class="n store" x="140" y="198" width="100" height="24" rx="4"/><text class="ts mid" x="190" y="214">2026-10</text>
+<rect class="n" x="140" y="248" width="100" height="24" rx="4"/><text class="ts mid" x="190" y="264">200</text>
+<g data-s="1"><rect class="n sig" x="240" y="48" width="470" height="24" rx="4"/><text class="ts mid" x="475" y="64">ws-2027-01</text><rect class="n store" x="240" y="98" width="470" height="24" rx="4"/><text class="ts mid" x="475" y="114">2027-01 only (old key removed)</text><path class="e dash" d="M240 40V284"/><text class="ts" x="244" y="36">1. publish and switch together</text></g>
+<g data-s="2"><rect class="n fault" x="240" y="198" width="320" height="24" rx="4"/><text class="ts mid" x="400" y="214">2026-10: unknown kid, refetch</text></g>
+<g data-s="3"><rect class="n fault" x="240" y="148" width="320" height="24" rx="4"/><text class="ts mid" x="400" y="164">still 2026-10, max-age=3600</text><path class="e fault" d="M300 198V172"/></g>
+<g data-s="4"><rect class="n fault" x="240" y="248" width="320" height="24" rx="4"/><text class="ts mid" x="400" y="264">new tokens: 401, up to 60 min</text></g>
+<g data-s="5"><rect class="n store" x="560" y="148" width="150" height="24" rx="4"/><text class="ts mid" x="635" y="164">purged: 2027-01</text><rect class="n store" x="560" y="198" width="150" height="24" rx="4"/><text class="ts mid" x="635" y="214">2027-01</text><rect class="n" x="560" y="248" width="150" height="24" rx="4"/><text class="ts mid" x="635" y="264">200 again</text><path class="e dash" d="M560 40V284"/><text class="ts" x="564" y="36">5. CDN purge</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="safe" data-label="In order">
+  <li data-msg="publish ws-2027-01" data-state="Signing: ws-2026-10; Published set: both keys; Caches: old set">The new public key is added to the published set. The identity provider keeps signing with <code>ws-2026-10</code>, so nothing a verifier does changes.</li>
+  <li data-msg="caches refresh" data-state="Signing: ws-2026-10; Published set: both keys; Caches: both keys">Within the longest cache life, 60 minutes at the CDN plus 10 in the API process, every copy anywhere holds both keys.</li>
+  <li data-msg="switch signing" data-state="Signing: ws-2027-01; Published set: both keys; Caches: both keys">Signing switches. The first token with <code>kid</code> <code>ws-2027-01</code> verifies on every instance, because every instance already has the key.</li>
+  <li data-msg="none">Tokens signed with the old key shortly before the switch are still valid for 5 minutes, plus the API’s 30-second clock tolerance. The old key stays published.</li>
+  <li data-msg="retire ws-2026-10" data-state="Signing: ws-2027-01; Published set: ws-2027-01; Caches: ws-2027-01 within the hour">The old public key is removed and its private key destroyed. Caches drop it as they refresh; it only matched expired tokens anyway.</li>
+  <li data-msg="publish standby" data-state="Signing: ws-2027-01; Published set: ws-2027-01, ws-2027-04 standby">The next key, <code>ws-2027-04</code>, is published at once as a standby. If <code>ws-2027-01</code> is ever compromised, a replacement is already in every cache.</li>
+</ol>
+<ol class="steps" data-scene="early" data-label="Switch too early">
+  <li data-msg="publish + switch" data-state="Signing: ws-2027-01; Published set: ws-2027-01 only; CDN and API caches: ws-2026-10">The runbook publishes the new key, switches signing and removes the old key in one change. The published set is correct; the copies of it are not.</li>
+  <li data-msg="unknown kid" data-state="API cache: ws-2026-10; Request: token with kid ws-2027-01">An instance receives a freshly refreshed token with <code>kid</code> <code>ws-2027-01</code>. Its cache has no such key, so it refetches the set, as <x-ch to="keys-and-jwks"></x-ch> designed.</li>
+  <li data-msg="stale copy" data-state="CDN copy: ws-2026-10 for up to 60 more minutes">The refetch goes through the CDN, which is allowed to serve its copy for an hour. It returns the old set, and the instance still has no key.</li>
+  <li data-msg="401" data-state="New tokens: rejected on stale instances; Tokens signed before: accepted until expiry">Valid tokens are rejected. Every 30 seconds the instance may refetch, and gets the same stale copy. Users see random sign-outs.</li>
+  <li data-msg="purge" data-state="CDN copy: ws-2027-01; API cache: ws-2027-01; Requests: 200">Someone purges the CDN copy, the next refetch gets the new set, and errors stop. Rolling signing back would also have worked, had the old key still been published.</li>
+</ol>
+<figcaption>The published set was correct in both scenes. What decides whether rotation is an outage is what the copies of it contain, and the protocol waits for them instead of hoping a refetch reaches the origin.</figcaption>
+</figure>
+
+<p>Two details in the early scene matter more than the timing. First, the refetch-on-unknown-kid rule from <x-ref to="keys-and-jwks"></x-ref> is only as fresh as the HTTP caches it reads through: it fixes the in-process cache, not the CDN. Second, Maya’s runbook removed the old key in the same step, which made rollback impossible and broke old tokens on the instances that did refresh. Keeping the old key published is what makes “switch back” a safe answer during a bad rotation.</p>
+
+<h2 id="caches">How long is a cache?</h2>
+<p>The wait in step 2 is “the longest any verifier can hold a set fetched before publication”. That number is a sum, and teams usually know only one term of it.</p>
+<table>
+<thead><tr><th>Layer</th><th>WorkSphere today</th><th>Who controls it</th><th>Refetch on unknown <code>kid</code> helps?</th></tr></thead>
+<tbody>
+<tr><th>In-process cache in each API instance</th><td><code>jose</code> <code>cacheMaxAge</code> 10 minutes</td><td>The API team</td><td>Yes, within the 30-second cooldown</td></tr>
+<tr><th>HTTP cache in front of the identity provider</th><td>CDN, honoring <code>Cache-Control: public, max-age=3600</code> on <code>jwks.json</code></td><td>The identity team and the CDN configuration</td><td>No: the refetch reads through it</td></tr>
+<tr><th>Outbound proxies or service-side HTTP caches</th><td>None today; possible after Stage 10</td><td>Platform team</td><td>No</td></tr>
+<tr><th>Verifiers that load keys once at startup</th><td>None allowed; checked in code review</td><td>Every service owner</td><td>No, never</td></tr>
+</tbody>
+</table>
+<p>For WorkSphere the worst case is 60 + 10 = 70 minutes: an instance that fetched, through the CDN, a copy the CDN was about to expire, and then kept it for its own 10 minutes. The publish-to-switch wait has to cover that, plus a margin for clocks. The alternatives are to make the layers shorter (a <code>max-age</code> of 5 minutes costs the identity provider more fetches, which is cheap for a 1 KB document) or to purge the CDN copy as part of publication. WorkSphere does neither and simply publishes early, because a wait measured in days costs nothing when rotation is scheduled.</p>
+<div class="note production"><p><span class="label">In production.</span> Publish the next key well before it is needed, and verify propagation instead of assuming it: a synthetic check that fetches <code>jwks.json</code> through the CDN from several regions and asserts the new <code>kid</code> is present, and a metric on each API instance listing the <code>kid</code> values it holds. Switch only when both say every copy has the key. The same metrics catch a verifier that never refreshes.</p></div>
+
+<h2 id="calculator">The rotation schedule, computed</h2>
+<p>The two waits follow from four numbers: the longest-lived token signed with the key, the cache layers, the clock tolerance, and the rotation period, plus when you plan to switch. Change them and watch the timeline.</p>
+<div class="formula">earliest switch   = publish + (in-process cache TTL + HTTP cache max-age) + clock margin
+earliest retire   = switch + longest token lifetime + clock tolerance
+time on two keys  = switch − publish + token lifetime + clock tolerance  (must fit inside the rotation period)</div>
+
+<div class="widget" data-widget="rotation-schedule">
+<h4>Signing-key rotation schedule</h4>
+<p>When it is safe to start signing with a new key, and when the old one can be removed.</p>
+<div class="controls">
+  <label>Longest time any verifier accepts a token signed with this key, minutes<input type="number" name="life" value="10" min="1" max="1440" step="1"></label>
+  <label>In-process JWKS cache TTL, minutes<input type="number" name="proc" value="10" min="0" max="1440" step="1"></label>
+  <label>HTTP cache max-age on the key set, minutes<input type="number" name="http" value="60" min="0" max="10080" step="1"></label>
+  <label>Clock tolerance, seconds<input type="number" name="skew" value="30" min="0" max="600" step="1"></label>
+  <label>Rotation period, days<input type="number" name="period" value="90" min="1" max="1095" step="1"></label>
+  <label>Planned switch, hours after publishing<input type="number" name="plan" value="2" min="0" max="2160" step="0.5"></label>
+</div>
+<div class="draw"><div class="draw"><svg class="dg" viewBox="0 0 720 200" role="img" aria-label="Rotation timeline for the current inputs"><text class="ts" x="10" y="38">Old key</text><text class="ts" x="10" y="78">New key</text><text class="ts" x="10" y="118">Caches</text><rect class="n sig" x="90" y="24" width="495.8" height="22" rx="3"></rect><text class="ts mid" x="337.9" y="39">signs</text><rect class="n ghost" x="585.8" y="24" width="43.3" height="22" rx="3"></rect><rect class="n store" x="90" y="64" width="495.8" height="22" rx="3"></rect><text class="ts mid" x="337.9" y="79">published, waiting</text><rect class="n sig" x="585.8" y="64" width="124.2" height="22" rx="3"></rect><text class="ts mid" x="647.9" y="79">signs</text><rect class="n fault" x="90" y="104" width="289.2" height="22" rx="3"></rect><text class="ts mid" x="234.6" y="119">may hold the old set</text><line class="axis" x1="90" y1="150" x2="710" y2="150"></line><path class="e dash" d="M90 18V156"></path><text class="ts" x="90" y="170">publish</text><path class="e store" d="M381.3 18V156"></path><text class="ts mid" x="381.3" y="186">earliest switch 70.5 min</text><path class="e sig" d="M585.8 18V156"></path><text class="ts mid" x="585.8" y="170">your switch 2 hours</text><path class="e dash" d="M629.1 18V156"></path><text class="ts end" x="710" y="186">retire 2.17 hours</text><circle class="dot" cx="381.3" cy="150" r="4"></circle></svg></div></div>
+<dl class="results">
+  <div><dt>Longest a stale set can survive</dt><dd data-out="stale">70 min</dd></div>
+  <div><dt>Earliest safe switch, after publishing</dt><dd data-out="switch">70.5 min</dd></div>
+  <div><dt>Earliest removal of the old key, after the switch</dt><dd data-out="retire">10.5 min</dd></div>
+  <div><dt>Old key removed, with your plan, after publishing</dt><dd data-out="total">2.17 hours</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">Your plan is safe: the switch comes 49.5 min after the earliest safe switch time (when the last pre-publication copy of the key set can expire, plus clock tolerance). The whole overlap is a tiny part of the 90-day period, so the next key can be published as a standby right after this switch.</p>
+</div>
+
+<p>Set the planned switch to half an hour and the verdict turns red: for about 40 minutes some instances can reject new tokens. Set the token lifetime to 30 days, as a long-lived token signed with this key would be, and the old key must stay published for a month after the switch. That is one more reason the long-lived refresh tokens are opaque and looked up at the identity provider instead of signed with this key: they are not part of this calculation at all.</p>
+
+<div class="mcq" data-qid="key-rotation-q1" data-answer="d">
+<p class="mcq-q">The identity provider also signs ID tokens with the same key. ID tokens live 5 minutes but the web app accepts one up to 10 minutes after issue at its callback. Which number goes into “longest token lifetime”?</p>
+<ol class="mcq-opts">
+<li data-key="a">5 minutes, the access token lifetime, because only the API uses the key set.<span class="why">The web app verifies ID tokens with the same set. Every verifier counts.</span></li>
+<li data-key="b">5 minutes, because ID tokens also live 5 minutes.<span class="why">The <code>exp</code> is 5 minutes, but what matters is how long after signing any verifier will still check a token against this key.</span></li>
+<li data-key="c">30 days, the refresh token family lifetime.<span class="why">Refresh tokens are opaque and are not signed with this key.</span></li>
+<li data-key="d">10 minutes, the longest time after signing that any verifier accepts a token signed with this key.<span class="why">Right. The retirement wait must cover the most permissive verifier of anything the key signs. Here that is the callback’s 10-minute acceptance of ID tokens, so the old key stays at least 10 minutes plus tolerance after the switch.</span></li>
+</ol>
+</div>
+
+<h2 id="emergency">Emergency rotation</h2>
+<p>Scheduled rotation can wait for caches. A compromised key cannot. The scenario WorkSphere rehearses: the private key never leaves the KMS, but a CI job’s cloud credentials leak, and its role, by mistake, includes permission to call <em>sign</em> with <code>ws-2026-10</code>. Anyone holding those credentials can mint access tokens for any user, with any scope, that every API accepts.</p>
+<h3 id="what-can-be-revoked">What can and cannot be revoked</h3>
+<ul>
+  <li><b>Individual forged tokens cannot be revoked.</b> They were never issued, so the identity provider has no record to revoke, and their signatures are valid. The only lever is to stop trusting the key.</li>
+  <li><b>Trust in the key can be withdrawn,</b> but only as fast as verifiers drop it. Removing it from the published set does nothing for a cache that already holds it: that is the 70-minute layer sum again, working against you. Verifiers need a way to be told now.</li>
+  <li><b>Legitimate tokens signed with the key die with it.</b> Every live access token becomes invalid at once, and every mobile client refreshes within minutes. That is a planned load spike, not a reason to wait.</li>
+  <li><b>Refresh tokens are not affected.</b> They are opaque records in the identity provider’s database, not signed with this key. Neither are DPoP keys (<x-ref to="sender-constrained-tokens"></x-ref>) or web sessions.</li>
+  <li><b>Damage already done cannot be undone by rotation.</b> Requests served with forged tokens have to be found in logs and handled as an incident (<x-ref to="credential-compromise"></x-ref>).</li>
+</ul>
+
+<script type="text/x-seq" data-id="fig-emergency" data-title="Emergency rotation after a signing key is misused" data-caption="A standby key that is already in every cache makes the switch instant; a push to drop the bad kid makes the withdrawal instant. Without the push, a verifier that cached the old set keeps accepting forged tokens until its cache expires." data-scenes="standby=Standby key, drop pushed|missed=One verifier not told|audit=Finding forged tokens">
+actors: Eve | Mobile app | API | id.worksphere.example
+Eve -> API : forged token, kid ws-2026-10, sub u_42 {err} @ forged token || With the leaked CI credentials Eve asks the KMS to sign a token claiming to be Dana, with <code>projects:write</code>. ## API trusts: ws-2026-10, ws-2027-01 (standby); Forged tokens: accepted
+API --> Eve : 200 Dana’s projects {err} @ 200 || The signature is valid and the claims are well formed. Nothing distinguishes it from a real token.
+note id.worksphere.example : alert: sign calls from the CI role {ok} || KMS audit logs show sign operations from an identity that should never sign. On-call starts the emergency runbook.
+[standby missed] note id.worksphere.example : revoke CI role, sign with ws-2027-01 || The KMS permission goes first. Signing switches to the standby key, which has been published for weeks and is in every cache.
+[standby missed] note id.worksphere.example : remove ws-2026-10, purge CDN copy || The published set now holds only <code>ws-2027-01</code>, and the CDN copy is purged so refetches see it.
+[standby] note API : pushed: distrust kid ws-2026-10 {ok} || A signed configuration push tells every instance to drop the key from its cache at once and refetch. ## API trusts: ws-2027-01; Forged tokens: rejected
+[standby] Eve -> API : forged token, kid ws-2026-10 {err} @ forged token || Eve tries again a minute later.
+[standby] API --> Eve : 401 invalid_token {ok} @ 401 || The key is no longer trusted anywhere. She cannot mint tokens with the new key, because she never had access to it.
+[standby] Mobile app -> API : genuine token signed with ws-2026-10 @ old genuine token || Omar’s app still holds a legitimate token signed a minute before the switch.
+[standby] API --> Mobile app : 401, app refreshes {ok} @ 401: refresh || Rejected like the forged ones. The app refreshes with its opaque refresh token and gets a token signed with <code>ws-2027-01</code>. ## Forged tokens: rejected; Genuine users: one extra refresh
+[missed] note API : one instance not reachable by the push {err} || A canary instance outside the config system kept its 10-minute cache. It still trusts <code>ws-2026-10</code>.
+[missed] Eve -> API : forged token, kid ws-2026-10 {err} @ forged token || Eve’s requests are spread by the load balancer. Some land on the canary.
+[missed] API --> Eve : 200 on the canary instance {err} @ 200 on canary || Accepted there until its cache expires. Every verifier has to be reachable by the push, or be drained during the incident. ## Forged tokens: accepted on one instance for up to 10 min
+[audit] note id.worksphere.example : issuance log: every jti the IdP signed {ok} || The identity provider records the <code>jti</code> of every token it issues. Forged tokens are not in that log.
+[audit] API -> id.worksphere.example : accepted tokens with kid ws-2026-10, last 24 h @ accepted jti list || The API’s access logs record <code>kid</code>, <code>jti</code> and <code>sub</code> of every accepted token, never the token itself.
+[audit] id.worksphere.example --> API : 14 jti values never issued {err} @ 14 unknown jti || Those 14 requests were forged. Their <code>sub</code> values and routes tell the incident team which users and data were touched.
+</script>
+
+<p>The runbook, in order, with the reason for each step:</p>
+<ol>
+  <li><b>Stop the signing.</b> Revoke the permission or disable the key version in the KMS. Until this happens, rotating is pointless.</li>
+  <li><b>Switch to the standby key.</b> Because a standby is always published and cached (step 6 of the scheduled protocol), this step has no wait. Without a standby, you choose between accepting the bad key for the cache sum or rejecting every token for that long.</li>
+  <li><b>Withdraw trust.</b> Remove the key from the set, purge the CDN copy, and push “distrust this <code>kid</code>” to every verifier, which drops it from the cache and refetches. A verifier that cannot receive the push is drained.</li>
+  <li><b>Absorb the refresh spike.</b> Every live mobile token fails at once. At WorkSphere’s peak of about 2,000 API requests a second, that is every active device refreshing within a few minutes; the token endpoint is load-tested for this before it is needed.</li>
+  <li><b>Find the forged requests.</b> Compare accepted <code>jti</code> values against the issuance log, then follow <x-ref to="credential-compromise"></x-ref> for users and data.</li>
+  <li><b>Publish a new standby.</b> The emergency consumed it.</li>
+</ol>
+<div class="mcq" data-qid="key-rotation-q2" data-answer="a">
+<p class="mcq-q">During an emergency rotation, which of these does withdrawing trust in <code>ws-2026-10</code> stop?</p>
+<ol class="mcq-opts">
+<li data-key="a">New requests carrying any token signed with <code>ws-2026-10</code>, forged or genuine, at verifiers that dropped the key.<span class="why">Right. Withdrawal works per key, not per token, and only at verifiers that did drop it.</span></li>
+<li data-key="b">Eve’s use of refresh tokens she might have obtained.<span class="why">Refresh tokens are opaque and are not signed with the key. They are revoked by family, as in <x-ch to="refresh-and-revocation"></x-ch>, if the investigation finds any.</span></li>
+<li data-key="c">Exports Eve completed with forged tokens before the switch.<span class="why">Rotation cannot undo what was served. That is incident response.</span></li>
+<li data-key="d">Forged tokens at an instance whose cache still holds the key.<span class="why">That instance still trusts it until its cache expires or it is told to drop it.</span></li>
+</ol>
+</div>
+
+<h2 id="availability">When the identity provider is down</h2>
+<p>A rotation that goes wrong and an identity provider that goes down produce the same question: what does each verifier do without fresh information from the issuer? The answer depends on how tokens are validated. <x-ref to="what-a-token-is#validation"></x-ref> compared local validation and introspection for latency and revocation; here the comparison is about availability.</p>
+<table>
+<thead><tr><th></th><th>Local JWT validation with cached keys</th><th>Remote introspection on every request</th><th>Introspection with a short result cache</th></tr></thead>
+<tbody>
+<tr><th>Dependency on the request path</th><td>None while keys are cached</td><td>The identity provider, on every request</td><td>The identity provider on cache misses</td></tr>
+<tr><th>IdP down, first minutes</th><td>Requests keep working</td><td>Every request fails or waits for a timeout</td><td>Cached tokens keep working for the cache TTL</td></tr>
+<tr><th>IdP down for longer than the token lifetime</th><td>Clients cannot refresh, so access ends as tokens expire (5 minutes)</td><td>Already down</td><td>Down once cached results expire</td></tr>
+<tr><th>Availability ceiling</th><td>The API’s own, plus the key fetch for new keys</td><td>Never higher than the identity provider’s</td><td>Between the two</td></tr>
+<tr><th>Revocation during the outage</th><td>Not seen: signed claims are trusted until expiry</td><td>Not possible either: there is no answer</td><td>Cached “active” answers are trusted for the TTL</td></tr>
+<tr><th>Latency during a partial outage</th><td>Unchanged</td><td>Each request waits for the timeout unless a circuit breaker opens</td><td>Misses wait for the timeout</td></tr>
+<tr><th>Key rotation risk</th><td>Stale caches can reject new tokens</td><td>None: the issuer checks its own signatures</td><td>None</td></tr>
+</tbody>
+</table>
+<p>The consequential point is the second row from the top of the outage: local validation does not make the API independent of the identity provider. It decouples the <em>request</em> from the identity provider, not the <em>token lifecycle</em>. With 5-minute access tokens, a mobile user loses access within 5 minutes of an identity provider outage, because the app cannot refresh. Short token lifetimes and availability pull in opposite directions, and Stage 5 chose short lifetimes knowingly. The web app degrades more gently: its users keep their server-side sessions (ADR-003 kept them), so pages render, and only the features that call the API with ws-web’s tokens fail once those need refreshing.</p>
+
+<script type="text/x-seq" data-id="fig-outage" data-title="An identity provider outage, seen by three API designs" data-caption="Local validation keeps serving until tokens expire; introspection fails at once; failing open keeps serving and also serves the revoked. Local validation is what WorkSphere uses for most requests, and failing closed is what it does where a stale answer would be dangerous." data-scenes="local=Local validation|introspect=Introspection on every call|open=Fail open">
+actors: Mobile app | API | id.worksphere.example
+note id.worksphere.example : outage from 09:00 {err} || The identity provider stops answering: token endpoint, key set, introspection, everything. ## IdP: down; Omar’s token: expires 09:03
+[local] Mobile app -> API : 09:01 GET /v1/projects @ GET /v1/projects || A normal request with a token issued at 08:58.
+[local] note API : verify with cached keys {ok} || Keys are in memory from the last successful fetch. No call to the identity provider is needed. ## API keys: last-known-good, fetched 08:55
+[local] API --> Mobile app : 200 {ok} @ 200 || Users notice nothing yet.
+[local] Mobile app -> id.worksphere.example : 09:03 POST /token (refresh) {err} @ refresh || The access token is about to expire, so the app tries to refresh.
+[local] id.worksphere.example --> Mobile app : timeout {err} @ timeout || No new token. The app shows an offline banner and keeps cached data read-only. ## Omar: read-only until the IdP returns
+[local] note API : high-risk routes: revoked list stale {err} || The revoked-subjects list could not refresh since 09:00. After 5 minutes of staleness, exports and admin actions answer 503.
+[introspect] Mobile app -> API : 09:01 GET /v1/projects @ GET /v1/projects || The same request to an API that introspects every token.
+[introspect] API -> id.worksphere.example : POST /oauth2/introspect {err} @ introspect || The API waits up to its 300 ms timeout, then a circuit breaker stops trying.
+[introspect] API --> Mobile app : 503 Retry-After {err} @ 503 || Fail closed: no answer means no access. Every user is affected at 09:00, not as their tokens expire.
+[open] Mobile app -> API : 09:01 GET export, Omar’s revoked token {err} @ revoked token || Omar was disabled at 08:59, which reached the revoked list. The thief still has his token.
+[open] API -> id.worksphere.example : POST /oauth2/introspect {err} @ introspect || The API asks whether the token is active. There is no answer.
+[open] note API : no answer: allow {err} || The design rule was “do not let an IdP outage break the product”.
+[open] API --> Mobile app : 200 export {err} @ 200 export || The revoked token works. An outage, or a request flood that causes one, has turned off revocation.
+</script>
+
+<h3 id="keys-outage">Keeping keys through an outage</h3>
+<p>Local validation only survives an outage if the key cache does. <span class="claim impl">Implementation-specific</span> In <code>jose</code> 6.x (checked October 2026, in the library’s source), <code>createRemoteJWKSet</code> treats the set as stale after <code>cacheMaxAge</code> and then awaits a refetch before verifying; if that fetch fails, verification throws. So with the default 10 minutes, a key-set outage longer than 10 minutes makes every API instance reject every token, and each request first waits up to the 5-second fetch timeout. That is failing closed on the one dependency where staleness is harmless: a public key does not stop being correct because the server that publishes it is down.</p>
+<pre data-lang="ts" data-kind="flawed" data-title="auth/keys.ts: two ways to get the outage wrong">
+const JWKS = createRemoteJWKSet(new URL(JWKS_URL));          // ✗ after 10 min without the IdP, every verification throws
+
+export async function verify(token: string) {
+  try {
+    return (await jwtVerify(token, JWKS, OPTS)).payload;
+  } catch (e) {
+    if (e instanceof errors.JWKSTimeout) return decodeJwt(token); // ✗ fail open: unverified claims, anyone can mint them
+    throw e;
+  }
+}
+</pre>
+<p>The fix keeps the last set that was fetched successfully, refreshes it in the background, and never puts the fetch on the request path except for a rate-limited refetch on an unknown <code>kid</code>:</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="auth/keys.ts: last-known-good key set">
+import { createLocalJWKSet, jwtVerify, errors, type JSONWebKeySet, type JWTVerifyGetKey } from 'jose';
+
+let local: JWTVerifyGetKey | null = null;
+let fetchedAt = 0, lastAttempt = 0;
+const distrusted = new Set&lt;string&gt;();                          // filled by the emergency push
+
+async function refresh() {
+  lastAttempt = Date.now();
+  const res = await fetch(JWKS_URL, { signal: AbortSignal.timeout(2_000) });
+  if (!res.ok) throw new Error(`jwks ${res.status}`);
+  const set = (await res.json()) as JSONWebKeySet;
+  if (!Array.isArray(set.keys) || set.keys.length === 0) throw new Error('empty jwks'); // ✓ never replace good keys with nothing
+  set.keys = set.keys.filter((k) => !distrusted.has(k.kid ?? ''));
+  local = createLocalJWKSet(set);
+  fetchedAt = Date.now();
+}
+
+setInterval(() => refresh().catch(reportFetchFailure), 5 * 60_000);  // ✓ background refresh, off the request path
+
+const getKey: JWTVerifyGetKey = async (header, token) => {
+  if (!local) throw new errors.JWKSNoMatchingKey();             // ✓ no keys yet: fail closed; readiness probe stays red
+  if (distrusted.has(header.kid ?? '')) throw new errors.JWKSNoMatchingKey();
+  try { return await local(header, token); }
+  catch (e) {
+    if (e instanceof errors.JWKSNoMatchingKey &amp;&amp; Date.now() - lastAttempt > 30_000) {
+      await refresh().catch(reportFetchFailure);                // ✓ unknown kid: at most one refetch per 30 s
+      return local(header, token);
+    }
+    throw e;
+  }
+};
+
+export function distrustKid(kid: string) { distrusted.add(kid); void refresh().catch(reportFetchFailure); } // emergency push
+export const verify = (token: string) => jwtVerify(token, getKey, OPTS);  // OPTS: ES256, issuer, audience, 30 s tolerance
+</pre>
+<p><b>Assumptions.</b> <code>OPTS</code> is the configuration from <x-ref to="jwt-jws-jwe"></x-ref>; the process does not serve traffic until the first fetch succeeds. <b>Required infrastructure.</b> The signed configuration channel that delivers <code>distrustKid</code>, and an alert when <code>fetchedAt</code> is older than 15 minutes. <b>Left out:</b> persisting the last-known-good set to disk for cold starts during an outage (a deliberate choice: a new instance that has never fetched keys stays out of rotation), metrics per <code>kid</code>, and jitter on the timer. <b>How to test:</b> block the key-set URL in a test environment and assert that verification keeps working for an hour; serve an empty set and assert the old keys are kept; send a token with an unknown <code>kid</code> 100 times a second and assert at most one fetch per 30 seconds; call <code>distrustKid</code> and assert a token with that <code>kid</code> fails at once.</p>
+<p>Note the asymmetry. Keeping a stale key set is safe because a public key can only verify what its private key signed. The one case where a stale set is dangerous, a compromised key, is handled by an explicit push, not by cache expiry. Making ordinary cache expiry fail closed protects against nothing and turns every key-set outage into an API outage.</p>
+
+<h2 id="fail-modes">Fail open or fail closed</h2>
+<p><x-ref to="authorization-decisions"></x-ref> settled this for authorization data: when membership facts are unavailable, deny. Authentication dependencies need the same decision made one at a time, because they fail in different ways and stale information means different things for each.</p>
+<table>
+<thead><tr><th>Dependency</th><th>What a stale or missing answer means</th><th>WorkSphere’s behavior</th><th>Why</th></tr></thead>
+<tbody>
+<tr><th>Signing keys (JWKS)</th><td>A stale set is still correct for every key it contains</td><td>Keep last-known-good keys indefinitely; refuse to start without keys; drop a key only on an explicit push</td><td>Stale public keys cannot accept a forgery; a missing set would reject everyone</td></tr>
+<tr><th>Signature verification itself</th><td>Not a dependency: never skipped</td><td>Fail closed, always</td><td>Accepting unverified claims lets anyone mint any identity</td></tr>
+<tr><th>Revoked-subjects list (60 s TTL)</th><td>Revocations after the last update are not seen</td><td>Ordinary routes ignore it; high-risk routes fail closed (503) when it is older than one token lifetime plus clock tolerance (5 minutes 30 seconds)</td><td>Ordinary routes already accept up to 5 minutes of revocation delay; high-risk routes chose not to</td></tr>
+<tr><th>Introspection (billing, Stage 10)</th><td>No answer about whether the token is active</td><td>Fail closed with 503 and <code>Retry-After</code>; circuit breaker at 300 ms</td><td>Billing changes are high value and can wait</td></tr>
+<tr><th>Token endpoint (refresh)</th><td>No new access tokens</td><td>Client keeps cached data read-only and retries with backoff; no local extension of expiry</td><td>Extending tokens locally would bypass revocation and DPoP binding checks at the issuer</td></tr>
+<tr><th>Login (authorization endpoint)</th><td>Nobody new can sign in</td><td>Status page; existing web sessions continue; break-glass accounts for workspace admins as in <x-ref to="provisioning-and-linking"></x-ref></td><td>A fallback login path would be a second, less defended identity system</td></tr>
+<tr><th>DPoP <code>jti</code> cache</th><td>Per-instance memory, so no outage mode</td><td>Not applicable</td><td>Kept local on purpose (ADR-TOKENS-DPOP)</td></tr>
+</tbody>
+</table>
+<p><span class="claim trade">Trade-off</span> “Fail closed” is not automatically the secure answer: a dependency that fails closed on information that was harmless when stale only buys downtime, and a design whose outage mode rejects everyone invites the emergency patch that disables the check entirely. “Fail open” is not automatically the available answer: failing open on revocation hands an attacker a switch, because causing the dependency to time out is often easier than stealing a fresh credential. The question to ask of each dependency is what an attacker gains from its absence.</p>
+
+<div class="dtree">
+<h4>What should this check do when its dependency is unavailable?</h4>
+<script type="application/json">{"start":"a","nodes":{"a":{"q":"What does the dependency provide?","opts":[["Keys used to verify signatures","r1"],["Revocation or token status","b"],["New tokens or new logins","r4"]]},"b":{"q":"Would acting on a revoked credential here cause serious, hard-to-reverse harm (exports, payments, admin grants)?","opts":[["Yes","r2"],["No, and the route already tolerates the token lifetime as revocation delay","r3"]]},"r1":{"r":"Keep using the last-known-good keys","body":"<p>A stale public key cannot accept a forgery. Refuse to start without keys, alert on staleness, and remove a key only on an explicit distrust push. Never skip signature verification.</p>"},"r2":{"r":"Fail closed with 503 and Retry-After","body":"<p>Bound the staleness you accept (WorkSphere: 5 minutes for the revoked list), use a short timeout and a circuit breaker, and show users a clear temporary error. Revisit if the dependency’s availability makes the feature unusable.</p>"},"r3":{"r":"Proceed on the signed claims, and log it","body":"<p>The route already accepts revocation delay equal to the access token lifetime. Record that the check was skipped so the incident timeline is honest.</p>"},"r4":{"r":"Degrade, do not invent","body":"<p>Keep existing sessions, serve cached data read-only, retry with backoff. Do not extend token lifetimes locally or add a fallback login path; use break-glass accounts for administrators.</p>"}}}</script>
+<p class="dt-static">Keys: keep the last-known-good set and never skip verification. Revocation data: fail closed where acting on a revoked credential does serious harm, otherwise proceed on signed claims and log it. Token issuance and login: degrade with cached data and existing sessions, never invent tokens or a second login path.</p>
+</div>
+
+<div class="mcq" data-qid="key-rotation-q3" data-answer="c">
+<p class="mcq-q">An engineer proposes that if the revoked-subjects list cannot be refreshed, the export endpoint should allow requests “so customers are not blocked”. What is the strongest objection?</p>
+<ol class="mcq-opts">
+<li data-key="a">The list is only 60 seconds old at most, so it is never stale.<span class="why">The 60 seconds is its refresh interval when the identity provider is up. During an outage it grows without limit.</span></li>
+<li data-key="b">Exports are rarely used, so blocking them costs nothing.<span class="why">Customers do care about exports. The objection is about what failing open gives an attacker, not about usage.</span></li>
+<li data-key="c">The list exists for the case where a credential is in the wrong hands, and an attacker who can disrupt the list’s source can then export with a revoked credential.<span class="why">Right. Failing open converts an availability problem into a revocation bypass, on exactly the route where revocation was judged worth extra machinery.</span></li>
+<li data-key="d">Failing open is forbidden by RFC 9700.<span class="why">RFC 9700 does not mandate a fail mode. This is a design decision, which is why it is recorded in an ADR.</span></li>
+</ol>
+</div>
+
+<h2 id="decision">WorkSphere’s decisions</h2>
+<p>The alternatives Daniel asked to see: never rotate (no work, no practice, and an undetected leak lasts forever); rotate yearly by hand (inside NIST’s range, but the runbook is rediscovered each time); rotate every 90 days with the four-step protocol and a standby key (chosen); and moving every API to introspection so rotation stops mattering (removes the cache problem by putting the identity provider on the path of 2,000 requests a second, which the outage analysis rules out).</p>
+<div class="note brief"><p><span class="label">ADR-TOKENS-KEYS: Signing-key rotation.</span> <b>Context:</b> one ES256 signing key, <code>ws-2026-10</code>, in the KMS; verifiers cache the key set for up to 70 minutes across two layers; tokens signed with the key are accepted for up to 10 minutes after signing (ID tokens at the callback). <b>Decision:</b> rotate every 90 days; the next key is published as a standby immediately after each switch, so it has been cached for months when it is needed; switch only when synthetic checks through the CDN and per-instance metrics show the new <code>kid</code> everywhere, and never earlier than 71 minutes after publication; retire the old key no earlier than 15 minutes after the switch (10 minutes plus tolerance, rounded up), then destroy it; every verifier keeps a last-known-good set and accepts a signed “distrust kid” push; the emergency runbook is rehearsed once a quarter in staging. First rotation: <code>ws-2026-10</code> to <code>ws-2027-01</code> in January, with <code>ws-2027-04</code> published as standby the same day. <b>Consequences:</b> scheduled rotation causes no errors; an emergency switch needs no cache wait; withdrawing a key depends on the push reaching every verifier; each emergency forces a refresh of every live token. <b>Revisit when:</b> a verifier outside WorkSphere’s control (a partner, an edge function) starts validating these tokens, the cache layers change, or a long-lived JWT is ever signed with this key.</p></div>
+<div class="note brief"><p><span class="label">ADR-TOKENS-OUTAGE: Behavior when the identity provider is unavailable.</span> <b>Context:</b> the identity provider is now on the critical path of login and refresh; local validation removes it from the request path only. <b>Decision:</b> local validation with last-known-good keys for all API requests; high-risk routes fail closed when the revoked-subjects list is older than one token lifetime plus clock tolerance (5 minutes 30 seconds); billing introspection (Stage 10) fails closed with a 300 ms timeout and a circuit breaker; no client or server extends token lifetimes during an outage; the mobile app degrades to read-only cached data; the web app keeps its sessions and degrades features that call the API. <b>Consequences:</b> an identity provider outage becomes a mobile outage within 5 minutes and a partial web outage, which matches the identity provider’s availability target and is stated to customers; no outage disables revocation. <b>Revisit when:</b> the identity provider’s measured availability falls below the product’s target, customers require offline mobile use, or access-token lifetimes change.</p></div>
+<p><b>When the choice would differ.</b> A product whose clients must keep working through identity provider outages (field workers, point of sale) would choose longer access tokens with sender-constraining and accept the revocation delay, or run the identity provider in several regions. A system with a single, internal resource server and low traffic might introspect every request, accept the shared fate, and never think about key caches. A team whose verifiers include third parties it cannot push to would publish further ahead and treat key compromise as an incident with a much longer exposure window.</p>
+
+<div class="exercise" data-best="c">
+<h4>Billing’s availability budget</h4>
+<p>In Stage 10 billing becomes its own service. The identity provider has a 99.9 percent availability target. Billing must meet 99.95 percent for reads (invoices, plan details) and accepts lower availability for changes (payment method, plan upgrades), which customers can retry. Nina wants a disabled admin to be unable to change payment details within a minute of disablement. Choose billing’s token validation.</p>
+<ol class="ex-options">
+<li data-key="a">Introspect every request, fail closed.<div class="ex-note">Revocation is immediate for everything, but billing reads can never be more available than the identity provider: 99.9 percent at best, below the 99.95 percent target. Adds a network call to every request.</div></li>
+<li data-key="b">Local validation only, like the main API.<div class="ex-note">Meets the read target, but a disabled admin could change payment details for up to 5 minutes, and longer if the revoked list is not consulted. Fails Nina’s requirement.</div></li>
+<li data-key="c">Local validation for reads; introspection for changes, failing closed, with a 300 ms timeout and circuit breaker.<div class="ex-note">Reads depend only on billing and cached keys. Changes see revocation at once and fail closed during an identity provider outage, which the requirement allows. Two validation paths to test.</div></li>
+<li data-key="d">Introspect every request, but fail open if the identity provider does not answer.<div class="ex-note">Meets availability on paper, and disables revocation exactly when an attacker floods or disrupts the identity provider.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>It puts each requirement where it applies. Reads get local validation and an availability ceiling set by billing itself. Changes get immediate revocation, and the cost, unavailability during an identity provider outage, lands on operations that customers can retry. Assumption: the routes are cleanly split into reads and changes, and the split is enforced by the router, not left to each handler.</p>
+<h5>When this changes</h5>
+<p>If the identity provider becomes multi-region with a higher target than billing’s, option A becomes viable and simpler. If changes must also meet 99.95 percent, introspection must go and the revocation requirement must be met another way, for example a pushed revocation stream with a staleness bound, failing closed only when the stream is stale.</p>
+<h5>Common interview mistakes</h5>
+<p>Multiplying availabilities without noticing that a dependency on every request caps the service at the dependency’s figure; proposing fail-open as the availability fix; forgetting that local validation still loses users when they cannot refresh.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I’d split by operation. Reads validate JWTs locally with last-known-good keys, so their availability is billing’s own. Payment changes introspect, so a disabled admin is stopped at once, and they fail closed with a short timeout and a circuit breaker, because a retryable error is better than a revocation bypass. I wouldn’t fail open anywhere: that turns an outage into an attacker’s switch.”</p></div>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="keys-and-jwks"></x-ref>: key sets, <code>kid</code> lookup and the refetch-on-unknown-kid rule this chapter times.</li>
+<li><x-ref to="what-a-token-is"></x-ref>: local validation versus introspection, first compared for latency and revocation.</li>
+<li><x-ref to="jwt-jws-jwe"></x-ref>: the verification options that the key resolver plugs into.</li>
+<li><x-ref to="refresh-and-revocation"></x-ref>: the revoked-subjects list and refresh families, which a key compromise does not touch.</li>
+<li><x-ref to="authorization-decisions"></x-ref>: fail open versus fail closed for authorization data.</li>
+<li><x-ref to="credential-compromise"></x-ref>: the incident playbook that decides when rotating keys is justified.</li>
+<li><x-ref to="testing-and-observability"></x-ref>: rotation tests, outage drills and the metrics that make propagation visible.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>Rotate in four steps: publish the new public key, wait until no cache can hold the old set, switch signing, and retire the old key after the longest acceptance of anything it signed plus clock tolerance.</li>
+<li>The cache wait is the sum of every layer, including HTTP caches the refetch-on-unknown-kid rule reads through. WorkSphere’s is 70 minutes, not 10.</li>
+<li>Keep the old key published until it is safe to remove it; that is also what makes rolling back a bad switch safe.</li>
+<li>Publish the next key as a standby right after each switch, so an emergency switch needs no wait.</li>
+<li>A compromised key cannot be revoked token by token. Stop the signing, switch to the standby, push “distrust this kid” to every verifier, absorb the refresh spike, and find forged tokens by comparing accepted <code>jti</code> values with the issuance log.</li>
+<li>Local validation removes the identity provider from the request path, not from the token lifecycle: with 5-minute tokens an outage still ends mobile access within 5 minutes.</li>
+<li>Decide fail modes per dependency by what an attacker gains from its absence: keep stale keys, fail closed on stale revocation for high-risk routes, never skip verification, never invent tokens.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why is it safe to keep using a key set fetched hours ago, but not safe to accept tokens whose signature could not be checked?</summary><p>A stale set contains public keys that were correct when fetched, and a public key can only verify signatures made with its private key. Staleness can make the API reject tokens signed with a newer key, never accept a forgery. Skipping verification accepts whatever claims anyone writes.</p></details>
+<details><summary>The CDN in front of the identity provider is replaced by one that ignores <code>Cache-Control</code> and caches everything for 24 hours. What changes in the rotation schedule?</summary><p>The worst-case cache sum becomes 24 hours plus 10 minutes, so the switch must wait at least that long after publication (or the key set must be excluded from that CDN, or purged on publication). Emergency switches are unaffected as long as a standby key was published more than a day earlier, but withdrawing a compromised key now depends entirely on the purge and the push.</p></details>
+<details><summary>Why does WorkSphere not simply sign with both keys during the overlap?</summary><p>A JWS compact token carries one signature and one <code>kid</code>. Overlap is handled on the verifier side, by publishing both public keys, not on the signer side. Signing with the new key early is exactly the failure the protocol avoids.</p></details>
+<details><summary>An API instance cold-starts during an identity provider outage and cannot fetch keys. Should it serve traffic using keys baked into its image?</summary><p>WorkSphere says no: it stays out of rotation until the first fetch succeeds. Keys baked into an image may include a key that was distrusted after the image was built, and such an instance would never receive the emergency push. Running instances keep serving with their in-memory sets, so capacity drops but correctness does not.</p></details>
+<details><summary>During an emergency rotation, mobile traffic to the token endpoint jumps tenfold. Is that a sign the rotation went wrong?</summary><p>No, it is the expected cost: every live access token was signed with the withdrawn key, so every active client refreshes at once. It becomes a problem only if the token endpoint cannot absorb it, which is why the runbook includes load testing that endpoint in advance.</p></details>
+<details><summary>Why can introspection-based APIs ignore key rotation, and what do they give up for it?</summary><p>The identity provider checks its own signatures, or looks up opaque tokens, so verifiers never cache keys. They give up availability and latency: every request depends on the identity provider, so the API can never be more available than it, and each request pays a network round trip.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>OpenID Foundation, <a href="https://openid.net/specs/openid-connect-core-1_0.html">OpenID Connect Core 1.0</a>, §10.1 (signing, <code>kid</code> when several keys) and §10.1.1 (rotation of asymmetric signing keys).</li>
+<li>OpenID Foundation, <a href="https://openid.net/specs/openid-connect-discovery-1_0.html">OpenID Connect Discovery 1.0</a>, §3: <code>jwks_uri</code>.</li>
+<li>Michael Jones, <a href="https://www.rfc-editor.org/rfc/rfc7517">RFC 7517: JSON Web Key (JWK)</a>, May 2015. The <code>kid</code> parameter and its use during key rollover.</li>
+<li>Elaine Barker, <a href="https://doi.org/10.6028/NIST.SP.800-57pt1r5">NIST SP 800-57 Part 1 Rev. 5: Recommendation for Key Management</a>, May 2020. Cryptoperiods, §5.3 and Table 1.</li>
+<li>Torsten Lodderstedt, John Bradley, Andrey Labunets and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025.</li>
+<li>Filip Skokan, <a href="https://github.com/panva/jose">jose</a>: <code>createRemoteJWKSet</code> (<code>cacheMaxAge</code>, <code>cooldownDuration</code>, <code>timeoutDuration</code>) and <code>createLocalJWKSet</code>. Behavior read from the source, checked October 2026.</li>
+<li>Roy Fielding, Mark Nottingham and Julian Reschke, <a href="https://www.rfc-editor.org/rfc/rfc9111">RFC 9111: HTTP Caching</a>, June 2022. <code>max-age</code> and shared caches.</li>
+</ol></section>

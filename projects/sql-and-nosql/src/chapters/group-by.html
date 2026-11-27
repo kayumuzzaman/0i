@@ -1,0 +1,376 @@
+<!--meta
+{ "description": "How GROUP BY turns many rows into a few: count, sum and average, what NULL does to them, grouping by month, WHERE versus HAVING, FILTER, and how a join can quietly inflate every total. With queries you can run.",
+  "lede": "The owner of Jhuri wants three numbers every Monday: revenue by month, best sellers, orders by status. You cannot get them from a list of rows. This chapter shows how aggregates and GROUP BY collapse rows into summaries, and where NULLs, joins and misplaced filters make a summary wrong without any error.",
+  "level": "Basic",
+  "updated": "2026-11-16" }
+-->
+
+<h2 id="why">One number from many rows</h2>
+<p>Every query so far returned rows: one result row per table row, or per pair of rows. Reports work the other way. The owner does not want 47 order lines; she wants “how many units did we sell, and for how much”. An <dfn>aggregate function</dfn> takes many rows and returns one value: <code>count</code>, <code>sum</code>, <code>avg</code>, <code>min</code>, <code>max</code>.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="The whole order_items table in one row">
+SELECT count(*)                    AS lines,
+       sum(quantity)               AS units,
+       sum(quantity * unit_price)  AS revenue,
+       min(unit_price)             AS cheapest,
+       max(unit_price)             AS dearest,
+       round(avg(unit_price), 1)   AS avg_price
+FROM order_items;
+</pre>
+
+<p>47 rows went in and one row came out. Look at <code>revenue</code>: an aggregate can take an expression, here quantity times the price paid. This includes the two cancelled orders; later sections remove them. Without <code>GROUP BY</code>, the whole table (after <code>WHERE</code>) is one group, so a query that mixes aggregates and plain columns, such as <code>SELECT name, count(*) FROM customers</code>, is an error: there is one count but twelve names.</p>
+
+<h2 id="counting">Counting rows, values and distinct values</h2>
+<p>Marketing asks how many customers Jhuri has, how many left a phone number, and in how many cities. Three questions, and three ways of counting.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Three kinds of count">
+SELECT count(*)             AS customers,
+       count(phone)         AS with_phone,
+       count(DISTINCT city) AS cities
+FROM customers;
+</pre>
+
+<table>
+<thead><tr><th>Form</th><th>Counts</th><th>Jhuri</th></tr></thead>
+<tbody>
+<tr><td><code>count(*)</code></td><td>Rows</td><td class="r">12</td></tr>
+<tr><td><code>count(phone)</code></td><td>Rows where <code>phone</code> is not <code>NULL</code></td><td class="r">9</td></tr>
+<tr><td><code>count(DISTINCT city)</code></td><td>Different non-<code>NULL</code> values</td><td class="r">5</td></tr>
+</tbody>
+</table>
+
+<p>Customers 3, 7 and 12 have no phone, so <code>count(phone)</code> is 9, not 12. This is the rule for <code>count(column)</code>, <code>sum</code>, <code>avg</code>, <code>min</code> and <code>max</code>: <b>a <code>NULL</code> input is skipped</b>. It is not treated as zero, and that matters most for <code>avg</code>.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="What NULL does to count, sum and avg">
+SELECT count(*) AS rows_in,
+       count(x) AS counted,
+       sum(x)   AS total,
+       avg(x)   AS average
+FROM (VALUES (5), (4), (NULL), (NULL)) AS t(x);
+</pre>
+
+<p>Think of four reviewers, two of whom did not rate. The average is 4.5 (9 divided by the 2 ratings that exist), not 2.25. That is usually what you want, but you should know it happened. If a missing value should count as zero, say so: <code>avg(COALESCE(x, 0))</code>.</p>
+<p>The other surprise is an empty input. Counting nothing gives 0, but summing or averaging nothing gives <code>NULL</code>, because there is no value to report. Jhuri has no chargebacks, so:</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Sum of no rows">
+SELECT sum(amount)                AS total,
+       coalesce(sum(amount), 0)   AS total_or_zero,
+       count(*)                   AS payments
+FROM payments
+WHERE status = 'chargeback';
+</pre>
+
+<p>Change <code>'chargeback'</code> to <code>'refunded'</code> and run it again. A dashboard tile that prints “NULL” (or a program that crashes on <code>null + 1</code>) on a quiet day comes from forgetting this. Wrap the sum in <code>COALESCE</code> when the reader expects a number.</p>
+
+<div class="mcq" data-qid="group-by-q1" data-answer="c">
+<p class="mcq-q">Jhuri has 30 orders. Only the 23 delivered ones have a <code>delivered_at</code> time. What do <code>count(*)</code>, <code>count(delivered_at)</code> and <code>avg(delivered_at - placed_at)</code> do with the 7 orders that have none?</p>
+<ol class="mcq-opts">
+<li data-key="a">They return 30, 30 and an error.<span class="why">Only <code>count(*)</code> is 30. <code>count(delivered_at)</code> skips <code>NULL</code>, and <code>avg</code> does not fail on <code>NULL</code>.</span></li>
+<li data-key="b">They return 23, 23 and 23.<span class="why"><code>count(*)</code> counts rows whatever their values, so it counts all 30. Only the other two ignore the 7 rows.</span></li>
+<li data-key="c">They return 30, 23, and an average over the 23 delivered orders only.<span class="why">Right. A subtraction with <code>NULL</code> gives <code>NULL</code>, and <code>avg</code> skips <code>NULL</code> inputs, so the 7 undelivered orders are left out instead of counted as zero days.</span></li>
+<li data-key="d">They return 30, 30 and 0 for the 7 orders.<span class="why"><code>NULL</code> is not turned into zero by an aggregate. It is skipped.</span></li>
+</ol>
+</div>
+
+<h2 id="group">GROUP BY: one row per group</h2>
+<p>The owner’s first question: how many orders are in each status? Without <code>GROUP BY</code> you would run one query per status. With it, the database does the splitting.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Orders by status">
+SELECT status, count(*) AS orders
+FROM orders
+GROUP BY status
+ORDER BY orders DESC, status;
+</pre>
+
+<p><code>GROUP BY status</code> sorts the rows into piles: all rows with the same <code>status</code> go into one <dfn>group</dfn>. The column that decides the piles is the <dfn>grouping key</dfn>. Then each aggregate runs once per group, and the query returns one row per group. The figure shows it on six orders grouped by <code>ship_city</code>.</p>
+
+<script type="text/x-rows" data-id="fig-group" data-title="Six orders collapse into three groups" data-caption="Rows with the same ship_city go into one group, and each group becomes exactly one result row. The aggregates are computed over the rows of that group only.">
+table rows "orders": id | ship_city | total
+1001 | Dhaka | 990
+1002 | Chattogram | 1650
+1003 | Sylhet | 4650
+1004 | Dhaka | 720
+1005 | Dhaka | 3200
+1010 | Chattogram | 4200
+
+result out "SELECT ship_city, count(*), sum(total)": ship_city | count | sum
+Dhaka | 3 | 4910
+Chattogram | 2 | 5850
+Sylhet | 1 | 4650
+
+layout: rows | out
+step rows.* || GROUP BY ship_city reads every order and files it under its city. There are three different cities, so there will be three groups. ## Groups: 3; Rows read: 6; Rows out: 0
+step +rows.1 +rows.4 +rows.5 -> out.1 || The three Dhaka orders form one group. count(*) is 3 and the sum of their totals is 990 + 720 + 3200 = 4,910. One result row. ## Groups done: 1; Rows out: 1
+step +rows.2 +rows.6 -> out.2 || The two Chattogram orders form the second group: count 2, sum 1,650 + 4,200 = 5,850. ## Groups done: 2; Rows out: 2
+step +rows.3 -> out.3 || Sylhet has one order, so its group has one row: count 1, sum 4,650. A group can be as small as one row. ## Groups done: 3; Rows out: 3
+</script>
+
+<p>The result has one row per group, so each column must have one value per group. That is the rule PostgreSQL enforces: <b>every column in the select list is either a grouping column or inside an aggregate</b>. Try to add a column that varies inside a group:</p>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-kind="flawed" data-title="A column that is neither grouped nor aggregated">
+SELECT status, ship_city, count(*) AS orders
+FROM orders
+GROUP BY status;
+</pre>
+
+<p>The 23 delivered orders ship to several different cities, and the result has room for only one <code>ship_city</code> per status. The database refuses to pick one for you. Press <b>Edit</b> and add <code>ship_city</code> to <code>GROUP BY</code>: now each (status, city) pair is its own group, and you get more rows.</p>
+<p>PostgreSQL makes one exception. If you group by a table’s primary key, you may select that table’s other columns too, because the key already fixes them (<code>GROUP BY p.id</code> lets you select <code>p.name</code>). Later queries here still write both, which also works in every other database.</p>
+
+<aside class="sn"><b>MySQL and SQLite</b><p>Some databases accept the flawed query above and return an arbitrary city per group, or a configurable setting decides. Code written there can fail on PostgreSQL, and a silent arbitrary value is worse than an error. Treat the rule above as the rule everywhere.</p></aside>
+
+<h2 id="month">Grouping by an expression: revenue by month</h2>
+<p>The grouping key does not have to be a column. The owner wants revenue by month, and no column holds a month, but <code>to_char(placed_at, 'YYYY-MM')</code> turns a timestamp into the text <code>2026-07</code>. Revenue needs the order lines, so there is a join as well, and cancelled orders are not revenue.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Revenue by month, cancelled orders excluded">
+SELECT to_char(o.placed_at, 'YYYY-MM')                   AS month,
+       count(DISTINCT o.id)                              AS orders,
+       sum(oi.quantity * oi.unit_price)                  AS revenue,
+       round(sum(oi.quantity * oi.unit_price)::numeric
+             / count(DISTINCT o.id))                     AS avg_order
+FROM orders AS o
+JOIN order_items AS oi ON oi.order_id = o.id
+WHERE o.status <> 'cancelled'
+GROUP BY to_char(o.placed_at, 'YYYY-MM')
+ORDER BY month;
+</pre>
+
+<p>These are the Monday numbers: 14,460, 38,870, 26,110 and 38,410 taka. Three details. First, the expression in <code>GROUP BY</code> is the same expression as in the select list; PostgreSQL also accepts <code>GROUP BY 1</code> (the first select column) or the alias <code>month</code>, which is shorter but harder to read after you add a column. Second, <code>count(DISTINCT o.id)</code> counts orders, not lines: the join gave each order several rows, and <code>count(*)</code> would count lines. Third, <code>avg_order</code> is revenue divided by orders, the average value of an order.</p>
+<p>Instead of text you can use <code>date_trunc('month', o.placed_at)</code>, which returns the first instant of the month as a real timestamp, so it sorts and compares as a date. For a <code>timestamptz</code> it cuts at midnight in the session’s time zone, which this book sets to Asia/Dhaka, so the months are Dhaka months. Try replacing <code>to_char(…)</code> with it in both places.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> A monthly bank statement summary is this query: all transactions of the month, grouped by category, with a sum per category and a count. So is the “this month” tile on an analytics dashboard, or a ride-hailing app’s weekly earnings screen. Behind each tile, the database collapsed thousands of rows into a handful.</p></div>
+
+<h2 id="having">WHERE filters rows, HAVING filters groups</h2>
+<p>Which customers have placed at least four orders? That is a condition on a count, and a count exists only after grouping. Putting it in <code>WHERE</code> fails, because <code>WHERE</code> runs before any group exists.</p>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-kind="flawed" data-title="An aggregate in WHERE">
+SELECT customer_id, count(*) AS orders
+FROM orders
+WHERE count(*) >= 4          -- ✗ no groups exist yet
+GROUP BY customer_id;
+</pre>
+
+<p>The condition on the groups goes in <dfn>HAVING</dfn>, a filter that runs after grouping and removes whole groups.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Customers with at least four orders">
+SELECT customer_id, count(*) AS orders
+FROM orders
+GROUP BY customer_id
+HAVING count(*) >= 4
+ORDER BY orders DESC, customer_id;
+</pre>
+
+<p>Three customers qualify. But one of Farhana’s four orders, 1006, was cancelled, and the owner does not count it. A condition on <em>rows</em> (“not cancelled”) belongs in <code>WHERE</code>, so that cancelled rows never reach a group.</p>
+
+<div class="mcq predict" data-qid="group-by-p1" data-answer="b">
+<p class="mcq-q">Before you run it: add <code>WHERE status &lt;&gt; 'cancelled'</code> before <code>GROUP BY</code> in the query above. How many customers still have at least four orders?</p>
+<ol class="mcq-opts">
+<li data-key="a">Still 3.<span class="why">Only if the cancelled orders belonged to customers with more than four orders. Look at whose orders 1006 and 1015 are.</span></li>
+<li data-key="b">2.<span class="why">Right. Farhana has four orders, one of them cancelled, so she drops to three and her group fails the <code>HAVING</code>. Nusrat’s cancelled order 1015 does not matter, since she had three orders to begin with.</span></li>
+<li data-key="c">1.<span class="why">Ayesha (5 orders) and Tanvir (4) have no cancelled orders, so both stay.</span></li>
+<li data-key="d">0.<span class="why">Removing rows can only lower counts. Two customers have all their orders intact and remain above the threshold.</span></li>
+</ol>
+</div>
+
+<pre data-lang="sql" data-run="shop" data-title="Cancelled orders removed first, then groups filtered">
+SELECT customer_id, count(*) AS orders
+FROM orders
+WHERE status <> 'cancelled'
+GROUP BY customer_id
+HAVING count(*) >= 4
+ORDER BY orders DESC, customer_id;
+</pre>
+
+<script type="text/x-rows" data-id="fig-where-having" data-title="WHERE removes rows, then HAVING removes groups" data-caption="The query is WHERE status is not cancelled, GROUP BY customer_id, HAVING count(*) at least 3. WHERE acts on single rows before the piles exist; HAVING looks at each finished pile.">
+table orders: id | customer_id | status
+1001 | 1 | delivered
+1002 | 2 | delivered
+1004 | 1 | delivered
+1006 | 5 | cancelled
+1009 | 5 | delivered
+1011 | 1 | delivered
+1017 | 5 | delivered
+
+result out "Result": customer_id | orders
+1 | 3
+
+layout: orders | out
+step -orders.4 || WHERE runs first and tests one row at a time. Order 1006 is cancelled, so it is removed before grouping. Six rows remain. ## Rows left: 6; Groups: 0
+step orders.1 orders.3 orders.6 || GROUP BY customer_id: customer 1 has three rows left, orders 1001, 1004 and 1011. ## Rows left: 6; Groups: 1
+step orders.2 || Customer 2 has one row left. ## Rows left: 6; Groups: 2
+step orders.5 orders.7 || Customer 5 has two rows left. Counted with the cancelled order it would have been three, enough to pass. ## Rows left: 6; Groups: 3
+step +orders.1 +orders.3 +orders.6 -> out.1 || HAVING count(*) >= 3 now looks at each group. Customer 1 has 3 and passes, so its single result row is produced. ## Groups kept: 1
+step !orders.2 !orders.5 !orders.7 || Customers 2 and 5 have 1 and 2 rows. Their groups fail the test and disappear, whole. ## Groups kept: 1
+</script>
+
+<table>
+<thead><tr><th></th><th><code>WHERE</code></th><th><code>HAVING</code></th></tr></thead>
+<tbody>
+<tr><td>Runs</td><td>Before grouping</td><td>After grouping</td></tr>
+<tr><td>Removes</td><td>Rows</td><td>Whole groups</td></tr>
+<tr><td>Can use aggregates</td><td>No (error)</td><td>Yes</td></tr>
+<tr><td>Changes what the aggregates see</td><td>Yes: removed rows are not counted or summed</td><td>No: aggregates are already computed</td></tr>
+<tr><td>Use it for</td><td>“Only orders that are not cancelled”</td><td>“Only customers with at least 4 orders”</td></tr>
+</tbody>
+</table>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Putting a row condition in <code>HAVING</code> because it “works”. <code>HAVING customer_id = 5</code> returns the right row, but it reads as a test on groups when it is a test on rows, and the next editor will look for an aggregate that is not there. A condition on an ungrouped column, <code>HAVING status &lt;&gt; 'cancelled'</code>, is an error, because a group has many statuses. If it does not mention an aggregate, it belongs in <code>WHERE</code>.</p></div>
+
+<div class="mcq" data-qid="group-by-q2" data-answer="d">
+<p class="mcq-q">You want the cities whose delivered orders total more than 10,000 taka. Where does <code>status = 'delivered'</code> go, and where does <code>sum(…) &gt; 10000</code> go?</p>
+<ol class="mcq-opts">
+<li data-key="a">Both in <code>HAVING</code>.<span class="why"><code>status</code> is not grouped, so <code>HAVING status = 'delivered'</code> is an error.</span></li>
+<li data-key="b">Both in <code>WHERE</code>.<span class="why">The sum does not exist until after grouping, so <code>WHERE</code> rejects it.</span></li>
+<li data-key="c">The status in <code>HAVING</code>, the sum in <code>WHERE</code>.<span class="why">Reversed: this gets the error twice.</span></li>
+<li data-key="d">The status in <code>WHERE</code>, the sum in <code>HAVING</code>.<span class="why">Right. The first is a test on each row and decides what gets summed. The second is a test on each finished group.</span></li>
+</ol>
+</div>
+
+<h2 id="filter">Several counts in one pass: FILTER and CASE</h2>
+<p>The owner wants one row per month with the number of orders, how many were delivered and how many cancelled. She could run three queries with three <code>WHERE</code>s. A <dfn>FILTER clause</dfn> lets one query do it: it limits one aggregate to the rows that satisfy a condition, while the other aggregates still see all rows of the group.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Orders, delivered and cancelled, per month">
+SELECT to_char(placed_at, 'YYYY-MM')                                AS month,
+       count(*)                                                     AS orders,
+       count(*) FILTER (WHERE status = 'delivered')                 AS delivered,
+       count(*) FILTER (WHERE status = 'cancelled')                 AS cancelled,
+       sum(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END)        AS cancelled_case
+FROM orders
+GROUP BY to_char(placed_at, 'YYYY-MM')
+ORDER BY month;
+</pre>
+
+<p>The last column is the older way to say the same thing, which works in every database: a <code>CASE</code> that gives 1 for matching rows and 0 for the rest, summed. <code>count(CASE WHEN … THEN 1 END)</code> is a variant that relies on <code>CASE</code> returning <code>NULL</code> when nothing matches and on <code>count</code> skipping <code>NULL</code>. Prefer <code>FILTER</code> in PostgreSQL: it says what it means. October shows 7 orders and 2 delivered: the other five are not delivered yet, which is why “delivered” is a different number from “not cancelled”.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> An admin screen that shows “Orders: 128 · Shipped: 90 · Returned: 4” above a table is a single pass like this. One query that reads the table once is cheaper and gives consistent numbers than four counts run at four slightly different moments.</p></div>
+
+<h2 id="join">Grouping after a join</h2>
+<p>Marketing wants every customer with their number of orders and total spend, including the customers who have never ordered. Start with the counting trap. <code>customers LEFT JOIN orders</code> gives Shirin and Joy one row each, full of <code>NULL</code>s (see <x-ref to="joins#left"></x-ref>). What does <code>count(*)</code> say?</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="count(*) counts the NULL row too">
+SELECT c.id, c.name,
+       count(*)    AS wrong_count,      -- ✗ counts the placeholder row
+       count(o.id) AS orders            -- ✓ counts real orders only
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.id
+WHERE c.id >= 9
+GROUP BY c.id, c.name
+ORDER BY c.id;
+</pre>
+
+<p>Shirin and Joy show one order each, and they have none. <code>count(*)</code> counts rows, and the left join did produce a row for them. <code>count(o.id)</code> counts non-<code>NULL</code> order ids, and an id is never <code>NULL</code> in a real order, so it counts zero for them. When you group after a left join, count a column of the table that may be missing.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Using <code>count(*)</code> after a <code>LEFT JOIN</code>. The report looks fine, since most customers have orders, and the zero-order customers quietly show 1. The same happens when a cancelled filter goes in <code>WHERE</code> instead of <code>ON</code>: the customers you wanted to keep are removed (<x-ref to="joins#on-where"></x-ref>).</p></div>
+
+<p>Now the report. The cancelled filter describes which orders match, so it goes in <code>ON</code>. Spend needs the lines, so there is a second join, and each order now appears once per line. That is why the count is <code>count(DISTINCT o.id)</code>.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Orders and spend per customer, including those with none" data-max="12">
+SELECT c.id, c.name,
+       count(DISTINCT o.id)                          AS orders,
+       coalesce(sum(oi.quantity * oi.unit_price), 0) AS spend
+FROM customers AS c
+LEFT JOIN orders AS o       ON o.customer_id = c.id AND o.status <> 'cancelled'
+LEFT JOIN order_items AS oi ON oi.order_id = o.id
+GROUP BY c.id, c.name
+ORDER BY spend DESC, c.id;
+</pre>
+
+<p>Farhana is first with 32,450 over three orders, and Shirin and Joy are last with 0 and 0: <code>sum</code> of their <code>NULL</code> rows is <code>NULL</code>, which <code>COALESCE</code> turns into 0. Replace <code>count(DISTINCT o.id)</code> with <code>count(o.id)</code> to see what the join does without it: Farhana “has” seven orders, one per line.</p>
+
+<h3 id="fan-out">When two child tables multiply each other</h3>
+<p>Here the multiplication was harmless, because the sum over lines is correct and only the count needed <code>DISTINCT</code>. It stops being harmless when a second child table joins in. <x-ref to="joins#fan-out"></x-ref> showed order 1017, with three lines and two payments, becoming six rows. Finance asks for the amount charged per order:</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="Sums over two joined child tables">
+SELECT o.id,
+       sum(oi.quantity * oi.unit_price) AS items_total,    -- ✗ repeated per payment
+       sum(p.amount)                    AS payments_total, -- ✗ repeated per line
+       sum(DISTINCT p.amount)           AS distinct_patch
+FROM orders AS o
+JOIN order_items AS oi ON oi.order_id = o.id
+JOIN payments    AS p  ON p.order_id = o.id
+WHERE o.id IN (1011, 1017)
+GROUP BY o.id
+ORDER BY o.id;
+</pre>
+
+<p>Order 1011 (3 lines, 1 payment of 1,870) reports 5,610 in payments. Order 1017 (worth 5,350) reports 10,700 in items and 32,100 in payments. The <code>DISTINCT</code> patch happens to give the right answer for 1017, but only because its two payments have the same amount. <code>sum(DISTINCT …)</code> adds each different <em>value</em> once, not each different <em>row</em>. Over all captured payments:</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="DISTINCT merges payments that look alike">
+SELECT sum(amount)          AS correct,
+       sum(DISTINCT amount) AS distinct_values_only,    -- ✗ two orders of 3,200 count once
+       count(*)             AS payments,
+       count(DISTINCT amount) AS different_amounts
+FROM payments
+WHERE status = 'captured';
+</pre>
+
+<p>Orders 1005 and 1019 both cost 3,200, and orders 1003 and 1026 both cost 4,650, so each of those amounts is added once. The patch is wrong by 7,850 taka. The cure is the one from the joins chapter: summarize each child table to one row per order in a derived table (a subquery in <code>FROM</code>, see <x-ref to="subqueries-ctes"></x-ref>), then join the summaries. A sum over one row per order cannot be multiplied.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Fixing an inflated total with <code>DISTINCT</code> inside the aggregate. It works on the test order and fails on the order where two lines cost the same. Count rows in the joined result before you trust a sum: if it is larger than the number of rows you meant to add, fix the join, not the aggregate.</p></div>
+
+<h2 id="report">The owner’s Monday report</h2>
+<p>Revenue by month is above. Orders by status is the first <code>GROUP BY</code>. The third number is best sellers: units per product, cancelled orders excluded. Several products tie, which is why the sort has a tie-breaker.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Best sellers by units sold">
+SELECT p.id, p.name, sum(oi.quantity) AS units
+FROM order_items AS oi
+JOIN products AS p ON p.id = oi.product_id
+JOIN orders   AS o ON o.id = oi.order_id
+WHERE o.status <> 'cancelled'
+GROUP BY p.id, p.name
+ORDER BY units DESC, p.id
+LIMIT 5;
+</pre>
+
+<p>Sylhet black tea leads with 17 units. Change <code>LIMIT 5</code> to <code>LIMIT 14</code> and the list ends with the pressure cooker; the desk lamp and the silk scarf are missing from it, because a product that was never ordered has no lines to group. To list them with 0 you would start from <code>products</code> and left join, counting a column of the lines.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> “4.3 stars (128 reviews)” under a product title is <code>avg(rating)</code> and <code>count(*)</code> grouped by product. A product with no reviews has no group of reviews to average, so a well-built page shows “no reviews yet”, not 0.0 stars, which would claim a bad rating. The page tests for the <code>NULL</code> that an average over no rows returns.</p></div>
+
+<div class="exercise" data-best="b">
+<h4>The average order value tile</h4>
+<p>The October dashboard needs one tile: the average value of an order. Cancelled orders do not count. Four colleagues propose a query. Which do you ship?</p>
+<ol class="ex-options">
+<li data-key="a"><code>avg(oi.quantity * oi.unit_price)</code> over <code>orders JOIN order_items</code>, October, not cancelled.<div class="ex-note">Returns 3,492. That is the average order <em>line</em>. An order with five lines is counted five times, so this is not an order average.</div></li>
+<li data-key="b">Total each order in a derived table (<code>GROUP BY o.id</code>), then <code>avg</code> of those totals.<div class="ex-note">Returns 5,487 over 7 orders. One row per order goes into <code>avg</code>, so the definition in the query matches the definition of the tile. It stays right if someone joins another table later.</div></li>
+<li data-key="c"><code>avg(p.amount)</code> over <code>orders JOIN payments</code> where the payment is captured.<div class="ex-note">Returns 7,340 over only 4 orders. This is the average cash collected, and it leaves out the three October orders not yet paid, so it is a different metric. Defensible only if finance defines the tile that way.</div></li>
+<li data-key="d"><code>sum(lines) / count(DISTINCT o.id)</code> in one query.<div class="ex-note">Also 5,487, and correct while the join is only to order lines. Add a payments join for another tile and the sum inflates while the distinct count does not. It is accurate, but fragile.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>The tile says “value of an order”, so the aggregate should run over orders. Summarizing first gives <code>avg</code> exactly one row per order and removes the fan-out risk. Option D gives the same number today and is shorter, so it is a reasonable choice for a one-off check.</p>
+<h5>When this changes</h5>
+<p>If finance wants “average amount collected per order”, option C is the right query, and the tile should be renamed. If the shop starts to give discounts or shipping fees that are not in <code>order_items</code>, no query on lines gives the order value: it must come from the order or payment amount, and the definition must be agreed first.</p>
+</div>
+</div>
+
+<div class="note interview"><p><span class="label">In an interview.</span> “<code>WHERE</code> filters rows before grouping, <code>HAVING</code> filters groups after it, and only <code>HAVING</code> can use aggregates. After a left join I count a column of the optional table, not <code>*</code>, and before I sum over a join I check that nothing is multiplied.”</p></div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="joins"></x-ref>: fan-out and the <code>ON</code> versus <code>WHERE</code> rule decide whether a grouped total is right.</li>
+<li><x-ref to="select"></x-ref>: <code>GROUP BY</code> and <code>HAVING</code> sit in the logical query order between <code>WHERE</code> and the select list.</li>
+<li><x-ref to="subqueries-ctes"></x-ref>: derived tables and CTEs are how you summarize each child table before joining.</li>
+<li><x-ref to="window-functions"></x-ref>: aggregates that keep every row, such as a running total, instead of collapsing them.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>An aggregate turns many rows into one value. <code>GROUP BY</code> does it once per group, and the result has one row per group.</li>
+<li>Every selected column must be grouped or inside an aggregate. PostgreSQL stops you from picking an arbitrary value.</li>
+<li><code>count(*)</code> counts rows; <code>count(column)</code> counts non-<code>NULL</code> values; <code>sum</code>, <code>avg</code>, <code>min</code> and <code>max</code> skip <code>NULL</code>. <code>sum</code> and <code>avg</code> of no rows are <code>NULL</code>, so use <code>COALESCE</code> when a number is expected.</li>
+<li><code>WHERE</code> removes rows before grouping and changes what the aggregates see. <code>HAVING</code> removes whole groups afterwards and is the only place for a condition on an aggregate.</li>
+<li><code>FILTER (WHERE …)</code> gives several conditional counts or sums in one pass.</li>
+<li>After a left join, count a column of the optional table. When a join repeats rows, <code>DISTINCT</code> inside an aggregate is a patch that can be wrong; summarize first.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>A report shows 12 customers, each with “at least 1 order”, but Shirin and Joy have never ordered. Which line of the query most likely caused it?</summary><p><code>count(*)</code> after a <code>LEFT JOIN</code>. The join produces one <code>NULL</code>-filled row for each customer without orders, and <code>count(*)</code> counts that row. <code>count(o.id)</code> skips the <code>NULL</code> id and gives 0.</p></details>
+<details><summary>Why can <code>SELECT status, ship_city, count(*) FROM orders GROUP BY status</code> not return a sensible answer?</summary><p>Each status group contains orders from several cities, so there is no single <code>ship_city</code> value to show for the group. PostgreSQL reports an error. Either group by <code>ship_city</code> as well, which changes the groups, or wrap it in an aggregate such as <code>count(DISTINCT ship_city)</code>.</p></details>
+<details><summary><code>avg(rating)</code> over Jhuri’s 16 reviews is 4.19. A colleague says reviews 3, 5, 6 and 11 have no text, so the average should ignore them. Is the colleague right?</summary><p>No. The missing values are in <code>body</code>, not <code>rating</code>, and every review has a rating. <code>avg(rating)</code> uses all 16. Only a <code>NULL</code> in the averaged column itself is skipped.</p></details>
+<details><summary>You need revenue by month for orders that are not cancelled. A colleague puts <code>status &lt;&gt; 'cancelled'</code> in <code>HAVING</code>. What happens?</summary><p>An error: <code>status</code> is not in <code>GROUP BY</code> and not aggregated, so a group has no single status to test. Move the condition to <code>WHERE</code>, where it removes cancelled rows before the sums are formed. Had the query grouped by <code>status</code> too, <code>HAVING</code> would run, but it would be the wrong place for a row condition.</p></details>
+<details><summary>Why does <code>sum(amount)</code> over a month with no payments return <code>NULL</code>, and why is <code>count(*)</code> different?</summary><p>A sum or an average has no value to report when there is nothing to add, so the standard says <code>NULL</code>. <code>count(*)</code> has a natural answer for nothing: 0. Use <code>COALESCE(sum(amount), 0)</code> when a screen or a calculation expects a number.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/queries-table-expressions.html">PostgreSQL documentation: Table expressions</a>, section on <code>GROUP BY</code> and <code>HAVING</code>, including grouping by a primary key.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/functions-aggregate.html">PostgreSQL documentation: Aggregate functions</a>, on <code>NULL</code> input, <code>sum</code> of no rows and the two forms of <code>count</code>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/sql-expressions.html">PostgreSQL documentation: Value expressions</a>, section on aggregate expressions: <code>DISTINCT</code>, <code>FILTER</code>, and where aggregates may appear.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/functions-datetime.html">PostgreSQL documentation: Date/time functions</a>, on <code>date_trunc</code> and the session time zone.</li>
+</ol></section>

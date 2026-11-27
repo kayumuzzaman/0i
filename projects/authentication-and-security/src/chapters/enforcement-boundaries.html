@@ -1,0 +1,521 @@
+<!--meta
+{ "description": "Where authorization checks run and why: authentication middleware versus authorization middleware, route-level versus object-level checks, enforcement at the gateway, service, repository and database, PostgreSQL row-level security as defense in depth, structural guards against forgotten checks, and 401, 403 and 404 in practice.",
+  "lede": "The export incident was fixed in one route. This chapter makes the same mistake hard to write anywhere. We separate what authentication middleware can know from what only the resource-owning service can decide, place each check at the layer that has the facts, add PostgreSQL row-level security as a second tenant boundary that fails closed, and turn “remember to call authorize()” into guards that a build or a test enforces.",
+  "stage": "stage 8",
+  "updated": "2026-10-27" }
+-->
+
+<h2 id="why">One fixed route is not a fixed system</h2>
+<p>Two weeks after the export incident in <x-ref to="bola-incident"></x-ref>, the route is fixed, ADR-AUTHZ-4 is merged, and the authorization test matrix runs in CI. The review that closes the incident asks a harder question than “is the bug gone?” It asks where every check lives, and what happens when the next engineer forgets one.</p>
+<p>The state of the code at that moment:</p>
+<ul>
+<li>Every request to <code>api.worksphere.example</code> passes an authentication middleware that validates the access token (signature, issuer, audience, expiry, DPoP proof) and attaches a principal. The web app’s session middleware from <x-ref to="sessions"></x-ref> does the same job for browser requests.</li>
+<li>Some routes add a middleware such as <code>requireRole('admin')</code>. Others check inside the handler. A few rely on the membership-scoped repository and nothing else.</li>
+<li>The scoped repository is the convention, but <code>db.projects.findById</code> and raw SQL are still importable from any file.</li>
+<li>Stage 10 is on the roadmap: the monolith will split into a gateway and several services, and someone has already proposed that the gateway “do authorization” for all of them.</li>
+</ul>
+<div class="dialogue">
+<p data-who="Maya">We have authentication middleware on every route. Can we write one authorization middleware too, so no handler can forget?</p>
+<p data-who="Daniel">Write down what that middleware would know when it runs. Then write down what the export decision needed.</p>
+<p data-who="Nina">And then tell me what stops the query if both of them are skipped. I want an answer that does not depend on anyone remembering anything.</p>
+</div>
+<p>Maya’s instinct is good and her design is the common first draft. A middleware runs before the handler, so it knows the principal, the route and the raw parameters. The export decision needed the project’s workspace, its visibility and its grants, which exist only after the project is loaded. The rest of this chapter follows from that gap: which checks can run early and generically, which must run where the object is, and what sits underneath both so that a missed check fails closed.</p>
+<p>The requirement the review wrote down: <b>a handler that forgets its object-level check must not be able to return another tenant’s data, and the omission must be caught before release</b>. Three alternatives were on the table: keep the current convention and rely on review, add a single authorization middleware, or layer structural guards. We will judge each against that sentence.</p>
+
+<h2 id="middleware">Authentication middleware and authorization middleware</h2>
+<p>Both kinds of middleware run in the same pipeline, and both can reject a request, which is why they get confused. They answer different questions with different inputs.</p>
+<ul>
+<li><b>Authentication middleware</b> answers “who is calling, and how did they prove it?” Its input is a credential (a session cookie, a bearer or DPoP-bound access token). Its output is a principal: a subject, the client, the scopes, and the authentication facts <code>authTime</code> and <code>amr</code>. It needs no knowledge of the route beyond “does this route require a caller at all?”</li>
+<li><b>Authorization middleware</b> answers “may this principal use this operation?” It knows the principal and the route, so it can decide function-level rules: only owners and admins reach the member-management routes, only clients with <code>projects:write</code> reach a write route. It cannot answer object-level questions, because the object has not been loaded yet.</li>
+</ul>
+<p>The trouble starts when an authorization middleware tries to answer an object-level question with what it has. The obvious stand-in for “which tenant is this object in?” is “which tenant does the URL name?” Here is the first draft that came out of the review meeting.</p>
+<pre data-lang="ts" data-kind="flawed" data-title="api/middleware/require-member.ts: first draft">
+// Mounted on every /v1/workspaces/:workspaceId/... route.
+export function requireWorkspaceMember(minRole: Role) {
+  return async (req: Req, res: Res, next: Next) =&gt; {
+    const ws = req.params.workspaceId;                               // ✗ the tenant comes from the URL
+    const m = await memberships.find(req.principal.userId, ws);
+    if (!m || rank(m.role) &lt; rank(minRole)) return res.status(403).end();
+    req.workspaceRole = m.role;
+    next();
+  };
+}
+
+router.get('/v1/workspaces/:workspaceId/projects/:projectId',
+  requireAccessToken(), requireWorkspaceMember('member'),
+  async (req, res) =&gt; {
+    const project = await db.projects.findById(req.params.projectId); // ✗ never compared with :workspaceId
+    res.json(project);
+  });
+</pre>
+<p>The middleware is correct about the workspace it checks. It checks the wrong workspace. Eve is a member of her own workspace, so a request for <code>/v1/workspaces/w_eve/projects/p_12</code> passes the middleware, and the handler loads Acme’s private <code>p_12</code> by its ID. The URL contains two claims, “this is my workspace” and “this is the project”, and nothing checks that they agree. <span class="claim bp">Best practice</span> STORY’s rule from Part II applies exactly: the tenant of a decision always comes from the resource, never from the request.</p>
+<p>The corrected design keeps a middleware for what middleware can know, and moves the object decision to the point where the object exists. The handler never receives an ID it could misuse: it receives an object that has already been loaded in the caller’s scope and authorized for the action.</p>
+<pre data-lang="ts" data-kind="fixed" data-title="api/authz/with-resource.ts: load in scope, decide, then hand over the object">
+// Function-level: may this principal use this kind of operation at all? Runs before any load.
+export const requireScope = (scope: string) =&gt; (req: Req, res: Res, next: Next) =&gt;
+  req.principal.scopes.includes(scope) ? next() : insufficientScope(res, scope); // 403 insufficient_scope
+
+// Object-level: load through the scoped repository, then ask the decision point.
+export function withProject(action: Action) {
+  return async (req: Req, res: Res, next: Next) =&gt; {
+    const p = await projects.findInMemberWorkspace(req.params.projectId, req.principal.userId); // ✓ tenant from the row
+    if (!p) return notFound(res);                       // missing and other-tenant IDs look identical
+    const d = await authorize(req.principal, action, p, req.ctx);   // ✓ visibility, ownership, grants
+    if (d.outcome === 'indeterminate') return unavailable(res);       // 503 with Retry-After: fail closed
+    if (!d.allow) return d.hide ? notFound(res) : forbidden(res);
+    res.locals.project = p;                             // ✓ the handler sees an authorized object, not an ID
+    next();
+  };
+}
+
+router.get('/v1/projects/:projectId',
+  requireAccessToken({ audience: 'https://api.worksphere.example', dpop: true }),
+  requireScope('projects:read'),
+  withProject('project:read'),
+  (req, res) =&gt; res.json(view(res.locals.project)));
+</pre>
+<p><b>Assumptions.</b> <code>authorize()</code> and <code>decide()</code> are the ones from <x-ref to="authorization-decisions"></x-ref>; the scoped query is the one from <x-ref to="roles-and-ownership"></x-ref>. <b>Left out:</b> list endpoints, which use a scoped query with the decision applied per row or pushed into SQL, and write routes, which reload inside the transaction that performs the change so that a concurrent grant revocation cannot slip between check and write.</p>
+<p>The URL no longer names a workspace at all. A route that acts on a workspace itself (inviting a member, exporting the workspace) loads the workspace through a scoped query in the same way and authorizes an action on it. That is still object-level authorization; the object is a workspace.</p>
+
+<h2 id="pipeline">The request pipeline, check by check</h2>
+<p>Put together, an API request passes five checks in a fixed order. Each one can stop the request, and each stop has its own status code. Step through it.</p>
+
+<figure class="fig wide" id="fig-pipeline">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-labelledby="fig-pipeline-t fig-pipeline-d">
+<title id="fig-pipeline-t">The API middleware pipeline from credential to authorized object</title>
+<desc id="fig-pipeline-d">A request enters on the left and passes five boxes in a row: authenticate, route policy, scoped load, authorize and the handler. Below the first four boxes are refusal boxes: 401 with a challenge under authenticate, 403 under route policy, 404 under the scoped load, and 403, 404 or 503 under authorize. Each step draws either the arrow onward to the next check or the arrow down to the refusal, and the last step shows the handler receiving an authorized object.</desc>
+<rect class="n" x="10" y="60" width="84" height="52" rx="6"/>
+<text class="tb mid" x="52" y="82">Request</text>
+<text class="ts mid" x="52" y="99">GET p_12</text>
+<rect class="n sig" x="110" y="60" width="100" height="52" rx="6"/>
+<text class="tb mid" x="160" y="82">Authenticate</text>
+<text class="ts mid" x="160" y="99">token or session</text>
+<rect class="n sig" x="226" y="60" width="104" height="52" rx="6"/>
+<text class="tb mid" x="278" y="82">Route policy</text>
+<text class="ts mid" x="278" y="99">function level</text>
+<rect class="n store" x="346" y="60" width="104" height="52" rx="6"/>
+<text class="tb mid" x="398" y="82">Scoped load</text>
+<text class="ts mid" x="398" y="99">repository + RLS</text>
+<rect class="n sig" x="466" y="60" width="104" height="52" rx="6"/>
+<text class="tb mid" x="518" y="82">authorize()</text>
+<text class="ts mid" x="518" y="99">object level</text>
+<rect class="n" x="586" y="60" width="124" height="52" rx="6"/>
+<text class="tb mid" x="648" y="82">Handler</text>
+<text class="ts mid" x="648" y="99">gets an object</text>
+<rect class="n fault" x="110" y="216" width="100" height="44" rx="6"/>
+<text class="tb mid" x="160" y="236">401</text>
+<text class="ts mid" x="160" y="251">with a challenge</text>
+<rect class="n fault" x="226" y="216" width="104" height="44" rx="6"/>
+<text class="tb mid" x="278" y="236">403</text>
+<text class="ts mid" x="278" y="251">operation refused</text>
+<rect class="n fault" x="346" y="216" width="104" height="44" rx="6"/>
+<text class="tb mid" x="398" y="236">404</text>
+<text class="ts mid" x="398" y="251">not in your scope</text>
+<rect class="n fault" x="466" y="216" width="104" height="44" rx="6"/>
+<text class="tb mid" x="518" y="236">403, 404, 503</text>
+<text class="ts mid" x="518" y="251">deny or no facts</text>
+<g data-s="1"><path class="e sig" d="M94 86H110"/></g>
+<g data-s="2"><path class="e fault" d="M160 112V216"/><text class="ts" x="166" y="160">bad</text><text class="ts" x="166" y="174">token</text></g>
+<g data-s="3"><path class="e sig" d="M210 86H226"/><text class="ts" x="110" y="40">3. principal: sub, scopes, authTime, amr</text></g>
+<g data-s="4"><path class="e fault" d="M278 112V216"/><text class="ts" x="284" y="160">wrong</text><text class="ts" x="284" y="174">role</text></g>
+<g data-s="5"><path class="e sig" d="M330 86H346"/></g>
+<g data-s="6"><path class="e fault" d="M398 112V216"/><text class="ts" x="404" y="160">0 rows</text></g>
+<g data-s="7"><path class="e sig" d="M450 86H466"/><text class="ts" x="404" y="134">7. row returned</text></g>
+<g data-s="8"><path class="e fault" d="M518 112V216"/><text class="ts" x="524" y="170">private,</text><text class="ts" x="524" y="184">no grant</text></g>
+<g data-s="9"><path class="e sig" d="M570 86H586"/><text class="ts" x="590" y="134">9. 200, logged</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="request" data-state="Principal: none yet; Object: only an ID from the URL">The request arrives with a credential and an ID in the path. Nothing about either has been checked.</li>
+  <li data-msg="401" data-state="Principal: none; Response: 401 with WWW-Authenticate">Missing, expired or invalid credentials stop here with 401 and a challenge. No route code runs, and the response is the same for every token failure.</li>
+  <li data-msg="principal" data-state="Principal: u_91, scopes, authTime, amr; Object: only an ID">The principal is attached. It says who is calling and how they authenticated, and nothing about any project.</li>
+  <li data-msg="403" data-state="Principal: u_91; Response: 403">A function-level rule fails: the client lacks the scope, or the route is for workspace admins and the caller holds no such role anywhere it applies. Refused with 403.</li>
+  <li data-msg="ID + principal">The scoped repository receives the ID and the principal together. It has no method that accepts an ID alone.</li>
+  <li data-msg="404" data-state="Principal: u_91; Object: none; Response: 404">The membership join returns no row, because the project is in a workspace the caller does not belong to. 404, the same as for an ID that never existed.</li>
+  <li data-msg="project row" data-state="Principal: u_42; Object: p_12, workspace Acme">For a member of the project’s workspace, the row comes back, carrying its workspace, owner and visibility. Now an object-level decision is possible.</li>
+  <li data-msg="deny" data-state="Decision: deny, rule private-project, hide; Response: 404">The decision point applies visibility, ownership and grants. A private project that is not yours is hidden (404); a visible one you may not change is refused (403); missing facts are 503.</li>
+  <li data-msg="object" data-state="Decision: allow; Response: 200">Only an authorized object reaches the handler. The decision, its rule and the request ID go to the decision log.</li>
+</ol>
+<figcaption>The early checks are generic and cheap. The decisive checks come after the load, because only the loaded row says which tenant, owner and visibility apply.</figcaption>
+</figure>
+
+<p>Three properties of this order are deliberate. Authentication comes first, so unauthenticated traffic never reaches the database. Function-level checks come before the load, so a member probing admin routes costs one in-memory comparison. And the object check comes last among the checks but before any handler code, so the handler cannot use an unauthorized object even by accident.</p>
+
+<div class="mcq" data-qid="enforcement-boundaries-q1" data-answer="b">
+<p class="mcq-q">Maya proposes a single global middleware that, for every route with an <code>:id</code> parameter, looks up the ID in a table of “object ID to workspace” and checks that the caller is a member of that workspace. What is the best objection?</p>
+<ol class="mcq-opts">
+<li data-key="a">Middleware cannot perform database queries.<span class="why">It can, and the authentication middleware already does. The objection is about what the lookup can decide, not whether it can run.</span></li>
+<li data-key="b">It enforces the tenant boundary but not the decision inside the tenant, and it duplicates the data path the handler then uses again.<span class="why">Right. Membership in the workspace does not make a private project readable, and a second load path means the check and the use can drift apart. Load once in scope, decide on that object, hand the object over.</span></li>
+<li data-key="c">It would make every request slower than the scoped repository.<span class="why">One indexed lookup is cheap. Performance is not the problem; coverage is.</span></li>
+<li data-key="d">It would return 403 instead of 404.<span class="why">The status code could be chosen either way. The design gap is that the check stops at the tenant.</span></li>
+</ol>
+</div>
+
+<h2 id="layers">Where enforcement lives: gateway, service, repository, database</h2>
+<p>Stage 10 will put a gateway in front of separate services, and the proposal to “do authorization at the gateway” deserves a fair hearing. A gateway sees every request. It is one place to configure. It can reject junk before any service spends effort on it. Those are real advantages, and WorkSphere’s gateway will keep them: it validates tokens, enforces rate limits and rejects routes that do not exist. What it cannot do is decide whether Dana may read <code>p_12</code>.</p>
+<p>To decide that, a component needs the project’s workspace, visibility and owner, Dana’s membership and role, and any grants on the project. Those facts live in the projects service’s database. A gateway that wanted to decide would have to load them, which means either calling the projects service (which then has to answer the question anyway) or holding its own copy of the data (which goes stale, and is now a second data path into tenant data). <span class="claim bp">Best practice</span> The OWASP Authorization Cheat Sheet states the general rule: perform access control checks on the server side, at the point where the decision has the information it needs, and validate permissions on every request. The resource-owning service is that point, which is why ADR-AUTHZ-4 put the decision there and why Stage 10 will keep it there.</p>
+<p>The layers form a stack, and each layer is the right place for some checks and the wrong place for others:</p>
+<table>
+<thead><tr><th></th><th>Gateway</th><th>Service middleware</th><th>Service decision point</th><th>Scoped repository</th><th>Database (row-level security)</th></tr></thead>
+<tbody>
+<tr><th>Knows</th><td>Token, route, client IP</td><td>Principal, route, scopes</td><td>Principal, action, loaded object, context</td><td>Principal and the query</td><td>A per-transaction principal setting and the rows</td></tr>
+<tr><th>Good for</th><td>Token validity, rate limits, unknown routes, request size</td><td>Re-validating the token for its own audience, function-level rules</td><td>Visibility, ownership, grants, roles, step-up rules</td><td>The tenant boundary on every read and write</td><td>The tenant boundary when code bypasses the repository</td></tr>
+<tr><th>Cannot do</th><td>Any object-level decision</td><td>Any object-level decision</td><td>Protect a query that never reached it</td><td>Rules inside the tenant</td><td>Rules inside the tenant; protect against a process that sets any principal</td></tr>
+<tr><th>Fails how, when missing</th><td>More junk reaches services</td><td>Unauthenticated calls, if the gateway is bypassed</td><td>Intra-tenant leaks (a colleague’s private project)</td><td>Cross-tenant leaks if the decision is also missing</td><td>No second line when the repository is bypassed</td></tr>
+<tr><th>Cost</th><td>Configuration in one place</td><td>A library per service</td><td>Policy code and tests</td><td>An argument on every call</td><td>Policies per table, pool hygiene, harder debugging</td></tr>
+</tbody>
+</table>
+<p>Two consequences follow. First, services authenticate again even behind the gateway. A request that reaches a service over the internal network without passing the gateway (a misrouted job, a compromised neighbor) must still meet a token check for that service’s audience. <x-ref to="identity-propagation"></x-ref> builds this for Stage 10, including why a trusted <code>X-User-Id</code> header is not a substitute. Second, the tenant boundary is enforced twice inside the service, once by the scoped query and once by the database, and everything inside the tenant once, by the decision point. That asymmetry is intentional: a cross-tenant leak is a breach of contract between customers, a within-tenant leak is serious but contained.</p>
+<p>Step through the three scenes: a request turned away at the gateway, one stopped by the decision point, and one stopped by the scoped query after a handler forgot its decision.</p>
+
+<script type="text/x-seq" data-id="fig-enforcement-points" data-title="One request, stopped at the layer that has the facts" data-caption="The gateway stops what it can know about: credentials. Object decisions are made in the projects service, and the scoped query underneath catches the case where the decision was skipped." data-scenes="gw=Gateway: bad token|svc=Service: decision denies|repo=Repository: check forgotten">
+actors: Mobile app | Gateway | Projects service | Scoped repository | PostgreSQL*
+boundary: Mobile app
+[gw] Mobile app -> Gateway : GET p_12 (expired) @ expired token || Eve’s app sends a request with an access token that expired four minutes ago. ## Eve’s token: expired; Reached the service: no
+[gw] note Gateway : exp in the past {err} || Signature, issuer and audience are fine, but the expiry check fails. The gateway does not need any project data to know this.
+[gw] Gateway --> Mobile app : 401 invalid_token {ok} @ 401 invalid_token || The same generic 401 as every token failure. The projects service never sees the request. ## Reached the service: no; Response: 401
+[svc] Mobile app -> Gateway : GET p_12 @ GET p_12 || Dana, a member of Acme, asks for <code>p_12</code>, Priya’s private Acme project. ## Dana: member in Acme; p_12: private, owner Priya
+[svc] Gateway -> Projects service : forward, token intact @ forward || The token is valid, so the gateway forwards it unchanged. The service validates it again for its own audience.
+[svc] Projects service -> Scoped repository : scoped find p_12 @ scoped find || The repository joins memberships on the project’s workspace. Dana is a member of Acme.
+[svc] Scoped repository -> PostgreSQL : scoped SELECT @ join memberships || One query, with the membership join and the per-transaction principal setting for row-level security.
+[svc] PostgreSQL --> Projects service : row: Acme, private @ row: private || The row comes back, because the tenant boundary allows it. Visibility is a question for policy.
+[svc] note Projects service : decide(): private-project {err} || The decision point sees a private project with no grant for Dana and denies it with <code>hide</code> set. ## Decision: deny, private-project, hide
+[svc] Projects service --> Mobile app : 404 Not Found {ok} @ 404 || Dana cannot learn that the project exists. The deny is logged with the rule and the request ID. ## Response: 404; Disclosed: nothing
+[repo] Mobile app -> Gateway : GET p_12/files @ GET p_12 files || Eve, who has no membership in Acme, calls a new route whose handler, by mistake, has no <code>withProject</code>. ## Eve: no Acme membership; Handler: decision missing
+[repo] Gateway -> Projects service : forward, token valid @ forward || Eve’s token is valid and carries <code>projects:read</code>. The gateway has no reason to refuse it.
+[repo] Projects service -> Scoped repository : scoped files query @ scoped files || The only file loader route code can import requires a principal and joins memberships.
+[repo] Scoped repository -> PostgreSQL : scoped SELECT {err} @ join memberships || The query names Eve as the principal. Acme’s rows exist, but none match her memberships.
+[repo] PostgreSQL --> Scoped repository : 0 rows @ 0 rows || Nothing crosses the tenant boundary, although no decision was ever made. ## Rows returned: 0
+[repo] Projects service --> Mobile app : 404 Not Found {ok} @ 404 || The bug is now a missing-check bug, not a breach. The route test matrix turns it red before release. ## Response: 404; Disclosed: nothing
+</script>
+
+<p>The third scene is the reason for the stack. The handler is wrong, review missed it, and the outcome is still a 404, because the only data path the handler could use carried the principal into the query. Within a tenant the same omission would leak (a member reading a private project of the same workspace), which is why the test matrix in the last section still matters.</p>
+
+<div class="mcq predict" data-qid="enforcement-boundaries-p1" data-answer="d">
+<p class="mcq-q">A worker module, written for nightly exports, issues <code>SELECT * FROM projects WHERE id = $1</code> with no membership join. A route imports it by mistake and calls it for Eve with Acme’s <code>p_12</code>. The database has the row-level security policies from the next section, and the route set the per-transaction principal to Eve. What does Eve receive?</p>
+<ol class="mcq-opts">
+<li data-key="a">The project, because the query names the row by its primary key.<span class="why">Row-level security adds its policy to every query on the table, including primary-key lookups. The query text does not decide which rows are visible.</span></li>
+<li data-key="b">A database error that reveals the policy name.<span class="why">A SELECT that a policy filters does not raise an error. It returns fewer rows.</span></li>
+<li data-key="c">A 403, because the database denies access to the table.<span class="why">The role has privileges on the table; the policy filters rows rather than refusing the statement.</span></li>
+<li data-key="d">A 404: the policy filters the row out, so the query returns nothing.<span class="why">Right. The policy adds a membership condition keyed on Eve’s principal setting, the row fails it, and the route sees “not found”. This is the defense-in-depth layer doing its one job.</span></li>
+</ol>
+</div>
+
+<h2 id="rls">Row-level security as defense in depth</h2>
+<p>The scoped repository protects every query that goes through it. Nina’s question was about the queries that do not: the worker module imported by mistake, a quick fix that adds raw SQL to a handler, a reporting endpoint written against a view. <dfn>Row-level security</dfn> is a database feature that attaches policies to a table, so that every query on that table, whatever its text, sees and changes only the rows the policy allows for the current database user and settings. In PostgreSQL it is enabled per table, and the policy expressions are added to queries by the database itself.</p>
+<p>It is a second layer, not a replacement. <span class="claim trade">Trade-off</span> It knows only what the database knows: rows, the database role, and settings the application passes in. It cannot see the action, the client, the step-up state or the grant semantics that <code>decide()</code> handles, and it cannot defend against an application process that is itself compromised, because that process chooses the settings. What it adds is a boundary that holds when application code forgets, which is the failure ADR-AUTHZ-4 is about.</p>
+
+<h3 id="rls-facts">The PostgreSQL facts the design depends on</h3>
+<ul>
+<li><b>No policy means no rows.</b> <span class="claim impl">Implementation-specific</span> When row security is enabled on a table and no policy applies, PostgreSQL uses a default-deny policy: no rows are visible or modifiable. A table enabled by a migration before its policy lands fails closed.</li>
+<li><b>Some roles bypass policies.</b> Superusers and roles with the <code>BYPASSRLS</code> attribute always bypass row security. Table owners normally bypass it too, unless the table is altered with <code>FORCE ROW LEVEL SECURITY</code>.</li>
+<li><b>Integrity checks bypass policies.</b> Unique, primary-key and foreign-key checks always see every row. PostgreSQL’s documentation warns that this can become a covert channel: a uniqueness error can reveal that a row exists in another tenant.</li>
+<li><b>Policies combine.</b> Permissive policies (the default) are combined with OR; restrictive policies with AND. A tenant boundary belongs in a restrictive policy, so that a later permissive policy added for some feature cannot widen it.</li>
+<li><b>USING and WITH CHECK are separate.</b> <code>USING</code> filters the rows a command can see or target; <code>WITH CHECK</code> validates rows being inserted or updated. Without a check expression, an update could move a row into another tenant.</li>
+<li><b>Backups should fail loudly.</b> Setting <code>row_security = off</code> does not bypass policies; it makes any query that a policy would filter raise an error, so a backup taken with the wrong role fails instead of silently omitting rows.</li>
+</ul>
+
+<h3 id="rls-setting">Which value the policy reads, and how it gets there</h3>
+<p>The usual multi-tenant pattern sets a tenant ID for each request, often <code>app.tenant_id</code>, and the policy compares each row’s tenant column with it. That fits products where a request acts inside exactly one tenant. WorkSphere is not one of them: Dana belongs to Studio North and Acme, and a request’s tenant comes from the resource, not from a “current workspace” the client selects. So WorkSphere passes the <em>principal</em> and lets the policy derive the tenants from memberships. The per-request setting is <code>app.user_id</code>, and a stable, security-definer function returns the caller’s workspaces.</p>
+<p>The setting must last for one transaction and no longer. <code>SET LOCAL</code>, or <code>set_config(name, value, true)</code> with its third argument <code>is_local</code> true, does exactly that: after <code>COMMIT</code> or <code>ROLLBACK</code> the value reverts. A session-level <code>SET</code> persists on the connection, and WorkSphere’s connections are pooled: PgBouncer in transaction mode hands the same server connection to different requests one transaction at a time, and its documentation lists session-level <code>SET</code> as never supported in that mode. A session-level setting is therefore a way to run one user’s request with another user’s principal.</p>
+
+<pre data-lang="sql" data-kind="flawed" data-title="db/rls.sql: first draft">
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON projects
+  USING (workspace_id = current_setting('app.workspace_id'));        -- ✗ one tenant per request; Dana has two
+-- ✗ the app connects as the table owner, so the policy is bypassed anyway
+-- ✗ no WITH CHECK: an UPDATE can move a project into another workspace
+-- request code:  SET app.workspace_id = '...';                       -- ✗ session-level: survives on a pooled connection
+</pre>
+<p>Each line fails differently. The single-tenant setting forces the app to pick a “current workspace”, which reintroduces the URL-as-tenant bug from the first draft middleware. The owner connection makes the policy decorative: tests pass because the policy exists, and nothing is filtered. The missing check lets writes cross tenants. And the session-level <code>SET</code> leaks between pooled requests.</p>
+<pre data-lang="sql" data-kind="fixed" data-title="db/rls.sql: principal per transaction, restrictive tenant policy">
+-- Roles: ws_owner owns tables and runs migrations; ws_app serves requests; neither request role bypasses RLS.
+ALTER ROLE ws_app NOBYPASSRLS;
+
+-- Workspaces the current principal belongs to. SECURITY DEFINER so the policy can read memberships
+-- without a recursive policy on memberships. STABLE: same result for every row of a statement; the
+-- uncorrelated IN (SELECT ...) in the policy is what makes it run once.
+CREATE FUNCTION app_member_workspaces() RETURNS SETOF text
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+    SELECT workspace_id FROM memberships
+    WHERE user_id = NULLIF(current_setting('app.user_id', true), '')         -- ✓ unset means NULL means no rows
+$$;
+REVOKE ALL ON FUNCTION app_member_workspaces() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app_member_workspaces() TO ws_app;
+
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE projects FORCE ROW LEVEL SECURITY;                        -- ✓ applies even to the owner role
+CREATE POLICY projects_tenant ON projects AS RESTRICTIVE TO ws_app    -- ✓ later permissive policies cannot widen it
+  USING      (workspace_id IN (SELECT app_member_workspaces()))
+  WITH CHECK (workspace_id IN (SELECT app_member_workspaces()));      -- ✓ writes cannot leave the tenant
+CREATE POLICY projects_base ON projects AS PERMISSIVE TO ws_app USING (true) WITH CHECK (true);
+-- The same pair on tasks, files, comments, project_grants, share_links: every table with workspace_id.
+</pre>
+<p>The permissive <code>projects_base</code> policy is needed because restrictive policies only narrow what some permissive policy allows; with no permissive policy at all, nothing is visible. The restrictive policy is the boundary. The function reads <code>memberships</code> with its owner’s rights. That owner must be a role that row security on <code>memberships</code> does not restrict: if <code>memberships</code> were forced like the other tenant tables, no policy would apply to the owner, PostgreSQL’s default deny would return no rows, and every tenant table would look empty. So <code>memberships</code> is the one tenant table that is enabled but not forced; the request role reads it through its own simple policy (<code>user_id</code> equals the setting), without the tenant policy recursing into it.</p>
+<p>On the application side, one function opens every request transaction, and no other code sets the variable.</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="db/with-principal.ts: the only way request code gets a connection">
+export async function withPrincipal&lt;T&gt;(p: Principal, fn: (tx: Tx) =&gt; Promise&lt;T&gt;): Promise&lt;T&gt; {
+  return pool.transaction(async (tx) =&gt; {                               // BEGIN ... COMMIT on one pooled connection
+    await tx.query("SELECT set_config('app.user_id', $1, true)", [p.userId]); // ✓ is_local = true: gone at COMMIT
+    return fn(tx);                                                      // repositories receive tx, never the pool
+  });
+}
+// Workers use withJob(job, fn), which sets app.job_workspaces from the scheduler's authorized list,
+// under a separate role (ws_worker) whose policies read that setting instead of app.user_id.
+</pre>
+<p><b>Required configuration.</b> The request role is not the owner and has <code>NOBYPASSRLS</code>; migrations run as <code>ws_owner</code>; a break-glass role for support investigations has <code>BYPASSRLS</code>, is never used by the app, and every login with it raises an audit event. Views over tenant tables are created with <code>security_invoker = true</code> (available since PostgreSQL 15) so that they apply the caller’s policies rather than the view owner’s. IDs that appear in unique constraints are global UUIDs, so a uniqueness error cannot reveal that a name exists in another tenant.</p>
+<p>Step through what happens in three failure cases: code that forgets the scope, code that forgets the setting, and a connection that served someone else a moment ago.</p>
+
+<script type="text/x-seq" data-id="fig-rls" data-title="Row-level security catching what application code missed" data-caption="Each scene starts with a mistake in application code or connection handling. In each one the database returns nothing it should not, because the policy depends only on a value scoped to the current transaction." data-scenes="forgot=Query without scope|unset=Setting never made|reuse=Pooled connection reused">
+actors: Route code | Connection pool | PostgreSQL*
+[forgot] Route code -> Connection pool : withPrincipal(u_91) @ withPrincipal(u_91) || Eve’s request opens a transaction. The pool picks a free server connection. ## app.user_id: none; Rows visible: none
+[forgot] Connection pool -> PostgreSQL : set_config(app.user_id, local) @ set user, local || The principal is set for this transaction only. ## app.user_id: u_91 (this transaction)
+[forgot] Route code -> PostgreSQL : SELECT * WHERE id = p_12 {err} @ unscoped SELECT || A mistaken import issues a query with no membership join. The query text alone would match Acme’s row.
+[forgot] note PostgreSQL : policy adds tenant filter {ok} || The restrictive policy requires the row’s workspace to be among Eve’s. Acme is not, so the row is invisible.
+[forgot] PostgreSQL --> Route code : 0 rows @ 0 rows || The route answers 404. The bug is real and the test matrix will flag the missing decision, but nothing crossed tenants. ## Rows visible: 0
+[unset] Route code -> Connection pool : raw pool.query(...) {err} @ pool.query, no tx || A new helper bypasses <code>withPrincipal</code> and queries the pool directly. No principal is set. ## app.user_id: unset
+[unset] Connection pool -> PostgreSQL : SELECT FROM projects @ SELECT || The connection runs as <code>ws_app</code>, which cannot bypass the policy.
+[unset] note PostgreSQL : setting missing: NULL {ok} || <code>current_setting('app.user_id', true)</code> returns NULL rather than raising, and NULL matches no membership.
+[unset] PostgreSQL --> Route code : 0 rows @ 0 rows || Fail closed. The helper’s own tests see empty results immediately, so the bug is found by the developer, not by a customer. ## Rows visible: 0
+[reuse] Route code -> Connection pool : withPrincipal(u_42) @ Dana’s request || Dana’s request runs on server connection C7 and reads her Acme projects. ## C7 app.user_id: u_42 (transaction)
+[reuse] Connection pool -> PostgreSQL : COMMIT on C7 @ COMMIT || At commit the transaction-local setting reverts. C7 goes back to the pool holding no principal. ## C7 app.user_id: unset
+[reuse] Route code -> Connection pool : Eve’s request, gets C7 @ Eve’s request || Eve’s next request is handed the same server connection.
+[reuse] Connection pool -> PostgreSQL : SELECT on C7 before setting {err} @ SELECT on C7 || Suppose a code path queries before setting its principal. Nothing of Dana’s survives on C7 to borrow.
+[reuse] PostgreSQL --> Route code : 0 rows {ok} @ 0 rows || With a session-level SET, this query would have run as Dana. With SET LOCAL it runs as nobody. ## Rows visible to Eve: 0
+</script>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> “Our RLS tests pass.” Tests that connect as a superuser or as the table owner without <code>FORCE ROW LEVEL SECURITY</code> pass whether or not the policies work, because those roles bypass them. Run RLS tests through the same role, the same pool and the same transaction helper as production, and include a test that queries without setting the principal and expects zero rows. OWASP’s multi-tenant cheat sheet makes the same point about pooled connections carrying settings between tenants.</p></div>
+<p><b>Performance.</b> The policy adds a semi-join on memberships to every query on a tenant table. With an index on <code>memberships(user_id, workspace_id)</code> the uncorrelated sub-select is evaluated once per statement, and for WorkSphere’s queries the measured cost was within noise (an assumption to re-measure as data grows). Filters in application queries interact with policies through <code>LEAKPROOF</code>: PostgreSQL applies policy conditions before any query condition that is not leakproof, so that such a function cannot observe rows the policy hides, and this ordering can stop a filter from using an index. Check plans of large scans with this in mind.</p>
+<p><b>When WorkSphere would not use it.</b> If the team could guarantee one data path (a single repository package, no raw SQL anywhere, no reporting tools reaching the database), the repository alone would meet the requirement, and RLS would add policy maintenance with little benefit. If tenants were isolated by schema or by database for contractual reasons (<x-ref to="roles-and-ownership"></x-ref> compares the models), RLS would be redundant at the tenant boundary. WorkSphere adopts it because neither condition holds: workers, the admin console and an analytics export all touch the same tables.</p>
+
+<h2 id="guards">Structural guards: making a forgotten check hard to write</h2>
+<p>Layers stop the damage. Guards stop the mistake from shipping. WorkSphere uses four, each aimed at a different moment in a change’s life.</p>
+<h3 id="guard-imports">1. The repository is the only data path, enforced by the build</h3>
+<p>Unscoped access moves to <code>src/db/unscoped/</code>, used by workers and the admin console. Route and service code cannot import it, and cannot import the raw pool either. A lint rule makes that a build failure rather than a review comment.</p>
+<pre data-lang="js" data-kind="config" data-title="eslint.config.js: route code cannot reach unscoped data">
+export default [
+  {
+    files: ['src/api/**/*.ts', 'src/web/**/*.ts', 'src/services/**/*.ts'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        patterns: [
+          { group: ['**/db/unscoped/**'], message: 'Request code loads tenant data only through scoped repositories (ADR-AUTHZ-4).' },
+          { group: ['**/db/pool', 'pg'],  message: 'Use withPrincipal(); it sets app.user_id for the transaction (ADR-AUTHZ-5).' },
+        ],
+      }],
+    },
+  },
+];
+</pre>
+<p><span class="claim trade">Trade-off</span> A lint rule is a guard against accidents, not against intent. Someone can disable it on a line. The CI job therefore fails on any <code>eslint-disable</code> comment that names <code>no-restricted-imports</code> outside an allowlisted file, and that allowlist has a code owner from security.</p>
+<h3 id="guard-registry">2. Every route declares its authorization, or the server does not start</h3>
+<p>The second guard catches a route that has no object check at all. Routes are registered with metadata, and the router refuses to start if a route lacks it.</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="api/routes/define.ts: no declaration, no route">
+type Authz =
+  | { kind: 'object'; resource: 'project' | 'workspace' | 'task'; action: Action }  // uses withProject() and friends
+  | { kind: 'function'; action: Action }                                             // no object: for example 'workspace:create'
+  | { kind: 'public'; reason: string };                                              // health checks, JWKS; reviewed by security
+
+export function defineRoute(r: { method: Method; path: string; authz: Authz; handler: Handler }) {
+  if (!r.authz) throw new Error(`Route ${r.method} ${r.path} declares no authorization`); // ✓ fails at startup and in CI
+  if (r.authz.kind === 'object' &amp;&amp; !/:[a-zA-Z]+Id\b/.test(r.path))
+    throw new Error(`Object route ${r.path} has no ID parameter`);
+  registry.push(r);                                                                     // the test matrix reads this list
+  router[r.method.toLowerCase()](r.path, ...stackFor(r.authz), r.handler);
+}
+</pre>
+<p>The registry has a second use: the authorization test matrix from <x-ref to="bola-incident"></x-ref> is generated from it, so a new route appears in the matrix the moment it exists, with its cross-tenant cell expecting 404.</p>
+<h3 id="guard-review">3. A review checklist for the cases the tools cannot see</h3>
+<ul>
+<li>Does every new route use <code>defineRoute</code> with the narrowest <code>authz</code>? Is any <code>public</code> route justified in writing?</li>
+<li>Does any handler accept an ID and pass it to a function that loads data? Should it pass an authorized object instead?</li>
+<li>Does any new table carry <code>workspace_id</code>, and does the migration enable, force and add both policies?</li>
+<li>Is any code path running a machine-context function (a worker’s) in a user request?</li>
+<li>Are writes reloaded in the transaction that changes them?</li>
+<li>Do new cache keys, file paths and search documents include the workspace?</li>
+</ul>
+<h3 id="guard-tests">4. Tests that remove one layer at a time</h3>
+<p>The matrix proves the full stack works. It does not prove each layer works, because the outer layers can hide a broken inner one. WorkSphere adds layer tests: run the cross-tenant cells with the decision point stubbed to always allow, and expect 404 from the scoped repository; run raw queries under <code>withPrincipal</code> for the wrong user, and expect zero rows from the policies; run a query without any principal, and expect zero rows. A layer that silently stopped working (a dropped policy, a repository method that lost its join) turns one of these red even while the full-stack matrix stays green.</p>
+
+<p>Try the configurations below. Each scenario is one developer mistake; the lab shows which of the layers you leave on would still stop it.</p>
+
+<div class="widget" data-widget="enforcement-explorer">
+<h4>Enforcement layer explorer</h4>
+<p>Choose which layers enforce. For each kind of bug, the lab shows which remaining layer stops it, or that it gets through. Fictional scenarios; nothing is sent anywhere.</p>
+<div class="controls">
+<label><input type="checkbox" name="l_gw" checked> Gateway validates tokens</label>
+<label><input type="checkbox" name="l_authn" checked> Service re-validates tokens</label>
+<label><input type="checkbox" name="l_route" checked> Route policy (function level)</label>
+<label><input type="checkbox" name="l_decide" checked> <code>authorize()</code> on the loaded object</label>
+<label><input type="checkbox" name="l_repo" checked> Scoped repository as the only path</label>
+<label><input type="checkbox" name="l_rls"> Row-level security</label>
+</div>
+<dl class="results">
+<div><dt>Request skips the gateway, no token</dt><dd data-out="b1">Stopped by service re-validation</dd></div>
+<div><dt>Expired token</dt><dd data-out="b2">Stopped by the gateway</dd></div>
+<div><dt>Member calls an admin-only route</dt><dd data-out="b3">Stopped by the route policy</dd></div>
+<div><dt>Raw unscoped query, other tenant’s ID (the incident)</dt><dd data-out="b4">Stopped by authorize()</dd></div>
+<div><dt>Handler forgets authorize(), other tenant’s ID</dt><dd data-out="b5">Stopped by the scoped repository</dd></div>
+<div><dt>Handler forgets authorize(), private project in own tenant</dt><dd data-out="b6">Gets through</dd></div>
+<div><dt>Raw query and no authorize(), other tenant’s ID</dt><dd data-out="b7">Gets through</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">5 of 7 bugs are stopped. Still getting through: a forgotten authorize() inside one tenant and a raw query with no decision across tenants. Add row-level security for the raw query with no decision. The forgotten decision inside one tenant is caught only by the test matrix, because no structural layer knows what “private” means.</p>
+</div>
+
+<p>Two results are worth noticing. No combination stops the within-tenant omission except the decision point itself, because no structural layer knows what “private” means; that cell is the test matrix’s job. And the incident’s exact bug (raw query, no decision) is stopped only by row-level security once the decision is gone, which is why ADR-AUTHZ-5 adds it.</p>
+
+<h2 id="status">401, 403 and 404 in practice</h2>
+<p><x-ref to="identity-and-access"></x-ref> gave the first answer: 401 means “I do not know who you are”, 403 means “I know, and no”, and 404 hides what you may not see. In a layered system the useful refinement is <em>which layer produces which code</em>, because that is what an engineer reading a log needs to know. WorkSphere’s convention, from Part I:</p>
+<table>
+<thead><tr><th>Situation</th><th>Produced by</th><th>Web app (pages)</th><th>API</th><th>Why</th></tr></thead>
+<tbody>
+<tr><th>No credential, or an invalid or expired one</th><td>Authentication middleware, gateway</td><td>303 to <code>/login</code></td><td>401 with <code>WWW-Authenticate</code></td><td>The client can fix it by authenticating. RFC 9110 requires a 401 to carry a challenge.</td></tr>
+<tr><th>Authenticated, but authentication too weak or too old</th><td>Step-up check (<x-ref to="mfa-passkeys-step-up"></x-ref>)</td><td>303 to re-authentication</td><td>401 <code>insufficient_user_authentication</code></td><td>The fix is again to authenticate, more strongly. RFC 9470 defines the challenge.</td></tr>
+<tr><th>Token lacks the scope for this operation</th><td>Route policy</td><td>not applicable</td><td>403 <code>insufficient_scope</code></td><td>RFC 6750’s error for a token that is valid but not sufficient.</td></tr>
+<tr><th>Role does not allow the operation, object visible</th><td>Route policy or decision point</td><td>403 page</td><td>403</td><td>The caller already knows the object exists; hiding it gains nothing.</td></tr>
+<tr><th>Object in another tenant, or private and not visible</th><td>Scoped repository, decision point with <code>hide</code></td><td>404 page</td><td>404</td><td>Any other answer confirms that the object exists.</td></tr>
+<tr><th>Membership or grant data unavailable</th><td>Decision point</td><td>503 page</td><td>503 with <code>Retry-After</code></td><td>No decision was made. Fail closed, and say so.</td></tr>
+</tbody>
+</table>
+<p>The same four outcomes on the wire, with fictional values:</p>
+<pre data-lang="http" data-kind="trace" data-title="One route, four refusals, each from a different layer">
+GET /v1/projects/p_12 HTTP/1.1
+Host: api.worksphere.example
+
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: DPoP algs="ES256", Bearer
+X-Request-Id: req_01J0EXAMPLEA
+
+GET /v1/workspaces/w_acme/members HTTP/1.1
+Host: api.worksphere.example
+Authorization: DPoP eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.EXAMPLE.EXAMPLE
+DPoP: eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2In0.EXAMPLE.EXAMPLE
+
+HTTP/1.1 403 Forbidden
+Content-Type: application/problem+json
+X-Request-Id: req_01J0EXAMPLEB
+
+{"type":"https://api.worksphere.example/problems/forbidden","title":"Not allowed","status":403}
+
+GET /v1/projects/p_12 HTTP/1.1
+Host: api.worksphere.example
+Authorization: DPoP eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.EXAMPLE.EXAMPLE
+DPoP: eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2In0.EXAMPLE.EXAMPLE
+
+HTTP/1.1 404 Not Found
+Content-Type: application/problem+json
+X-Request-Id: req_01J0EXAMPLEC
+
+{"type":"https://api.worksphere.example/problems/not-found","title":"Not found","status":404}
+
+GET /v1/projects/p_31 HTTP/1.1
+Host: api.worksphere.example
+Authorization: DPoP eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.EXAMPLE.EXAMPLE
+DPoP: eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2In0.EXAMPLE.EXAMPLE
+
+HTTP/1.1 503 Service Unavailable
+Retry-After: 5
+X-Request-Id: req_01J0EXAMPLED
+</pre>
+<p>The first refusal carries no error code because no credential was sent. The 404 body is byte-for-byte the body a nonexistent project gets. The 403 body does not say which role was missing; the decision log does, keyed by the request ID.</p>
+<p><b>Limits of the convention.</b> <span class="claim ctx">Context-dependent</span> These are WorkSphere’s rules, not universal ones. A public API whose clients must tell “retry with credentials” from “stop trying” may prefer 403 over 404 for some resources and accept the disclosure. Hiding with 404 is only as good as its consistency: if a 404 for another tenant’s project returns in 3 ms and a 404 for a missing ID in 30 ms, or carries different headers, existence leaks anyway. And status codes are a poor troubleshooting tool on their own, because the point of 404 is to say less. Engineers diagnose from the decision log, which records the layer and rule for each refusal; <x-ref to="testing-and-observability"></x-ref> covers that side.</p>
+
+<div class="mcq" data-qid="enforcement-boundaries-q2" data-answer="c">
+<p class="mcq-q">Omar, a guest in Studio North with a viewer grant on <code>p_31</code>, sends <code>PATCH /v1/projects/p_31</code>. The decision point denies with rule <code>viewer-cannot-edit</code>. What should the API return?</p>
+<ol class="mcq-opts">
+<li data-key="a">401, so the client asks him to log in with a stronger account.<span class="why">He is authenticated, and no authentication would give a viewer edit rights. 401 would send the client into a pointless login loop.</span></li>
+<li data-key="b">404, because guests never learn about projects.<span class="why">He can read <code>p_31</code>, so he knows it exists. Hiding it now hides nothing and confuses the client.</span></li>
+<li data-key="c">403.<span class="why">Right. The object is visible to him and the action is refused. The decision carries <code>hide: false</code> for exactly this case.</span></li>
+<li data-key="d">503, because the edit cannot be performed.<span class="why">503 means no decision could be made. A decision was made; it was a deny.</span></li>
+</ol>
+</div>
+
+<h2 id="decision">The decision, the walkthrough and what remains</h2>
+<p>Back to the three alternatives and the requirement sentence. Keeping the convention and relying on review is what shipped the export bug; it fails the “caught before release” half. A single authorization middleware cannot see the object, so it either stops at the tenant (and misses within-tenant rules) or grows its own data path. Layered enforcement with structural guards meets both halves: the scoped repository and row-level security make a forgotten decision fail closed at the tenant boundary, and the route registry, lint rule and generated matrix catch the omission in CI.</p>
+<div class="note brief"><p><span class="label">ADR-AUTHZ-5: Layered enforcement with structural guards and row-level security.</span> <b>Context:</b> ADR-AUTHZ-4 made scoped repositories the rule, but unscoped paths remained importable, some routes trusted a workspace named in the URL, and Stage 10 will put a gateway in front of separate services. <b>Decision:</b> the gateway validates tokens, rate-limits and rejects unknown routes, and makes no object decisions; every service re-validates tokens for its own audience; function-level rules run as route middleware; object-level decisions run in the resource-owning service after a scoped load, and handlers receive authorized objects, not IDs; the tenant of every decision comes from the loaded row; every tenant table except <code>memberships</code>, which the policy function reads, has PostgreSQL row-level security enabled and forced, with a restrictive membership policy keyed on <code>app.user_id</code> set per transaction with <code>set_config(..., true)</code>, and the request role has <code>NOBYPASSRLS</code>; routes must declare their authorization or the server does not start; a lint rule forbids unscoped imports in request code; layer tests run with each layer removed in turn. <b>Consequences:</b> one migration pattern per new table; RLS tests must run through the production role and pool; debugging an empty result needs the decision log and the transaction’s principal; a break-glass role with audited <code>BYPASSRLS</code> for support. <b>Revisit when:</b> a service stops using PostgreSQL for tenant data (the RLS layer does not follow it, so that service needs its own boundary), policy must be evaluated outside the owning service (<x-ref to="policy-engines"></x-ref>), or measured policy cost on large scans exceeds the latency budget.</p></div>
+
+<h3 id="walkthrough">The URL-as-tenant flaw, as a defender documents it</h3>
+<ol>
+<li><b>Vulnerable assumption.</b> “The middleware checked membership in the workspace, so the request is inside that workspace.”</li>
+<li><b>Preconditions.</b> A route that names a workspace in the URL, checks membership in it, and loads a child object by its own ID without comparing the two. The caller needs an account in any workspace and one ID from another.</li>
+<li><b>What goes wrong.</b> The request pairs the caller’s own workspace with another tenant’s object ID. The middleware passes and the handler loads the object. The fixed design (<code>withProject</code>) stops it because the tenant is read from the row.</li>
+<li><b>Impact.</b> The same as the export incident: cross-tenant read or write, limited only by knowledge of IDs.</li>
+<li><b>How to test.</b> In the matrix, for every route with two IDs, add a cell that pairs the caller’s workspace with the other tenant’s object, expecting 404. Static check: flag any handler that reads <code>req.params.workspaceId</code> and also loads by another ID.</li>
+<li><b>Prevention.</b> Routes take the object ID only; the scoped load derives the tenant from the row; row-level security filters the row regardless.</li>
+<li><b>Detection and response.</b> Cross-tenant deny events per subject, as in <x-ref to="bola-incident"></x-ref>; a successful read whose object workspace differs from every workspace the subject belongs to is logged as an anomaly by the repository, which should never produce one.</li>
+<li><b>Residual risk.</b> A compromised application process can set any principal, so row-level security does not protect against code execution in the app. Inside a tenant, only the decision point and its tests protect private projects.</li>
+</ol>
+
+<div class="exercise" data-best="b">
+<h4>Enforcement for the new search service</h4>
+<p>Stage 10 adds a search service with its own index (not PostgreSQL), fed from project and task changes. Users search across all workspaces they belong to; results must respect tenant boundaries, private projects and guest grants. The gateway team offers to filter results by workspace on the way out. Choose the enforcement design.</p>
+<ol class="ex-options">
+<li data-key="a">The gateway filters search results, removing any document whose workspace the caller does not belong to.<div class="ex-note">The gateway would need membership data and would still miss private projects and guest grants. Results already left the service, so pagination and counts leak (“37 results” when you can see 5). A second data path into tenant data.</div></li>
+<li data-key="b">The search service authenticates the token for its own audience, every indexed document carries <code>workspace_id</code> and its visibility facts, every query includes a filter built from the caller’s memberships and grants (fetched from the membership service), and the matrix gets search cells for two tenants and a private project.<div class="ex-note">The resource-owning service enforces with the facts it holds. The index filter is the equivalent of the scoped query. Costs: grant changes must propagate to the index (with a stated delay), and the membership lookup is on the search path. Row-level security does not exist here, so the filter and its tests are the boundary.</div></li>
+<li data-key="c">Search returns IDs only; clients fetch each result from the projects service, which authorizes it.<div class="ex-note">Authorization is correct, since the projects service decides. But snippets and counts would leak if added later, the client makes N calls per page, and the search service still holds every tenant’s text unfiltered.</div></li>
+<li data-key="d">One index per workspace, chosen by the workspace the client names.<div class="ex-note">Good isolation between tenants, and some customers ask for it. But a multi-workspace search must query several indexes, private projects inside a workspace still need filtering, and choosing the index from a client-named workspace repeats the URL-as-tenant flaw unless memberships are checked.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>It keeps the decision in the service that owns the data being returned, makes the tenant filter structural (every query is built with it, as every SQL query is built with the membership join), and extends the existing matrix. Assumptions: the membership service answers within the 250 ms facts budget, and the team accepts and documents a propagation delay for grant revocations reaching the index (for example, a few seconds), with a re-check against the projects service for anything the user opens.</p>
+<h5>When this changes</h5>
+<p>A customer contract requiring physical separation moves that tenant to its own index (D for that tenant only). If grant revocations must take effect in search immediately, add a post-filter against the membership service at query time, at a latency cost.</p>
+<h5>Common interview mistakes</h5>
+<p>Filtering at the edge; forgetting that counts, facets and snippets leak; assuming the database’s row-level security protects a copy of the data in another store.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “Authorization belongs to the service that returns the data. The search service would validate the token for its own audience, store the workspace and visibility facts with each document, and build every query with a filter from the caller’s memberships and grants, so a missing check returns nothing. I’d state the revocation delay, re-check on open, and add search cells to the cross-tenant test matrix. The gateway stays coarse.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="enforcement-boundaries-q3" data-answer="a">
+<p class="mcq-q">After deploying row-level security, a support engineer runs an investigation query from the admin console and gets zero rows for a project that certainly exists. What is the most likely cause, given ADR-AUTHZ-5?</p>
+<ol class="mcq-opts">
+<li data-key="a">The console connected as a role subject to the policies, with no principal set, so the policy filtered everything.<span class="why">Right. Fail closed works as designed. Investigations use the audited break-glass role, or the console sets a principal and sees what that user would see.</span></li>
+<li data-key="b">Row-level security deleted the rows.<span class="why">Policies filter visibility and validate writes. They never delete data.</span></li>
+<li data-key="c">PostgreSQL requires a WHERE clause on tables with policies.<span class="why">No such requirement exists. The policy expression is added to whatever the query says.</span></li>
+<li data-key="d">The project’s foreign keys bypass row security.<span class="why">Integrity checks do bypass policies, but that affects constraint checks, not what a SELECT returns.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="bola-incident"></x-ref>: the incident and the test matrix this chapter turns into structural guards.</li>
+<li><x-ref to="authorization-decisions"></x-ref>: <code>authorize()</code>, <code>decide()</code>, the <code>hide</code> flag and fail-closed 503.</li>
+<li><x-ref to="roles-and-ownership"></x-ref>: the scoped repository, composite keys and tenancy models.</li>
+<li><x-ref to="identity-propagation"></x-ref>: why every Stage 10 service validates tokens itself instead of trusting the gateway.</li>
+<li><x-ref to="mfa-passkeys-step-up"></x-ref>: the step-up check that joins this pipeline, and its 401 challenge.</li>
+<li><x-ref to="testing-and-observability"></x-ref>: decision logs and diagnosing refusals that say little on purpose.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>Authentication middleware produces a principal; it knows nothing about objects. Authorization middleware can decide function-level rules, but not object-level ones, because the object is not loaded yet.</li>
+<li>The tenant of a decision comes from the loaded row, never from a workspace named in the URL or a header.</li>
+<li>Load through the scoped repository, decide on the loaded object, and hand the handler the object rather than the ID.</li>
+<li>The resource-owning service decides, because it holds the facts. A gateway validates tokens and rate-limits; it cannot decide whether Dana may read <code>p_12</code>.</li>
+<li>Row-level security is a second tenant boundary that holds when code forgets: forced on every tenant table, restrictive, keyed on a principal set per transaction, with no bypass for the request role.</li>
+<li>Use <code>SET LOCAL</code> or <code>set_config(..., true)</code>; a session-level setting leaks between requests on pooled connections.</li>
+<li>Guards stop the mistake from shipping: routes must declare authorization, request code cannot import unscoped data, and tests remove one layer at a time.</li>
+<li>401 asks for authentication, 403 refuses a visible object, 404 hides what you may not see, 503 says no decision was made. The decision log, not the status code, explains why.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why can an authorization middleware enforce “only admins may manage members” but not “only the owner or a grantee may read this project”?</summary><p>The first rule depends on the principal, the operation and the workspace’s membership, which can be known before any project is loaded. The second depends on the project’s owner, visibility and grants, which exist only after the project is loaded. A middleware that tries to answer it must either guess the object’s tenant from the request (the URL-as-tenant flaw) or load the object itself, at which point it is the object check under another name.</p></details>
+<details><summary>Row-level security is on and forced. Name two ways the tenant boundary can still be crossed.</summary><p>A process that can run code in the application can set <code>app.user_id</code> to any user, because the database trusts the setting. And any role with <code>BYPASSRLS</code> or superuser rights ignores policies, so a request path that connects with such a role, by misconfiguration, has no database boundary. A third, smaller channel: integrity checks see all rows, so a uniqueness error on a tenant-chosen value can reveal existence across tenants.</p></details>
+<details><summary>Why does WorkSphere set the principal, not a tenant ID, for row-level security?</summary><p>A request in WorkSphere does not act inside one tenant chosen by the client: the tenant comes from the resource, and Dana belongs to several workspaces. A single <code>app.tenant_id</code> would force the app to pick a “current workspace” from the request, which reintroduces trust in a client-named tenant. Setting the principal and deriving the workspaces from memberships matches the scoped repository’s logic exactly.</p></details>
+<details><summary>Your RLS tests pass, but in staging a query without a principal returns rows. What do you check first?</summary><p>The role the staging app connects as. If it is the table owner and the table lacks <code>FORCE ROW LEVEL SECURITY</code>, or if the role has <code>BYPASSRLS</code> or is a superuser, policies do not apply. Then check that the test suite connects with the same role and through the same pool as the app; tests run as an owner or superuser pass whatever the policies say.</p></details>
+<details><summary>The full-stack test matrix is green. Why add tests that remove one layer at a time?</summary><p>Outer layers mask inner ones. If a repository method loses its membership join, the decision point still denies cross-tenant requests and the matrix stays green, but the defense in depth is gone and nobody knows until the next forgotten decision. Stubbing the decision point to allow and expecting the repository to return nothing, or querying under the wrong principal and expecting the policies to return nothing, proves each layer independently.</p></details>
+<details><summary>A colleague wants the API to return 403 for other tenants’ projects “because it is more honest”. What is the trade-off?</summary><p>403 tells the caller the object exists, which turns ID probing into a way of mapping other tenants’ projects. 404 reveals nothing, at the cost of being less informative to a legitimate user who mistyped an ID or lost access. WorkSphere chooses 404 for anything the caller may not see and keeps the detail in the decision log. A public API with different clients could choose differently, but should then decide it deliberately and consistently.</p></details>
+<details><summary>Why is a lint rule against unscoped imports not enough on its own?</summary><p>It catches accidents at build time but not every path to data: someone can disable it on a line, write SQL through a library the rule does not list, or add a reporting tool that connects to the database directly. That is why it is paired with a CI check on disable comments, the route registry, the generated matrix, and row-level security, which holds even when code finds another way to the table.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/ddl-rowsecurity.html">Row Security Policies</a>, PostgreSQL 18 documentation. Default deny, BYPASSRLS, table owners and FORCE ROW LEVEL SECURITY, permissive and restrictive policies, integrity checks as covert channels, <code>row_security</code> for backups. Checked October 2026.</li>
+<li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/sql-createpolicy.html">CREATE POLICY</a> and <a href="https://www.postgresql.org/docs/current/sql-set.html">SET</a>, PostgreSQL 18 documentation. USING and WITH CHECK; SET LOCAL lasts until the end of the transaction. Checked October 2026.</li>
+<li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/functions-admin.html">System Administration Functions</a>, PostgreSQL 18 documentation. <code>set_config</code> with <code>is_local</code> and <code>current_setting</code> with <code>missing_ok</code>. Checked October 2026.</li>
+<li>PgBouncer, <a href="https://www.pgbouncer.org/features.html">Features: SQL feature map for pooling modes</a>. Session-level SET is never supported in transaction pooling. Checked October 2026.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html">Authorization Cheat Sheet</a>. Enforce on the server side, validate permissions on every request, deny by default, test the authorization logic. Checked October 2026.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Multi_Tenant_Security_Cheat_Sheet.html">Multi Tenant Security Cheat Sheet</a>. Tenant isolation strategies, row-level security, connection pooling pitfalls. Checked October 2026.</li>
+<li>OWASP, <a href="https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/">API1:2023 Broken Object Level Authorization</a>, OWASP API Security Top 10 2023.</li>
+<li>Roy Fielding, Mark Nottingham and Julian Reschke, <a href="https://www.rfc-editor.org/rfc/rfc9110">RFC 9110: HTTP Semantics</a>, June 2022. 401 with <code>WWW-Authenticate</code>, 403 and 404 (a server may answer 404 to hide a forbidden resource).</li>
+<li>Michael Jones and Dick Hardt, <a href="https://www.rfc-editor.org/rfc/rfc6750">RFC 6750: The OAuth 2.0 Authorization Framework: Bearer Token Usage</a>, October 2012. <code>invalid_token</code> and <code>insufficient_scope</code>.</li>
+<li>ESLint, <a href="https://eslint.org/docs/latest/rules/no-restricted-imports">no-restricted-imports</a>. Checked October 2026.</li>
+</ol></section>

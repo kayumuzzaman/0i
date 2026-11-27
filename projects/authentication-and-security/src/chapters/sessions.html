@@ -1,0 +1,442 @@
+<!--meta
+{ "description": "How a server-side session works, message by message: the login exchange, generating and storing session identifiers, the lookup on every request, session fixation, login CSRF, open redirects, and where sessions should live when there is more than one server.",
+  "lede": "Chapter 4 ends with a verified password and Chapter 3 gives us a cookie to carry state. This chapter joins them. A login creates a session, a record on the server that says who the holder of a random identifier is, and every later request is checked against it. We trace the exchange one message at a time, choose how the identifier is made and stored, and close the two attacks that target the moment of login itself.",
+  "stage": "stage 1",
+  "updated": "2026-10-20" }
+-->
+
+<h2 id="why">From a verified password to a logged-in browser</h2>
+<p>At the end of <x-ref to="passwords"></x-ref> the login handler knows one narrow fact: the claimant typed the secret that belongs to account 42. The next request arrives as a fresh, independent HTTP message. Nothing in it says that a login happened a second ago.</p>
+<div class="dialogue">
+<p data-who="Maya">So the session ID is a password that the server generates for the browser?</p>
+<p data-who="Daniel">That is a good way to think about it. Whoever presents it is treated as the user, with no further questions. The difference is that the server chooses it, so it can be completely random.</p>
+<p data-who="Nina">Which means it must never be predictable, never appear in a URL or a log, and it must change at the moment someone logs in. I will show you why the last one matters.</p>
+</div>
+<p>A <dfn>session</dfn> is server-side state that ties a sequence of requests to an authenticated principal. The client holds only a reference to it. In WorkSphere the record says: the holder of this identifier is user 42, authenticated by password at 09:14, with these expiry times. The reference is the <dfn>session identifier</dfn>: a random, meaningless value that the browser sends back in the <code>__Host-ws_sid</code> cookie designed in <x-ref to="http-browsers-and-trust"></x-ref>.</p>
+<p>Three properties of that design shape everything in this chapter:</p>
+<ul>
+  <li><b>The identifier is a bearer credential.</b> Possession is enough. Anyone who obtains it, by any route, is the user until the session ends.</li>
+  <li><b>The facts stay on the server.</b> Expiry, revocation and account status are read from the record on every request, so changing the record takes effect on the next request.</li>
+  <li><b>Every request costs a lookup.</b> That is the price of the second property, and the reason sessions need a store that every app server can reach.</li>
+</ul>
+
+<h2 id="login">The login, message by message</h2>
+<p>Step through the exchange below. The three scenes show a correct password, a wrong one, and a client that has already failed too many times. Watch the readout under the player: it shows what the browser and the sessions table hold after each step.</p>
+
+<script type="text/x-seq" data-id="fig-login" data-title="Username and password login with a server-side session" data-caption="The password is checked once. Everything after step 8 depends only on the random identifier in the cookie, which is why the identifier has to be as hard to guess as a strong password, and why it changes at login." data-scenes="ok=Valid password|bad=Wrong password|thr=Throttled">
+actors: Browser | WorkSphere app | PostgreSQL*
+boundary: Browser
+Browser -> WorkSphere app : POST /login (email, password) @ POST /login || The form is sent over TLS. The browser adds <code>Origin</code> and <code>Sec-Fetch-Site: same-origin</code>, which the app checks before anything else. ## Browser holds: no session cookie; Sessions table: no row for Dana
+WorkSphere app -> PostgreSQL : read failure counters @ counters || Throttling comes before any password work, so that a flood of guesses cannot make the server spend memory and time on Argon2id.
+[thr] WorkSphere app --> Browser : 429 Too many attempts {err} || The same wording whether or not the account exists. No hash is computed and no session is created. ## Browser holds: no session cookie; Sessions table: no row for Dana
+[ok bad] WorkSphere app -> PostgreSQL : SELECT user by email @ SELECT user || One indexed lookup by the normalized address. An unknown address continues with a dummy hash, so its timing matches a known one.
+[ok bad] note WorkSphere app : verify the Argon2id hash || Tens to hundreds of milliseconds, by design. This is the only step in the whole chapter that looks at the password.
+[bad] WorkSphere app -> PostgreSQL : increment failure counters {err} @ count failure || Counted per account and per network, with expiry, in shared storage because there are two app servers.
+[bad] WorkSphere app --> Browser : 400 form with a generic error {err} @ 400 generic error || “Email or password is incorrect.” Not 401: a browser form has no HTTP authentication challenge to answer.
+[ok] WorkSphere app -> PostgreSQL : INSERT session (SHA-256 of new ID) @ INSERT session || Any session that existed before login is discarded first. The row stores a hash of the identifier, never the identifier itself. ## Browser holds: no session cookie; Sessions table: hash of S2 for Dana
+[ok] WorkSphere app --> Browser : 303 /projects/p_19 + Set-Cookie @ Set-Cookie || 303 makes the browser follow with a GET, so refreshing the next page does not resubmit the password. ## Browser holds: __Host-ws_sid = S2; Sessions table: hash of S2 for Dana
+[ok] Browser -> WorkSphere app : GET /projects/p_19 + Cookie @ Cookie: S2 || The browser attaches the cookie by itself. Page scripts never see it, because it is HttpOnly.
+[ok] WorkSphere app -> PostgreSQL : SELECT session + user status @ lookup S2 || One indexed query reads the session, its expiry times, its revocation flag and the account status together.
+[ok] WorkSphere app --> Browser : 200 project page {ok} @ 200 || The request now has a principal. Whether Dana may see this project is a separate decision, made in Chapter 2 and Part II.
+</script>
+
+<p>The same exchange on the wire, with fictional values:</p>
+<pre data-lang="http" data-kind="trace" data-title="Login and the first authenticated request">
+POST /login HTTP/1.1
+Host: app.worksphere.example
+Origin: https://app.worksphere.example
+Sec-Fetch-Site: same-origin
+Content-Type: application/x-www-form-urlencoded
+
+email=dana%40studio-north.example&amp;password=EXAMPLE-correct-horse-battery&amp;returnTo=%2Fprojects%2Fp_19
+
+HTTP/1.1 303 See Other
+Location: /projects/p_19
+Set-Cookie: __Host-ws_sid=EXAMPLE-r8Jv2nQ0x-NOT-REAL; Path=/; Secure; HttpOnly; SameSite=Lax
+Cache-Control: no-store
+
+GET /projects/p_19 HTTP/1.1
+Host: app.worksphere.example
+Cookie: __Host-ws_sid=EXAMPLE-r8Jv2nQ0x-NOT-REAL
+Sec-Fetch-Site: same-origin
+
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+Cache-Control: no-store
+</pre>
+<p>Three details in the trace are easy to get wrong:</p>
+<ul>
+  <li><b><code>returnTo</code> is input from the client.</b> Redirecting to whatever it contains turns the login page into an open redirect. The rule is in <a href="#redirects">Open redirects</a> below.</li>
+  <li><b><code>Cache-Control: no-store</code></b> on authenticated pages keeps shared caches from serving one user’s page to another, and keeps the browser’s back button from showing a page after logout.</li>
+  <li><b>The cookie has no <code>Max-Age</code>.</b> The server decides when the session ends, from its own record. The browser’s copy is only a handle. <x-ref to="session-lifecycle"></x-ref> sets the lifetimes.</li>
+</ul>
+
+<div class="mcq" data-qid="sessions-q1" data-answer="c">
+<p class="mcq-q">Why does the login handler answer a successful POST with 303 rather than 200 and the dashboard HTML?</p>
+<ol class="mcq-opts">
+<li data-key="a">Browsers only accept <code>Set-Cookie</code> on redirects.<span class="why">A cookie can be set on any response. The status code has nothing to do with whether the browser stores it.</span></li>
+<li data-key="b">303 prevents cross-site request forgery.<span class="why">No status code prevents CSRF. <x-ch to="http-browsers-and-trust"></x-ch>’s defenses do that.</span></li>
+<li data-key="c">The browser follows a 303 with a GET, so reloading the next page does not send the password again.<span class="why">This is the Post/Redirect/Get pattern. Without it, a refresh resubmits the form, and the browser warns about resending data that includes the password.</span></li>
+<li data-key="d">A 200 response cannot carry <code>Cache-Control</code>.<span class="why">Any response can carry it, and authenticated pages should.</span></li>
+</ol>
+</div>
+
+<h2 id="identifiers">Generating, storing and checking identifiers</h2>
+<h3 id="generate">Generate: random and meaningless</h3>
+<p>An identifier must be impossible to predict. That rules out anything with structure: a counter, a timestamp, the user ID, or a hash of them. Structure lets an attacker who sees their own identifier guess what the next one looks like. <span class="claim bp">Best practice</span> OWASP asks for at least 64 bits of entropy, and at least 128 bits from a cryptographically secure random generator when you make the identifier yourself. WorkSphere uses 256 bits from the operating system’s generator, encoded as base64url. The cost is a few bytes per request.</p>
+<p>How much is enough depends on how fast an attacker can guess and how many sessions are alive at once, because a guess only has to match <em>any</em> live session. Try the numbers.</p>
+
+<div class="widget" data-widget="session-guess">
+<h4>How long it takes to guess any live session identifier</h4>
+<p>The expected time until one random guess matches some live session, if the attacker can send this many guesses a second.</p>
+<div class="controls">
+  <label>Identifier size, in random bits<input type="number" name="bits" value="64" min="8" max="256" step="1"></label>
+  <label>Sessions alive at the same time<input type="number" name="sessions" value="50000" min="1" max="1000000000" step="1"></label>
+  <label>Guesses per second the attacker can send<input type="number" name="rate" value="10000" min="1" max="1000000000" step="1"></label>
+</div>
+<dl class="results">
+  <div><dt>Chance that one guess hits a session</dt><dd data-out="chance">1 in 369 trillion</dd></div>
+  <div><dt>Expected time to the first hit</dt><dd data-out="time">1,170 years</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">At these numbers guessing is not a realistic attack. The identifier will be stolen long before it is guessed, so the defenses that matter are the ones against theft: HttpOnly, Secure, short lifetimes and revocation.</p>
+</div>
+
+<p>Set the size to 32 bits and the answer drops below a second. Set it to 128 and it passes the age of the universe by a wide margin. The point of a large identifier is to make guessing irrelevant, so that the only attacks left are theft and fixation, which the rest of Part I addresses.</p>
+
+<h3 id="store">Store a hash, not the identifier</h3>
+<p>If the <code>sessions</code> table leaks, through a backup, a read-only SQL injection or a support tool, raw identifiers would be working credentials for every logged-in user. Storing <code>SHA-256(id)</code> means the table holds only something to compare against.</p>
+<div class="note"><p><span class="label">Why SHA-256 is fine here and wrong for passwords.</span> Password hashing must be slow because passwords are guessable: attackers work from lists of likely ones. A 256-bit random identifier has no list. No guessing rate makes a dent in it, so a fast hash is enough to make a leaked row useless, and it keeps the lookup on every request cheap. The speed of a hash only matters when its input can be guessed.</p></div>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="sessions/store.ts: creating a session">
+import { randomBytes, createHash } from 'node:crypto';
+
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+
+export interface SessionRecord {
+  idHash: string;            // SHA-256 of the cookie value; primary key
+  userId: string;
+  createdAt: number;
+  lastSeenAt: number;
+  idleExpiresAt: number;     // sliding window; Chapter 6 sets the policy
+  absoluteExpiresAt: number; // hard cap from login time; never extended
+  authTime: number;          // when the user last proved who they are (step-up uses it later)
+  amr: string[];             // how they authenticated, for example ['pwd'] or ['pwd', 'otp']
+  csrfSecret: string;        // per-session secret for form tokens (Chapter 3)
+  revokedAt: number | null;
+  revokedReason: string | null;
+  userAgent: string;         // for the "your active sessions" page, never for security decisions
+}
+
+export async function createSession(userId: string, amr: string[], ua: string) {
+  const id = randomBytes(32).toString('base64url');          // ✓ 256 bits from the OS generator
+  const now = Date.now();
+  const rec: SessionRecord = {
+    idHash: sha256(id), userId, createdAt: now, lastSeenAt: now,
+    idleExpiresAt: now + POLICY.idleMs, absoluteExpiresAt: now + POLICY.absoluteMs,
+    authTime: now, amr, csrfSecret: randomBytes(32).toString('base64url'),
+    revokedAt: null, revokedReason: null, userAgent: ua.slice(0, 200),
+  };
+  await db.sessions.insert(rec);
+  return { id, rec };                                         // `id` goes into the cookie and nowhere else
+}
+</pre>
+<p>The flawed version is common enough to show:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="sessions/store.ts: first draft">
+export async function createSession(userId: string) {
+  const id = `${userId}-${Date.now()}-${Math.random().toString(36).slice(2)}`; // ✗ structured and predictable
+  await db.sessions.insert({ id, userId });                                    // ✗ raw identifier stored
+  return id;
+}
+</pre>
+<p><code>Math.random</code> is not a cryptographic generator, and its output can be reconstructed from a few samples in common engines. The user ID and timestamp add nothing an attacker cannot already guess. And a leaked table is a list of live credentials.</p>
+
+<h2 id="lookup">The check on every request</h2>
+<p>Every authenticated request runs the same short pipeline. Step through it to see where a request can be turned away, and what each check protects against.</p>
+
+<figure class="fig wide" id="fig-lookup">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-labelledby="fig-lookup-t fig-lookup-d">
+<title id="fig-lookup-t">The authenticate middleware, from cookie to principal</title>
+<desc id="fig-lookup-d">A request enters on the left and passes four stages: read the cookie, hash it, look up the session row with the account status, and check revocation and expiry. If every check passes, the request continues to the right with a principal attached. Each stage has a path down to a shared rejection box that clears the cookie and redirects the browser to the login page.</desc>
+<rect class="n" x="10" y="44" width="96" height="52" rx="6"/>
+<text class="tb mid" x="58" y="66">Request</text>
+<text class="ts mid" x="58" y="83">Cookie: S2</text>
+<rect class="n sig" x="140" y="44" width="110" height="52" rx="6"/>
+<text class="tb mid" x="195" y="66">Read cookie</text>
+<text class="ts mid" x="195" y="83">present, ≤ 64 chars</text>
+<rect class="n sig" x="282" y="44" width="100" height="52" rx="6"/>
+<text class="tb mid" x="332" y="66">Hash</text>
+<text class="ts mid" x="332" y="83">SHA-256</text>
+<rect class="n store" x="414" y="44" width="124" height="52" rx="6"/>
+<text class="tb mid" x="476" y="66">Look up</text>
+<text class="ts mid" x="476" y="83">session + user</text>
+<rect class="n sig" x="570" y="44" width="140" height="52" rx="6"/>
+<text class="tb mid" x="640" y="66">Check</text>
+<text class="ts mid" x="640" y="83">revoked, idle, absolute</text>
+<rect class="n fault" x="250" y="176" width="220" height="48" rx="6"/>
+<text class="tb mid" x="360" y="197">Reject</text>
+<text class="ts mid" x="360" y="214">clear cookie, 303 to /login</text>
+<g data-s="1"><path class="e sig" d="M106 70H140"/></g>
+<g data-s="2"><path class="e fault" d="M195 96V150H300V176"/><text class="ts" x="96" y="140">2. missing or absurd</text></g>
+<g data-s="3"><path class="e sig" d="M250 70H282"/><path class="e sig" d="M382 70H414"/></g>
+<g data-s="4"><path class="e fault" d="M476 96V150H420V176"/><text class="ts" x="484" y="140">4. no such row</text></g>
+<g data-s="5"><path class="e sig" d="M538 70H570"/></g>
+<g data-s="6"><path class="e fault" d="M640 96V200H470"/><text class="ts" x="560" y="128">6. revoked, expired</text><text class="ts" x="560" y="143">or account disabled</text></g>
+<g data-s="7" data-packet="none"><text class="tb" x="570" y="26">7. principal attached</text><text class="ts" x="414" y="26">user 42, authTime, amr</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="Cookie: S2">The request arrives with the cookie the browser attached. The middleware knows nothing else about it yet.</li>
+  <li data-msg="no cookie">No cookie, or a value far longer than any real identifier: rejected before any database work, so junk input costs almost nothing.</li>
+  <li data-msg="SHA-256(S2)|lookup key">The value is hashed and the hash is used as the key, exactly as it was stored at login.</li>
+  <li data-msg="no row">No matching row means the identifier is wrong, guessed, expired and cleaned up, or from before a logout. All of these look the same.</li>
+  <li data-msg="row + status">The row and the user’s current account status arrive in one indexed query.</li>
+  <li data-msg="reject">Revoked, past either expiry, or the account is disabled: rejected. Disabling an account takes effect here, on the next request.</li>
+  <li>Every check passed. The request continues with a principal: who, how and when they authenticated. Authorization comes next and is a separate step.</li>
+</ol>
+<figcaption>Every rejection looks the same to the client. The reason is logged server-side with a request ID, never with the identifier itself.</figcaption>
+</figure>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="middleware/authenticate.ts: from cookie to principal">
+export async function authenticate(req: Req, res: Res, next: Next) {
+  const raw = req.cookies['__Host-ws_sid'];
+  if (!raw || raw.length > 64) return toLogin(req, res);      // cheap rejection before any I/O
+
+  const s = await db.sessions.findActiveByHash(sha256(raw));  // session row joined with user status
+  const now = Date.now();
+  if (!s || s.revokedAt !== null || now >= s.absoluteExpiresAt || now >= s.idleExpiresAt
+      || s.userStatus !== 'active') {                         // ✓ disabled accounts stop on the next request
+    res.setHeader('Set-Cookie', clearedSessionCookie());
+    return toLogin(req, res);
+  }
+
+  req.principal = { userId: s.userId, sessionKey: s.idHash, authTime: s.authTime, amr: s.amr };
+  req.session = s;
+
+  // Slide the idle window, but write at most once a minute per session to spare the database.
+  if (now - s.lastSeenAt > 60_000) void db.sessions.touch(s.idHash, now, now + POLICY.idleMs);
+  next();
+}
+
+// Browsers are redirected; JSON endpoints (Part III) get 401 with a WWW-Authenticate challenge.
+function toLogin(req: Req, res: Res) {
+  if (req.method === 'GET' &amp;&amp; req.accepts('html')) return res.redirect(303, '/login?returnTo=' + encodeURIComponent(req.originalUrl));
+  return res.status(401).set('WWW-Authenticate', 'Session realm="worksphere"').end();
+}
+</pre>
+<p><b>Left out on purpose:</b> cookie parsing details (use your framework’s), a job that deletes expired rows, and metrics on lookup latency. <span class="claim impl">Implementation-specific</span> <code>Session</code> is not a registered HTTP authentication scheme. It is used here only because RFC 9110 requires a 401 to carry a challenge, and a documented private scheme name is a common choice for cookie-authenticated JSON endpoints.</p>
+
+<div class="mcq predict" data-qid="sessions-p1" data-answer="b">
+<p class="mcq-q">Support disables Dana’s account at 14:02 while she has the project page open. Her next click is at 14:03. What happens, given the middleware above?</p>
+<ol class="mcq-opts">
+<li data-key="a">She keeps working until her idle timeout, because her session was valid when it was created.<span class="why">The middleware reads the account status on every request. Validity at creation time does not matter.</span></li>
+<li data-key="b">The 14:03 request is rejected and she is sent to the login page, where she cannot log in.<span class="why">Right. The status check runs on every request, so disablement takes effect on the next one, even if revocation of her session rows had been forgotten. This is the answer to Nina’s question in <x-ch to="meet-worksphere"></x-ch>.</span></li>
+<li data-key="c">She keeps working until she closes the browser, because the cookie is a browser session cookie.<span class="why">The browser’s cookie lifetime does not decide anything. The server-side record and the status check do.</span></li>
+<li data-key="d">Nothing changes until the 30-day absolute timeout.<span class="why">The absolute timeout is a cap, not the only way a session ends.</span></li>
+</ol>
+</div>
+
+<h2 id="fixation">Session fixation</h2>
+<p>Most attacks on sessions steal an identifier after login. <dfn>Session fixation</dfn> reverses that: the attacker gets the victim to log in with an identifier the attacker already knows, then uses it. Step through both scenes: the vulnerable version keeps the pre-login identifier, the fixed version replaces it.</p>
+
+<script type="text/x-seq" data-id="fig-fixation" data-title="Session fixation, and the fix" data-caption="The defense is one line of behavior: a new identifier at the moment of authentication. Any identifier the attacker knew beforehand becomes worthless the moment it would have become valuable." data-scenes="vuln=Identifier kept at login|fixed=New identifier at login">
+actors: Eve | Dana’s browser | WorkSphere app
+boundary: Eve
+Eve -> WorkSphere app : GET /login @ GET /login || Eve obtains a valid pre-login identifier S1. Some frameworks create anonymous sessions on the first visit. ## Eve knows: S1; Dana’s cookie: none
+Eve -> Dana’s browser : plant cookie S1 {err} @ plant S1 || For example from a compromised sibling subdomain that sets a cookie for the parent domain, or through an app that accepts identifiers in URLs. ## Eve knows: S1; Dana’s cookie: S1
+Dana’s browser -> WorkSphere app : POST /login + Cookie: S1 @ POST /login, S1 || Dana logs in normally. Nothing on the page looks different.
+[vuln] note WorkSphere app : S1 now belongs to Dana {err} || The identifier that existed before login now carries Dana’s identity. ## Eve knows: S1; Dana’s cookie: S1 (now logged in)
+[vuln] Eve -> WorkSphere app : GET /projects + Cookie: S1 {err} @ Cookie: S1 || Eve presents the identifier she planted, from her own machine.
+[vuln] WorkSphere app --> Eve : 200 Dana’s projects {err} @ 200 Dana’s data || Account taken over without the password, and without any second factor Dana may have used.
+[fixed] note WorkSphere app : revoke S1, create S2 {ok} || A new random identifier is issued at the moment of authentication, and the old one is destroyed.
+[fixed] WorkSphere app --> Dana’s browser : 303 + Set-Cookie: S2 @ Set-Cookie: S2 || Only Dana’s browser receives S2. ## Eve knows: S1 (worthless); Dana’s cookie: S2
+[fixed] Eve -> WorkSphere app : GET /projects + Cookie: S1 @ Cookie: S1 || Eve tries the identifier she planted.
+[fixed] WorkSphere app --> Eve : 303 /login {ok} @ 303 /login || No session, no access. The attempt is logged.
+</script>
+
+<ol>
+  <li><b>Vulnerable assumption.</b> “A session is a container; logging in fills it with a user.”</li>
+  <li><b>Preconditions.</b> The app accepts at login an identifier it did not issue for this login, <em>and</em> the attacker can set a cookie or URL parameter in the victim’s browser.</li>
+  <li><b>Demonstration.</b> The scene above, with fictional users and domains.</li>
+  <li><b>Impact.</b> Full account takeover for the life of the session. A second factor does not help, because the attacker never logs in.</li>
+  <li><b>How to test.</b> Record the cookie value before login (if there is one), log in, and assert that the value changed and that the old value is now rejected. Also try to set the cookie from a sibling subdomain in a test environment.</li>
+  <li><b>Prevention.</b> <span class="claim bp">Best practice</span> Issue a new identifier at every privilege change (login, step-up, role change) and destroy the old one. Use the <code>__Host-</code> prefix so that sibling subdomains cannot plant the cookie. Never accept identifiers from URLs.</li>
+  <li><b>Detection and response.</b> The same identifier used from two unrelated clients shortly after login is a signal, but a weak one, so prevention carries the load.</li>
+  <li><b>Residual risk.</b> None for fixation once identifiers rotate at login. Theft of the new identifier is a different attack, covered in <x-ref to="session-lifecycle"></x-ref>.</li>
+</ol>
+
+<h2 id="login-csrf">Login CSRF: the inverse problem</h2>
+<p>In <dfn>login CSRF</dfn> an attacker’s page submits WorkSphere’s login form with the <em>attacker’s</em> credentials. The victim is now silently logged in as the attacker. Anything they then type or upload, such as a client brief or an API key pasted into a task, lands in the attacker’s workspace.</p>
+
+<script type="text/x-seq" data-id="fig-login-csrf" data-title="Login CSRF" data-caption="Login forms need cross-site protection too, even though there is no session to steal yet. The harm comes later, when the victim works inside an account they did not choose." data-scenes="attack=No origin check|defended=Origin check on login">
+actors: Dana’s browser | evil.example | WorkSphere app
+Dana’s browser -> evil.example : GET /free-template @ GET page || Dana visits a page Eve controls. She is not logged in to WorkSphere at the moment.
+evil.example --> Dana’s browser : auto-submitting login form @ hidden form || The form targets WorkSphere’s login with Eve’s email and password.
+Dana’s browser -> WorkSphere app : POST /login (Eve’s credentials) {err} @ POST /login || The browser sends it. The request carries <code>Sec-Fetch-Site: cross-site</code> and an <code>Origin</code> of <code>https://evil.example</code>.
+[attack] WorkSphere app --> Dana’s browser : 303 + Set-Cookie (Eve’s session) {err} @ Eve’s session || Dana’s browser now holds a session for Eve’s account. ## Dana’s browser: logged in as Eve
+[attack] note Dana’s browser : Dana uploads a client brief {err} || She opens WorkSphere later and works as usual. The upload lands in Eve’s workspace, where Eve can read it.
+[defended] note WorkSphere app : cross-site POST to /login: reject {ok} || The login route runs the same Fetch Metadata and Origin check as every other state-changing route.
+[defended] WorkSphere app --> Dana’s browser : 403 Forbidden {ok} @ 403 || No session is created. The rejection is logged with a request ID. ## Dana’s browser: not logged in
+</script>
+
+<p>WorkSphere’s login route uses the origin check from <x-ref to="http-browsers-and-trust"></x-ref>. There is no session yet to bind a synchronizer token to. Frameworks that want a token on the login form too use a short-lived pre-login cookie to hold it.</p>
+
+<h2 id="redirects">Open redirects</h2>
+<p>An <dfn>open redirect</dfn> is an endpoint that sends the browser to any address supplied by the request. On a login page it is especially useful to phishers: a link to <code>https://app.worksphere.example/login?returnTo=…</code> looks trustworthy, and after a real login the user lands on the attacker’s page, which can ask them to “confirm” their password.</p>
+<pre data-lang="ts" data-kind="fixed" data-title="auth/return-to.ts: same-origin paths only">
+// Accept a path on this origin, nothing else. Reject protocol-relative and backslash tricks.
+export function safeReturnTo(value: unknown): string {
+  if (typeof value !== 'string' || value.length > 2048) return '/';
+  if (!value.startsWith('/') || value.startsWith('//') || value.startsWith('/\\')) return '/'; // ✓
+  try {
+    const u = new URL(value, 'https://app.worksphere.example');
+    if (u.origin !== 'https://app.worksphere.example') return '/';
+    // ✓ check the parsed path too: dot segments and backslashes can rebuild "//" (/.//evil.example)
+    return u.pathname.startsWith('//') ? '/' : u.pathname + u.search + u.hash;
+  } catch { return '/'; }
+}
+</pre>
+<p><b>How to test:</b> feed it <code>//evil.example</code>, <code>/\evil.example</code>, <code>/.//evil.example</code>, <code>/%2e//evil.example</code>, <code>https://evil.example</code>, <code>javascript:alert(1)</code> and a 5,000-character string, and assert that each returns <code>/</code>. Blocklists of “bad” domains fail. An allowlist of one origin does not.</p>
+
+<h2 id="stores">Where sessions live</h2>
+<p>WorkSphere runs two app servers behind a round-robin load balancer. During a load test someone switched the session store to process memory “for speed”. Play both scenes to see what users experienced.</p>
+
+<figure class="fig wide swap" id="fig-store">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-labelledby="fig-store-t fig-store-d">
+<title id="fig-store-t">Session state in each server’s memory, compared with a shared store</title>
+<desc id="fig-store-d">A browser sends requests through a round-robin load balancer to two app servers. In the first scene each server keeps sessions in its own memory: the login lands on server A, the next request lands on server B, which has never heard of the session and sends the user back to the login page. In the second scene both servers read and write sessions in PostgreSQL, so the second request on server B finds the session and succeeds.</desc>
+<rect class="n" x="10" y="102" width="104" height="56" rx="6"/>
+<text class="tb mid" x="62" y="126">Browser</text>
+<text class="ts mid" x="62" y="143">cookie: S2</text>
+<rect class="n sig" x="160" y="102" width="116" height="56" rx="6"/>
+<text class="tb mid" x="218" y="126">Load balancer</text>
+<text class="ts mid" x="218" y="143">round robin</text>
+<rect class="n" x="330" y="34" width="150" height="58" rx="6"/>
+<text class="tb mid" x="405" y="58">App server A</text>
+<rect class="n" x="330" y="168" width="150" height="58" rx="6"/>
+<text class="tb mid" x="405" y="192">App server B</text>
+<g data-scene="memory">
+<g data-s="1"><text class="ts mid" x="405" y="76">memory: S2 → Dana</text></g>
+<text class="ts mid" x="405" y="210">memory: empty</text>
+<g data-s="1"><path class="e sig" d="M114 122H160"/><path class="e sig" d="M276 118L330 74"/><text class="ts" x="124" y="40">1. POST /login lands on A</text></g>
+<g data-s="2"><path class="e sig" d="M114 138H160"/><path class="e sig" d="M276 142L330 186"/><text class="ts" x="124" y="236">2. GET /projects lands on B</text></g>
+<g data-s="3"><path class="e fault" d="M330 214L276 150H114"/><text class="ts" x="500" y="200">3. B: no such session,</text><text class="ts" x="500" y="215">303 to /login</text></g>
+</g>
+<g data-scene="shared" class="alt">
+<rect class="n store" x="570" y="100" width="140" height="60" rx="6"/>
+<text class="tb mid" x="640" y="125">PostgreSQL</text>
+<text class="ts mid" x="640" y="142">sessions table</text>
+<text class="ts mid" x="405" y="76">no session memory</text>
+<text class="ts mid" x="405" y="210">no session memory</text>
+<g data-s="1"><path class="e sig" d="M114 122H160"/><path class="e sig" d="M276 118L330 74"/><text class="ts" x="124" y="40">1. POST /login lands on A</text></g>
+<g data-s="2"><path class="e store" d="M480 64L570 116"/><text class="ts" x="500" y="40">2. A writes the session</text></g>
+<g data-s="3"><path class="e sig" d="M114 138H160"/><path class="e sig" d="M276 142L330 186"/><text class="ts" x="124" y="236">3. GET /projects lands on B</text></g>
+<g data-s="4"><path class="e store both" d="M480 196L570 146"/><text class="ts" x="500" y="236">4. B reads it: found, 200</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="memory" data-label="Memory per server">
+  <li data-msg="POST /login" data-state="Server A memory: S2 is Dana; Server B memory: empty; Browser: cookie S2">Dana logs in. The balancer sends the request to server A, which keeps the new session in its own memory.</li>
+  <li data-msg="GET /projects">Her next click goes to server B, because round robin alternates. The cookie arrives correctly, but the data behind it is on A.</li>
+  <li data-msg="303 /login" data-state="Server A memory: S2 is Dana; Server B memory: empty; Browser: sent to login">Server B has never seen S2 and sends her to the login page. About half of her clicks now log her out, at random.</li>
+</ol>
+<ol class="steps" data-scene="shared" data-label="Shared store">
+  <li data-msg="POST /login" data-state="PostgreSQL: none yet; Browser: no cookie">Dana logs in. The balancer sends the request to server A, which holds nothing about sessions itself.</li>
+  <li data-msg="INSERT session" data-state="PostgreSQL: hash of S2 is Dana; Browser: cookie S2">Server A writes the session row to the shared store and returns the cookie.</li>
+  <li data-msg="GET /projects">Her next click lands on server B. It has no memory of her either, and needs none.</li>
+  <li data-msg="lookup S2">Server B looks the hash up in the same table, finds Dana’s session, and serves the page. Either server can answer any request.</li>
+</ol>
+<figcaption>The cookie only carries a reference. If the data it refers to lives inside one server, every other server is a stranger to that user.</figcaption>
+</figure>
+
+<p>Sticky sessions, where the balancer pins a user to one server, hide the symptom. Every deploy and every crashed instance still logs out that server’s users, and “sign out everywhere” has to reach every instance. The real choice is between shared stores:</p>
+<table>
+<thead><tr><th></th><th>Process memory</th><th>PostgreSQL table</th><th>Redis or similar</th><th>Sealed cookie (client-side session)</th></tr></thead>
+<tbody>
+<tr><th>How it works</th><td>A map inside each server</td><td>A row per session, keyed by the identifier’s hash</td><td>A key per session, with a TTL</td><td>Session data encrypted and authenticated by the server, kept entirely in the cookie</td></tr>
+<tr><th>Two or more servers</th><td>Only with sticky routing, and sessions die on deploy</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
+<tr><th>Immediate revocation</th><td>Per server only</td><td>Yes</td><td>Yes</td><td>No, unless a server-side deny list is added (which is state again)</td></tr>
+<tr><th>Cost per request</th><td>Negligible</td><td>One indexed read, well under a millisecond when warm</td><td>One network round trip, usually under a millisecond</td><td>Decrypt and verify, no I/O</td></tr>
+<tr><th>New dependency</th><td>None</td><td>None: the app already needs this database</td><td>A component to run, secure and back up</td><td>Encryption keys and their rotation</td></tr>
+<tr><th>List or revoke a user’s sessions</th><td>No</td><td>One SQL statement</td><td>Needs a per-user index</td><td>Not without server state</td></tr>
+<tr><th>Size</th><td>Any</td><td>Any</td><td>Any</td><td>About 4 KB, sent on every request</td></tr>
+</tbody>
+</table>
+<p>The sealed cookie is ADR-001’s option B from <x-ref to="meet-worksphere"></x-ref> under another name. The comparison comes out the same way: it trades a lookup for revocation, and revocation usually comes back as a deny list.</p>
+
+<div class="exercise" data-best="b">
+<h4>Choose WorkSphere’s session store</h4>
+<p>Constraints: two app servers, a few thousand users, PostgreSQL in production with daily backups, a team of four, and an enterprise prospect asking for a “sign out all devices” button and an admin action that revokes a user’s sessions.</p>
+<ol class="ex-options">
+<li data-key="a">Process memory with sticky load balancing.<div class="ex-note">Every deploy logs everyone out, a crashed instance takes its users’ sessions with it, and revoking a user’s sessions means reaching every instance. Fine for a prototype, not for production.</div></li>
+<li data-key="b">A PostgreSQL <code>sessions</code> table.<div class="ex-note">No new infrastructure. Revocation and listing are single statements, and the lookup costs little at this scale. The session store shares fate with a database the app cannot run without anyway.</div></li>
+<li data-key="c">Redis.<div class="ex-note">Fast, with native expiry. But it is another component to run, secure and back up, plus a per-user index for “revoke all”. It solves a load problem WorkSphere does not have yet.</div></li>
+<li data-key="d">Sealed cookies, no server state.<div class="ex-note">Fails the explicit revocation requirements unless a deny list is added, and then it is option B with extra steps.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>It meets every stated requirement with the fewest moving parts. The usual objection, that databases are slow, does not hold here: an indexed primary-key read is cheap, and the idle-window write is throttled to once a minute per session.</p>
+<h5>When this changes</h5>
+<p>If session lookups become a measurable share of database load or latency (watch p99 and connection-pool saturation), put Redis in front as a cache or move sessions into it with a per-user index, and make sure revocation clears both. If WorkSphere ever needs sessions checked at the edge in many regions, the trade-off shifts toward short-lived signed tokens plus a revocation channel, which is the subject of Part V.</p>
+<h5>Common interview mistakes</h5>
+<p>Choosing JWTs “for scalability” without naming a scale problem; forgetting that sticky sessions break on deploys; storing raw identifiers in the table.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I’d keep sessions in the existing Postgres: an opaque 256-bit identifier in a <code>__Host-</code> HttpOnly cookie, only its SHA-256 stored, one indexed lookup per request that also checks account status. That gives immediate logout, sign-out-everywhere and admin revocation with no new infrastructure. I’d add Redis only when metrics show the lookup matters, and revocation would still go through the source of truth.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="sessions-q2" data-answer="d">
+<p class="mcq-q">What is the single most important defense against session fixation?</p>
+<ol class="mcq-opts">
+<li data-key="a">Making identifiers longer.<span class="why">The attacker does not guess the identifier. They choose it.</span></li>
+<li data-key="b">Setting <code>HttpOnly</code> on the cookie.<span class="why">Fixation does not need to read the cookie, only to set it.</span></li>
+<li data-key="c">A short idle timeout.<span class="why">That shrinks the window, but the attacker can act seconds after the victim logs in.</span></li>
+<li data-key="d">A new identifier at login and at every privilege change, with the old one destroyed.<span class="why">Right. Any identifier the attacker knew becomes worthless at the moment it would have become valuable.</span></li>
+</ol>
+</div>
+
+<div class="mcq" data-qid="sessions-q3" data-answer="a">
+<p class="mcq-q">Which <code>returnTo</code> value should <code>safeReturnTo</code> refuse?</p>
+<ol class="mcq-opts">
+<li data-key="a"><code>//evil.example/login</code><span class="why">Right. A leading <code>//</code> is a protocol-relative URL that points at another host.</span></li>
+<li data-key="b"><code>/projects/p_19</code><span class="why">A path on this origin: allowed.</span></li>
+<li data-key="c"><code>/dashboard?tab=recent</code><span class="why">A path with a query string: allowed.</span></li>
+<li data-key="d"><code>/settings#security</code><span class="why">A path with a fragment: allowed.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="http-browsers-and-trust"></x-ref>: the cookie attributes, origin checks and CSRF defenses this chapter relies on.</li>
+<li><x-ref to="passwords"></x-ref>: the password check that comes before the session, and the throttling in step 2.</li>
+<li><x-ref to="session-lifecycle"></x-ref>: how long a session lives, logout, revocation and hijacking.</li>
+<li><x-ref to="authorization-decisions"></x-ref>: what happens after the principal is attached.</li>
+<li><x-ref to="what-a-token-is"></x-ref>: when a self-contained token is the better reference, and what it costs.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A session keeps the facts on the server and gives the browser only a random reference. That is what makes it easy to end.</li>
+<li>The identifier is a bearer credential: at least 128 random bits from a secure generator, never structured, never in a URL or a log.</li>
+<li>Store a fast hash of the identifier. Speed only matters for hashing guessable input.</li>
+<li>One indexed lookup per request can check revocation, both expiries and account status together, so disabling an account works on the next request.</li>
+<li>Issue a new identifier at login and every privilege change. That one rule removes session fixation.</li>
+<li>Login forms need cross-site protection, and <code>returnTo</code> must accept same-origin paths only.</li>
+<li>With more than one server, sessions belong in a shared store. Start with the database you already have.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>A leaked backup contains WorkSphere’s sessions table. What can the thief do with it, and what would they have been able to do if the table stored raw identifiers?</summary><p>With hashes, almost nothing: a 256-bit random identifier cannot be recovered from its SHA-256, so no row works as a cookie. With raw identifiers, every session still alive at the time of the leak would be a working login, without passwords or second factors, until it expired or was revoked.</p></details>
+<details><summary>Why is a fast hash acceptable for session identifiers when <x-ch to="passwords"></x-ch> insists on a slow one for passwords?</summary><p>Slowness protects guessable input. Passwords come from human choices, so attackers try likely ones first and the cost per guess is what holds them back. A random 256-bit value has no likely candidates, so even billions of guesses a second make no progress. A fast hash is enough, and it keeps the per-request lookup cheap.</p></details>
+<details><summary>A colleague proposes caching the session row in each app server’s memory for 10 minutes to save the lookup. What breaks?</summary><p>Revocation and disablement stop being immediate: a revoked or disabled session keeps working for up to 10 minutes on any server that cached it, and different servers disagree with each other. If the cache is needed, keep its lifetime short and invalidate it on revocation, or cache in a shared store that revocation also clears.</p></details>
+<details><summary>The session cookie has no Max-Age. Does that mean the session ends when the browser closes?</summary><p>No. The browser may drop the cookie at the end of its session, but many browsers restore cookies after a restart, and many users never close the browser. The server-side idle and absolute expiry decide when the session ends.</p></details>
+<details><summary>Your framework creates an anonymous session for every visitor and keeps the same identifier after login. Which attack does that enable, and what is the smallest fix?</summary><p>Session fixation. The smallest fix is to regenerate the identifier when the user authenticates and destroy the old record. Most frameworks have a single call for it, often named regenerate or rotate.</p></details>
+<details><summary>Why does every rejection in the authenticate middleware look the same to the client?</summary><p>Distinct answers would tell an attacker which identifiers exist, which have expired and which were revoked. The client only needs to know it must log in again. The specific reason goes to the server log with a request ID.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html">Session Management Cheat Sheet</a>. Identifier entropy (at least 64 bits, 128 or more for identifiers you generate), renewal on privilege change, cookie attributes and generic cookie names. Checked October 2026.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html">Cross-Site Request Forgery Prevention Cheat Sheet</a>, including login CSRF.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Unvalidated_Redirects_and_Forwards_Cheat_Sheet.html">Unvalidated Redirects and Forwards Cheat Sheet</a>.</li>
+<li>Roy Fielding, Mark Nottingham and Julian Reschke, <a href="https://www.rfc-editor.org/rfc/rfc9110">RFC 9110: HTTP Semantics</a>, June 2022. 303 See Other, 401 and <code>WWW-Authenticate</code>.</li>
+<li>Roy Fielding, Mark Nottingham and Julian Reschke, <a href="https://www.rfc-editor.org/rfc/rfc9111">RFC 9111: HTTP Caching</a>, June 2022. <code>no-store</code>.</li>
+<li>Mitja Kolšek, “Session Fixation Vulnerability in Web-based Applications”, ACROS Security, December 2002, as announced by <a href="https://www.helpnetsecurity.com/2002/12/18/session-fixation-vulnerability-in-web-based-applications/">Help Net Security</a>. The paper that named the attack.</li>
+</ol></section>

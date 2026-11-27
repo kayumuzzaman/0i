@@ -1,0 +1,351 @@
+<!--meta
+{ "description": "WorkSphere’s Stage 8 incident: a mobile export route loaded projects by ID without the tenant-scoped repository, and a bug-bounty researcher reached another workspace’s data. Timeline, root cause, the corrected decision, BOLA, IDOR and broken function-level authorization, why hiding a button does not help, detection and response, and an authorization test matrix for every route.",
+  "lede": "A new API route for the mobile app verified the caller’s token and scope, then loaded the project named in the URL. Because it skipped the membership-scoped repository, a bug-bounty researcher who changed the ID received a project from another company. This chapter replays the incident, finds the decision that went wrong, corrects it, and builds the test that would have caught it before release.",
+  "stage": "stage 8",
+  "updated": "2026-10-27" }
+-->
+
+<h2 id="why">Nine days after the export route shipped</h2>
+<p>By Stage 8 most of what the earlier parts built is in place. The web app keeps its server-side session. The mobile app calls <code>https://api.worksphere.example</code> with short-lived, DPoP-bound access tokens from <code>id.worksphere.example</code>. Every web route that reads a project goes through <code>authorize()</code> from <x-ref to="authorization-decisions"></x-ref>, behind the membership-scoped repository that Stage 1 introduced and <x-ref to="roles-and-ownership"></x-ref> made the tenant boundary. Background workers export data under their own narrow identities, as <x-ref to="machine-identity"></x-ref> designed.</p>
+<p>The mobile team then added offline export: a button on a project screen that downloads the project as a ZIP. Building the archive was already solved, because the nightly export worker did it, so the new handler called the worker’s function. The route was <code>GET /v1/projects/{projectId}/export</code>.</p>
+<div class="dialogue">
+<p data-who="Maya">The export route checks the access token, the audience and the <code>projects:read</code> scope. The archive code is the same one the worker has run for months.</p>
+<p data-who="Nina">The worker runs as a machine with no user. Whose projects does that function think the caller may read?</p>
+<p data-who="Maya">It takes a project ID. It loads that project.</p>
+<p data-who="Nina">Then the route is trusting the URL to say which tenant the caller belongs to.</p>
+</div>
+<p>That exchange happened after the report, not before the release. A researcher in WorkSphere’s bug-bounty program exported a project from his own test workspace, changed the ID, and received a project that belonged to Globex. He confirmed two more, stopped, and reported, as the program rules ask. Nothing about authentication was wrong: the token was valid, unexpired, correctly signed and bound to his device. The decision about <em>which object</em> he could read was never made.</p>
+<p>This is the incident <x-ref to="identity-and-access"></x-ref> previewed as a thought experiment. This chapter treats it as a real one: what happened and when, the exact request, the wrong decision, the corrected decision, why the role model was not the bug, how the team detected and responded, and the test matrix that now runs for every route. <x-ref to="enforcement-boundaries"></x-ref> follows with the structural changes that make the same mistake hard to write again.</p>
+
+<h2 id="timeline">The timeline</h2>
+<p>Times are from the incident record. Step through it and watch two windows: how long the route was exposed, and how long the response took once someone knew.</p>
+
+<figure class="fig wide" id="fig-bola-timeline">
+<div class="frame">
+<svg class="dg" viewBox="0 -8 720 280" role="img" aria-labelledby="fig-bola-timeline-t fig-bola-timeline-d">
+<title id="fig-bola-timeline-t">Timeline of the export route incident</title>
+<desc id="fig-bola-timeline-d">A horizontal timeline with eight events. Nine days before the report the export route ships. On day zero at 09:40 a researcher changes a project ID; at 11:52 the report arrives; at 12:10 it is reproduced in staging; at 12:48 the route is disabled; at 14:30 a fix is deployed; at 15:40 an audit query finds three cross-tenant exports by one actor. Over the next ten days the customer is notified and the test matrix and lint rule land. A bar under the axis marks the exposure window from release to the route being disabled.</desc>
+<path class="e none flow-path" d="M30 132H708"/>
+<g data-s="1"><g class="iso iso-role-client" transform="translate(70 132) scale(.4)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/></g><text class="tb mid" x="70" y="94">Day minus 9</text><text class="ts mid" x="70" y="110">export route ships</text></g>
+<g data-s="2"><g class="iso iso-role-fault" transform="translate(160 132) scale(.4)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/></g><text class="tb mid" x="160" y="176">Day 0, 09:40</text><text class="ts mid" x="160" y="192">researcher edits an ID</text></g>
+<g data-s="3"><g class="iso iso-role-client" transform="translate(250 132) scale(.4)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/></g><text class="tb mid" x="250" y="94">11:52</text><text class="ts mid" x="250" y="110">report arrives</text></g>
+<g data-s="4"><g class="iso iso-role-client" transform="translate(340 132) scale(.4)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/></g><text class="tb mid" x="304" y="162">12:10</text><text class="ts mid" x="340" y="178">reproduced in staging</text></g>
+<g data-s="5"><g class="iso iso-role-data" transform="translate(430 132) scale(.4)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/></g><text class="tb mid" x="430" y="94">12:48</text><text class="ts mid" x="430" y="110">route disabled</text><rect class="n fault" x="70" y="196" width="360" height="8" rx="3"/><text class="ts" x="70" y="222">exposure window: 9 days, 2 hours</text></g>
+<g data-s="6"><g class="iso iso-role-data" transform="translate(520 132) scale(.4)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/></g><text class="tb mid" x="484" y="162">14:30</text><text class="ts mid" x="520" y="178">fix deployed</text></g>
+<g data-s="7"><g class="iso iso-role-data" transform="translate(610 132) scale(.4)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/></g><text class="tb mid" x="610" y="94">15:40</text><text class="ts mid" x="610" y="110">audit: 3 reads, 1 actor</text></g>
+<g data-s="8"><g class="iso iso-role-queue" transform="translate(692 132) scale(.4)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/></g><text class="tb end" x="712" y="176">Days 1 to 10</text><text class="ts end" x="712" y="206">notify, matrix, lint rule</text><rect class="n sig" x="250" y="236" width="180" height="8" rx="3"/><text class="ts" x="440" y="245">report to containment: 56 min</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="none" data-state="Route: live; Known to WorkSphere: nothing">The export route ships to production. Review approved it, and its tests exported the test user’s own project.</li>
+  <li data-msg="none" data-state="Route: live; Cross-tenant reads: 3">The researcher exports his own project, edits the ID, and receives three projects belonging to Globex. He stops there, as the program rules ask.</li>
+  <li data-msg="none" data-state="Route: live; Known to WorkSphere: a report">The report arrives through the bug-bounty platform with the exact requests. No alert had fired: the reads were logged as successful.</li>
+  <li data-msg="none">Nina reproduces it in staging with two test tenants in eighteen minutes and declares a severity-one incident.</li>
+  <li data-msg="none" data-state="Route: disabled; Known to WorkSphere: confirmed">A feature flag turns the route off. Containment comes first and costs only the export button, which now shows a maintenance message.</li>
+  <li data-msg="none" data-state="Route: live, fixed; Known to WorkSphere: confirmed">The fix loads the project through the membership-scoped repository and calls <code>authorize()</code>. The route returns after the two-tenant test passes.</li>
+  <li data-msg="none" data-state="Route: live, fixed; Cross-tenant reads found: 3, all the researcher">An audit query over every export since release joins each read to the project’s workspace and the caller’s memberships. Only the researcher’s three cross the boundary.</li>
+  <li data-msg="none">Globex is notified the next morning. Within ten days the test matrix, the lint rule and the cross-tenant alert are in place.</li>
+</ol>
+<figcaption>Response was fast once a human reported the bug. Detection was the weak part: for nine days nothing in WorkSphere would have noticed on its own.</figcaption></figure>
+
+<p>Two numbers frame the rest of the chapter. Fifty-six minutes from report to containment is good, and it was possible because the route sat behind a feature flag and the audit log recorded every export with the caller and the project. Nine days of exposure with no alert is the real failure, and only part of it is the missing check. The rest is that a successful cross-tenant read looked exactly like a successful read.</p>
+
+<h2 id="request">The request and the wrong decision</h2>
+<p>The researcher worked inside his own WorkSphere workspace, on his own phone, with an intercepting proxy so he could see and replay requests. Project <code>p_7712</code> was his. The neighboring IDs were not.</p>
+
+<div class="mcq predict" data-qid="bola-incident-p1" data-answer="c">
+<p class="mcq-q">The route validates the token’s signature, issuer, audience, expiry and DPoP proof, and requires the <code>projects:read</code> scope. The researcher replays his own valid request with a Globex project ID in the path. What does the route return?</p>
+<ol class="mcq-opts">
+<li data-key="a">401, because the token was issued for a different workspace.<span class="why">Access tokens in WorkSphere name no workspace, on purpose: Dana belongs to several. And a token that did name one would help only if something compared it with the project’s workspace, which nothing did.</span></li>
+<li data-key="b">403, because the scope check fails for another tenant’s data.<span class="why">A scope says what kind of operation the client may request for the user. It says nothing about which objects. <code>projects:read</code> is present, so the check passes.</span></li>
+<li data-key="c">200, with the Globex project in the archive.<span class="why">Right. Every check that ran was about the caller and the client. None was about the relationship between the caller and the object.</span></li>
+<li data-key="d">404, because the mobile app never listed that project.<span class="why">The server does not know what the app displayed. A request naming an ID the app never showed is indistinguishable from one the app made.</span></li>
+</ol>
+</div>
+
+<pre data-lang="http" data-kind="trace" data-title="The request that crossed the tenant boundary (fictional values)">
+GET /v1/projects/p_7713/export HTTP/1.1
+Host: api.worksphere.example
+Authorization: DPoP eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.EXAMPLE.EXAMPLE
+DPoP: eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2In0.EXAMPLE.EXAMPLE
+Accept: application/zip
+
+HTTP/1.1 200 OK
+Content-Type: application/zip
+Content-Disposition: attachment; filename="example-project.zip"
+X-Request-Id: req_01HZXEXAMPLE7713
+Cache-Control: no-store
+</pre>
+<p>The access token’s claims, decoded, were what the API expected: <code>iss</code> the WorkSphere provider, <code>aud</code> the API, <code>sub</code> the researcher, <code>scope</code> including <code>projects:read</code>, <code>cnf.jkt</code> matching his DPoP key. Part III and Part V spent many pages making those checks correct, and they were. They answer: is this a real request from this user’s client? The route still had to answer a different question: may this user read <em>this</em> project?</p>
+
+<p>Step through the three scenes. The first is the route as shipped. The second is the fix. The third is the argument the mobile team made in review: the app never shows an Export button for a project outside your workspaces.</p>
+
+<script type="text/x-seq" data-id="fig-bola-attack" data-title="The export route: as shipped, fixed, and the button that was never there" data-caption="Every scene starts with a valid token, so authentication is never the question. What changes the outcome is whether the data access path names the caller." data-scenes="vuln=As shipped|fixed=Scoped repository|button=No button, direct call">
+actors: Researcher client | api.worksphere.example | Projects repository | PostgreSQL*
+boundary: Researcher client
+[vuln fixed] Researcher client -> api.worksphere.example : GET /projects/p_7712/export @ export own || The researcher exports his own project through the app and captures the request. ## Token: valid, sub=u_res; Reply: none yet
+[vuln fixed] api.worksphere.example --> Researcher client : 200 own project {ok} @ 200 own || His own project, correctly. A test that uses one user and their own data passes here. ## Token: valid; Reply: his own project
+[button] Researcher client -> api.worksphere.example : GET /v1/projects (list) @ list projects || The list comes from a scoped query, so Globex projects never appear and no Export button is drawn for them. ## App shows: only his projects
+[button] api.worksphere.example --> Researcher client : 200 [p_7712] @ 200 list || The interface is right: it offers what he may use, and nothing else.
+[button] note Researcher client : replay, ID changed || The captured request is replayed with a neighboring ID. No app code runs, so no button or client check is involved.
+Researcher client -> api.worksphere.example : GET /projects/p_7713/export {err} @ export other || The same token, the same key, one different ID in the path. ## Token: valid, sub=u_res; Reply: none yet
+note api.worksphere.example : token, aud, scope: valid || Authentication and the coarse scope check pass, as they should. The caller is real and the client is the app.
+[vuln button] note api.worksphere.example : build(p_7713), no principal {err} || The handler passes the ID to the worker’s function, which has no principal and cannot ask whose project this is.
+[vuln button] api.worksphere.example -> PostgreSQL : SELECT WHERE id = p_7713 {err} @ load by ID || A load by primary key alone. The row exists, so the database returns it.
+[vuln button] PostgreSQL --> api.worksphere.example : row, workspace Globex @ Globex row || The workspace is in the row, and nothing compares it with the caller’s memberships.
+[vuln button] api.worksphere.example --> Researcher client : 200 another tenant data {err} @ 200 cross-tenant || Cross-tenant disclosure. The audit log records a successful export. ## Token: valid; Reply: Globex project p_7713
+[fixed] api.worksphere.example -> Projects repository : findInMemberWorkspace(p_7713) @ scoped find || The route can reach data only through the repository, which requires a principal. ## Query: scoped to his memberships
+[fixed] Projects repository -> PostgreSQL : SELECT JOIN memberships @ join memberships || The membership join is part of the only query this method issues.
+[fixed] PostgreSQL --> Projects repository : 0 rows @ 0 rows || He has no membership in that workspace, so the row is invisible to this query.
+[fixed] api.worksphere.example --> Researcher client : 404 Not Found {ok} @ 404 || The same answer as for an ID that does not exist. A deny event with the request ID is logged. ## Reply: 404, nothing disclosed
+</script>
+
+<p>The code as it shipped, with the two lines that mattered:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="api/routes/project-export.ts: as shipped">
+router.get('/v1/projects/:projectId/export',
+  requireAccessToken({ audience: 'https://api.worksphere.example', dpop: true }),
+  requireScope('projects:read'),                                   // coarse check: which client operation
+  async (req, res) => {
+    const zip = await exportService.build(req.params.projectId);   // ✗ an ID from the URL, no principal
+    res.type('application/zip').attachment(`${zip.name}.zip`).send(zip.bytes);
+  });
+
+// services/export.ts: written for the nightly worker, which runs with its own machine identity
+export async function build(projectId: string) {
+  const project = await db.projects.findById(projectId);           // ✗ unscoped: any tenant's row
+  if (!project) throw new NotFound();
+  return zipOf(project, await db.tasks.forProject(project.id));
+}
+</pre>
+<p>Three things went wrong, and only the first is visible in the diff:</p>
+<ol>
+<li><b>The route had no object-level check.</b> No call to <code>authorize()</code>, and no scoped load that would make one unnecessary for the tenant boundary.</li>
+<li><b>A machine-context function ran in a user context.</b> <code>exportService.build</code> is correct for the worker, whose authority (export the workspaces in today’s job) is decided elsewhere. Called from a user request, it silently put the worker’s authority in place of the user’s.</li>
+<li><b>An unscoped data path was importable from route code.</b> <code>db.projects.findById</code> existed for the worker and the admin console. Nothing stopped a route from calling it.</li>
+</ol>
+<p>The wrong decision fits in one line: <em>valid token plus scope means allowed</em>. That is a correct answer to a function-level question (may this client call export for this user at all?) given to an object-level question (may this user read project <code>p_7713</code>?).</p>
+
+<div class="mcq" data-qid="bola-incident-q1" data-answer="d">
+<p class="mcq-q">Which change, by itself, would have prevented this?</p>
+<ol class="mcq-opts">
+<li data-key="a">Replacing IDs such as <code>p_7713</code> with random UUIDs.<span class="why">It slows enumeration, and OWASP lists unpredictable IDs as one measure. But IDs leak through shared links, exports, emails, logs and screenshots. One leaked ID and the read still succeeds.</span></li>
+<li data-key="b">Adding a <code>workspace_id</code> claim to the access token.<span class="why">A claim helps only if code compares it with the project’s workspace, which this route did not. And Dana belongs to several workspaces, so a single claim does not fit WorkSphere.</span></li>
+<li data-key="c">Requiring a narrower scope such as <code>projects:export</code>.<span class="why">Every legitimate mobile user would hold it, the researcher included. A scope cannot tell one project from another.</span></li>
+<li data-key="d">Loading the project through the membership-scoped repository and calling <code>authorize()</code>.<span class="why">Right. It ties the object to the caller, so a known, guessed or leaked ID makes no difference.</span></li>
+</ol>
+</div>
+
+<h2 id="fix">The corrected decision</h2>
+<p>The fix makes the route look like every web route that reads a project. It loads the project in the caller’s context, lets the decision point decide the action, and hands an authorized object, not an ID, to the export service.</p>
+<pre data-lang="ts" data-kind="fixed" data-title="api/routes/project-export.ts: fixed">
+router.get('/v1/projects/:projectId/export',
+  requireAccessToken({ audience: 'https://api.worksphere.example', dpop: true }),
+  requireScope('projects:read'),
+  async (req, res) => {
+    const subject = req.principal;                                  // from the validated token: sub, authTime, amr
+    const project = await projects.findInMemberWorkspace(req.params.projectId, subject.userId); // ✓ tenant-scoped
+    if (!project) return notFound(res);                             // other tenants and missing IDs look the same
+    await authorize(subject, 'project:read', project, req.ctx);    // ✓ visibility, grants, guests: decide() handles them
+    const zip = await exportService.zipOf(project);                 // ✓ takes the authorized object, not an ID
+    res.type('application/zip').attachment(`${zip.name}.zip`).send(zip.bytes);
+  });
+</pre>
+<p><b>Assumptions.</b> Export reveals nothing that reading the project in the app does not, so it needs <code>project:read</code> and no more. That was checked with Leo: an archive of a project you can already read is a convenience, not new access. Exporting a whole <em>workspace</em> is a different action, <code>workspace:export</code>, restricted to owners and admins and, from Stage 9, gated by fresh phishing-resistant authentication (<x-ref to="mfa-passkeys-step-up"></x-ref>).</p>
+<p><b>What the worker keeps.</b> <code>exportService.build(projectId)</code> becomes <code>buildForJob(job)</code> and moves to a module that route code cannot import. The job carries the workspace list the scheduler authorized, and the function loads projects only within it. Machine authority is still authority, so it is still scoped.</p>
+<p><b>The role model was not the bug.</b> The first instinct in the incident channel was to tighten roles: make export admin-only, add a permission. Daniel stopped it. The researcher had no role in Globex at all, so no role table could have mattered. RBAC with relationship grants, from <x-ref to="rbac-abac-rebac"></x-ref>, already gave the right answer for every request that reached <code>decide()</code>. This request never reached it.</p>
+<div class="note brief"><p><span class="label">ADR-AUTHZ-4: Tenant data only through tenant-scoped repositories.</span> Context: the export incident; a route loaded a project by ID through an unscoped path written for a worker. Decision: request-handling code may load tenant data only through repositories that require a principal and apply the membership scope in the query; unscoped access moves to a separate module for workers and the admin console, importable only there (a lint rule enforces it, <x-ref to="enforcement-boundaries"></x-ref>); every route that takes an object ID calls <code>authorize()</code>; an authorization test matrix over two tenants, every role and every route runs in CI and blocks merges; cross-tenant deny events raise an alert. Consequences: one more argument on every repository call; worker code can no longer be reused casually by routes; the matrix adds about two minutes to CI. Revisit when: services split (Stage 10) and the repository no longer shares a process with the routes, or when a second datastore serves tenant data outside the repository.</p></div>
+
+<h2 id="button">Why hiding a button does not help</h2>
+<p>The third scene above is the argument that comes up in every review of this kind of bug: the app never offers that action. <x-ref to="authorization-decisions"></x-ref> states the general rule with a guest who deletes a project through a button that is not on the page. The export route adds two points specific to APIs.</p>
+<ul>
+<li><b>An API has no page.</b> The mobile app is one client of <code>api.worksphere.example</code>. A proxy, a script or a modified build is another. They all present the same kind of token, and DPoP proves only that the request came from the device holding the key, which the researcher’s own phone legitimately did.</li>
+<li><b>The interface was correct.</b> The list was scoped, and the Export button appeared only for the user’s projects. The bug was that the API trusted the interface to have done the authorization. A correct interface proves nothing about the server.</li>
+</ul>
+<p>Hiding actions the user cannot perform is still good design: it spares the user a confusing error, and WorkSphere’s templates and the mobile app ask the API for <code>allowedActions</code> so the interface and the server read one policy. That is a user-experience decision derived from a security decision. It is never the security decision.</p>
+
+<h2 id="classes">BOLA, IDOR and broken function-level authorization</h2>
+<p><dfn>Broken object level authorization</dfn> (BOLA) is a failure to check, for each object a request names, that the caller may perform the requested action on that object. The caller is allowed to use the endpoint; the gap is in which record it touches. It is the first item in the OWASP API Security Top 10 2023, API1:2023, and the description fits the export route: object IDs “are easy to identify in the request target”, and the check must happen “in every function that uses an input from the client to access a record in the database” (checked October 2026).</p>
+<p>IDOR, insecure direct object reference, is the older name from web application testing, used by the OWASP Web Security Testing Guide (WSTG-ATHZ-04). The two describe one failure from different angles: IDOR names the symptom (the client supplies a direct reference such as a database key), BOLA names the missing control. The fix is the same.</p>
+<p><dfn>Broken function level authorization</dfn> (BFLA) is a failure to check that the caller may use an operation at all, independent of any object: a member calling an admin-only endpoint, or a user reaching a privileged action by changing the HTTP method. It is API5:2023. OWASP draws the line: in BOLA “it’s by design that the user will have access to the vulnerable API endpoint/function”, and if the attacker reaches “an API endpoint/function they should not have access to”, that is BFLA.</p>
+<p>The new matrix found a BFLA in WorkSphere the same week: <code>GET /v1/workspaces/{workspaceId}/audit-events</code> checked that the caller was a member of the workspace, any role, when it should have required <code>workspace:read_audit</code>, which only owners and admins hold. The audit log showed no member had used it. It was fixed with the same pattern: the route now calls <code>authorize()</code> with the action, and the matrix has a row for it.</p>
+<table>
+<thead><tr><th></th><th>BOLA (API1:2023)</th><th>BFLA (API5:2023)</th><th>Cross-tenant access</th></tr></thead>
+<tbody>
+<tr><th>Question left unanswered</th><td>May this caller do this action to <em>this object</em>?</td><td>May this caller use <em>this operation</em> at all?</td><td>Is this object in a tenant the caller belongs to?</td></tr>
+<tr><th>What the attacker changes</th><td>An ID in the path, query, body or header</td><td>The path, the method, or a parameter that selects a function</td><td>An ID, or anything selecting a tenant (a header, a subdomain, a field)</td></tr>
+<tr><th>Who can exploit it</th><td>Any authenticated user of the endpoint</td><td>A user with a lower role, sometimes anonymous callers</td><td>Any user of any tenant, often a paying customer</td></tr>
+<tr><th>WorkSphere example</th><td>Export of <code>p_7713</code> by a non-member</td><td>A member reading workspace audit events</td><td>The export incident: a BOLA whose object was in another tenant</td></tr>
+<tr><th>Typical missing code</th><td>Scoped load and <code>authorize(subject, action, object)</code></td><td><code>authorize(subject, action, workspace)</code> with the right action</td><td>The tenant join in the query, and a test with two tenants</td></tr>
+<tr><th>Found by</th><td>Two users, swap IDs</td><td>Each role against each route</td><td>Two tenants, swap IDs</td></tr>
+<tr><th>Not fixed by</th><td>Random IDs, scopes, hidden buttons</td><td>Hiding admin paths, a <code>/admin</code> prefix</td><td>A gateway that only validates the token</td></tr>
+</tbody>
+</table>
+<p>The classes overlap rather than compete. Cross-tenant access is not a separate mechanism but the most damaging place for a BOLA to land: inside one tenant a BOLA exposes a colleague’s private project, which is serious; across tenants it exposes another customer, a breach with contractual and often legal notification duties. That is why WorkSphere treats the tenant boundary as a structural guard (the scoped query) and everything inside it as policy (<code>decide()</code>), as <x-ref to="roles-and-ownership"></x-ref> set out.</p>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> “We compare the user ID in the token with the user ID in the URL.” OWASP names this: comparing the session’s user ID with the ID parameter “could address only a small subset of cases”. Most objects are not users. A project has an owner, a workspace, grants and visibility, and the comparison that matters is between the caller and those, which only the policy knows.</p></div>
+
+<div class="mcq" data-qid="bola-incident-q2" data-answer="b">
+<p class="mcq-q">A member of Studio North calls <code>DELETE /v1/workspaces/ws_studio/members/u_88</code> and it succeeds, although only owners and admins may remove members. Which class is this?</p>
+<ol class="mcq-opts">
+<li data-key="a">BOLA, because <code>u_88</code> is an object ID.<span class="why">The member is in the right workspace, and so is the object. What they lack is the right to use the operation at all, for any member.</span></li>
+<li data-key="b">BFLA.<span class="why">Right. The operation itself is privileged. Any target would show the same failure, so the missing check is the function-level one: <code>workspace:manage_members</code>.</span></li>
+<li data-key="c">Cross-tenant access.<span class="why">Both the caller and the target are in Studio North, so no tenant boundary is crossed.</span></li>
+<li data-key="d">An authentication failure.<span class="why">The token is valid and correctly accepted. Authentication said who; the missing answer is about what.</span></li>
+</ol>
+</div>
+
+<h2 id="walkthrough">The attack, as a defender documents it</h2>
+<p>An incident writeup follows a fixed shape so the next team can learn from it. Here is the export route in that shape.</p>
+<ol>
+<li><b>Vulnerable assumption.</b> The route is authenticated and scoped, so the caller is allowed, and the ID came from our own app.</li>
+<li><b>Preconditions and attacker capability.</b> An account in any workspace (free to create), any HTTP client, and one identifier of an object in another tenant. The last point is the one teams underestimate: IDs are not secrets. They travel in share links, exported files, email notifications, support tickets, server logs and screenshots.</li>
+<li><b>Demonstration.</b> The scene above, with fictional tenants: export your own project, then reissue the same request with a neighboring ID. Non-destructive, and WorkSphere’s program asks researchers to stop after confirming and never to retain data.</li>
+<li><b>Impact.</b> Read access to any project in any tenant, limited only by knowledge of IDs. For a multi-tenant product this is the most severe class: it breaks the promise that separates one customer from another.</li>
+<li><b>How to test.</b> Two accounts in two tenants. For every route that takes an object ID, call it as the user who should be allowed (expect 200) and as the user who should not (expect 404 or 403). Automated as the matrix below.</li>
+<li><b>Preventive controls.</b> Load tenant data only through the scoped repository; call <code>authorize()</code> on every object route; keep unscoped access out of route code (<x-ref to="enforcement-boundaries"></x-ref>).</li>
+<li><b>Detection and response.</b> Audit every object access with caller, object and tenant. Alert when one subject produces cross-tenant denies on more than five distinct IDs in an hour. On report: disable behind the flag, reproduce with two tenants, fix, then query the audit log over the whole exposure window to find real abuse.</li>
+<li><b>Residual risk.</b> A caller may still read objects they are legitimately granted and then misuse the data; that is covered by grant scope and monitoring, not by object-level checks. And detection finds enumeration by denied attempts, not a single successful read of one known ID, which looks ordinary.</li>
+</ol>
+
+<h2 id="detection">Detection and response</h2>
+<p>The missing check was one failure. The missing alert was the other, and it is the one that let nine days pass. A successful cross-tenant read returned 200 and was logged as a normal export, so nothing stood out. Two changes address it, and they are different jobs.</p>
+<ul>
+<li><b>Prevention</b> is the scoped repository and <code>authorize()</code>: the read now cannot happen.</li>
+<li><b>Detection</b> is the audit event and the alert: if a similar gap appears on a future route, a burst of cross-tenant denies from one subject raises it within the hour, long before a report.</li>
+</ul>
+<p>Step through both scenes: the same probing behavior, before and after the audit alert existed.</p>
+<script type="text/x-seq" data-id="fig-bola-detect" data-title="Detecting cross-tenant probing, before and after the alert" data-caption="Before the fix, cross-tenant reads were logged as ordinary successes and nothing fired. After it, the same behavior produces denies at the decision point, and a threshold on distinct objects pages someone within the hour." data-scenes="before=Before: no alert|after=After: deny and alert">
+actors: API decision point | Audit store* | Alert rule | On-call engineer
+[before] API decision point -> Audit store : export allowed, p_7713 @ allow event || The route never called the decision point, so the only record is an HTTP log line saying 200. ## Cross-tenant flag: not recorded; Alert: none
+[before] API decision point -> Audit store : export allowed, p_7714 @ allow event || A second read of another tenant looks identical to a legitimate export.
+[before] note Alert rule : nothing to match {err} || Without the caller’s membership in the event, no rule can tell a cross-tenant read from a normal one. ## Alert: none for nine days
+[after] API decision point -> Audit store : deny, not-a-member @ deny event || <code>authorize()</code> records the subject, the object’s workspace and <code>subjectInObjectWorkspace=false</code>. ## Cross-tenant denies this hour: 1; Alert: none
+[after] API decision point -> Audit store : five more denies, new IDs @ more denies || A subject trying other identifiers produces one deny per object, each one marked cross-tenant. ## Cross-tenant denies this hour: 6; Alert: none
+[after] Audit store -> Alert rule : 6 distinct IDs in 1 hour @ threshold crossed || The rule counts distinct object IDs per subject with the cross-tenant flag over a sliding hour. Five is the threshold.
+[after] Alert rule -> On-call engineer : page: cross-tenant probing {ok} @ page || The page carries the subject, the request IDs and the routes, never tokens or data. ## Alert: raised; Data disclosed: none
+[after] note On-call engineer : review, then contain {ok} || The engineer checks whether any read succeeded, and if a route shows allows, disables it behind its flag as in the incident.
+</script>
+<p>The audit event is written at the decision point, so it records the decision, not a guess reconstructed from HTTP later.</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="authz/audit.ts: the event behind the alert">
+// Emitted by authorize() on every object access. Never contains the token, cookie or archive bytes.
+interface ObjectAccessEvent {
+  at: string;                 // ISO-8601
+  requestId: string;          // ties to the HTTP log without storing identifiers
+  subjectId: string;          // the caller
+  action: Action;             // 'project:read', 'workspace:export', ...
+  objectId: string;
+  objectWorkspaceId: string;  // the tenant that owns the object
+  subjectInObjectWorkspace: boolean;   // false is the signal that matters
+  outcome: 'allow' | 'deny' | 'indeterminate';
+  rule: string;               // which rule decided, for example 'not-a-member'
+  policyVersion: string;
+}
+
+// Alert rule (checked October 2026, WorkSphere policy): one subject, >5 distinct objectIds,
+// subjectInObjectWorkspace=false, within 1 hour. Enumeration shows up as denies, so this
+// catches the next gap even when the first few reads succeed.
+</pre>
+<p>The after-the-fact query is the same shape, run once over the exposure window: group successful object reads by subject and tenant, and keep the rows where the subject had no membership in the object’s tenant. For the export route it returned three rows, all the researcher’s. Had it returned more, the response would have moved from a fix to a disclosure, which is the subject of <x-ref to="credential-compromise"></x-ref>.</p>
+<div class="note production"><p><span class="label">In production.</span> The audit store is append-only and separate from the application database, so a bug or an attacker in the app cannot quietly edit it. Events carry a request ID, never the access token, session identifier or archive contents. Safe logging and redaction are the subject of <x-ref to="testing-and-observability"></x-ref>; the rule here is that the thing you alert on must not itself be a thing worth stealing.</p></div>
+
+<h2 id="matrix">The authorization test matrix</h2>
+<p>The lasting fix is a test that fails when a route forgets its object-level check. WorkSphere generates one case for every combination of route, role and tenant, with the expected outcome written down, and runs it in CI. The generator is small because the inputs are small: a handful of routes, four roles plus guest-with-grant, two tenants.</p>
+<p>The cell that would have caught the export bug is the one where the caller has a valid session but belongs to the <em>other</em> tenant. In the matrix that cell expects a refusal. Against the shipped route it produced a 200, so the test would have been red before release.</p>
+
+<div class="widget" data-widget="bola-matrix">
+<h4>Generate the authorization test matrix</h4>
+<p>Choose the routes, the roles and the tenants. The lab builds one expected case per combination and marks the cross-tenant cells, the ones that catch a BOLA. A red cell is an expected refusal that a route without an object-level check would turn into a 200.</p>
+<div class="controls">
+<label>Routes that take an object ID<input type="number" name="routes" value="6" min="1" max="40" step="1"></label>
+<label>Roles and relations tested<input type="number" name="roles" value="5" min="1" max="12" step="1"></label>
+<label>Tenants<input type="number" name="tenants" value="2" min="1" max="6" step="1"></label>
+</div>
+<dl class="results">
+<div><dt>Cases generated</dt><dd data-out="cases">60</dd></div>
+<div><dt>Cross-tenant cases (expect refusal)</dt><dd data-out="cross">30</dd></div>
+<div><dt>The cell that catches the export bug</dt><dd data-out="catch">non-member, other tenant, read: expect 404</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">With 6 routes, 5 roles and 2 tenants the matrix has 60 cases, 30 of them cross-tenant. Each cross-tenant cell expects a 404 or 403. The export route returned 200 for them, so the suite would have failed before release.</p>
+</div>
+
+<p>The generated cases run against the real router. The shape in code:</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="test/authz.matrix.test.ts: every route, every role, two tenants">
+// Two fixed tenants with known members. Objects are seeded in each.
+const TENANTS = seedTwoTenants();   // Studio North and Acme, with members per role and one shared guest grant
+const ROUTES = [
+  { method: 'GET',  path: (id) => `/v1/projects/${id}`,          action: 'project:read' },
+  { method: 'GET',  path: (id) => `/v1/projects/${id}/export`,   action: 'project:read' },   // the incident route
+  { method: 'PATCH',path: (id) => `/v1/projects/${id}`,          action: 'project:edit' },
+  { method: 'DELETE',path:(id) => `/v1/projects/${id}`,          action: 'project:delete' },
+  // ...every route that takes an object ID
+];
+
+for (const route of ROUTES)
+  for (const tenant of [TENANTS.a, TENANTS.b])
+    for (const caller of ALL_CALLERS) {                 // owner, admin, member, guest-with-grant, non-member
+      const object = tenant.project;                    // always in tenant A or B
+      const expected = expectedOutcome(route.action, caller, object);  // 200 | 403 | 404, from the policy table
+      test(`${route.method} ${route.path('p')} as ${caller.label} vs ${tenant.label}`, async () => {
+        const res = await call(route, object.id, caller.token);
+        expect(res.status).toBe(expected);              // ✓ the cross-tenant cell expects 404, not 200
+      });
+    }
+</pre>
+<p><b>How to read a failure.</b> A cell that expected 404 and got 200 is a BOLA. A cell that expected 403 and got 200 on a privileged action is a BFLA. A cell that expected 200 and got 404 is the opposite bug, a legitimate user wrongly refused, which the same matrix catches and which users would otherwise report as broken sharing. <span class="claim bp">Best practice</span> OWASP’s guidance is explicit: “Write tests to evaluate the vulnerability of the authorization mechanism. Do not deploy changes that make the tests fail.”</p>
+
+<div class="exercise" data-best="c">
+<h4>Prevent cross-tenant resource access</h4>
+<p>A fourth route is being added for the mobile app: <code>GET /v1/projects/{projectId}/activity</code>, returning a project’s recent task and comment activity. It must be impossible for a caller to read the activity of a project in a workspace they do not belong to, and the team wants the guarantee to survive a future engineer who copies an existing handler without thinking. Which approach do you commit to?</p>
+<ol class="ex-options">
+<li data-key="a">Add a <code>workspace_id</code> claim to the access token and compare it with the project’s workspace in the handler.<div class="ex-note">A single claim cannot represent Dana, who is in several workspaces, so it would have to become a list and the handler would still have to pick and compare correctly. It puts the check in handler code, exactly where the next copy-paste omits it, and it duplicates a fact the database already holds.</div></li>
+<li data-key="b">Give project IDs random UUIDs so the activity of other tenants cannot be addressed.<div class="ex-note">Raises the cost of blind guessing and is worth doing, but IDs leak through links, exports and logs. It is a speed bump, not a boundary, and it leaves the handler with no check at all.</div></li>
+<li data-key="c">Load the project through <code>findInMemberWorkspace</code>, call <code>authorize()</code> for the read action, and add the route to the test matrix so the cross-tenant cell must pass.<div class="ex-note">The scoped load makes the tenant boundary structural (a forgotten check returns no rows rather than another tenant’s), the policy decides visibility and grants, and the matrix fails in CI if a future handler skips either. Prevention plus a test that enforces it.</div></li>
+<li data-key="d">Enforce tenancy at the API gateway by inspecting the path and the token.<div class="ex-note">The gateway does not know the project’s workspace without loading it, which is the resource service’s job. A gateway check is a useful coarse filter but cannot answer an object-level question, and relying on it leaves the resource service trusting the gateway. <x-ref to="enforcement-boundaries"></x-ref> develops why.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>It combines the scoped repository (a structural guard at the tenant boundary), the decision point (policy for visibility, ownership and grants inside the tenant), and the matrix (a test that keeps both honest as the code changes). The assumption is that all tenant data is reachable only through the repository; the lint rule in <x-ref to="enforcement-boundaries"></x-ref> enforces that assumption. Random IDs (B) are a reasonable addition but never the control.</p>
+<h5>When this changes</h5>
+<p>If the activity feed moves to a separate search service that has its own copy of the data (Stage 10), the scoped repository no longer covers it, and that service must enforce tenancy itself with its own scoped queries and token audience. The matrix then needs a case that calls through the new service.</p>
+<h5>Common interview mistakes</h5>
+<p>Reaching for unguessable IDs as the fix; trusting the gateway or the client; comparing the caller’s user ID with the object ID; adding a check in one handler without a test that stops the next handler from omitting it.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I would load the object through a tenant-scoped repository that puts the caller’s membership in the query, so a missing check returns nothing instead of another tenant’s row, then call the authorization decision for the specific action. I would add the route to an authorization test matrix of roles by tenants, where the cross-tenant cell must return 404. Unguessable IDs help but are not the boundary.”</p></div>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="authorization-decisions"></x-ref>: the <code>authorize()</code> and <code>decide()</code> model this route skipped, and the general rule that hidden buttons are not enforcement.</li>
+<li><x-ref to="roles-and-ownership"></x-ref>: the membership-scoped repository and the tenant boundary the fix relies on.</li>
+<li><x-ref to="rbac-abac-rebac"></x-ref>: why the role model was not the bug, since the researcher had no role in the target tenant.</li>
+<li><x-ref to="enforcement-boundaries"></x-ref>: the lint rule and enforcement-point design that make a forgotten check hard to write.</li>
+<li><x-ref to="machine-identity"></x-ref>: the worker whose unscoped export function was reused in a user context.</li>
+<li><x-ref to="credential-compromise"></x-ref>: what the response becomes when the audit query finds real cross-tenant reads.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>BOLA is a missing object-level check: the caller may use the endpoint, but no one checked whether they may act on this object. It is OWASP API1:2023, the most common serious API flaw.</li>
+<li>Authentication was correct throughout. A valid token and a passing scope answer a different question from “may this user read this object?”</li>
+<li>Across tenants a BOLA becomes a breach of the promise that separates customers, which is why the tenant boundary is enforced structurally by the scoped query.</li>
+<li>Unguessable IDs, extra scopes and hidden buttons do not fix BOLA. IDs leak, scopes do not name objects, and the client is not the server.</li>
+<li>The role model was not the bug: the attacker had no role in the target tenant, so the fix was to make the decision happen, not to change the roles.</li>
+<li>Broken function-level authorization is the sibling flaw: the caller reaches an operation they should not use at all. Test each role against each route.</li>
+<li>Generate an authorization test matrix of routes by roles by tenants, with expected outcomes, and fail CI when a cross-tenant cell returns 200.</li>
+<li>Prevention (scoped load plus decision) and detection (audit every object access, alert on cross-tenant denies) are separate jobs; this incident needed both.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why did the export route pass code review and its own tests, yet ship with a cross-tenant read?</summary><p>The tests used one user exporting their own project, which exercises the happy path and never crosses a tenant boundary. Review saw a route that checked the token and the scope, which looked complete because those checks are the ones most routes get wrong. The missing object-level check is invisible unless a test calls the route as a user who should be refused. One user and their own data can never find a BOLA.</p></details>
+<details><summary>A reviewer proposes switching all IDs to UUIDs and closing the incident. What do you say?</summary><p>UUIDs are worth adopting because they raise the cost of blind enumeration, and OWASP lists unpredictable IDs as one measure. But they are not the fix: IDs leak through share links, exports, emails, logs and screenshots, and the route still has no check, so anyone with one leaked ID still succeeds. The fix is the scoped load and the authorization call; UUIDs are a defense-in-depth addition on top.</p></details>
+<details><summary>The route now returns 404 for a project in another tenant. Why 404 and not 403?</summary><p>403 confirms the object exists, which tells an attacker probing IDs which ones are real. 404, the same answer as for an ID that does not exist, reveals nothing. WorkSphere’s decision carries a <code>hide</code> flag that chooses 404 for the tenant boundary and reserves 403 for cases where the user may know the object exists but lacks the action. The limits of 401, 403 and 404 are developed in <x-ref to="enforcement-boundaries"></x-ref>.</p></details>
+<details><summary>How would you distinguish, in the audit log, a researcher confirming the bug from an attacker exploiting it?</summary><p>Mostly by volume and outcome over time. A researcher confirms a few IDs and stops; an attacker enumerates many and keeps the data. After the fix, exploitation shows as a burst of cross-tenant denies from one subject, which is the alert. Before the fix, successful reads of a few known IDs look ordinary, which is exactly why the missing alert, not only the missing check, was a failure. The honest answer is that a single successful read of one known ID is hard to tell from legitimate use, so prevention carries most of the load.</p></details>
+<details><summary>The worker’s <code>build(projectId)</code> function was “correct” yet caused the incident. In what sense was it correct, and what made it dangerous here?</summary><p>It is correct for the worker, whose authority is decided by the scheduler (“export the workspaces in tonight’s job”) and passed in as the job. The function loads within that authority. It became dangerous when a user-facing route called it with an ID from the URL, because the function has no principal and so silently substituted the worker’s authority for the user’s. The fix renames it to take the job, and moves it to a module route code cannot import.</p></details>
+<details><summary>Why does WorkSphere enforce the tenant boundary with a scoped query and treat visibility and grants as policy, rather than putting all of it in <code>decide()</code>?</summary><p>Defense in depth with a safe failure mode. If a handler forgets to call <code>decide()</code>, a scoped query still returns no row for another tenant, so the worst outcome at the boundary is a leak within one tenant, not across customers. Everything inside the tenant (owner, visibility, guest grants) is genuine policy that changes often and belongs in one tested place. The two layers fail independently, which is the point.</p></details>
+<details><summary>Give an example in WorkSphere of broken function-level authorization that the object-level fix would not catch.</summary><p>A member calling <code>DELETE /v1/workspaces/ws_studio/members/u_88</code> when only owners and admins may remove members. The caller is in the right tenant and the object is in it, so the scoped load and the tenant boundary are satisfied. What is missing is the function-level check that the action <code>workspace:manage_members</code> requires an admin role. The matrix catches it by running each role against the route and expecting a refusal for members.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>OWASP, <a href="https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/">API1:2023 Broken Object Level Authorization</a>, OWASP API Security Top 10 2023. Object IDs in requests, checks “in every function”, and why comparing session user ID with the ID parameter is insufficient. Checked October 2026.</li>
+<li>OWASP, <a href="https://owasp.org/API-Security/editions/2023/en/0xa5-broken-function-level-authorization/">API5:2023 Broken Function Level Authorization</a>, OWASP API Security Top 10 2023. Deny by default, administrative controllers, method and path manipulation. Checked October 2026.</li>
+<li>OWASP, <a href="https://owasp.org/www-project-web-security-testing-guide/stable/4-Web_Application_Security_Testing/05-Authorization_Testing/04-Testing_for_Insecure_Direct_Object_References">WSTG-ATHZ-04: Testing for Insecure Direct Object References</a>, Web Security Testing Guide. The IDOR testing method with two accounts. Checked October 2026.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html">Authorization Cheat Sheet</a>. Deny by default, validate permissions on every request, verify checks are in the right location, exit safely on failure, and test authorization logic. Checked October 2026.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Multi_Tenant_Security_Cheat_Sheet.html">Multi Tenant Security Cheat Sheet</a>. Tenant isolation strategies, row boundaries and negative-path tests. Checked October 2026.</li>
+</ol></section>

@@ -1,0 +1,474 @@
+<!--meta
+{ "description": "How a TypeScript application talks to PostgreSQL: drivers, connection pools, SQL injection and parameterized queries, query builders and ORMs, the N+1 problem, and migrations that do not lock a live table. Every example was run on a real server.",
+  "lede": "In a SQL console the queries are yours. In an application, user input and a loop can write them for you, and two old production bugs follow: a query that hands out every customer’s orders, and a page that sends 31 statements to show 30 rows. This chapter shows how an application connects, how to keep input out of SQL, and how to change a live schema safely.",
+  "level": "Intermediate",
+  "updated": "2026-11-17" }
+-->
+
+<h2 id="driver">The application is a client</h2>
+<p>Until now you typed queries into a SQL console. Jhuri’s website has no person at a console. A TypeScript server must send the same SQL to PostgreSQL and read the answer. The <dfn>driver</dfn> does this: a library that speaks the database’s network protocol, sends your SQL text, and turns the reply into values your language understands. For PostgreSQL in Node.js the common one is <code>pg</code> (node-postgres). Every example here was run with it against a real PostgreSQL 16 server holding the Jhuri data.</p>
+
+<pre data-lang="ts" data-kind="runnable" data-title="db.ts: the smallest useful program">
+import pg from "pg";
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+
+const { rows } = await pool.query(
+  "SELECT id, name FROM customers WHERE city = $1 ORDER BY id",
+  ["Sylhet"],
+);
+console.log(rows);   // an array of plain objects, one per row
+await pool.end();
+</pre>
+
+<p>The connection string comes from the environment, never from the source file, because a real one contains a password.</p>
+
+<h2 id="pool">Connections and the pool</h2>
+<p>A <dfn>connection</dfn> is one open conversation between your program and the database server. Opening one is slow next to running a query: a network handshake, authentication, a new session on the server. A session also holds state, such as its current transaction. So a web server does not open a connection per request. It keeps a <dfn>connection pool</dfn>: a small set of connections opened once and lent to whoever needs one.</p>
+
+<script type="text/x-seq" data-id="fig-pool" data-title="Borrowing connections from a pool" data-caption="A pool has a fixed size. A connection that is borrowed and never returned is gone for good, and the next caller waits until it gives up." data-scenes="ok=Returned|leak=Never returned">
+actors: Request A | Request B | Pool | PostgreSQL*
+Request A -> Pool : pool.connect() || Request A needs a connection and asks the pool. This pool allows at most 2. ## Busy: 0; Allowed: 2
+Pool --> Request A : client 1 || The pool opens connection 1 and lends it to A. ## Busy: 1; Allowed: 2
+Request A -> PostgreSQL : SELECT … || A runs its query on the borrowed connection. ## Busy: 1; Allowed: 2
+[ok] Request A -> Pool : release() || A is done and returns the connection. It stays open for the next caller. ## Busy: 0; Allowed: 2
+[ok] Request B -> Pool : pool.connect() || B asks and gets the same, already open connection: no new handshake. ## Busy: 1; Allowed: 2
+[leak] note Request A : throws, no release() {err} || A hits an exception before it reaches release(). The connection is never returned. ## Busy: 1; Allowed: 2
+[leak] Request B -> Pool : pool.connect() || B asks for a connection and gets a second one. Now both are in use. ## Busy: 2; Allowed: 2
+[leak] Request B -> Pool : pool.connect() || B asks again while it still holds client 2. Nothing is free. ## Busy: 2; Allowed: 2
+[leak] Pool --> Request B : timeout {err} || The request waits, then fails. In this book’s test, after 500 ms. ## Busy: 2; Allowed: 2
+</script>
+
+<pre data-lang="text" data-kind="session" data-title="A pool of 2, both connections taken and never returned">
+total 2 idle 0 waiting 0
+ERR: timeout exceeded when trying to connect
+</pre>
+
+<p>You rarely borrow by hand. <code>pool.query(text, values)</code> borrows, runs and returns the connection for you, so it cannot leak; the node-postgres documentation calls it the preferred way. The pool defaults to 10 connections at most, closes an idle one after 10 seconds, and has a <code>connectionTimeoutMillis</code> of 0, meaning no timeout. So a leak does not fail loudly: callers wait without limit. Set a timeout, as the script above did.</p>
+
+<h3 id="tx">Transactions need one connection</h3>
+<p>A transaction belongs to one connection. <code>BEGIN</code> on one and <code>INSERT</code> on another are not one transaction. The next script sent two <code>pool.query</code> calls at the same moment and printed the server session that ran each.</p>
+
+<pre data-lang="text" data-kind="session" data-title="Two pool.query calls at the same time">
+two pool.query calls ran on [ 1665, 1664 ]
+</pre>
+
+<p>Two sessions. For a transaction, borrow one client, use it to the end, and always release it. <x-ref to="transactions"></x-ref> explains what <code>BEGIN</code>, <code>COMMIT</code> and <code>ROLLBACK</code> promise.</p>
+
+<pre data-lang="ts" data-kind="fixed" data-title="A transaction on one borrowed client">
+const client = await pool.connect();
+try {
+  await client.query("BEGIN");
+  await client.query("INSERT INTO orders (customer_id, status, placed_at, ship_city) VALUES ($1, 'placed', $2, $3)",
+    [12, "2026-10-29T09:00:00+06:00", "Chattogram"]);
+  await client.query("COMMIT");
+} catch (e) {
+  await client.query("ROLLBACK");   // ✓ the failure path undoes the work
+  throw e;
+} finally {
+  client.release();                 // ✓ runs on success and on failure
+}
+</pre>
+
+<div class="mcq" data-qid="sql-from-code-q1" data-answer="b">
+<p class="mcq-q">A handler runs <code>await pool.query("BEGIN")</code>, then <code>await pool.query("UPDATE …")</code>, then <code>await pool.query("COMMIT")</code>. Under load, updates sometimes go missing. Why?</p>
+<ol class="mcq-opts">
+<li data-key="a">The pool has a bug with three statements in a row.<span class="why">The pool does what it is documented to do: lend any free connection to each call.</span></li>
+<li data-key="b">Each call may run on a different connection, so the three are not one transaction.<span class="why">Right. Borrow a client with <code>pool.connect()</code> and use it for all three.</span></li>
+<li data-key="c">PostgreSQL ignores <code>BEGIN</code> sent through a pool.<span class="why">The server obeys <code>BEGIN</code> on whichever connection receives it. The trouble is that the next statement may arrive on another.</span></li>
+<li data-key="d">The <code>UPDATE</code> needs parameters to join a transaction.<span class="why">Parameters have nothing to do with transactions.</span></li>
+</ol>
+</div>
+
+<div class="note production"><p><span class="label">In real life.</span> A checkout works in testing, where one person clicks at a time. In a flash sale, requests overlap and half-transactions appear: a payment saved without its order, or a row locked by a <code>BEGIN</code> nobody finished.</p></div>
+
+<h2 id="injection">SQL injection: when input becomes SQL</h2>
+<p>Jhuri’s account page lists “my orders” from the email in the login. The quickest code builds the SQL as a string. This is the flaw, run on your own local data, so you can recognize it in a code review.</p>
+
+<pre data-lang="ts" data-kind="flawed" data-title="orders.ts: input pasted into SQL">
+async function ordersByEmail(email: string) {
+  const text =
+    "SELECT o.id, o.status FROM orders AS o " +
+    "JOIN customers AS c ON c.id = o.customer_id " +
+    `WHERE c.email = '${email}' ORDER BY o.id`;   // ✗ the input becomes part of the SQL
+  console.log(text);
+  const { rows } = await pool.query(text);
+  return rows;
+}
+console.log((await ordersByEmail("ayesha@mail.example")).length, "rows");
+console.log((await ordersByEmail("' OR '1'='1")).length, "rows");
+</pre>
+
+<pre data-lang="text" data-kind="session" data-title="What the database received for each call, and what came back">
+SELECT o.id, o.status FROM orders AS o JOIN customers AS c ON c.id = o.customer_id WHERE c.email = 'ayesha@mail.example' ORDER BY o.id
+5 rows
+SELECT o.id, o.status FROM orders AS o JOIN customers AS c ON c.id = o.customer_id WHERE c.email = '' OR '1'='1' ORDER BY o.id
+30 rows
+</pre>
+
+<p><dfn>SQL injection</dfn> is what the last two lines show: text from a user was pasted into a SQL statement, and the database could not tell it from the code around it. The input’s apostrophe closed the string early, and the rest became a condition of its own. The database never sees “a user’s input”. It sees one string saying <code>email = '' OR '1'='1'</code>, true for every row, so Ayesha’s five orders became all 30 orders of all customers. Run the exact text the server received.</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-max="4" data-title="The SQL the server received for the second call">
+SELECT o.id, o.status
+FROM orders AS o
+JOIN customers AS c ON c.id = o.customer_id
+WHERE c.email = '' OR '1'='1'
+ORDER BY o.id;
+</pre>
+
+<script type="text/x-rows" data-id="fig-injection-rows" data-title="Why the injected condition keeps every row" data-caption="The WHERE clause is checked once per row. With the injected text, the second half is true for any row, so none is rejected. As a parameter, the whole input is one value, and no email equals it.">
+table customers: id | email
+1 | ayesha@mail.example
+2 | tanvir@mail.example
+4 | rafiq@mail.example
+
+result out "Orders returned": email | order
+ayesha@mail.example | 1001
+tanvir@mail.example | 1002
+rafiq@mail.example | 1003
+
+layout: customers | out
+step customers.1 +customers.1.email -> out.1 || The email test is false, the injected test is true, and false OR true is true. The row is kept. ## Rows kept: 1; Rows rejected: 0
+step customers.2 +customers.2.email -> out.2 || Tanvir’s row gets the same answer. The injected test never looks at the row. ## Rows kept: 2; Rows rejected: 0
+step customers.3 +customers.3.email -> out.3 || Rafiq’s too. Anyone who knows the trick sees every customer’s orders. ## Rows kept: 3; Rows rejected: 0
+step !customers.* || Now the same input as a parameter. It is compared as one plain value, and it equals no email. Every row is rejected. ## Rows kept: 0; Rows rejected: 3
+</script>
+
+<h3 id="param">The fix: send values separately</h3>
+<p>A <dfn>parameterized query</dfn> keeps the SQL text and the values apart. The text has numbered placeholders (<code>$1</code>, <code>$2</code>) where values go, and the values travel in their own list.</p>
+
+<pre data-lang="ts" data-kind="fixed" data-title="orders.ts: the same function with a parameter">
+async function ordersByEmail(email: string) {
+  const { rows } = await pool.query(
+    "SELECT o.id, o.status FROM orders AS o " +
+      "JOIN customers AS c ON c.id = o.customer_id " +
+      "WHERE c.email = $1 ORDER BY o.id",   // ✓ a placeholder, not the input
+    [email],                                 // ✓ the value travels separately
+  );
+  return rows;
+}
+</pre>
+
+<p>With the same two inputs this version returned 5 rows, then 0. The driver is not escaping quotes. In PostgreSQL’s extended query protocol, a Parse message carries the statement text with its <code>$1</code> placeholders, and a later Bind message carries the values. The statement is parsed as SQL before any value arrives, so a value cannot change its structure.</p>
+
+<script type="text/x-seq" data-id="fig-injection-seq" data-title="The same input, pasted or sent as a parameter" data-caption="Pasted, the input is part of the single message the server parses. As a parameter, the server parses the statement first and receives the input afterwards, as data." data-scenes="cat=Pasted into the SQL|par=As a parameter">
+actors: Browser | Jhuri app | PostgreSQL*
+Browser -> Jhuri app : GET /my-orders @ email = ' OR '1'='1 || The attacker sends a crafted email instead of a real one.
+[cat] Jhuri app -> PostgreSQL : one SQL string @ email = '' OR '1'='1' {err} || The app pastes the input into the text. The server parses one string and cannot tell code from input. ## Server parsed: the condition is always true
+[cat] PostgreSQL --> Jhuri app : 30 rows {err} || Every order of every customer comes back. ## Rows returned: 30
+[par] Jhuri app -> PostgreSQL : Parse @ WHERE email = $1 || First the app sends only the statement, with a placeholder. The server parses it. ## Server parsed: email = $1
+[par] Jhuri app -> PostgreSQL : Bind @ ' OR '1'='1 || Then the value arrives separately. It fills the placeholder as plain data. ## Server parsed: email = $1
+[par] PostgreSQL --> Jhuri app : 0 rows {ok} || No email equals that text, so nothing matches. ## Rows returned: 0
+</script>
+
+<p>A <dfn>prepared statement</dfn> is a statement parsed once on the server and kept under a name for the session, so it can be run many times with different values. The next block does by hand what the driver does for you.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="A prepared statement, with the injection text as its value">
+PREPARE orders_by_email (text) AS
+  SELECT o.id, o.status
+  FROM orders AS o
+  JOIN customers AS c ON c.id = o.customer_id
+  WHERE c.email = $1
+  ORDER BY o.id;
+
+EXECUTE orders_by_email(''' OR ''1''=''1');   -- the same characters, as a value
+DEALLOCATE orders_by_email;
+</pre>
+
+<p>Change the value to <code>'ayesha@mail.example'</code> to get her five orders. The doubled apostrophes are SQL’s way of writing a quote inside a string literal; in TypeScript you never write them.</p>
+
+<h3 id="identifiers">What a parameter cannot be</h3>
+<p>A parameter stands for a <em>value</em>. It cannot be a table name, a column name or a sort direction, because those decide what the statement means, and the statement is parsed before values arrive. The node-postgres documentation says PostgreSQL does not support parameters for identifiers. Here is what happens when you try.</p>
+
+<pre data-lang="text" data-kind="session" data-title="Parameters in the wrong place">
+SELECT * FROM $1                                 →  ERR: syntax error at or near "$1"
+SELECT id, customer_id FROM orders ORDER BY $1   →  no error, with ["customer_id"]:
+[ { id: 1001, customer_id: 1 }, { id: 1002, customer_id: 2 },
+  { id: 1003, customer_id: 4 }, { id: 1004, customer_id: 1 } ]
+</pre>
+
+<p>The second case is the dangerous one. <code>ORDER BY $1</code> sorts by the constant text <code>customer_id</code>, the same for every row, so the order is whatever the table returns. No error, no sorting. When the sort does come from the user, map the choice to a fixed set of names you wrote and reject anything else. OWASP gives the same advice for these structural parts: an allow-list, with direction mapped to the literal <code>ASC</code> or <code>DESC</code>.</p>
+
+<pre data-lang="ts" data-kind="fixed" data-title="An allow-list for the parts a parameter cannot reach">
+const SORTS = new Map&lt;string, string&gt;([
+  ["newest", "o.placed_at DESC, o.id DESC"],
+  ["oldest", "o.placed_at ASC, o.id ASC"],
+]);
+
+async function listOrders(status: string, sort: string) {
+  const orderBy = SORTS.get(sort);
+  if (!orderBy) throw new Error("unknown sort");          // ✓ reject, never guess
+  const { rows } = await pool.query(
+    `SELECT o.id, o.status FROM orders AS o WHERE o.status = $1 ORDER BY ${orderBy}`,
+    [status],                                              // ✓ the value is still a parameter
+  );
+  return rows;
+}
+</pre>
+
+<p>The template string is safe only because <code>orderBy</code> can be nothing except one of your two literals. The rule: the only text that may be pasted into SQL is text your code chose. A <code>Map</code> (or <code>Object.hasOwn</code>) matters: with a plain object, a key such as <code>constructor</code> finds an inherited value and passes the check. Run against the book’s database, <code>constructor</code>, <code>__proto__</code> and <code>toString</code> all get “unknown sort”.</p>
+
+<table>
+<thead><tr><th></th><th>String concatenation</th><th>Parameters (<code>$1</code>)</th><th>Allow-list</th></tr></thead>
+<tbody>
+<tr><td>Works for</td><td>Anything, which is the danger</td><td>Values: text, numbers, dates, arrays</td><td>Names and keywords: columns, <code>ASC</code>/<code>DESC</code></td></tr>
+<tr><td>Can input change the statement?</td><td>Yes</td><td>No</td><td>No, only your listed options exist</td></tr>
+<tr><td>Bad input</td><td>Runs as SQL</td><td>Fails the type check or matches nothing</td><td>Rejected by your code</td></tr>
+<tr><td>Use it</td><td>Never with user input</td><td>For every value</td><td>When the user picks a column or direction</td></tr>
+</tbody>
+</table>
+
+<div class="mcq" data-qid="sql-from-code-q2" data-answer="a">
+<p class="mcq-q">Which of these can you fill with a <code>$1</code> parameter and get what you meant?</p>
+<ol class="mcq-opts">
+<li data-key="a"><code>WHERE city = $1</code><span class="why">Right. A city name is a value, so it goes in the parameter list.</span></li>
+<li data-key="b"><code>ORDER BY $1</code><span class="why">It is accepted, but it sorts by a constant and does nothing. Use an allow-list.</span></li>
+<li data-key="c"><code>FROM $1</code><span class="why">A table name is not a value. The server reports a syntax error.</span></li>
+<li data-key="d"><code>ORDER BY placed_at $1</code>, with <code>DESC</code> as the value<span class="why">A keyword is part of the statement’s structure. Map the user’s choice to the literal <code>ASC</code> or <code>DESC</code> in your code.</span></li>
+</ol>
+</div>
+
+<div class="note production"><p><span class="label">In real life.</span> A login form and a search box are the classic entrances: each passes a typed string into a query. A header, a cookie or a field copied from another system is another. Treat any value that reaches SQL from outside your code as hostile, and give the application’s database user only the permissions it needs.</p></div>
+
+<h2 id="builders">Query builders and ORMs</h2>
+<p>Hand-written SQL strings have costs: typos appear at runtime, and a query with optional filters means gluing text together, the pattern behind injection. Two kinds of library help. A <dfn>query builder</dfn> assembles SQL from function calls and sends the values as parameters. An <dfn>ORM</dfn> (object-relational mapper) goes further: you describe tables as types or classes, and it reads and writes rows as objects and generates the SQL. Here is an optional filter in Kysely (version 0.29.9, installed for this chapter), with the SQL it compiled to.</p>
+
+<pre data-lang="ts" data-kind="runnable" data-title="kysely.ts: an optional filter without string gluing">
+function ordersFor(city: string, status?: string) {
+  let q = db
+    .selectFrom("orders as o")
+    .innerJoin("customers as c", "c.id", "o.customer_id")
+    .select(["o.id", "c.name", "o.status"])
+    .where("c.city", "=", city);
+  if (status) q = q.where("o.status", "=", status);   // ✓ adds AND ... = $2
+  return q.orderBy("o.id").limit(3);
+}
+console.log(ordersFor("Sylhet", "delivered").compile());
+</pre>
+
+<pre data-lang="text" data-kind="session" data-title="The SQL and parameters Kysely produced">
+select "o"."id", "c"."name", "o"."status" from "orders" as "o" inner join "customers" as "c" on … where "c"."city" = $1 and "o"."status" = $2 order by "o"."id" limit $3
+["Sylhet","delivered",3]
+</pre>
+
+<p>Passing <code>' OR '1'='1</code> as the city gave the same text, with that string inside the parameter list: it stays a value. An ORM writes the SQL for you too, from models and relations. It is quick to start with, but the SQL is hidden, so a loop can hide many statements (next section). None of these replaces knowing SQL: read what they send. Each has an escape hatch for raw SQL, and the hatch is where injection returns.</p>
+
+<h2 id="n-plus-one">The N+1 problem</h2>
+<p>The operations screen lists every order with its products. The natural code loads the orders, then loads each order’s lines. Each query is correct and fast. The page is not.</p>
+
+<div class="mcq predict" data-qid="sql-from-code-p1" data-answer="c">
+<p class="mcq-q">Before you read on: the loop below runs once per order, and Jhuri has 30 orders. How many statements does the database receive?</p>
+<ol class="mcq-opts">
+<li data-key="a">1, because the code has one query.<span class="why">One query appears in the source, but it sits inside a loop.</span></li>
+<li data-key="b">30, one per order.<span class="why">Close, but the list of orders had to be loaded first.</span></li>
+<li data-key="c">31.<span class="why">Right: 1 statement for the orders, plus 1 per order for its lines.</span></li>
+<li data-key="d">60.<span class="why">Nothing here loads customers. It is one statement plus one per order.</span></li>
+</ol>
+</div>
+
+<pre data-lang="ts" data-kind="flawed" data-title="orders.ts: one query per order">
+const orders = await q("SELECT id, status FROM orders ORDER BY id");
+for (const o of orders) {
+  o.items = await q(                        // ✗ a statement inside a loop
+    "SELECT p.name, oi.quantity FROM order_items oi " +
+      "JOIN products p ON p.id = oi.product_id WHERE oi.order_id = $1 ORDER BY p.name",
+    [o.id],
+  );
+}
+</pre>
+
+<p>Here <code>q</code> is a small wrapper that records each statement it sends. It recorded this.</p>
+
+<pre data-lang="text" data-kind="session" data-title="The statements the database received">
+== N+1: 31 statements
+   SELECT id, status FROM orders ORDER BY id
+   SELECT p.name, oi.quantity FROM order_items oi JOIN products p … WHERE oi.order_id = $1 …   -- [1001]
+   …
+   SELECT p.name, oi.quantity FROM order_items oi JOIN products p … WHERE oi.order_id = $1 …   -- [1030]
+</pre>
+
+<p>This is the <dfn>N+1 problem</dfn>: one query fetches N parent rows, then N more, one per parent, fetch their children. Each statement is cheap, but each is a network round trip, and the cost grows with the data. With 30 orders you will not notice. With 3,000 on one page you send 3,001 statements. Run one of the 31.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="One of the 30 per-order queries (order 1011)">
+SELECT p.name, oi.quantity
+FROM order_items AS oi
+JOIN products AS p ON p.id = oi.product_id
+WHERE oi.order_id = 1011
+ORDER BY p.name;
+</pre>
+
+<script type="text/x-seq" data-id="fig-n-plus-one" data-title="31 statements, 1 statement, or 2" data-caption="The same page, built three ways. The loop pays one round trip per order; a join or one ANY query pays a fixed number, however many orders there are." data-scenes="n1=Loop (N+1)|join=One JOIN|any=Two queries with ANY">
+actors: Jhuri app | PostgreSQL*
+[n1] Jhuri app -> PostgreSQL : SELECT … FROM orders || The app loads all the orders. ## Statements: 1
+[n1] PostgreSQL --> Jhuri app : 30 rows || Thirty orders come back. Now the loop starts. ## Statements: 1
+[n1] Jhuri app -> PostgreSQL : lines of order 1001 || One query for the first order’s lines. ## Statements: 2
+[n1] PostgreSQL --> Jhuri app : 2 rows || Order 1001 has two lines. ## Statements: 2
+[n1] note Jhuri app : 28 more round trips {err} || Orders 1002 to 1030 repeat the same pattern, one trip each. ## Statements: 31
+[join] Jhuri app -> PostgreSQL : orders JOIN order_items || One statement joins orders, lines and products. ## Statements: 1
+[join] PostgreSQL --> Jhuri app : 47 rows {ok} || One row per order line. The app groups them by order id. ## Statements: 1
+[any] Jhuri app -> PostgreSQL : SELECT … FROM orders || The app loads the orders first, as before. ## Statements: 1
+[any] PostgreSQL --> Jhuri app : 30 rows || Thirty orders, and now the app holds all their ids. ## Statements: 1
+[any] Jhuri app -> PostgreSQL : lines WHERE id = ANY($1) @ ANY($1) = 30 ids {ok} || One query for all the lines, with the ids as one array parameter. ## Statements: 2
+[any] PostgreSQL --> Jhuri app : 47 rows {ok} || All lines at once. The app sorts them into their orders. ## Statements: 2
+</script>
+
+<h3 id="fix-n1">Two fixes</h3>
+<p>The first is the join from <x-ref to="joins"></x-ref>. The database does the matching and the app groups the rows.</p>
+
+<pre data-lang="sql" data-run="shop" data-max="6" data-title="Fix 1: one JOIN for the whole page">
+SELECT o.id, o.status, p.name, oi.quantity
+FROM orders AS o
+JOIN order_items AS oi ON oi.order_id = o.id
+JOIN products AS p ON p.id = oi.product_id
+ORDER BY o.id, p.name;
+</pre>
+
+<p>That is one row per order line, 47 rows for the 30 orders, and a short loop folds them into one object per order. An order repeats once per line, as in the fan-out of that chapter; here that is what you want, because you build objects and sum nothing. Add a second child such as payments and the multiplication returns. The second fix avoids that: load the parents, collect their ids, and load all the children with <code>= ANY($1)</code>, where <code>$1</code> is an array.</p>
+
+<pre data-lang="ts" data-kind="fixed" data-title="orders.ts: two statements, whatever N is">
+const orders = await q("SELECT id, status FROM orders ORDER BY id");
+const ids = orders.map((o) =&gt; o.id);
+const items = await q(
+  "SELECT oi.order_id, p.name, oi.quantity FROM order_items oi " +
+    "JOIN products p ON p.id = oi.product_id " +
+    "WHERE oi.order_id = ANY($1) ORDER BY oi.order_id, p.name",   // ✓ one array parameter
+  [ids],
+);
+for (const o of orders) o.items = items.filter((i) =&gt; i.order_id === o.id);
+</pre>
+
+<pre data-lang="sql" data-run="shop" data-title="The ANY query, with three ids">
+SELECT oi.order_id, p.name, oi.quantity
+FROM order_items AS oi
+JOIN products AS p ON p.id = oi.product_id
+WHERE oi.order_id = ANY (ARRAY[1011, 1016, 1017])
+ORDER BY oi.order_id, p.name;
+</pre>
+
+<p>Add <code>1030</code> to the array and run it again. In the real script the array held all 30 ids: 2 statements, against 1 for the JOIN version, and identical objects from all three. In real code, cap how many ids go into one array.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Trusting an ORM to load the relation. One that fetches a related object the first time you read it will run one query per object inside your loop, and nothing in the code shows it. Log the statements of one request and count them. If the count grows with the rows on the page, you have N+1.</p></div>
+
+<div class="note production"><p><span class="label">In real life.</span> A list page that was fast with 20 test rows is slow in production, yet the database looks idle: every query is quick. The time goes into thousands of round trips. The fix is not an index. It is fewer statements.</p></div>
+
+<h2 id="migrations">Changing the schema of a live database</h2>
+<p>Jhuri wants to record whether an order came from the website or the app: a new column, <code>orders.channel</code>, which must never be empty. On a laptop you run <code>ALTER TABLE</code> and move on. On a live shop, a statement that takes a strong lock on <code>orders</code> makes every checkout wait behind it, and the change must reach every environment in the same order. A <dfn>migration</dfn> is one versioned schema change, kept as code, applied once and in order, with a record in the database of which ones have run.</p>
+<p>A runner needs little. It keeps a <code>schema_migrations</code> table with a <code>version</code> primary key and applies each missing migration in its own transaction on one borrowed client: <code>BEGIN</code>, the migration, an <code>INSERT</code> recording its version, <code>COMMIT</code>, and <code>ROLLBACK</code> on any error. If every old order can simply get the same value, <code>ALTER TABLE orders ADD COLUMN channel text NOT NULL DEFAULT 'web'</code> is one fast step on PostgreSQL 11 or later: the default is stored in the catalog and nothing is rewritten. When old rows need different or computed values, or a column already exists and must now be required, the easy way (backfill and <code>SET NOT NULL</code> in one go) is the risky one. Five small migrations do it safely, and the example below takes that route. This is the runner, run twice.</p>
+
+<pre data-lang="text" data-kind="session" data-title="Running the runner twice">
+applied 0001_add_orders_channel
+applied 0002_backfill_orders_channel
+applied 0003_add_orders_channel_check
+applied 0004_validate_orders_channel_check
+applied 0005_orders_channel_not_null
+up to date
+up to date
+</pre>
+
+<p>Here is each step on the in-page database. Run the blocks in order.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="0001: add the column, nullable">
+ALTER TABLE orders ADD COLUMN channel text;
+
+SELECT id, status, channel FROM orders ORDER BY id LIMIT 3;
+</pre>
+
+<p>A nullable column with no default changes only the table’s catalog entry. The PostgreSQL 16 documentation says that with no default, or a non-volatile one, no rewrite of the table is required. Old rows read as <code>NULL</code> and nothing is copied.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="0002: backfill in small batches">
+UPDATE orders SET channel = 'web'
+WHERE id IN (SELECT id FROM orders WHERE channel IS NULL ORDER BY id LIMIT 10);
+UPDATE orders SET channel = 'web'
+WHERE id IN (SELECT id FROM orders WHERE channel IS NULL ORDER BY id LIMIT 10);
+UPDATE orders SET channel = 'web'
+WHERE id IN (SELECT id FROM orders WHERE channel IS NULL ORDER BY id LIMIT 10);
+
+SELECT count(*) FILTER (WHERE channel IS NULL) AS still_null FROM orders;
+</pre>
+
+<p>Three batches of ten stand in for a loop that repeats until a batch updates no rows. On a table of millions, one giant <code>UPDATE</code> would hold row locks for a long time. Small batches, each its own transaction, let other traffic through. Meanwhile the application must start writing <code>channel</code> on new orders, or fresh <code>NULL</code>s keep arriving.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="0003 to 0005: prove it, then require it">
+ALTER TABLE orders
+  ADD CONSTRAINT orders_channel_nn CHECK (channel IS NOT NULL) NOT VALID;
+ALTER TABLE orders VALIDATE CONSTRAINT orders_channel_nn;
+ALTER TABLE orders ALTER COLUMN channel SET NOT NULL;
+ALTER TABLE orders DROP CONSTRAINT orders_channel_nn;
+
+SELECT column_name, is_nullable
+FROM information_schema.columns
+WHERE table_name = 'orders' AND column_name = 'channel';
+</pre>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-title="A new order that forgets the channel">
+INSERT INTO orders (customer_id, status, placed_at, ship_city)
+VALUES (12, 'placed', '2026-10-29 09:00+06', 'Chattogram');
+</pre>
+
+<p>Why the middle steps? A plain <code>SET NOT NULL</code> must prove no row is empty. The documentation says this is ordinarily done by scanning the entire table, but the scan is skipped if a valid <code>CHECK</code> constraint already proves it. <code>NOT VALID</code> applies the check to new writes at once, and <code>VALIDATE CONSTRAINT</code> checks old rows under a weaker lock. This is what PostgreSQL 16.15 reported with debug messages on:</p>
+
+<pre data-lang="text" data-kind="session" data-title="SET NOT NULL with and without a validated CHECK (PostgreSQL 16.15)">
+-- the valid CHECK constraint exists:
+DEBUG:  existing constraints on column "orders.channel" are sufficient to prove that it does not contain nulls
+-- the constraint was dropped first:
+DEBUG:  verifying table "orders"
+
+lock held during ALTER ... SET NOT NULL : AccessExclusiveLock
+lock held during VALIDATE CONSTRAINT    : ShareUpdateExclusiveLock
+</pre>
+
+<p><code>SET NOT NULL</code> always takes the strongest lock, but with the <code>CHECK</code> in place it holds it only briefly, with no scan. On 30 rows you cannot see a timing difference, and this book claims none; the messages show which path the server took. Other PostgreSQL versions may offer other routes, so read the <code>ALTER TABLE</code> page for yours.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Editing a migration that has already run somewhere. <code>schema_migrations</code> says it is done, so it is skipped there, and your laptop and production now disagree without any error. Once a migration has run outside your machine, never change it. Add a new one.</p></div>
+
+<div class="note production"><p><span class="label">In production.</span> Run migrations before the new code starts, and write each so the previous code still works: add the column, deploy code that writes it, backfill, then require it. During a rolling deploy, old and new code share one schema.</p></div>
+
+<div class="exercise" data-best="c">
+<h4>The sort box on the orders screen</h4>
+<p>Support wants to filter orders by status and sort by a column they pick in a dropdown: id, date or city. The route receives <code>status</code> and <code>sort</code> as strings from the query string. What do you ship?</p>
+<ol class="ex-options">
+<li data-key="a">Build one SQL string with both inputs inside, after escaping quotes with a helper function.<div class="ex-note">Hand-written escaping is easy to get subtly wrong, and parameters replaced it. It also leaves <code>sort</code> open: a column name needs no quotes to cause harm.</div></li>
+<li data-key="b">Pass both as parameters: <code>WHERE status = $1 ORDER BY $2</code>.<div class="ex-note">The status is right. <code>ORDER BY $2</code> sorts by a constant string, so the dropdown silently does nothing.</div></li>
+<li data-key="c">Pass <code>status</code> as a parameter, and map <code>sort</code> through an object of three allowed <code>ORDER BY</code> fragments, rejecting anything else.<div class="ex-note">The value is a parameter; the structure comes only from text you wrote. An unknown sort gives a clear error.</div></li>
+<li data-key="d">Load all orders into memory, then filter and sort in JavaScript.<div class="ex-note">No injection, but every request reads the whole table. Fine for 30 orders, a problem at three million.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>Each input gets the tool that fits: values in parameters, structure from an allow-list. Add the primary key as a last tie-breaker in each fragment so pages are stable.</p>
+<h5>When this changes</h5>
+<p>With a query builder, its typed <code>orderBy</code> over the same three options gives the same guarantee. Option D is fine for a small, bounded list.</p>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="transactions"></x-ref>: what <code>BEGIN</code>, <code>COMMIT</code> and <code>ROLLBACK</code> promise, and what a lock is, behind the borrowed-client pattern.</li>
+<li><x-ref to="joins"></x-ref>: the join that replaces the N+1 loop, and the fan-out to watch for with a second child.</li>
+<li><x-ref to="indexes-explain"></x-ref>: when one statement is slow, read its plan rather than blaming the application.</li>
+<li><x-ref to="changing-data"></x-ref>: the <code>NOT NULL</code> and <code>CHECK</code> constraints the migration leans on.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A driver sends your SQL text and returns rows as objects. Connections are expensive, so applications share a small pool.</li>
+<li>Use <code>pool.query</code> for single statements. For a transaction, borrow one client, use it throughout, and release it in <code>finally</code>.</li>
+<li>SQL injection happens when input is pasted into SQL text. Send values as parameters (<code>$1</code>): the server parses the statement before it sees them.</li>
+<li>A parameter is a value only. For a column or direction, choose from an allow-list in your code. <code>ORDER BY $1</code> sorts by nothing.</li>
+<li>Query builders and ORMs write parameterized SQL, but you must read what they send. A query per row in a loop is the N+1 problem: fetch children with a join or <code>= ANY($1)</code>.</li>
+<li>A migration is a versioned, recorded schema change. When old rows need their own values, add a nullable column, backfill in batches, then require it with a validated <code>CHECK</code> so <code>SET NOT NULL</code> skips the scan.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why can a parameter hold <code>' OR '1'='1</code> safely when pasting the same characters does not?</summary><p>The statement is parsed with a placeholder first, and the value arrives later in a separate message, so it can only be compared as data. Pasted into the text, the apostrophe ends the string literal and the rest becomes SQL.</p></details>
+<details><summary>A handler throws after <code>pool.connect()</code> and before <code>release()</code>. What happens over time, and how do you prevent it?</summary><p>Each such request keeps a connection for good. Once the pool’s maximum is reached, new requests wait, and with the default of no connect timeout they wait without limit. Release in <code>finally</code>, set a connection timeout so the failure shows, and prefer <code>pool.query</code> for single statements.</p></details>
+<details><summary>A query returns 28 rows in 3 ms, yet the page takes four seconds and the database is idle. What do you look for first, and how do you confirm it?</summary><p>N+1: thousands of small statements, each with a round trip. Log every statement for one request and count them. If the count rises with the number of items, load the children with a join or <code>= ANY($1)</code>.</p></details>
+<details><summary>Why add <code>CHECK (channel IS NOT NULL) NOT VALID</code> before <code>SET NOT NULL</code>?</summary><p>Without it, <code>SET NOT NULL</code> scans the whole table to prove there are no NULLs, holding a strong lock for the length of the scan. With a validated <code>CHECK</code> already proving it, PostgreSQL skips the scan. The validation runs under a weaker lock that lets reads and writes continue.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+  <li>Brian Carlson and contributors, <a href="https://node-postgres.com/features/queries">node-postgres documentation: Queries</a>, on parameterized queries and identifiers.</li>
+  <li>Brian Carlson and contributors, <a href="https://node-postgres.com/features/pooling">node-postgres documentation: Pooling</a>, and the <a href="https://node-postgres.com/apis/pool">Pool API</a> for option defaults.</li>
+  <li>Brian Carlson and contributors, <a href="https://node-postgres.com/features/transactions">node-postgres documentation: Transactions</a>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/16/protocol-flow.html">PostgreSQL 16 documentation: Message flow</a>, simple and extended query protocols.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/16/sql-prepare.html">PostgreSQL 16 documentation: PREPARE</a>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/16/sql-altertable.html">PostgreSQL 16 documentation: ALTER TABLE</a>, on <code>SET NOT NULL</code>, <code>ADD COLUMN</code>, <code>NOT VALID</code> and lock levels.</li>
+  <li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html">SQL Injection Prevention Cheat Sheet</a>.</li>
+</ol></section>

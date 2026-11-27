@@ -1,0 +1,522 @@
+<!--meta
+{ "description": "WorkSphere becomes an OAuth client of Orbit Calendar: delegated authorization compared with login and service-to-service access, consent, minimal and incremental scopes, the full connection trace, token custody with envelope encryption, refresh, revocation, the excessive scopes attack and provider outages.",
+  "lede": "Users want WorkSphere to read and later write their Orbit Calendar. For the first time WorkSphere is the client of somebody else’s authorization server, holding tokens that unlock data it does not own. This chapter traces the connection message by message, decides what to ask for and when, and treats the stored tokens as the liability they are: encrypted, scoped, refreshed on demand and revoked when the reason for holding them ends.",
+  "stage": "stage 6",
+  "updated": "2026-10-23" }
+-->
+
+<h2 id="why">A request that is not about logging in</h2>
+<p>By the end of Part V, WorkSphere has one login system. Dana signs in at <code>id.worksphere.example</code>, the web app keeps its server-side session, and the mobile app holds short-lived, DPoP-bound tokens for <code>api.worksphere.example</code>. Every token in the system is issued by WorkSphere, for WorkSphere, about a WorkSphere user.</p>
+<p>Leo brings the Stage 6 request from the customer board. Agencies such as Studio North plan their weeks in Orbit Calendar at <code>https://calendar.example</code>. They want two things: to see their Orbit meetings next to task due dates, so they stop booking deadlines on top of client workshops, and later to have WorkSphere add task deadlines to their Orbit calendar. Orbit is an OAuth 2.0 authorization server and an API. WorkSphere does not run it, does not know its users and cannot see its passwords.</p>
+<div class="dialogue">
+<p data-who="Maya">We already do OAuth with our own identity provider. Can Orbit trust our ID token, or can we ask Dana for her Orbit password once and keep it in the vault?</p>
+<p data-who="Nina">Neither. Orbit has never heard of our identity provider, and a stored password would be every permission Dana has at Orbit, forever, including changing that password. We need Orbit to give us a narrow key that Dana can take back.</p>
+<p data-who="Daniel">And the key has nothing to do with who is logged in to WorkSphere. Dana’s Orbit account might be her personal one. What would make us revisit this is a provider that cannot issue narrow keys at all.</p>
+</div>
+<p>Run the ten-step sequence from the brief. <b>Current state:</b> WorkSphere authenticates its own users and authorizes them against its own data. <b>Observed behavior:</b> users copy deadlines into Orbit by hand and double-book. <b>Requirement:</b> read Dana’s Orbit events, later write events, on her instruction, while she is offline. <b>Limitation:</b> nothing WorkSphere holds gives it any authority at Orbit. Its tokens are audience-restricted to its own API, and its login proves nothing to a third party. The rest of the sequence fills the chapter.</p>
+<p>This is <dfn>delegated authorization</dfn>: a resource owner lets a client act on their resources at another service, within limits the owner approved and can withdraw, without handing over their credentials. <x-ref to="oauth2"></x-ref> introduced OAuth 2.0 as the protocol for it, with WorkSphere’s mobile app as a first-party example. Orbit is the case OAuth was designed for: WorkSphere is the <i>client</i>, Orbit is both the authorization server and the resource server, and Dana is the resource owner. The roles WorkSphere played in Part III are reversed.</p>
+
+<h2 id="three-problems">Three problems that all say “OAuth”</h2>
+<p>Teams confuse three situations because the same token endpoint shows up in each. They answer different questions, and mixing them is a source of real bugs: a calendar token treated as proof of login, or a worker given a user’s token because it “already works”.</p>
+<table>
+<thead><tr><th></th><th>User login (first party)</th><th>Delegated authorization (third party)</th><th>Service-to-service access</th></tr></thead>
+<tbody>
+<tr><th>Question answered</th><td>Who is at this browser or phone?</td><td>May this client act on this user’s data at that service, and how far?</td><td>May this program call that API on its own account?</td></tr>
+<tr><th>WorkSphere example</th><td>Dana signs in through <code>id.worksphere.example</code></td><td>WorkSphere reads Dana’s Orbit events</td><td>The exports worker calls <code>api.worksphere.example</code> (<x-ref to="machine-identity"></x-ref>)</td></tr>
+<tr><th>Who authenticates</th><td>The user, at WorkSphere’s identity provider</td><td>The user at Orbit, and WorkSphere as a client at Orbit</td><td>Only the program, as a client</td></tr>
+<tr><th>Who authorizes</th><td>WorkSphere, from memberships, after login</td><td>The user, by consent, bounded by Orbit’s own rules</td><td>The authorization server, from the client’s registration</td></tr>
+<tr><th>Output</th><td>An ID token, then WorkSphere’s own session</td><td>An access token for Orbit’s API, usually a refresh token</td><td>A short access token, no refresh token</td></tr>
+<tr><th>User present</th><td>Yes</td><td>At consent only; later calls happen while she is offline</td><td>Never</td></tr>
+<tr><th>Who can end it</th><td>WorkSphere (logout, disablement)</td><td>The user (at Orbit or in WorkSphere), Orbit, or WorkSphere</td><td>The operator of the client</td></tr>
+<tr><th>Typical mistake</th><td>Treating an OAuth access token as login proof</td><td>Asking for broad scopes “in case”; storing tokens like ordinary data</td><td>Sharing one all-powerful client among workers</td></tr>
+</tbody>
+</table>
+<p>The consequential differences are about authority and lifetime. At login, WorkSphere is the authority: the ID token tells it who the user is, and its own authorization model decides the rest. In delegated authorization the authority sits at Orbit. Orbit decides what <code>calendar.events.read</code> means, Orbit can refuse or shrink the grant, and Orbit’s user can withdraw it without telling WorkSphere. WorkSphere is a guest that holds a revocable key. In service-to-service access there is no user at all, which is why the next chapter treats it separately.</p>
+<p>These are layers, not competitors. On a single page load Dana’s browser presents the WorkSphere session cookie (login), the web app checks her membership in Studio North (WorkSphere’s authorization), and the server fetches her events from Orbit with a token from her grant (delegation). Removing any one breaks a different thing. <x-ref to="enterprise-sso"></x-ref> adds a fourth row, enterprise SSO, which is login federated to the customer and has nothing to do with Orbit either.</p>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> “Sign in with Orbit” and “Connect Orbit” are different features. The first would make Orbit an identity provider for WorkSphere and needs OpenID Connect, an ID token and account linking rules (<x-ref to="openid-connect"></x-ref>). The second needs none of those. An Orbit access token says that some Orbit user let WorkSphere read a calendar. It does not say which WorkSphere user is at the keyboard, and the connection feature must never log anyone in with it.</p></div>
+
+<h2 id="consent">Consent: what Dana agrees to, and what she cannot see</h2>
+<p><dfn>Consent</dfn>, in OAuth, is the resource owner’s decision at the authorization server to let a named client have the listed scopes. Orbit shows it on its own page, under its own domain, after Dana has signed in to Orbit. That placement is the security property: WorkSphere never sees Dana’s Orbit password, cannot pre-tick the box, and cannot draw the page. A consent screen rendered by the client would be worthless, because the client is the party being judged.</p>
+<p>What Dana sees is limited to three things: the client’s name and logo as registered with Orbit, the scopes in Orbit’s wording, and possibly the redirect domain. What she cannot see matters as much:</p>
+<ul>
+<li><b>Intent.</b> “Read your events” does not say “only to show meetings beside due dates”. WorkSphere’s purpose is a promise, made in its own interface and privacy notice, not something Orbit enforces.</li>
+<li><b>Duration.</b> Most consent screens do not say that the client will hold a refresh token and keep reading for months while Dana is offline.</li>
+<li><b>Custody.</b> Nothing tells her where the token is stored, who at WorkSphere can reach it, or what happens if WorkSphere is breached.</li>
+<li><b>Granularity she was not offered.</b> If Orbit only has “read every calendar”, she cannot consent to “read only the work calendar”.</li>
+</ul>
+<p>So WorkSphere adds its own explanation before the redirect: a short panel that says what the connection does, which Orbit permissions it will request and why, that it continues while she is away, and how to disconnect. This is not a substitute for Orbit’s consent. It is the place where the client’s intent becomes visible and can be held to account. <span class="claim bp">Best practice</span> Ask at the moment the feature is used, not during onboarding, so that the request has an obvious reason.</p>
+<p>Two protocol facts shape the code. <span class="claim req">Requirement</span> RFC 6749 §3.3 lets the authorization server “fully or partially ignore the scope requested by the client”, and if the issued scope differs, it MUST return the <code>scope</code> parameter. Some providers let users untick individual permissions. WorkSphere therefore stores the scope Orbit <em>returned</em>, never the one it asked for, and enables features from that. And if Dana declines, Orbit redirects back with <code>error=access_denied</code> (§4.1.2.1). That is a normal outcome, not an incident: the settings page says the calendar is not connected and offers to try again.</p>
+<aside class="sn"><b>Who may consent for a workspace?</b><p>Orbit consent is personal: Dana grants access to <em>her</em> calendar. Some providers also offer organization-wide admin consent, where an administrator approves a client for all users. WorkSphere does not rely on it. A Studio North admin can turn the integration on or off for the workspace (a WorkSphere policy), but each member still connects their own calendar. Which consent models a provider offers is provider-specific.</p></aside>
+
+<h2 id="scopes">Scopes, least privilege and asking later</h2>
+<p>A <x-ref to="oauth2">scope</x-ref> names a slice of authority at the resource server. Orbit publishes its catalog (fictional, like Orbit itself): <code>calendar.events.read</code> (read events on the user’s calendars, including titles, attendees and locations), <code>calendar.events.write</code> (create, change and delete events), <code>calendar.sharing.manage</code> (change who can see the user’s calendars) and <code>contacts.read</code> (read the address book).</p>
+<p>Least privilege, from <x-ref to="authorization-decisions"></x-ref>, applies to tokens as much as to roles. <span class="claim req">Requirement</span> RFC 9700 §2.3 says the privileges of an access token SHOULD be restricted to the minimum required for the use case, and that this also reduces the impact of leakage. The first feature needs only <code>calendar.events.read</code>. Deadline sync needs <code>calendar.events.write</code>, but that feature ships later and only some users will turn it on.</p>
+<p>So WorkSphere uses <b>incremental authorization</b>: it asks for <code>calendar.events.read</code> at first connection, and sends Dana through the same flow again, asking for <code>calendar.events.write</code> as well, only when she switches on “Add deadlines to my Orbit calendar”. The term is common usage, not an RFC: OAuth defines no special mechanism, so it is an ordinary authorization request with a wider scope. <span class="claim impl">Implementation-specific</span> Whether Orbit then issues a token with the union of old and new scopes, or only the new one, varies between providers. WorkSphere requests the full set it needs (<code>calendar.events.read calendar.events.write</code>) so the answer does not depend on that behavior, and replaces the stored grant only after the new token exchange succeeds.</p>
+<p>The reverse direction is fixed by the spec. <span class="claim req">Requirement</span> A refresh request may ask for less, never more: “The requested scope MUST NOT include any scope not originally granted by the resource owner” (RFC 6749 §6). A refresh cannot be used to widen a grant silently, and every widening goes back through consent.</p>
+<p>Try the trade-off. Pick the WorkSphere features you want to ship and the Orbit scopes you would request. The lab shows which features work, what a stolen access token could do, and which scopes are excessive.</p>
+
+<div class="widget" data-widget="scope-explorer">
+<h4>Consent and scope explorer</h4>
+<p>Choose features and Orbit scopes. Everything here is fictional and computed in your browser; nothing is sent anywhere, and no real token is involved.</p>
+<div class="controls">
+<label><input type="checkbox" name="f_meetings" checked> Feature: show my Orbit meetings beside task due dates</label>
+<label><input type="checkbox" name="f_deadlines"> Feature: add task deadlines to my Orbit calendar</label>
+<label><input type="checkbox" name="f_kickoff"> Feature: send a kickoff invitation to project members</label>
+<label><input type="checkbox" name="s_read" checked> Scope: <code>calendar.events.read</code></label>
+<label><input type="checkbox" name="s_write" checked> Scope: <code>calendar.events.write</code></label>
+<label><input type="checkbox" name="s_sharing"> Scope: <code>calendar.sharing.manage</code></label>
+<label><input type="checkbox" name="s_contacts"> Scope: <code>contacts.read</code></label>
+</div>
+<dl class="results">
+<div><dt>Features that work</dt><dd data-out="works">1 of 1</dd></div>
+<div><dt>Missing scopes</dt><dd data-out="missing">none</dd></div>
+<div><dt>Excessive scopes</dt><dd data-out="excess">calendar.events.write</dd></div>
+</dl>
+<p class="verdict" data-out="stolen">A stolen access token could read every event on Dana’s calendars, including titles, attendees and locations and create, change or delete events, until it expires. With the refresh token, until the grant is revoked.</p>
+<p class="verdict" data-out="verdict">Excessive: calendar.events.write. No feature you selected uses it. Ask for it later, through the same consent flow, when Dana turns on a feature that needs it.</p>
+</div>
+
+<p>Two results are worth noticing. The kickoff invitation does not need <code>contacts.read</code>: WorkSphere already knows the email addresses of project members, so reading Dana’s address book would add risk and nothing else. And no feature ever needs <code>calendar.sharing.manage</code>. That scope is the dangerous one, because it lets a token holder give themselves standing access that outlives every token. The attack later in this chapter uses it.</p>
+
+<div class="mcq" data-qid="third-party-delegated-access-q1" data-answer="b">
+<p class="mcq-q">WorkSphere requests <code>calendar.events.read calendar.events.write</code>. Orbit’s token response contains <code>"scope": "calendar.events.read"</code>. What should WorkSphere do?</p>
+<ol class="mcq-opts">
+<li data-key="a">Treat it as an error and discard the tokens, because the grant does not match the request.<span class="why">RFC 6749 §3.3 allows the authorization server to issue less than requested, and the user may have unticked a permission. Discarding a valid partial grant breaks a legitimate choice.</span></li>
+<li data-key="b">Store the grant with the scope Orbit returned and enable only the features it covers.<span class="why">Right. The returned scope is the truth. Deadline sync stays off, and the settings page can offer to ask again when Dana wants it.</span></li>
+<li data-key="c">Store both scopes, since that is what the user was shown.<span class="why">The token will be refused for writes, and the app’s state would claim an authority it does not have.</span></li>
+<li data-key="d">Refresh immediately asking for the write scope.<span class="why">A refresh request may not include any scope not originally granted (RFC 6749 §6). Widening always goes back through consent.</span></li>
+</ol>
+</div>
+
+<h2 id="flow">Connecting Orbit, message by message</h2>
+<p>The grant is Authorization Code with PKCE, exactly as <x-ref to="authorization-code-pkce"></x-ref> traced it for WorkSphere’s own login, with WorkSphere’s web app now in the client’s seat. The callback rules come from <x-ref to="callback-security"></x-ref>: state bound to the browser through the <code>__Host-ws_txn</code> transaction cookie, exact redirect URI, and the transaction deleted on first use. Orbit supports PKCE, publishes RFC 8414 metadata and does not send the RFC 9207 <code>iss</code> parameter, so the transaction records which provider it is for.</p>
+<p>WorkSphere is registered at Orbit as the confidential client <code>ws-at-orbit</code>. Orbit supports only <code>client_secret_basic</code> for client authentication, so the secret lives in WorkSphere’s secret manager and is read by the web app’s backend at startup. It never reaches the browser, a bundle or a log. The three scenes below show a successful connection, a forged callback, and Dana disconnecting.</p>
+
+<figure class="fig wide swap" id="fig-orbit-connect">
+<div class="frame">
+<svg class="dg" viewBox="0 -11 760 504" role="group" aria-labelledby="fig-orbit-connect-t fig-orbit-connect-d">
+<title id="fig-orbit-connect-t">Connecting WorkSphere to Orbit Calendar, a forged callback, and disconnecting</title>
+<desc id="fig-orbit-connect-d">A sequence between Dana’s browser, WorkSphere web app, calendar.example, grants table. Dana’s browser to WorkSphere web app: POST /integrations/orbit/connect. WorkSphere web app: new transaction: state S, verifier V. WorkSphere web app to Dana’s browser: 303 calendar.example/authorize. Dana’s browser to calendar.example: sign in at Orbit, consent. calendar.example to Dana’s browser: 302 /integrations/callback. Dana’s browser to WorkSphere web app: GET callback + __Host-ws_txn. WorkSphere web app to calendar.example: POST /token code, verifier + Basic. calendar.example to WorkSphere web app: access, refresh, scope. WorkSphere web app to grants table: INSERT grant (encrypted). WorkSphere web app to Dana’s browser: 303 /settings/integrations. Dana’s browser: Eve’s page opens a crafted link. Dana’s browser to WorkSphere web app: GET callback, Eve’s code. WorkSphere web app: no transaction for this browser. WorkSphere web app to Dana’s browser: 400 connection failed. Dana’s browser to WorkSphere web app: POST /integrations/orbit/disconnect. WorkSphere web app to grants table: mark revoking, read token. WorkSphere web app to calendar.example: POST /revoke refresh token. calendar.example to WorkSphere web app: 200 OK. WorkSphere web app to grants table: DELETE grant. WorkSphere web app to Dana’s browser: 303 disconnected.</desc>
+<line class="grp bnd" x1="180" y1="36" x2="180" y2="483"/><text class="ts bnd-t" x="185" y="479">trust boundary</text>
+<g class="pill-tag"><rect x="5" y="4" width="150" height="28" rx="10"/></g><text class="tb mid" x="80" y="23">Dana’s browser</text><line class="axis" x1="80" y1="32" x2="80" y2="477"/>
+<g class="pill-tag"><rect x="205" y="4" width="150" height="28" rx="10"/></g><text class="tb mid" x="280" y="23">WorkSphere web app</text><line class="axis" x1="280" y1="32" x2="280" y2="477"/>
+<g class="pill-tag"><rect x="405" y="4" width="150" height="28" rx="10"/></g><text class="tb mid" x="480" y="23">calendar.example</text><line class="axis" x1="480" y1="32" x2="480" y2="477"/>
+<g class="pill-tag"><rect x="605" y="4" width="150" height="28" rx="10"/></g><text class="tb mid" x="680" y="23">grants table</text><line class="axis" x1="680" y1="32" x2="680" y2="477"/>
+<g data-scene="ok"><g data-s="1"><path class="e sig flow-path" d="M81 84H279"/><text class="ts mid lbl" x="180" y="64">1. POST</text><text class="ts mid lbl" x="234" y="92">/integrations/orbit/connect</text></g>
+<g data-s="2" data-packet="none"><g class="pill-tag"><rect x="162.2" y="63.375" width="235.6" height="52" rx="10"/></g><g class="iso iso-role-client" transform="translate(280 125.5) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><circle cx="0" cy="-6" r="5"/><path d="M-10 10c0-5.5 4.5-9 10-9s10 3.5 10 9"/></g></g><text data-pill-lbl class="ts mid" x="280" y="74.375">2. new transaction: state S,</text><text data-pill-lbl class="ts mid" x="280" y="89.375">verifier V</text></g>
+<g data-s="3"><path class="e dash flow-path" d="M279 183H81"/><text class="ts mid lbl" x="180" y="163">3. 303</text><text class="ts mid lbl" x="180" y="191">calendar.example/authorize</text></g>
+<g data-s="4"><path class="e sig flow-path" d="M81 215H479"/><text class="ts mid lbl" x="280" y="209">4. sign in at Orbit, consent</text></g>
+<g data-s="5"><path class="e dash flow-path" d="M479 247H81"/><text class="ts mid lbl" x="280" y="241">5. 302 /integrations/callback</text></g>
+<g data-s="6"><path class="e sig flow-path" d="M81 293H279"/><text class="ts mid lbl" x="180" y="273">6. GET callback +</text><text class="ts mid lbl" x="180" y="301">__Host-ws_txn</text></g>
+<g data-s="7"><path class="e sig flow-path" d="M281 339H479"/><text class="ts mid lbl" x="380" y="319">7. POST /token code, verifier</text><text class="ts mid lbl" x="380" y="347">+ Basic</text></g>
+<g data-s="8"><path class="e dash flow-path" d="M479 371H281"/><text class="ts mid lbl" x="380" y="365">8. access, refresh, scope</text></g>
+<g data-s="9"><path class="e store flow-path" d="M281 403H679"/><text class="ts mid lbl" x="480" y="397">9. INSERT grant (encrypted)</text></g>
+<g data-s="10"><path class="e store flow-path" d="M279 449H81"/><text class="ts mid lbl" x="180" y="429">10. 303</text><text class="ts mid lbl" x="180" y="457">/settings/integrations</text></g></g>
+<g data-scene="forged" class="alt"><g data-s="1" data-packet="none"><g class="pill-tag"><rect x="5" y="39.875" width="235.6" height="22" rx="10"/></g><g class="iso iso-role-fault" transform="translate(122.8 72) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph">box</g></g><text data-pill-lbl class="ts mid" x="122.8" y="50.875">1. Eve’s page opens a crafted link</text></g>
+<g data-s="2"><path class="e fault flow-path" d="M81 108H279"/><text class="ts mid lbl" x="162" y="130">2. GET callback, Eve’s code</text></g>
+<g data-s="3" data-packet="none"><g class="pill-tag"><rect x="162.2" y="94.875" width="235.6" height="37" rx="10"/></g><g class="iso iso-role-client" transform="translate(280 142) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><circle cx="0" cy="-6" r="5"/><path d="M-10 10c0-5.5 4.5-9 10-9s10 3.5 10 9"/></g></g><text data-pill-lbl class="ts mid" x="280" y="104.375">3. no transaction for this browser</text></g>
+<g data-s="4"><path class="e store flow-path" d="M279 178H81"/><text class="ts mid lbl" x="180" y="256">4. 400 connection failed</text></g></g>
+<g data-scene="disconnect" class="alt"><g data-s="1"><path class="e sig flow-path" d="M81 84H279"/><text class="ts mid lbl" x="180" y="64">1. POST</text><text class="ts mid lbl" x="180" y="8">/integrations/orbit/disconnect</text></g>
+<g data-s="2"><path class="e store flow-path" d="M281 116H679"/><text class="ts mid lbl" x="498" y="110">2. mark revoking, read token</text></g>
+<g data-s="3"><path class="e sig flow-path" d="M281 148H479"/><text class="ts mid lbl" x="398" y="142">3. POST /revoke refresh token</text></g>
+<g data-s="4"><path class="e dash flow-path" d="M479 180H281"/><text class="ts mid lbl" x="380" y="174">4. 200 OK</text></g>
+<g data-s="5"><path class="e store flow-path" d="M281 212H679"/><text class="ts mid lbl" x="480" y="206">5. DELETE grant</text></g>
+<g data-s="6"><path class="e store flow-path" d="M279 244H81"/><text class="ts mid lbl" x="180" y="224">6. 303 disconnected</text></g></g>
+</svg>
+</div>
+<ol class="steps" data-scene="ok" data-label="Connect">
+  <li data-msg="POST connect" data-state="Browser: WorkSphere session cookie; Transaction: none; Grant: none">Dana clicks Connect on her integrations page. It is a POST with the form’s CSRF token, because starting a connection changes server state.</li>
+  <li data-msg="none" data-state="Transaction: state S, verifier V, provider Orbit, user Dana, workspace Studio North">The app creates random state and a PKCE verifier and stores them server-side with Dana’s session, workspace, provider and requested scope, behind a fresh __Host-ws_txn cookie.</li>
+  <li data-msg="303 to Orbit">The redirect carries client_id, the registered redirect_uri, scope=calendar.events.read, state and an S256 code challenge. No secret travels through the browser.</li>
+  <li data-msg="GET /authorize">Dana signs in with her Orbit account, not her WorkSphere one, and Orbit’s own page asks whether WorkSphere may read her events.</li>
+  <li data-msg="302 ?code=C&amp;amp;state=S">Orbit sends a one-time code back to the exact redirect URI it has on file for ws-at-orbit.</li>
+  <li data-msg="code C, state S" data-state="Transaction: consumed">The app takes the transaction named by the cookie, deletes it in the same statement, and compares its state with the one in the URL.</li>
+  <li data-msg="POST /token">A back-channel call over TLS. The client authenticates with HTTP Basic, and sends the code, the redirect URI and the PKCE verifier.</li>
+  <li data-msg="tokens + scope">A one-hour access token, a refresh token and the scope granted. They exist only in the app’s memory for now.</li>
+  <li data-msg="INSERT grant" data-state="Grant: Dana in Studio North, calendar.events.read, tokens encrypted">One row per user per workspace per provider, tokens encrypted with envelope encryption as described below.</li>
+  <li data-msg="303 connected">The page shows “Orbit connected: read events”, and a Disconnect button.</li>
+</ol>
+<ol class="steps" data-scene="forged" data-label="Forged callback">
+  <li data-msg="none" data-state="Browser: WorkSphere session cookie, no transaction cookie; Grant: none">Eve started her own connection, stopped at the callback, and now sends Dana’s browser to it with Eve’s code and Eve’s state.</li>
+  <li data-msg="code E, state X">Without a check, WorkSphere would redeem Eve’s code and sync Dana’s deadlines into Eve’s calendar.</li>
+  <li data-msg="none">There is no __Host-ws_txn cookie, so there is no transaction, so state X matches nothing. The handler stops before any token request.</li>
+  <li data-msg="400" data-state="Grant: none">Eve’s code is never redeemed. The event is logged with a request ID and the reason no_transaction, never with the code.</li>
+</ol>
+<ol class="steps" data-scene="disconnect" data-label="Disconnect">
+  <li data-msg="POST disconnect" data-state="Grant: Dana in Studio North, tokens encrypted">Dana clicks Disconnect. Removal from the workspace and account deprovisioning reach the same code path.</li>
+  <li data-msg="load grant">The row is marked revoking first, so no sync job picks it up, then the refresh token is decrypted in memory.</li>
+  <li data-msg="POST /revoke">RFC 7009, with client authentication and token_type_hint=refresh_token. Revoking the refresh token is what ends the grant.</li>
+  <li data-msg="200">Orbit answers 200 even if the token was already invalid. RFC 7009 says Orbit SHOULD also invalidate access tokens from the same grant.</li>
+  <li data-msg="DELETE grant" data-state="Grant: none">Both ciphertexts and the wrapped data key go. Cached event data from Orbit is deleted by a follow-up job within an hour.</li>
+  <li data-msg="303 disconnected">The page says the calendar is disconnected, and links to Orbit’s own settings where Dana can confirm.</li>
+</ol>
+<figcaption>Orbit’s tokens never touch the browser: the browser carries only the code and the state. The forged callback fails at the transaction lookup, before any token request, and disconnecting ends the grant at Orbit before WorkSphere deletes its own copy.</figcaption></figure>
+
+<p>The same exchange on the wire. Values are fictional and shortened.</p>
+<pre data-lang="http" data-kind="trace" data-title="Connecting Orbit: authorization request, callback and token request">
+HTTP/1.1 303 See Other
+Location: https://calendar.example/oauth/authorize?response_type=code
+  &amp;client_id=ws-at-orbit
+  &amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Fintegrations%2Fcallback
+  &amp;scope=calendar.events.read
+  &amp;state=EXAMPLE-k3Pq9sTt0w
+  &amp;code_challenge=EXAMPLE-E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+  &amp;code_challenge_method=S256
+Set-Cookie: __Host-ws_txn=EXAMPLE-txn-7Hc2; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600
+
+GET /integrations/callback?code=EXAMPLE-orbit-code-Qx81&amp;state=EXAMPLE-k3Pq9sTt0w HTTP/1.1
+Host: app.worksphere.example
+Cookie: __Host-ws_sid=EXAMPLE-r8Jv2nQ0x-NOT-REAL; __Host-ws_txn=EXAMPLE-txn-7Hc2
+
+POST /oauth/token HTTP/1.1
+Host: calendar.example
+Authorization: Basic d3MtYXQtb3JiaXQ6RVhBTVBMRS1ub3QtYS1zZWNyZXQ=
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&amp;code=EXAMPLE-orbit-code-Qx81
+&amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Fintegrations%2Fcallback
+&amp;code_verifier=EXAMPLE-dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{ "access_token": "EXAMPLE-orbit-at-NOT-REAL", "token_type": "Bearer", "expires_in": 3600,
+  "refresh_token": "EXAMPLE-orbit-rt-NOT-REAL", "scope": "calendar.events.read" }
+
+GET /v1/calendars/primary/events?timeMin=2026-10-26T00:00:00Z&amp;timeMax=2026-11-02T00:00:00Z HTTP/1.1
+Host: calendar.example
+Authorization: Bearer EXAMPLE-orbit-at-NOT-REAL
+</pre>
+<p>Four details carry the security of the trace:</p>
+<ul>
+<li><b>The Basic header is not encryption.</b> It is <code>ws-at-orbit:EXAMPLE-not-a-secret</code> in Base64. TLS protects it in transit, and the secret manager protects it at rest. RFC 6749 §2.3.1 requires authorization servers to support Basic and says sending the secret in the body is NOT RECOMMENDED.</li>
+<li><b>PKCE even though the client is confidential.</b> <span class="claim bp">Best practice</span> RFC 9700 §2.1.1 recommends PKCE for confidential clients too, because it protects against code injection and, as a side effect, CSRF. State is still bound to the browser, as <x-ref to="callback-security"></x-ref> explains, because WorkSphere also serves providers whose PKCE support it cannot verify.</li>
+<li><b>Stored scope comes from the response.</b> Here it equals the request. The handler does not assume so.</li>
+<li><b>The tokens are bearer credentials.</b> Orbit does not offer DPoP or certificate binding, so anyone holding the access token can use it for an hour, and anyone holding the refresh token can mint more until it is revoked. That is why custody gets its own section.</li>
+</ul>
+<p>The callback handler is the one from <x-ref to="callback-security"></x-ref>, with the token exchange pointed at Orbit and the result passed to the grants store instead of a login. Only the end differs:</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="integrations/orbit-callback.ts: after the checks of Chapter 17 pass">
+const tokens = await orbit.exchangeCode({
+  code, codeVerifier: txn.codeVerifier, redirectUri: ORBIT.redirectUri,   // values from this attempt only
+});                                                                          // client_secret_basic, secret from the secret manager
+const granted = parseScope(tokens.scope ?? txn.requestedScope);              // ✓ RFC 6749 §3.3: absent means as requested
+await grants.upsert({
+  userId: txn.userId, workspaceId: txn.workspaceId, provider: 'orbit',      // ✓ key comes from the transaction, not the URL
+  scope: granted, accessToken: tokens.access_token, refreshToken: tokens.refresh_token,
+  accessExpiresAt: Date.now() + tokens.expires_in * 1000,
+});                                                                          // grants.upsert encrypts; see the next section
+log.info({ event: 'integration.connected', provider: 'orbit', userId: txn.userId, scope: granted }); // ✓ no token in the log
+return res.redirect(303, '/settings/integrations');
+</pre>
+<p><b>How to test.</b> Drive the callback with no transaction cookie, with a transaction for another provider, with a reused transaction, with <code>error=access_denied</code>, and with a token response whose scope is narrower than requested. The first three must stop before any call to Orbit (assert on a fake Orbit that receives nothing), the fourth must show “not connected”, and the fifth must store and enable only the granted scope.</p>
+
+<h2 id="custody">Token custody: holding someone else’s keys</h2>
+<p>Until now WorkSphere’s secrets protected WorkSphere. An Orbit refresh token protects Dana’s calendar at a company WorkSphere does not control, and thousands of them sit in one table. If they leak, Orbit’s users are harmed and WorkSphere is the cause. Nina’s list of places where a token can escape is longer than the database:</p>
+<ul>
+<li>Database backups, read replicas, analytics exports and support tools that can show a row.</li>
+<li>Logs: an HTTP client’s debug output, an error that serializes the request, a trace span with headers.</li>
+<li>The browser: a settings page that renders “connection details”, or a client-side bundle that calls Orbit directly.</li>
+<li>Error messages and crash reports sent to third-party services.</li>
+</ul>
+<p>The decision is in four parts. <b>Keep tokens server-side only</b>: the browser shows that a connection exists, its scope and its date, never a token. <b>Never log them</b>: the HTTP client used for Orbit has a redaction hook for <code>Authorization</code>, <code>access_token</code>, <code>refresh_token</code> and <code>code</code>, and a test fails the build if a fixture token appears in captured log output. <b>One grant per user per workspace per provider</b>: if Dana connects Orbit in Studio North and again in Acme, those are two rows that can be revoked separately, and leaving Acme removes only Acme’s. <b>Encrypt at rest with a key the database does not hold</b>, using envelope encryption.</p>
+<pre data-lang="sql" data-kind="illustrative" data-title="migrations/026_grants.sql">
+CREATE TABLE grants (
+  id              text PRIMARY KEY,
+  user_id         text NOT NULL REFERENCES users(id),
+  workspace_id    text NOT NULL REFERENCES workspaces(id),
+  provider        text NOT NULL,                 -- 'orbit'
+  scope           text[] NOT NULL,               -- as returned by the provider
+  status          text NOT NULL,                 -- active | needs_reconnect | revoking
+  access_ct       bytea NOT NULL,                -- AES-256-GCM ciphertext and tag
+  refresh_ct      bytea,                         -- may be absent if the provider issued none
+  access_expires_at timestamptz NOT NULL,
+  wrapped_dek     bytea NOT NULL,                -- data key, encrypted by the key encryption key
+  kek_id          text NOT NULL,                 -- which key encryption key version wrapped it
+  created_at      timestamptz NOT NULL, updated_at timestamptz NOT NULL,
+  UNIQUE (user_id, workspace_id, provider)
+);
+</pre>
+<p><b>Envelope encryption</b> uses two layers of keys. A random <em>data key</em> encrypts the tokens. A <em>key encryption key</em>, which never leaves the cloud key management service behind WorkSphere’s secret manager, encrypts the data key. The row stores the ciphertext and the wrapped data key side by side. To read a token, the app sends the wrapped data key to the key service, which checks the caller’s identity, logs the request and returns the plaintext data key for use in memory. The <x-ref to="encoding-hashing-signing-encryption">authenticated encryption</x-ref> chapter explains why AES-256-GCM is used and why the nonce must never repeat under one key. Play the three scenes.</p>
+
+<figure class="fig wide swap" id="fig-envelope">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="fig-envelope-t fig-envelope-d">
+<title id="fig-envelope-t">Envelope encryption for stored Orbit tokens</title>
+<desc id="fig-envelope-d">Three boxes: the WorkSphere web app on the left, the key management service holding the key encryption key at the top right, and the grants table in PostgreSQL at the bottom right. In the first scene the app obtains a data key in plaintext and wrapped form, encrypts the tokens with it, and stores the ciphertext with the wrapped key. In the second scene the app reads a row, asks the key service to unwrap the data key, decrypts the token in memory and calls Orbit. In the third scene an attacker who copied a database backup holds ciphertext and a wrapped key, but the key service refuses to unwrap for an unknown caller and records the attempt.</desc>
+<rect class="n sig" x="20" y="100" width="180" height="64" rx="6"/>
+<text class="tb mid" x="110" y="126">WorkSphere web app</text>
+<text class="ts mid" x="110" y="144">tokens in memory only</text>
+<rect class="n" x="500" y="20" width="200" height="64" rx="6"/>
+<text class="tb mid" x="600" y="46">Key service (KMS)</text>
+<text class="ts mid" x="600" y="64">KEK: never leaves</text>
+<rect class="n store" x="500" y="206" width="200" height="70" rx="6"/>
+<text class="tb mid" x="600" y="232">grants table</text>
+<text class="ts mid" x="600" y="250">ciphertext + wrapped DEK</text>
+<g data-scene="write">
+<g data-s="1"><path class="e sig both" d="M200 118L500 58"/><text class="ts" x="226" y="80">1. data key: plain + wrapped</text></g>
+<g data-s="2" data-packet="none"><text class="ts" x="24" y="190">2. AES-256-GCM with the data key,</text><text class="ts" x="24" y="205">AAD = grant id, user, workspace</text></g>
+<g data-s="3"><path class="e store" d="M200 152L500 236"/><text class="ts" x="250" y="246">3. store ciphertext + wrapped key,</text><text class="ts" x="250" y="261">forget the plain data key</text></g>
+</g>
+<g data-scene="read" class="alt">
+<g data-s="1"><path class="e store" d="M500 230L200 156"/><text class="ts" x="250" y="246">1. read the row</text></g>
+<g data-s="2"><path class="e sig both" d="M200 118L500 58"/><text class="ts" x="226" y="80">2. unwrap (identity checked, logged)</text></g>
+<g data-s="3" data-packet="none"><text class="ts" x="24" y="190">3. decrypt in memory, call Orbit,</text><text class="ts" x="24" y="205">discard the plaintext</text></g>
+</g>
+<g data-scene="leak" class="alt">
+<rect class="n fault" x="20" y="222" width="180" height="56" rx="6"/>
+<text class="tb mid" x="110" y="245">Eve</text>
+<text class="ts mid" x="110" y="262">copied a backup</text>
+<g data-s="1"><path class="e fault" d="M500 252H200"/><text class="ts" x="262" y="244">1. ciphertext + wrapped key</text></g>
+<g data-s="2"><path class="e fault" d="M190 222L500 76"/><text class="ts" x="380" y="160">2. unwrap? denied</text></g>
+<g data-s="3" data-packet="none"><text class="ts mid" x="600" y="108">3. audit log: unknown</text><text class="ts mid" x="600" y="123">caller, alert</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="write" data-label="Store a grant">
+<li data-msg="data key" data-state="App memory: tokens, plain data key; Row: none">The app asks the key service for a new 256-bit data key and receives it twice: in plaintext, and wrapped by the key encryption key.</li>
+<li data-msg="none">It encrypts each token with the plaintext data key, binding the ciphertext to the grant’s id, user and workspace as associated data, so a ciphertext copied into another row fails to decrypt.</li>
+<li data-msg="INSERT row" data-state="App memory: nothing secret; Row: ciphertext, wrapped data key, KEK version">It stores the ciphertext with the wrapped data key and the key version, then drops the plaintext data key and tokens from memory.</li>
+</ol>
+<ol class="steps" data-scene="read" data-label="Use a grant">
+<li data-msg="SELECT row" data-state="App memory: ciphertext, wrapped data key">A sync job needs Dana’s events. It reads her grant row, which holds only ciphertext and a wrapped key.</li>
+<li data-msg="unwrap" data-state="App memory: plain data key">The app sends the wrapped key to the key service. The service checks that the caller is the web app’s workload identity, logs the call, and returns the data key.</li>
+<li data-msg="none" data-state="App memory: nothing secret after the call">The app decrypts the access token, calls Orbit, and discards the plaintext. A cache of unwrapped keys, if any, lives minutes, in memory only.</li>
+</ol>
+<ol class="steps" data-scene="leak" data-label="Leaked backup">
+<li data-msg="backup" data-state="Eve holds: ciphertext, wrapped data keys; Eve lacks: KEK">Eve copies a database backup. Every grant row is there, with ciphertext and wrapped data keys, but no key that opens them.</li>
+<li data-msg="unwrap?">She tries to unwrap a data key. The key service refuses, because her credentials are not the web app’s identity.</li>
+<li data-msg="none">The refusal is an audit event. Unwrap calls from unknown callers, or bursts from known ones, page the on-call engineer.</li>
+</ol>
+<figcaption>Encryption at rest moves the question from “who can read the table” to “who can call the key service as the web app”. It defeats stolen backups and replicas. It does not help against an attacker who runs code inside the web app.</figcaption>
+</figure>
+
+<div class="mcq predict" data-qid="third-party-delegated-access-p1" data-answer="c">
+<p class="mcq-q">Before you read on: an attacker gets remote code execution inside a running web app instance for twenty minutes. What does envelope encryption of the grants table achieve against that attacker?</p>
+<ol class="mcq-opts">
+<li data-key="a">Everything: the tokens are encrypted, so the attacker sees only ciphertext.<span class="why">Code running as the web app can ask the key service to unwrap, exactly as the app does.</span></li>
+<li data-key="b">Nothing at all, so it was a wasted effort.<span class="why">It still protects every copy of the data outside the running app: backups, replicas, exports. It also leaves a trail.</span></li>
+<li data-key="c">It cannot stop decryption, but every unwrap is logged at the key service, so the volume and timing of abuse are visible and can be alerted on.<span class="why">Right. Against a compromised app, encryption at rest becomes a detection control. Prevention then depends on the app itself, and containment on revoking grants.</span></li>
+<li data-key="d">It forces the attacker to brute force AES-256 for each token.<span class="why">No brute force is needed when you can ask the key service.</span></li>
+</ol>
+</div>
+
+<p>The answer explains the rest of the design. Against an attacker inside the app, three things limit damage: narrow scopes (what each token can do), short access tokens (how long a copied one lasts), and a way to revoke every grant at once (the response). WorkSphere’s runbook has a “revoke all Orbit grants” job that calls RFC 7009 for each refresh token and marks rows <code>needs_reconnect</code>. At a few thousand grants it finishes in minutes, rate-limited to stay within Orbit’s published limits.</p>
+<pre data-lang="ts" data-kind="flawed" data-title="integrations/grants.ts: first draft">
+await db.grants.insert({ userId, provider: 'orbit',
+  accessToken: tokens.access_token, refreshToken: tokens.refresh_token });  // ✗ plaintext; no workspace in the key
+log.debug('orbit token response', tokens);                                  // ✗ every token, in every log sink
+</pre>
+<pre data-lang="ts" data-kind="fixed" data-title="integrations/grants.ts: encrypt before storing">
+import { randomBytes, createCipheriv } from 'node:crypto';
+
+async function seal(plain: string, dek: Buffer, aad: string): Promise&lt;Buffer&gt; {
+  const iv = randomBytes(12);                                     // ✓ fresh 96-bit nonce per encryption
+  const c = createCipheriv('aes-256-gcm', dek, iv);
+  c.setAAD(Buffer.from(aad));                                     // ✓ ciphertext bound to this grant
+  const body = Buffer.concat([c.update(plain, 'utf8'), c.final()]);
+  return Buffer.concat([iv, body, c.getAuthTag()]);
+}
+
+export async function upsert(g: NewGrant) {
+  const id = g.id ?? crypto.randomUUID();
+  const { plaintext: dek, wrapped, keyId } = await kms.generateDataKey(KEK_ALIAS); // KEK stays in the key service
+  const aad = `${id}|${g.userId}|${g.workspaceId}|${g.provider}`;
+  try {
+    await db.grants.upsert({ id, userId: g.userId, workspaceId: g.workspaceId, provider: g.provider,
+      scope: g.scope, status: 'active', accessExpiresAt: new Date(g.accessExpiresAt),
+      accessCt: await seal(g.accessToken, dek, aad),
+      refreshCt: g.refreshToken ? await seal(g.refreshToken, dek, aad) : null,
+      wrappedDek: wrapped, kekId: keyId });
+  } finally { dek.fill(0); }                                       // best effort; the runtime may hold copies
+}
+</pre>
+<p><b>Assumptions.</b> <code>kms</code> wraps the cloud key service’s maintained SDK, and the web app authenticates to it with its platform workload identity (no static key, as <x-ref to="machine-identity"></x-ref> explains). <b>Required configuration.</b> A key policy that allows <code>GenerateDataKey</code> and <code>Decrypt</code> on this key only to the web app’s identity and the revocation job’s, and denies everyone else, including database administrators. Automatic rotation of the key encryption key, which keeps old versions for unwrapping: rows rewrap lazily on their next refresh. <b>Left out.</b> A short in-memory cache of unwrapped data keys to save key service calls, and a background job that rewraps rows with old key versions. <b>How to test.</b> Copy a ciphertext into another user’s row and assert decryption fails; restore a backup into a sandbox without key access and assert no token can be read; grep captured logs from the integration test suite for the fixture tokens.</p>
+<aside class="sn"><b>Why not a single key in an environment variable?</b><p>It works until the variable leaks, and then every row is readable and nobody can tell. A key service adds identity checks per call, an audit trail, rotation without re-encrypting everything at once, and the option to cut off one application. The cost is a network call per unwrap and a dependency that, if down, stops token use: the outage section below handles that.</p></aside>
+
+<h2 id="refresh">Refresh on demand, and when a grant dies</h2>
+<p>Orbit access tokens last an hour. WorkSphere does not refresh them on a timer. A timer would refresh grants that nobody uses, multiplying key service calls and Orbit requests, and keep fresh tokens around for no reason. Instead, any code path that needs Orbit calls <code>orbitToken(grant)</code>, which returns the stored access token if it has more than 60 seconds left and otherwise refreshes. The refresh flow, rotation and reuse detection are explained in <x-ref to="refresh-and-revocation"></x-ref>; here WorkSphere is the client, so three client-side duties matter.</p>
+<ol>
+<li><b>One refresh at a time per grant.</b> Two sync jobs that refresh the same grant concurrently can lose the race if Orbit rotates refresh tokens: the second presents a token the first already used, and Orbit’s reuse detection may revoke the whole grant. WorkSphere takes a row lock (<code>SELECT … FOR UPDATE</code> on the grant) around the refresh, and the loser reuses the winner’s result.</li>
+<li><b>Store the new refresh token atomically.</b> If Orbit returns a new refresh token, the old one is dead. Write both new ciphertexts in the same transaction that releases the lock, before using the access token.</li>
+<li><b>Tell errors apart.</b> <code>invalid_grant</code> from Orbit means the grant is gone: Dana revoked it at Orbit, the refresh token expired, or Orbit revoked it. Mark the row <code>needs_reconnect</code>, stop syncing and tell Dana. A timeout or a 5xx means Orbit is unwell. Keep the grant and try later.</li>
+</ol>
+<pre data-lang="ts" data-kind="illustrative" data-title="integrations/orbit-token.ts">
+export async function orbitToken(grantId: string): Promise&lt;string | null&gt; {
+  return db.tx(async (tx) =&gt; {
+    const g = await tx.grants.lockById(grantId);                         // ✓ SELECT … FOR UPDATE: one refresh per grant
+    if (!g || g.status !== 'active') return null;
+    if (g.accessExpiresAt.getTime() - Date.now() &gt; 60_000) return open(g, 'access');
+    const r = await orbit.refresh(await open(g, 'refresh'));            // client_secret_basic
+    if (r.kind === 'invalid_grant') {                                    // ✓ revoked or expired at Orbit
+      await tx.grants.setStatus(g.id, 'needs_reconnect');
+      await notify(g.userId, 'orbit.reconnect');
+      return null;
+    }
+    if (r.kind === 'unavailable') throw new ProviderUnavailable('orbit'); // ✓ keep the grant; the caller degrades
+    await tx.grants.replaceTokens(g.id, r.tokens);                       // ✓ new refresh token stored before use
+    return r.tokens.access_token;
+  });
+}
+</pre>
+<p>Dana can also end the grant without WorkSphere’s help, from Orbit’s “connected apps” page. WorkSphere learns about it at the next refresh, as <code>invalid_grant</code>, or earlier as a 401 from the API with a still-valid-looking token. That delay is unavoidable unless Orbit offers a notification, and it is acceptable: the authority is gone at Orbit the moment Dana clicks, whatever WorkSphere believes.</p>
+
+<h2 id="revoke">Revocation: ending authority when the reason ends</h2>
+<p>A grant exists because Dana, a member of Studio North, wants a feature. When any part of that sentence stops being true, the grant should end. The table lists the events and what WorkSphere does for each.</p>
+<table>
+<thead><tr><th>Event</th><th>At Orbit (RFC 7009)</th><th>At WorkSphere</th><th>What remains, and for how long</th></tr></thead>
+<tbody>
+<tr><th>Dana clicks Disconnect</th><td>Revoke the refresh token</td><td>Delete the row and cached events</td><td>An access token already handed to a job could work for up to an hour, unless Orbit cascades revocation</td></tr>
+<tr><th>Dana is removed from Studio North</th><td>Revoke Studio North’s grant only</td><td>Delete that row; her Acme grant stays</td><td>The same hour, at most</td></tr>
+<tr><th>Dana’s account is disabled or deprovisioned</th><td>Revoke all her grants</td><td>Delete all her rows</td><td>The same hour, at most</td></tr>
+<tr><th>Workspace admin turns the integration off</th><td>Revoke every grant in the workspace</td><td>Delete the workspace’s rows</td><td>The same hour, at most</td></tr>
+<tr><th>Dana revokes at Orbit</th><td>Already done by Orbit</td><td>Learns at the next refresh or 401; marks <code>needs_reconnect</code></td><td>Nothing usable; WorkSphere’s record is stale until then</td></tr>
+<tr><th>Suspected compromise of WorkSphere</th><td>Revoke every grant (runbook job)</td><td>Mark all rows <code>needs_reconnect</code></td><td>Access tokens already stolen, up to an hour</td></tr>
+</tbody>
+</table>
+<p>Removal from a workspace changes nothing in authentication, as the revocation matrix of <x-ref to="session-lifecycle"></x-ref> says. It does change delegation: a grant held “for Studio North” has lost its purpose. That is why the grants table is keyed by workspace.</p>
+<p><span class="claim req">Requirement</span> RFC 7009 says implementations MUST support revocation of refresh tokens and SHOULD support revocation of access tokens, and that when a refresh token is revoked the server SHOULD also invalidate access tokens based on the same grant. The response is 200 even for an already invalid token, so the client cannot use it to tell whether the token was alive. What WorkSphere can promise is honest: the refresh token is dead when Orbit answers 200; an access token already in flight dies when Orbit cascades or when it expires, at most an hour later.</p>
+<p>The order matters. Mark the row <code>revoking</code>, call Orbit, then delete. If WorkSphere deleted first and the call to Orbit failed, it would have thrown away the only means of revoking a still-live grant. If Orbit is unreachable, the row stays <code>revoking</code> and a retry job keeps trying with backoff, while no feature uses it. After a day of failures it alerts, and the user-facing message says the disconnection is pending at Orbit, with a link to Orbit’s own page.</p>
+
+<div class="mcq" data-qid="third-party-delegated-access-q2" data-answer="d">
+<p class="mcq-q">Priya removes Dana from Acme’s workspace. Dana has Orbit grants in Acme and in Studio North. What should happen to her Orbit access?</p>
+<ol class="mcq-opts">
+<li data-key="a">Nothing: removal from a workspace changes nothing in authentication.<span class="why">True for her login, but the Acme grant existed only to serve Acme’s features. Keeping it is authority without a purpose.</span></li>
+<li data-key="b">Revoke both grants, because Orbit tokens are per user.<span class="why">Her Studio North connection is unaffected by Acme’s decision. Grants are per user per workspace for this reason.</span></li>
+<li data-key="c">Delete the Acme row; Orbit will notice eventually.<span class="why">Deleting only the local copy leaves a live refresh token at Orbit that WorkSphere can no longer revoke.</span></li>
+<li data-key="d">Revoke the Acme grant’s refresh token at Orbit, then delete the Acme row and its cached events. Leave the Studio North grant alone.<span class="why">Right. Revoke where the authority lives, then remove the local copy, scoped to the workspace that lost its reason.</span></li>
+</ol>
+</div>
+
+<h2 id="excessive-scopes">Attack: excessive scopes</h2>
+<p>An early prototype requested <code>calendar.events.read calendar.events.write calendar.sharing.manage contacts.read</code> “so we do not have to ask again”. Orbit’s consent screen summarized it as “Manage your calendars and contacts”, and most testers clicked Allow. Nina asked what a single leaked token could do. Step through both scenes.</p>
+
+<script type="text/x-seq" data-id="fig-excessive-scopes" data-title="One leaked Orbit access token, with broad and with minimal scopes" data-caption="The leak is the same in both scenes. What it costs is decided months earlier, when the scopes were chosen. With calendar.sharing.manage, an hour-long token becomes permanent access, because the attacker can grant themselves standing rights that no token revocation touches." data-scenes="broad=Broad scopes|minimal=Minimal scopes">
+actors: Eve | Orbit API | Dana’s calendars*
+note Eve : holds one leaked access token {err} || Assume a leak: for example a verbose HTTP client log in a staging copy of a sync job. The token is valid for up to an hour. ## Eve holds: one Orbit access token
+Eve -> Orbit API : GET /v1/calendars/primary/events @ GET events || Reading events works in both scenes. Titles such as “Acme layoffs briefing” are already sensitive, which is why reading is still a scope to minimize.
+Orbit API --> Eve : 200 a week of events {err} @ 200 events || Every event, attendee list and location for the period. This is the floor of the damage. ## Eve learned: Dana’s schedule and contacts in invites
+[broad] Eve -> Orbit API : PATCH sharing: add Eve {err} @ share calendar with Eve || The token carries calendar.sharing.manage, so Eve adds eve@mallory.example as a reader of Dana’s calendars.
+[broad] Orbit API -> Dana’s calendars : ACL += eve@mallory.example {err} @ ACL += Eve || Eve now reads Dana’s calendar with her own Orbit account. Revoking WorkSphere’s tokens does not remove her. ## Eve holds: standing access, no token needed
+[broad] Eve -> Orbit API : POST invites to Dana’s clients {err} @ POST phishing invites || With events.write she can send invitations from Dana’s calendar, with a link to a fake document.
+[minimal] Eve -> Orbit API : PATCH sharing: add Eve @ share calendar with Eve || She tries the same persistence move.
+[minimal] Orbit API --> Eve : 403 insufficient_scope {ok} @ 403 || The token was issued for calendar.events.read only. No write, no sharing change.
+[minimal] note Eve : token expires within the hour {ok} || Her access ends when the token does, and earlier if WorkSphere revokes the grant. ## Eve holds: nothing usable after expiry
+</script>
+
+<ol>
+<li><b>Vulnerable assumption.</b> “Asking for more scopes now saves a second consent screen later, and our code only uses what it needs.” The code’s restraint does not bind a thief.</li>
+<li><b>Preconditions and attacker capability.</b> One token leaks by any route: logs, a compromised dependency, a support tool, an over-shared staging database. No access to Orbit or to WorkSphere’s keys is needed beyond that.</li>
+<li><b>Demonstration.</b> The scene above, against fictional Orbit and fictional users. In a test environment, the equivalent check is to call each Orbit endpoint with a token from a test grant and record which succeed.</li>
+<li><b>Impact.</b> With broad scopes: disclosure of every event and contact, phishing from a trusted calendar, and persistence through sharing rules that outlive the token. With minimal scopes: disclosure of events for the token’s life.</li>
+<li><b>How to detect or test.</b> A unit test asserts that the authorization URL’s scope is exactly the set the enabled features need. A review checklist item asks, for each scope, “which feature breaks without it?”. In production, compare granted scopes in the grants table with the scopes features use.</li>
+<li><b>Preventive controls.</b> Minimal scopes, incremental authorization, a per-scope owner in code (<code>FEATURE_SCOPES</code> maps features to scopes and is the only source of the scope parameter), and refusal of providers’ catch-all scopes. Short access tokens and the custody controls above reduce the chance and duration of a leak.</li>
+<li><b>Detection and response.</b> Orbit’s audit logs, if exposed to users, show sharing changes; WorkSphere cannot see them. WorkSphere can detect its own leaks (token fixtures in logs, unexpected key service unwraps) and respond with the revoke-all job and a notice to affected users, who must check their sharing settings at Orbit themselves.</li>
+<li><b>Residual risk.</b> Even <code>calendar.events.read</code> discloses sensitive data, and Orbit’s scopes may be coarser than WorkSphere would like (all calendars, not one). Minimal scopes bound the damage. They do not remove it.</li>
+</ol>
+<div class="note interview"><p><span class="label">In an interview.</span> “Scopes decide the blast radius of a leak, not what our code does. I’d map every scope to the feature that needs it, request only those, add more through incremental consent when a user turns on a feature, and treat any scope that can change sharing or grant standing access as a design review item.”</p></div>
+
+<h2 id="outage">When Orbit is down</h2>
+<p>Orbit is now a dependency WorkSphere does not control. The principle from <x-ref to="key-rotation"></x-ref> applies: decide in advance what fails open, what fails closed, and what degrades. Here nothing about WorkSphere’s own security depends on Orbit, so the right behavior is to degrade the calendar features and keep everything else working.</p>
+<table>
+<thead><tr><th>What WorkSphere sees</th><th>Meaning</th><th>Behavior</th></tr></thead>
+<tbody>
+<tr><th>Timeout or 5xx from the API</th><td>Orbit is unwell</td><td>Show cached meetings marked “as of 10:42”, retry with exponential backoff and jitter, open a circuit breaker after repeated failures</td></tr>
+<tr><th>Timeout or 5xx from the token endpoint during refresh</th><td>Orbit cannot issue tokens</td><td>Keep the grant and the old refresh token; never mark it <code>needs_reconnect</code> on a 5xx</td></tr>
+<tr><th>429 Too Many Requests</th><td>WorkSphere exceeded Orbit’s limits</td><td>Honor <code>Retry-After</code>; spread sync jobs; the problem is WorkSphere’s</td></tr>
+<tr><th>401 with a fresh access token</th><td>Grant revoked at Orbit, or token invalidated</td><td>Try one refresh; on <code>invalid_grant</code>, mark <code>needs_reconnect</code></td></tr>
+<tr><th>Authorization endpoint unreachable during Connect</th><td>Nothing can be granted</td><td>Show “Orbit is unavailable, try later”; the transaction expires in ten minutes</td></tr>
+<tr><th>Callback arrives but the token request fails</th><td>The code may or may not have been redeemed</td><td>Do not retry with the same code (it is single-use); ask Dana to connect again</td></tr>
+<tr><th>Key service unavailable</th><td>WorkSphere cannot unwrap tokens</td><td>Same as an Orbit outage for calendar features; never fall back to a plaintext copy</td></tr>
+</tbody>
+</table>
+<p>Two mistakes come up repeatedly. The first is treating any refresh failure as revocation, which disconnects every user during a ten-minute Orbit incident and floods support with reconnect requests. The second is the opposite: retrying a dead grant forever, which hammers Orbit and hides from Dana that her calendar stopped syncing. Distinguishing <code>invalid_grant</code> from transport and server errors handles both.</p>
+<div class="note production"><p><span class="label">In production.</span> Track per provider: refresh success rate, <code>invalid_grant</code> rate, API latency and error rate, key service unwrap latency, grants in <code>needs_reconnect</code> and <code>revoking</code>. A rise in <code>invalid_grant</code> across many users at once usually means the provider revoked WorkSphere’s client or rotated something, not that thousands of users disconnected the same minute.</p></div>
+
+<div class="note brief"><p><span class="label">ADR-INTEGRATIONS-1: Orbit Calendar integration.</span> Context: users want Orbit meetings beside due dates, later deadline sync; Orbit is a third-party OAuth 2.0 server supporting PKCE and only <code>client_secret_basic</code>. Decision: WorkSphere’s web app is the confidential client <code>ws-at-orbit</code>, using Authorization Code with PKCE and state bound to the browser; scopes requested per feature (<code>calendar.events.read</code> first, <code>calendar.events.write</code> on opt-in); tokens server-side only, envelope-encrypted with a key encryption key in the cloud key service, one grant per user per workspace per provider; refresh on demand with a per-grant lock; RFC 7009 revocation at Orbit on disconnect, workspace removal, deprovisioning and integration shutdown, before local deletion; calendar features degrade when Orbit or the key service is down. Consequences: a new class of secret to guard and a key service dependency; a revoke-all runbook; no effect on WorkSphere login. Revisit when: Orbit supports <code>private_key_jwt</code> or sender-constrained tokens (adopt them), a provider offers only catch-all scopes (decline or limit the feature), or grants reach a volume where per-unwrap key service calls dominate latency.</p></div>
+
+<div class="dtree">
+<h4>A third-party integration that needs access to a user’s resources</h4>
+<script type="application/json">{"start":"a","nodes":{
+"a":{"q":"Who owns the data the integration needs?","opts":[["The user, at another service with its own accounts","b"],["Your own product: another app wants your users’ data","own"],["Nobody in particular: public or organization-level data","machine"]]},
+"b":{"q":"Does that service offer OAuth 2.0 delegated authorization with scopes?","opts":[["Yes","c"],["No, only passwords or account-wide API keys","nooauth"]]},
+"c":{"q":"Must the integration act while the user is offline?","opts":[["Yes, background sync","d"],["No, only while the user is on the page","online"]]},
+"d":{"q":"Does the provider offer scopes narrow enough for your features?","opts":[["Yes","r1"],["No, only broad or catch-all scopes","broad"]]},
+"r1":{"r":"Authorization Code with PKCE as a confidential client, minimal and incremental scopes, encrypted server-side custody, refresh on demand, revoke on disconnect","body":"<p>This is WorkSphere’s Orbit design. Assumptions: you can keep a server-side secret or private key, and store tokens per user and per tenant. Prefer <code>private_key_jwt</code> or mTLS for client authentication if the provider supports them. Changes if: the provider offers sender-constrained tokens (adopt them) or an event feed for revocation.</p>"},
+"online":{"r":"Authorization Code with PKCE, and consider not keeping a refresh token","body":"<p>If the feature only runs while the user is present, keep the access token in the server-side session and do not store a refresh token at all. Less custody, less to revoke. Changes if: a background feature is added later; ask for offline access then, with consent.</p>"},
+"broad":{"r":"Narrow the feature or decline the integration","body":"<p>A broad scope makes every stored token a large liability. Options: ship a read-only subset, ask the provider for finer scopes, or store nothing and fetch while the user is present. Accepting a broad scope is a documented risk decision, not a default.</p>"},
+"nooauth":{"r":"Do not collect the user’s password","body":"<p>A stored third-party password is every permission the user has there, cannot be scoped or revoked separately, and trains users to type passwords into the wrong site. Use a file export or import, or wait for the provider’s OAuth support. An account-wide API key that the user creates and can revoke is a weaker but sometimes acceptable alternative, with the same custody controls.</p>"},
+"own":{"r":"You are the authorization server: offer OAuth to third-party clients","body":"<p>The roles reverse: register clients, define scopes and a consent screen, issue audience-restricted tokens and support revocation. This is the public API decision guide in Chapter 39, not this one.</p>"},
+"machine":{"r":"Machine identity, not delegation","body":"<p>If no user’s authority is involved, a client acting on its own behalf uses Client Credentials or workload identity. Chapter 27 covers it.</p>"}
+}}</script>
+<p class="dt-static">If a user’s data lives at another service that offers OAuth with narrow scopes and the integration must run offline, use Authorization Code with PKCE as a confidential client with minimal, incremental scopes, encrypted custody, refresh on demand and revocation on disconnect. If it runs only while the user is present, avoid storing a refresh token. If scopes are too broad, narrow or decline the feature. Never collect third-party passwords. If no user authority is involved, use machine identity instead.</p>
+</div>
+
+<div class="exercise" data-best="c">
+<h4>Support delegated third-party integrations</h4>
+<p>After Orbit, Leo wants a connector framework: within a year, five providers (calendars, file storage, a CRM). Constraints: about 40,000 connected grants expected, enterprise customers ask “where are our users’ third-party tokens and who can read them?”, a team of six, a cloud key service already in use, and one provider (the CRM) offers only an account-wide API key that users paste in. Choose the design.</p>
+<ol class="ex-options">
+<li data-key="a">A single encrypted JSON column on <code>users</code> holding every provider’s tokens, with one application-wide AES key in an environment variable.<div class="ex-note">Few moving parts. But removing Dana from one workspace cannot revoke only that workspace’s grants, a leaked variable opens every token silently, and there is no audit trail of reads.</div></li>
+<li data-key="b">Send tokens to the browser and let the frontend call each provider directly, so WorkSphere stores nothing.<div class="ex-note">No custody burden on the server, but tokens become readable by any XSS, background sync is impossible, and the CRM key would sit in browser storage. Fails the offline requirement.</div></li>
+<li data-key="c">A <code>grants</code> table keyed by user, workspace and provider, envelope encryption with per-row data keys under a key encryption key in the key service, a per-provider adapter declaring scopes per feature and its revocation method, refresh on demand, and the CRM key treated as a grant with the same custody and a “revoke at the CRM yourself” notice.<div class="ex-note">More code and a key service call per unwrap. In return: workspace-scoped revocation, an audit log per decryption, one answer for enterprise questionnaires, and a uniform way to add providers.</div></li>
+<li data-key="d">A third-party token vault product that stores and refreshes all grants.<div class="ex-note">Can be right, and moves custody to a vendor with its own controls. Adds a vendor in the path of every call and a contract question about where tokens live. Worth evaluating if providers grow past what six people can maintain.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>It meets every stated constraint with infrastructure WorkSphere already runs. Keying by workspace makes membership changes revoke the right grants; envelope encryption with the key service gives identity-checked, logged decryption; per-provider adapters keep scope choices reviewable. The CRM’s account-wide key is accepted as a documented risk because the user created it and can revoke it, with WorkSphere unable to revoke it for them.</p>
+<h5>When this changes</h5>
+<p>If the number of providers or their quirks (refresh semantics, rate limits, webhook revocation) outgrow the team, D becomes attractive, provided the vendor supports per-tenant revocation and gives audit logs. If a provider offers sender-constrained tokens, use them and the custody problem shrinks. If an integration never needs offline access, store no refresh token.</p>
+<h5>Common interview mistakes</h5>
+<p>Saying “encrypt the tokens” without naming where the key lives and who can use it; forgetting revocation at the provider and only deleting local rows; ignoring partial grants; asking for every scope up front; treating the connected account as a login.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I’d model each connection as a grant per user, tenant and provider, store tokens envelope-encrypted with the key held in a KMS so every decryption is authorized and logged, request scopes per feature and add more incrementally, refresh on demand with a lock, and revoke at the provider before deleting locally whenever the user disconnects or leaves the tenant. The tokens never reach the browser or the logs.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="third-party-delegated-access-q3" data-answer="a">
+<p class="mcq-q">A refresh attempt for Dana’s grant times out three times during an Orbit incident. What should the grant’s status become?</p>
+<ol class="mcq-opts">
+<li data-key="a">It stays <code>active</code>; the calendar view shows cached data and retries with backoff.<span class="why">Right. A timeout says nothing about the grant. Only <code>invalid_grant</code> means it is gone.</span></li>
+<li data-key="b"><code>needs_reconnect</code>, so Dana re-consents and gets fresh tokens.<span class="why">That disconnects every user during every provider incident, and re-consent will fail anyway while Orbit is down.</span></li>
+<li data-key="c">Deleted, because a token that cannot be refreshed is a liability.<span class="why">It would discard a live refresh token that WorkSphere can no longer revoke, and break the integration for no reason.</span></li>
+<li data-key="d"><code>revoking</code>, to be safe.<span class="why">Nobody asked to revoke. Revocation is triggered by a user, admin or compromise decision, not by the provider’s health.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="oauth2"></x-ref>: the roles and the idea of a scope, now with WorkSphere as the client.</li>
+<li><x-ref to="authorization-code-pkce"></x-ref> and <x-ref to="callback-security"></x-ref>: the grant and the callback checks this chapter reuses without change.</li>
+<li><x-ref to="refresh-and-revocation"></x-ref>: rotation and reuse detection, seen from the client side here.</li>
+<li><x-ref to="encoding-hashing-signing-encryption"></x-ref>: authenticated encryption, the primitive under envelope encryption.</li>
+<li><x-ref to="machine-identity"></x-ref>: how the web app and the workers authenticate to the key service and to each other without static secrets.</li>
+<li><x-ref to="oauth-token-failures"></x-ref>: the catalog entry for excessive scopes and token leakage, with tests.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>Delegated authorization lets WorkSphere act on Dana’s Orbit data within limits she approved. It is unrelated to WorkSphere’s login and never proves who is at the keyboard.</li>
+<li>Consent happens at Orbit, on Orbit’s page. It shows the client and the scopes, not the client’s intent, duration or custody, so WorkSphere explains those itself.</li>
+<li>Store the scope Orbit returned, not the one requested, and enable features from it. Ask for more scopes only when a feature needs them.</li>
+<li>Scopes set the blast radius of a leak. A scope that can change sharing turns a short token into standing access.</li>
+<li>Third-party tokens stay server-side, out of logs, in a grants table keyed by user, workspace and provider, envelope-encrypted with a key in the key service.</li>
+<li>Refresh on demand, one refresh per grant at a time, and tell <code>invalid_grant</code> apart from outages.</li>
+<li>When the reason for a grant ends, revoke at Orbit first (RFC 7009), then delete locally. An access token already issued may live until it expires.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why can’t WorkSphere use the ID token from its own identity provider to call Orbit?</summary><p>Orbit does not trust <code>id.worksphere.example</code>, and an ID token is addressed to WorkSphere’s web app, not to any API. It says who logged in to WorkSphere; it carries no authority at Orbit. Orbit issues its own access tokens, after its own user consents.</p></details>
+<details><summary>Dana connects Orbit while signed in to WorkSphere as herself, but authorizes at Orbit with her partner’s Orbit account, which is open in the same browser. What does WorkSphere now hold, and is it a problem?</summary><p>A grant for the partner’s calendar, attached to Dana’s WorkSphere account in that workspace. OAuth cannot prevent it, because the two accounts are unrelated by design. WorkSphere mitigates confusion by showing which Orbit account is connected (from a profile endpoint if Orbit offers one) and making disconnection easy. It is not a WorkSphere security failure, which is another way of seeing that the grant is not an identity.</p></details>
+<details><summary>Why does the disconnect flow mark the row <code>revoking</code> before calling Orbit, instead of deleting it first?</summary><p>Because the encrypted refresh token in that row is WorkSphere’s only means of revoking the grant at Orbit. Deleting first and then failing to reach Orbit would leave a live grant that nobody can revoke from WorkSphere’s side. Marking it first also stops sync jobs from using it while revocation is pending.</p></details>
+<details><summary>A colleague suggests encrypting tokens with pgcrypto inside PostgreSQL, using a key passed in each query. What does that change compared with envelope encryption in the key service?</summary><p>The key travels to the database with every query, where it can appear in query logs, statement statistics or a database administrator’s session, and there is no separate record of who decrypted what. The protection against stolen backups is similar, but the key’s exposure and the audit trail are worse. Envelope encryption keeps the key encryption key outside both the app and the database.</p></details>
+<details><summary>Why is the per-grant lock needed for refresh, if Orbit’s refresh endpoint is idempotent enough to return a token each time?</summary><p>If Orbit rotates refresh tokens, it is not idempotent: the first refresh invalidates the presented token, and a concurrent second refresh with the same old token looks like reuse, which may revoke the whole grant. The lock makes one refresh happen and lets the other caller use its result.</p></details>
+<details><summary>Orbit’s 200 response to a revocation request does not say whether the token was alive. Why is that acceptable, and what can WorkSphere promise its users?</summary><p>RFC 7009 returns 200 for valid and invalid tokens alike because the client could not act on an error, and the purpose of the request, a token that no longer works, is met either way: after 200 the refresh token does not work. WorkSphere can promise that no new access will be obtained after disconnection, and that an already issued access token stops at the latest when it expires, within an hour, or sooner if Orbit cascades revocation.</p></details>
+<details><summary>Which of these is a reason to request <code>calendar.events.write</code> at first connection: fewer consent screens, a feature that writes events and is on by default, or the chance that users want it later?</summary><p>Only a feature that writes events and is on for this user. Fewer screens and possible future use are the reasons the excessive scopes attack exploits. Incremental authorization handles the later case when it happens.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Dick Hardt (ed.), <a href="https://www.rfc-editor.org/rfc/rfc6749">RFC 6749: The OAuth 2.0 Authorization Framework</a>, October 2012. §2.3.1 client password authentication, §3.3 scope, §4.1 authorization code grant and <code>access_denied</code>, §6 refresh scope rule, §10.12 CSRF.</li>
+<li>Torsten Lodderstedt, John Bradley, Andrey Labunets and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025. §2.1.1 PKCE for confidential clients, §2.3 access token privilege restriction, §2.5 client authentication.</li>
+<li>Torsten Lodderstedt, Stefanie Dronia and Marius Scurtescu, <a href="https://www.rfc-editor.org/rfc/rfc7009">RFC 7009: OAuth 2.0 Token Revocation</a>, August 2013.</li>
+<li>Nat Sakimura, John Bradley and Naveen Agarwal, <a href="https://www.rfc-editor.org/rfc/rfc7636">RFC 7636: Proof Key for Code Exchange by OAuth Public Clients</a>, September 2015.</li>
+<li>Karsten Meyer zu Selhausen and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9207">RFC 9207: OAuth 2.0 Authorization Server Issuer Identification</a>, March 2022.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html">Cryptographic Storage Cheat Sheet</a> and <a href="https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html">Secrets Management Cheat Sheet</a>. Envelope encryption, key separation and key management services. Checked October 2026.</li>
+<li>Google Cloud, <a href="https://docs.cloud.google.com/kms/docs/envelope-encryption">Envelope encryption</a>, Cloud KMS documentation. One provider’s description of data keys and key encryption keys; other cloud key services offer the same pattern. Checked October 2026.</li>
+</ol></section>

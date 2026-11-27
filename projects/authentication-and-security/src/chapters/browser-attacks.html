@@ -1,0 +1,355 @@
+<!--meta
+{ "description": "XSS, CSRF, session hijacking, clickjacking and CORS misconfiguration in depth, each as an eight-point threat walkthrough: what strict CSP, Trusted Types, SameSite and frame-ancestors actually stop, and where each defense ends.",
+  "lede": "Part I gave WorkSphere a cookie, an origin check and the first sketch of these attacks. Stage 11 asks a harder question: when an attacker already has a foothold in the browser, what still holds? This chapter takes the browser attacks apart one capability at a time, builds a strict Content Security Policy that survives an injection, and marks the exact line where every control stops working.",
+  "stage": "stage 11",
+  "updated": "2026-10-23" }
+-->
+
+<h2 id="why">An adversary already inside the origin</h2>
+<p>After the service split in <x-ref to="policy-engines"></x-ref>, Nina booked a week to attack WorkSphere’s browser surface before the annual review. The rule she set was deliberately pessimistic: assume the attacker can already run a little script in the app’s origin, or can get a logged-in user to open a page they control. Then ask what each defense is worth.</p>
+<div class="dialogue">
+<p data-who="Nina">Every control we have reads like a complete defense in the config. I want to know where each one ends.</p>
+<p data-who="Daniel">So not “do we have a CSP”, but “what does our CSP still let through, and what catches the rest”.</p>
+<p data-who="Maya">And I keep conflating three things: the script that runs, the request another site makes, and the frame someone wraps us in.</p>
+</div>
+<p><x-ref to="http-browsers-and-trust"></x-ref> introduced cross-site scripting, cross-site request forgery and the cookie that carries the session, and <x-ref to="session-lifecycle"></x-ref> walked the first session-hijacking case. This chapter goes under each one. The frame to keep in mind is that the browser enforces security per <x-ref to="http-browsers-and-trust#origin-site">origin</x-ref>, and an injected script <em>is</em> the origin, so the same-origin policy then protects the attacker. Everything here is a way to either get code into the origin, borrow the user’s credentials from outside it, or redress what the user sees. Each attack below follows the same eight points: the vulnerable assumption, the preconditions and attacker capability, a non-destructive demonstration with fictional resources, the impact, how to detect or test it, the preventive controls, the detection and response, and the residual risk.</p>
+
+<h2 id="xss">Cross-site scripting, by where the payload lives</h2>
+<p>XSS is one outcome, attacker script running in your origin, reached by three routes that need different fixes. <x-ch to="http-browsers-and-trust"></x-ch> showed what a running script does to a session; here the question is how it got to run, because the entry point decides the defense.</p>
+<div class="table-wrap"><table>
+<thead><tr><th></th><th>Reflected</th><th>Stored</th><th>DOM-based</th></tr></thead>
+<tbody>
+<tr><th>Where the payload is</th><td>In a request parameter, echoed into the response for that one request</td><td>Saved on the server (a project name, a comment) and served to everyone who views it</td><td>Never leaves the browser: client script reads a source (the URL fragment, <code>postMessage</code>) and writes it to a sink</td></tr>
+<tr><th>Who is hit</th><td>Only a user who follows the attacker’s link</td><td>Every viewer of the poisoned record, with no link needed</td><td>A user whose page runs the vulnerable client code</td></tr>
+<tr><th>Server sees the payload</th><td>Yes, in the request</td><td>Yes, when stored and when served</td><td>Often never: the fragment after <code>#</code> is not sent to the server</td></tr>
+<tr><th>Primary fix</th><td>Context-aware output encoding on the server</td><td>Output encoding on every read path, plus care at write time</td><td>Safe DOM sinks in client code; Trusted Types</td></tr>
+<tr><th>Does a server-only fix help</th><td>Yes</td><td>Yes</td><td>No: the bug is in the browser code, so server encoding never runs</td></tr>
+</tbody>
+</table></div>
+<p>The one WorkSphere feared most is stored, because it needs no link and acts through a real logged-in session. Leo’s roadmap lets a guest name a project, and that name is shown to every member of the workspace. Nina planted a name and watched it fire inside a victim’s session.</p>
+
+<figure class="fig wide swap" id="fig-stored-xss">
+<div class="frame">
+<svg class="dg" viewBox="0 -8 760 270" role="group" aria-labelledby="fig-stored-xss-t fig-stored-xss-d">
+<title id="fig-stored-xss-t">Stored XSS in a project name, with and without a strict CSP</title>
+<desc id="fig-stored-xss-d">A sequence between Eve, Dana’s browser, WorkSphere app, collect.evil.example. Eve to WorkSphere app: POST project name with a script. Dana’s browser to WorkSphere app: GET /projects as a member. WorkSphere app to Dana’s browser: HTML with Eve’s project name. Dana’s browser: no CSP, the script runs. Dana’s browser to collect.evil.example: page data and any JS token. Dana’s browser: CSP, no nonce on that tag. Dana’s browser to WorkSphere app: CSP violation report.</desc>
+
+<g class="pill-tag"><rect x="5" y="4" width="150" height="28" rx="10"/></g><text class="tb mid" x="80" y="23">Eve</text><line class="axis" x1="80" y1="32" x2="80" y2="246"/>
+<g class="pill-tag"><rect x="205" y="4" width="150" height="28" rx="10"/></g><text class="tb mid" x="280" y="23">Dana’s browser</text><line class="axis" x1="280" y1="32" x2="280" y2="246"/>
+<g class="pill-tag"><rect x="405" y="4" width="150" height="28" rx="10"/></g><text class="tb mid" x="480" y="23">WorkSphere app</text><line class="axis" x1="480" y1="32" x2="480" y2="246"/>
+<g class="pill-tag"><rect x="605" y="4" width="150" height="28" rx="10"/></g><text class="tb mid" x="680" y="23">collect.evil.example</text><line class="axis" x1="680" y1="32" x2="680" y2="246"/>
+<g data-scene="open"><g data-s="1"><path class="e fault flow-path" d="M81 70H479"/><text class="ts mid lbl" x="280" y="64">1. POST project name with a script</text></g>
+<g data-s="2"><path class="e sig flow-path" d="M281 102H479"/><text class="ts mid lbl" x="380" y="96">2. GET /projects as a member</text></g>
+<g data-s="3"><path class="e dash flow-path" d="M479 148H281"/><text class="ts mid lbl" x="380" y="128">3. HTML with Eve’s project</text><text class="ts mid lbl" x="380" y="156">name</text></g>
+<g data-s="4" data-packet="none"><g class="pill-tag"><rect x="181.4" y="134.875" width="197.2" height="37" rx="10"/></g><g class="iso iso-role-fault" transform="translate(280 182) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph">box</g></g><text data-pill-lbl class="ts mid" x="280" y="145.875">4. no CSP, the script runs</text></g>
+<g data-s="5"><path class="e fault flow-path" d="M281 218H679"/><text class="ts mid lbl" x="480" y="212">5. page data and any JS token</text></g></g>
+<g data-scene="csp" class="alt"><g data-s="1"><path class="e fault flow-path" d="M81 70H479"/><text class="ts mid lbl" x="280" y="64">1. POST project name with a script</text></g>
+<g data-s="2"><path class="e sig flow-path" d="M281 102H479"/><text class="ts mid lbl" x="380" y="96">2. GET /projects as a member</text></g>
+<g data-s="3"><path class="e dash flow-path" d="M479 148H281"/><text class="ts mid lbl" x="380" y="128">3. HTML with Eve’s project</text><text class="ts mid lbl" x="380" y="142">name</text></g>
+<g data-s="4" data-packet="none"><g class="pill-tag"><rect x="181.4" y="134.875" width="197.2" height="37" rx="10"/></g><g class="iso iso-role-data" transform="translate(280 182) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph">db</g></g><text data-pill-lbl class="ts mid" x="280" y="160.875">4. CSP, no nonce on that tag</text></g>
+<g data-s="5"><path class="e store flow-path" d="M281 218H479"/><text class="ts mid lbl" x="380" y="184">5. CSP violation report</text></g></g>
+</svg>
+</div>
+<ol class="steps" data-scene="open" data-label="No CSP">
+  <li data-msg="store payload" data-state="Stored: name holds a script tag">Eve, a guest, names a project with an injected script tag. The app saves the name without encoding it for HTML.</li>
+  <li data-msg="GET /projects" data-state="Dana: logged in">Dana opens the project list. Her <code>__Host-ws_sid</code> cookie rides along as on any same-origin request.</li>
+  <li data-msg="page with payload">The stored name is written straight into the page markup, so the script tag becomes part of Dana’s document.</li>
+  <li data-msg="none">With no policy on scripts, the injected tag executes with the full authority of <code>app.worksphere.example</code>. The same-origin policy now works for Eve.</li>
+  <li data-msg="exfiltrate">It reads the page and any token in <code>localStorage</code> and sends them out. The HttpOnly cookie stays unreadable, but it still acts through the open tab.</li>
+</ol>
+<ol class="steps" data-scene="csp" data-label="Strict CSP">
+  <li data-msg="store payload" data-state="Stored: name holds a script tag">Eve, a guest, names a project with an injected script tag. The app saves the name without encoding it for HTML.</li>
+  <li data-msg="GET /projects" data-state="Dana: logged in">Dana opens the project list. Her <code>__Host-ws_sid</code> cookie rides along as on any same-origin request.</li>
+  <li data-msg="page with payload">The stored name is written straight into the page markup, so the script tag becomes part of Dana’s document.</li>
+  <li data-msg="none">The strict policy runs scripts only if they carry this response’s nonce. Eve could not know it, so the browser refuses to execute her tag.</li>
+  <li data-msg="report" data-state="Signal: blocked-script report">The browser posts a violation report to the endpoint in <code>report-to</code>. The injection surfaces in monitoring the same day.</li>
+</ol>
+<figcaption>The injected name runs in Dana’s origin and acts through her live session. A nonce-based CSP does not sanitize the name; it stops the browser from executing the script the name smuggled in, and reports the attempt.</figcaption></figure>
+
+<ol>
+<li><b>Vulnerable assumption.</b> “User-supplied text is data, so writing it into a page is safe.” In HTML, text and markup share one channel: unencoded text becomes markup.</li>
+<li><b>Preconditions and attacker capability.</b> A field the attacker can write (a project name) that is rendered to other users without context-aware encoding. The attacker needs only an account that can create the record, which a guest invite grants.</li>
+<li><b>Demonstration.</b> The scene above, with fictional users and <code>collect.evil.example</code> as the collection host.</li>
+<li><b>Impact.</b> Full control of every viewer’s session while their tab is open: reading data across every workspace they belong to, issuing same-origin writes that carry the cookie and the form token, and, if any credential sits in JavaScript-reachable storage, copying it for offline replay. <x-ch to="http-browsers-and-trust"></x-ch>’s table sets out the cookie-versus-storage difference.</li>
+<li><b>How to detect or test.</b> Submit a harmless marker string containing HTML metacharacters into every field that is later displayed, in every view that displays it, and assert it renders as inert text, not as markup. Automated DOM-XSS scanners and a report-only CSP in staging both surface sinks. Code review flags raw <code>innerHTML</code> and template output marked “safe”.</li>
+<li><b>Preventive controls.</b> <span class="claim bp">Best practice</span> Context-aware output encoding by default from the template engine; no raw HTML sink without a maintained sanitizer; a strict CSP as a second wall so that a missed encode does not become code execution; Trusted Types to close DOM sinks. Prevention is encoding; the CSP is containment.</li>
+<li><b>Detection and response.</b> CSP violation reports and server-side alerts on blocked inline scripts. On a confirmed stored payload: remove the record, find every account that rendered it in the window, treat those sessions as exposed and revoke them, and review what each could have changed.</li>
+<li><b>Residual risk.</b> A CSP reduces the impact of an injection; it does not remove the bug. An injection that uses only allowed capabilities (same-origin <code>fetch</code> with the cookie) still acts through the open page. DOM-based XSS that writes to an allowed sink can still run. Encoding remains the fix.</li>
+</ol>
+
+<div class="mcq predict" data-qid="browser-attacks-p1" data-answer="c">
+<p class="mcq-q">WorkSphere adds a strict nonce-based CSP but leaves the project-name encoding bug in place. Eve plants the same stored script. What is the most accurate outcome?</p>
+<ol class="mcq-opts">
+<li data-key="a">The name is now sanitized, so nothing renders.<span class="why">A CSP does not change what the server writes into the page. The script tag is still in the markup; the policy only governs whether it may execute.</span></li>
+<li data-key="b">The script runs, because CSP only applies to external script files.<span class="why">A nonce-based policy governs inline scripts and injected tags too. An injected inline script without the nonce is blocked.</span></li>
+<li data-key="c">The injected script is blocked for lacking the nonce, and a violation is reported, but the encoding bug remains.<span class="why">Right. The CSP contains this injection and signals it, which is real value, but the underlying flaw is unfixed and a payload using only allowed capabilities could still act through the page.</span></li>
+<li data-key="d">Nothing changes; CSP has no effect on stored XSS.<span class="why">It changes the outcome: execution of the injected tag is blocked and the attempt is reported. It does not fix the flaw.</span></li>
+</ol>
+</div>
+
+<h2 id="csp">A strict CSP that survives an injection</h2>
+<p><x-ch to="http-browsers-and-trust"></x-ch> named the <x-ref to="http-browsers-and-trust#xss">Content Security Policy</x-ref> and promised the rollout here. The reason to care about the shape of the policy, not merely its presence, is blunt: a 2016 study of about 26,000 distinct real-world policies found that 94.72% were trivially bypassable, most because their <code>script-src</code> allowlisted a host that served a usable bypass. A policy that lists trusted hosts tends to trust one too many.</p>
+
+<h3 id="nonce-hash">Nonces, hashes and strict-dynamic</h3>
+<p>Two mechanisms let a page mark its own scripts as authorized without naming hosts:</p>
+<ul>
+<li>A <b>nonce</b> is a fresh random value the server puts in the header and on each of its own script tags for that one response (<code>script-src 'nonce-…'</code>). The browser runs a script only if its <code>nonce</code> attribute matches. An injected tag cannot carry a value the attacker never saw. The server must generate a new, unpredictable nonce per response and never reuse it.</li>
+<li>A <b>hash</b> (<code>'sha256-…'</code>) authorizes a specific inline script by the hash of its contents, with no per-response work, which suits static inline scripts.</li>
+</ul>
+<p>Both break on one realistic page: a trusted script that itself loads more scripts, such as an analytics loader, has no nonce to pass to what it injects. <code>'strict-dynamic'</code> answers this. It tells the browser to trust scripts loaded <em>by</em> an already-trusted (nonced or hashed) script, and, when present, to ignore host allowlists and <code>'unsafe-inline'</code> in that directive. The trust propagates along the chain of script-created scripts, so the allowlist disappears as an attack surface. The catch the specification states plainly: a script the HTML parser inserts from injected markup is refused, because it is parser-inserted rather than script-created, which is exactly the injection case.</p>
+<p>WorkSphere’s target policy, served as a response header on every page:</p>
+<pre data-lang="http" data-kind="config" data-title="The enforced policy after rollout">
+Content-Security-Policy:
+  default-src 'self';
+  script-src 'nonce-EXAMPLE-per-response' 'strict-dynamic';
+  object-src 'none';
+  base-uri 'none';
+  frame-ancestors 'none';
+  require-trusted-types-for 'script';
+  report-to csp-endpoint
+</pre>
+<p>Each line earns its place. <code>object-src 'none'</code> removes plugin and <code>&lt;object&gt;</code> sinks. <code>base-uri 'none'</code> stops injected markup from changing the document’s base URL, which would otherwise change where the page’s own nonced scripts load from. <code>frame-ancestors 'none'</code> is the clickjacking control in the <a href="#clickjacking">clickjacking</a> section. <code>require-trusted-types-for 'script'</code> turns on Trusted Types, below.</p>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Delivering a strict <code>script-src</code> and leaving <code>object-src</code> and <code>base-uri</code> at their permissive defaults. <code>script-src</code> does not fall back to cover them. An injected base element can change where the page’s own relative script URLs resolve, and plugin embeds are a separate sink. Both close with one directive each.</p></div>
+
+<h3 id="report-only">Rolling it out with report-only</h3>
+<p>A strict policy enforced blind breaks pages: one forgotten inline handler and a button goes dead. The <code>Content-Security-Policy-Report-Only</code> header exists for this. The browser evaluates the policy and posts a report for every violation but blocks nothing, so the team collects the real violations from production traffic, fixes each inline handler and missing nonce, and only then switches to the enforcing header. The two headers can run at once: report-only for the next, stricter policy while the current one enforces.</p>
+<p>Two limits are worth stating. The report-only header and the <code>frame-ancestors</code> directive are not honored inside a <code>&lt;meta&gt;</code> element; both require a real response header. And a report is a signal from the field, not proof of an attack, since legitimate extensions and injected network content also trip it, so reports are triaged, not alerted on one by one.</p>
+
+<div class="widget" data-widget="csp-review">
+<h4>CSP reviewer: does this header meet a strict policy?</h4>
+<p>Edit the header value. The lab parses it and checks it against the strict-policy recommendations in this section (OWASP CSP Cheat Sheet, CSP Level 3). It reviews configuration only; it fetches nothing and runs nothing. Try removing <code>'strict-dynamic'</code>, adding <code>'unsafe-inline'</code> without a nonce, or deleting <code>base-uri</code>.</p>
+<div class="controls">
+<label>Content-Security-Policy<input type="text" name="csp" value="default-src 'self'; script-src 'nonce-EXAMPLE' 'strict-dynamic'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; report-to csp-endpoint"></label>
+</div>
+<dl class="results">
+<div><dt>Script policy</dt><dd data-out="style">Strict: nonce or hash with strict-dynamic</dd></div>
+<div><dt>Checks passed</dt><dd data-out="passed">8 of 9</dd></div>
+</dl>
+<ul class="verdict" data-out="list">
+<li>Pass: Scripts are restricted.</li>
+<li>Pass: Scripts are authorized by nonce or hash.</li>
+<li>Pass: No effective unsafe-inline.</li>
+<li>Pass: No reliance on a host allowlist.</li>
+<li>Pass: <code>object-src</code> is <code>'none'</code>.</li>
+<li>Pass: base-uri is restricted.</li>
+<li>Pass: frame-ancestors is set.</li>
+<li>Pass: Violations are reported.</li>
+<li>Missing: Trusted Types required. Optional here: <code>require-trusted-types-for 'script'</code> closes DOM sinks in browsers that support it (Baseline 2026).</li>
+</ul>
+<p class="verdict" data-out="verdict">This header meets every strict-policy recommendation the lab checks. A CSP still contains an injection rather than fixing it: keep output encoding as the primary control.</p>
+</div>
+
+<h3 id="csp-not">What a CSP does not stop</h3>
+<p>Setting expectations is part of deploying the control. A CSP does not stop an injection that stays within allowed capabilities: a payload that calls same-origin <code>fetch</code> with the user’s cookie needs no new script source. It does not stop server-side injection such as SQL or template injection. It does not stop CSRF, which is a request the browser makes willingly, not a script the page runs. And a sloppy policy stops almost nothing, which is the lesson of the 94.72% figure. A CSP is a strong second wall against XSS, valuable precisely because it is independent of getting every encode right, and it is not a substitute for getting them right.</p>
+
+<h2 id="trusted-types">Trusted Types and sanitization</h2>
+<p>A nonce policy governs whole scripts. It does nothing about DOM-based XSS, where trusted first-party code takes attacker-influenced input and writes it to a dangerous sink such as <code>element.innerHTML</code> or <code>eval</code>. <dfn>Trusted Types</dfn> is a browser mechanism, turned on by the CSP directive <code>require-trusted-types-for 'script'</code>, that makes those sinks reject plain strings: assigning a string to <code>innerHTML</code> throws a <code>TypeError</code>, and only a typed object produced by a registered policy is accepted. It moves DOM-XSS from a bug that hides in any one of hundreds of sink calls to one that cannot compile without passing through code you chose and can audit.</p>
+<pre data-lang="ts" data-kind="fixed" data-title="trusted-types/policy.ts: one audited path to the DOM">
+// With `require-trusted-types-for 'script'` set, this is the only way to produce
+// a value the browser will accept at an HTML sink. `sanitize` is a maintained library.
+const policy = trustedTypes.createPolicy('ws-html', {
+  createHTML: (input: string) =&gt; sanitize(input), // ✓ every HTML string passes through the sanitizer
+});
+
+el.innerHTML = policy.createHTML(userComment); // ✓ accepted: a TrustedHTML value
+el.innerHTML = userComment;                    // ✗ throws TypeError: a bare string is refused
+</pre>
+<p>A <b>default policy</b>, named <code>default</code>, is applied automatically to any bare string reaching a sink, which helps while migrating legacy code, but the specification advises using it only during that transition: a default policy that sanitizes weakly reintroduces the hole it was meant to close.</p>
+<p>Checked October 2026: Trusted Types reached cross-engine support in February 2026 and is marked Baseline newly available, with Chrome and Edge from version 83, Firefox from 148 and Safari from 26. Because older clients predate it, <span class="claim trade">Trade-off</span> Trusted Types is defense in depth layered on encoding and CSP, not a control you can assume every visitor enforces. Sanitization still matters on its own: where HTML from users must be rendered, a maintained sanitizer (never a hand-written one) is the tool, and the browser’s built-in Sanitizer API and <code>setHTML</code> are arriving but not yet in Safari as of this writing.</p>
+
+<div class="mcq" data-qid="browser-attacks-q1" data-answer="b">
+<p class="mcq-q">A WorkSphere page builds a toolbar with <code>container.innerHTML = buildToolbar(userPrefs)</code>, where <code>userPrefs</code> includes a user-chosen label. The site has a strict nonce-based <code>script-src</code>. Which statement is right?</p>
+<ol class="mcq-opts">
+<li data-key="a">The nonce policy already stops this, because any script in the label needs the nonce.<span class="why">DOM-based XSS here does not inject a script tag that the CSP checks at parse time; markup written to <code>innerHTML</code> can run through event-handler attributes and other vectors the nonce policy does not fully cover. The sink is the problem.</span></li>
+<li data-key="b">This is a DOM-XSS sink; <code>require-trusted-types-for 'script'</code> would make the <code>innerHTML</code> assignment throw unless the value came through a policy.<span class="why">Right. Trusted Types targets exactly this class: the bare string assignment is refused, forcing the label through an audited sanitizing policy.</span></li>
+<li data-key="c">Server-side output encoding fixes it.<span class="why">The dangerous write happens in the browser from client state. Server encoding never runs on this path, which is what makes DOM-XSS distinct.</span></li>
+<li data-key="d">Nothing can stop it without removing the feature.<span class="why">Routing the value through a sanitizing Trusted Types policy, or using safe DOM APIs such as <code>textContent</code>, keeps the feature and closes the sink.</span></li>
+</ol>
+</div>
+
+<h2 id="csrf">CSRF, and where SameSite runs out</h2>
+<p><x-ch to="http-browsers-and-trust"></x-ch> traced <x-ref to="http-browsers-and-trust#csrf">cross-site request forgery</x-ref> and set WorkSphere’s layered defense: no state change on GET, an explicit <code>SameSite=Lax</code> cookie, a Fetch Metadata check with an <code>Origin</code> fallback, and a synchronizer token on forms. Nina’s brief here was the uncomfortable part: name the cases where <code>SameSite</code> alone fails, because that is where teams that rely on it get hurt.</p>
+<p>Four edges matter, and current browser behavior decides three of them (checked October 2026):</p>
+<ul>
+<li><b>Same-site siblings.</b> <code>SameSite</code> is scoped to the registrable domain, not the origin. A request from <code>anything.worksphere.example</code> to <code>app.worksphere.example</code> is same-site, so the cookie is sent. An XSS or an open redirect on any sibling subdomain, or user-controlled content served from one, defeats a SameSite-only defense for the whole site. This is why WorkSphere hosts user uploads on the separate registrable domain <code>worksphere-usercontent.example</code>, decided in <x-ch to="http-browsers-and-trust"></x-ch>.</li>
+<li><b>Lax allows cross-site top-level GET.</b> A cross-site top-level navigation with a safe method still carries a Lax cookie. If any state-changing action is reachable by GET, Lax does not stop it. OWASP calls this the single most common way SameSite defenses fail in practice. WorkSphere’s “no state change on GET” rule is the prerequisite that makes the rest meaningful.</li>
+<li><b>The method-override gadget.</b> Some frameworks let a form’s real method be overridden by a hidden field such as <code>_method=POST</code>. A cross-site <code>GET</code> navigation (which Lax permits) that the framework routes to a POST handler turns a GET into a state change. The fix is to not honor method-override on cookie-authenticated routes.</li>
+<li><b>The fresh-cookie window.</b> A cookie set with no <code>SameSite</code> attribute is treated by Chromium as Lax, but with an exception: for about the first two minutes after the cookie is created, it is allowed on a top-level cross-site POST. Chromium’s source fixes this threshold at two minutes (<code>kLaxAllowUnsafeMaxAge</code>), and the rfc6265bis text frames two minutes as a reasonable limit left to the user agent. The window is meant for login flows that redirect and POST, and an attacker who can make the victim obtain a fresh cookie (by triggering a login) and then auto-submit a cross-site POST within the window can bypass the default. The defense is to not depend on the default: set <code>SameSite</code> explicitly, which WorkSphere does, so the exception never applies.</li>
+</ul>
+<p>Because every one of these can deliver a request that carries the cookie, the control that does not depend on the cookie being withheld is the one that holds: a server-side check that the request is same-origin. <span class="claim bp">Best practice</span> OWASP now treats <code>Sec-Fetch-Site</code> as the primary signal, with an <code>Origin</code> fallback for older clients, because it is cheap, central and reliable across browsers since 2023. The synchronizer token remains for defense in depth and for same-site attackers that a Fetch Metadata check reports as <code>same-site</code> rather than <code>cross-site</code>. The code is in <x-ref to="http-browsers-and-trust#csrf"><x-ch to="http-browsers-and-trust"></x-ch></x-ref>; the point to carry is that a token bound to the session survives a same-site sibling that <code>SameSite</code> waves through, and that no single one of these layers is complete.</p>
+
+<div class="note interview"><p><span class="label">In an interview.</span> “SameSite is a strong default, not a CSRF defense on its own. It is scoped to the site, so a sibling subdomain is same-site; Lax still allows cross-site top-level GETs, so no endpoint may change state on GET; and the cross-site POST exception for fresh cookies without an explicit attribute is why I always set SameSite explicitly. I rely on a server-side same-origin check using Sec-Fetch-Site with an Origin fallback, and keep a session-bound token for the same-site case.”</p></div>
+
+<h2 id="hijacking">Session hijacking after the cookie leaves the browser</h2>
+<p><x-ch to="session-lifecycle"></x-ch> walked the hijacking case where infostealer malware reads the cookie store, and noted HTTPS and <code>HttpOnly</code> close the network and the page-script routes while leaving the rest. The rest is worth naming exactly, because the controls differ by route and this is the attack Stage 11 was declared for.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Theft route</th><th>What it bypasses</th><th>Control that helps</th><th>What the control cannot do</th></tr></thead>
+<tbody>
+<tr><th>Infostealer malware on the device</th><td><code>HttpOnly</code> (reads the browser’s files, not the DOM) and TLS</td><td>App-bound cookie encryption on the device; sender-constrained sessions bound to a device key</td><td>Stop a stolen bearer cookie from working until it is revoked or expires</td></tr>
+<tr><th>Credential in a log or an exported HAR</th><td>Everything: the value is sitting in plaintext in a tool</td><td>Redaction at the logging layer; short lifetimes; a capture format that strips tokens</td><td>Recover a value already shared with a third party</td></tr>
+<tr><th>Network capture</th><td>Nothing, if TLS and <code>Secure</code> are set; the attacker needs the first plaintext hop or a broken TLS path</td><td>HTTPS everywhere, HSTS with preload, <code>Secure</code> on the cookie</td><td>Protect after TLS terminates: internal hops, memory, logs</td></tr>
+</tbody>
+</table></div>
+<p>The log route is the one that put WorkSphere here, so it is worth being concrete. A real identity vendor disclosed in 2023 that its customer-support system had been accessed and that some uploaded HAR files, HTTP Archive captures customers send to support, contained live session tokens; the attacker replayed those tokens to hijack five customers’ sessions. A HAR records full requests and responses, so it records <code>Cookie</code> and <code>Authorization</code> headers unless they are scrubbed. WorkSphere’s Stage 11 incident is the same shape with a refresh token, told in <x-ref to="credential-compromise"></x-ref>; the lesson that reaches this chapter is that a credential is only as safe as the least careful place it is ever written.</p>
+<ol>
+<li><b>Vulnerable assumption.</b> “HTTPS and <code>HttpOnly</code> make the session cookie impossible to steal.” They close the network and page-script routes and leave the device, the logs and any export.</li>
+<li><b>Preconditions and attacker capability.</b> Any one of: code running as the user on their device; read access to a log store, error tracker or support attachment; or a broken TLS path. None requires the password or a second factor, because the attacker never authenticates.</li>
+<li><b>Demonstration.</b> The infostealer scene in <x-ref to="session-lifecycle#hijacking"><x-ch to="session-lifecycle"></x-ch></x-ref>, and the log case above.</li>
+<li><b>Impact.</b> The attacker acts as the user for the life of the credential, across every workspace the user can reach, and can plant a durable foothold (an invited guest, a connected integration) that outlives the session.</li>
+<li><b>How to detect or test.</b> Confirm <code>Cookie</code>, <code>Set-Cookie</code> and <code>Authorization</code> are redacted in logs and error trackers by submitting a request and inspecting what was stored. Alert on a session used from a sharply different network and user-agent pair within minutes of its last use. Test that support-upload handling strips tokens from HAR files.</li>
+<li><b>Preventive controls.</b> Redaction at the logging layer, not per call site; short session lifetimes and prompt revocation; <code>HttpOnly</code>, <code>Secure</code>, HSTS; and, where available, device-bound session credentials that make a copied cookie fail elsewhere. <x-ref to="sender-constrained-tokens"></x-ref> covers the token equivalents.</li>
+<li><b>Detection and response.</b> Treat a network-and-device change as a risk signal that triggers re-authentication, not a hard IP binding, which logs mobile users out on every network change and still lets a proxied attacker near the victim pass. On a confirmed hijack: revoke all of the user’s sessions, force a password change from a clean device, review invitations and integrations created in the window, and notify the user.</li>
+<li><b>Residual risk.</b> A copied bearer credential works until revoked or expired, and infostealers often take saved passwords alongside cookies, so a password reset alone may not lock the attacker out. A second factor or a passkey is what makes the step-up meaningful. Device-bound credentials narrow the device route but are not yet available to most users (<x-ch to="session-lifecycle"></x-ch>).</li>
+</ol>
+
+<h2 id="clickjacking">Clickjacking and frame-ancestors</h2>
+<p><dfn>Clickjacking</dfn>, also called UI redressing, loads your page in a frame the victim cannot see and tricks them into clicking a control on it while they believe they are clicking something on the attacker’s page. The twist WorkSphere’s own cookie policy introduces is a happy one: a cross-site iframe is a subresource load, and a <code>SameSite=Lax</code> or <code>Strict</code> cookie is withheld from it, so the framed WorkSphere page renders logged out and the sensitive control is not even reachable. That already blunts the classic attack for WorkSphere’s web app. It is not the whole story, which is why the frame below sets a <code>SameSite=None</code> cookie, the mistake that reopens it.</p>
+
+<script type="text/x-seq" data-id="fig-clickjack" data-title="An invisible frame over a decoy, and frame-ancestors" data-caption="SameSite=Lax would already withhold the cookie from the frame; this scene shows the SameSite=None mistake that reopens the attack, and frame-ancestors refusing to render the frame regardless of the cookie." data-scenes="open=No frame-ancestors|deny=frame-ancestors none">
+actors: Dana’s browser | evil.example | WorkSphere app
+Dana’s browser -> evil.example : GET /claim-your-prize @ GET page || Dana opens Eve’s page. She is logged in to WorkSphere in another tab, and the session cookie here is misset to <code>SameSite=None</code>.
+evil.example --> Dana’s browser : page framing the danger screen @ invisible iframe || The page loads WorkSphere’s “delete workspace” screen in a transparent iframe, positioned so its confirm button sits under a visible “Claim” button.
+Dana’s browser -> WorkSphere app : GET the framed page + cookie @ load framed page || Because the cookie is <code>SameSite=None</code>, the browser sends it with the framed request, so the screen renders as the logged-in Dana.
+[open] note Dana’s browser : she clicks “Claim”, hits confirm {err} || The click lands on the hidden confirm button. The destructive action runs with Dana’s session, with no sign anything happened.
+[open] Dana’s browser -> WorkSphere app : POST confirm delete {err} @ delete runs || The state change is made. Server-side authorization passed, because the request carried a valid session.
+[deny] note WorkSphere app : header: frame-ancestors none {ok} || The response carries <code>frame-ancestors 'none'</code>. The browser refuses to render the page in any frame, whatever the cookie attribute.
+[deny] note Dana’s browser : frame blank, nothing to click {ok} || There is no framed UI to redress, so the decoy click lands on nothing. The authorization endpoint at the identity provider carries the same header.
+</script>
+
+<ol>
+<li><b>Vulnerable assumption.</b> “A click on our button is a click our user meant.” The user may be clicking a frame they cannot see.</li>
+<li><b>Preconditions and attacker capability.</b> The target page can be framed (no <code>frame-ancestors</code> or <code>X-Frame-Options</code>), and the sensitive action is reachable in the frame. For a cookie-authenticated action, the cookie must also reach the frame, which needs <code>SameSite=None</code> or absent, or a browser that does not apply the default.</li>
+<li><b>Demonstration.</b> The scene above, with the <code>SameSite=None</code> misconfiguration made explicit.</li>
+<li><b>Impact.</b> Any action the victim can take with one click: in the OAuth case of RFC 9700, clicking “Allow” on a consent screen they cannot see, granting an attacker’s client access to their account.</li>
+<li><b>How to detect or test.</b> Try to frame each sensitive page from a test origin and confirm the browser refuses. Check that <code>frame-ancestors</code> is sent as a real header on the app’s danger screens and on the identity provider’s authorization, login and error pages, where RFC 9700 requires clickjacking protection and recommends CSP for it.</li>
+<li><b>Preventive controls.</b> <span class="claim bp">Best practice</span> <code>Content-Security-Policy: frame-ancestors 'none'</code> (or an explicit allowlist), which modern browsers honor over <code>X-Frame-Options</code>. For the identity provider’s authorization, login and error pages, RFC 9700 makes clickjacking protection a MUST and CSP a SHOULD; keep <code>X-Frame-Options: DENY</code> for older clients. Keep session cookies <code>SameSite=Lax</code> or stricter so the frame is logged out even if the header is missed. <code>frame-ancestors</code> is not valid inside a <code>&lt;meta&gt;</code> tag, so it must be a response header.</li>
+<li><b>Detection and response.</b> Framing is enforced by the browser before anything reaches the server, so there is little to detect server-side; the control is preventive. Monitor CSP reports for frame-ancestors violations where report-only is enabled.</li>
+<li><b>Residual risk.</b> Framing controls do not stop DoubleClickjacking, which drives a sensitive control in a top-level window during a double-click rather than in a frame, so <code>X-Frame-Options</code> and <code>frame-ancestors</code> do not apply. High-risk actions still need a server-enforced confirmation that reviews the action’s details; a confirm button alone is not a complete defense, and step-up (<x-ref to="mfa-passkeys-step-up"></x-ref>) is the server-side backstop.</li>
+</ol>
+
+<h2 id="cors">CORS misconfiguration, and why CORS is not authorization</h2>
+<p><x-ch to="http-browsers-and-trust"></x-ch> established that <x-ref to="http-browsers-and-trust#cors">CORS</x-ref> relaxes the same-origin policy for reading responses and never adds protection, and that reflecting an arbitrary <code>Origin</code> with credentials is a serious bug. Here is that bug, in full, because it is the one that turns a read-only CORS line into cross-origin data theft.</p>
+<p>WorkSphere’s server-rendered app exposes a few JSON routes under <code>app.worksphere.example</code> that its own pages call, authenticated by the session cookie. A developer, wanting a partner widget to call one, wrote a handler that echoes whatever <code>Origin</code> it receives and allows credentials. That one line lets <em>any</em> site read those responses in a logged-in user’s browser.</p>
+
+<script type="text/x-seq" data-id="fig-cors" data-title="Reflected Origin with credentials, and a strict allowlist" data-caption="Reflecting the request Origin and allowing credentials tells the browser that Eve’s page may read Dana’s authenticated responses. An allowlist that returns only WorkSphere’s own origin makes the browser withhold the response from Eve’s script." data-scenes="attack=Reflected Origin|deny=Strict allowlist">
+actors: evil.example | Dana’s browser | WorkSphere app
+Dana’s browser -> evil.example : GET / while logged in @ visit page || Dana opens Eve’s page in a tab while her WorkSphere session is live in another.
+evil.example --> Dana’s browser : script: fetch with credentials @ fetch script || The page runs <code>fetch('https://app.worksphere.example/api/me', {credentials:'include'})</code> to read Dana’s account data.
+Dana’s browser -> WorkSphere app : GET /api/me, Origin evil @ GET /api/me || The browser sends the request with Dana’s session cookie and <code>Origin: https://evil.example</code>.
+[attack] WorkSphere app --> Dana’s browser : 200, ACAO echoes evil, ACAC true @ reflected Origin {err} || The handler reflects the Origin and allows credentials, so the browser lets Eve’s script read the body.
+[attack] Dana’s browser -> evil.example : Dana’s account data {err} @ exfiltrate || Eve’s script sends Dana’s profile and anything else those cookie-authenticated routes return to Eve’s server.
+[deny] WorkSphere app --> Dana’s browser : 200, ACAO is app origin only @ allowlist {ok} || The handler returns its own origin, which does not match <code>evil.example</code>, and does not reflect the request Origin.
+[deny] note Dana’s browser : SOP blocks the read {ok} || The response arrived, but the same-origin policy stops Eve’s script from reading it, because CORS did not grant access. Dana’s data stays in her browser.
+</script>
+
+<p>The exchange on the wire, with fictional values:</p>
+<pre data-lang="http" data-kind="trace" data-title="The reflected-Origin response that leaks">
+GET /api/me HTTP/1.1
+Host: app.worksphere.example
+Origin: https://evil.example
+Cookie: __Host-ws_sid=EXAMPLE-not-a-real-session-id
+
+HTTP/1.1 200 OK
+Access-Control-Allow-Origin: https://evil.example
+Access-Control-Allow-Credentials: true
+Content-Type: application/json
+
+{"userId":"u_42","email":"dana@studio-north.example","workspaces":["studio-north","acme"]}
+</pre>
+<ol>
+<li><b>Vulnerable assumption.</b> “Our CORS policy only allows our domain, so other sites cannot call our API.” Reflecting the request Origin allows every domain, and CORS governs reading, not calling.</li>
+<li><b>Preconditions and attacker capability.</b> A cookie-authenticated endpoint that reflects the request <code>Origin</code> into <code>Access-Control-Allow-Origin</code> and returns <code>Access-Control-Allow-Credentials: true</code>; a logged-in victim who opens the attacker’s page. The attacker needs no credentials of their own.</li>
+<li><b>Demonstration.</b> The scene and trace above.</li>
+<li><b>Impact.</b> Any site can read, in a logged-in user’s browser, every response those cookie-authenticated routes return: profile, workspace list, anything the session can see. A permissive policy that also allowed unsafe methods would extend this to cross-origin writes.</li>
+<li><b>How to detect or test.</b> Send requests with an <code>Origin</code> the app should not trust, including a sibling, a look-alike (<code>app.worksphere.example.evil.example</code>) and <code>Origin: null</code>, and assert the response never echoes it with credentials allowed. A wildcard <code>*</code> with credentials is refused by browsers, but reflection sidesteps that, so grep the config for Origin reflection specifically.</li>
+<li><b>Preventive controls.</b> <span class="claim bp">Best practice</span> A static allowlist of exact origins, compared and then emitted verbatim; never reflect, never trust <code>null</code>, never pair a wildcard with credentials. Cookie-authenticated routes should carry the same-origin and CSRF checks regardless, since CORS is not that control.</li>
+<li><b>Detection and response.</b> Log and alert on responses that set <code>Access-Control-Allow-Credentials: true</code> with a non-allowlisted origin. On discovery: correct the handler, then review access logs for cross-origin reads in the exposed window and treat affected users’ data as disclosed.</li>
+<li><b>Residual risk.</b> CORS governs only in-browser scripts. Non-browser clients ignore it, so a correct CORS policy is not a defense against server-side callers at all; the endpoint’s own authentication and authorization are what protect it. CORS is a confidentiality boundary for responses read by scripts, nothing more.</li>
+</ol>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Treating a tightened CORS policy as having “secured the API”. CORS is neither authentication nor authorization. It only decides which in-browser scripts may read a response the server already chose to send. curl, a script and another server ignore it. The API still needs to authenticate the caller and authorize the action itself.</p></div>
+
+<h2 id="compare">CORS, CSRF protection and CSP compared</h2>
+<p>These three are confused because all three involve the browser, cross-origin behavior and response headers, and yet they solve different problems and none replaces another. <x-ch to="http-browsers-and-trust"></x-ch> compared them at a glance; the version that matters at senior level is what each one does <em>not</em> do.</p>
+<div class="table-wrap"><table>
+<thead><tr><th></th><th>CORS</th><th>CSRF protection</th><th>Content Security Policy</th></tr></thead>
+<tbody>
+<tr><th>Problem it solves</th><td>Lets chosen cross-origin scripts read responses the SOP would otherwise hide</td><td>Stops the browser acting on a state-changing request the user did not intend, made with their ambient cookie</td><td>Limits which scripts, frames and resources a page may run or load, containing XSS and clickjacking</td></tr>
+<tr><th>Direction</th><td>Relaxes a restriction (reading)</td><td>Adds a restriction (writing)</td><td>Adds a restriction (loading and executing)</td></tr>
+<tr><th>Enforced by</th><td>Browser</td><td>Server (token, Fetch Metadata) and browser (SameSite)</td><td>Browser</td></tr>
+<tr><th>Configured by</th><td>Response headers</td><td>Server logic plus cookie attributes</td><td>Response header</td></tr>
+<tr><th>What it does not do</th><td>Does not authenticate, authorize, or stop non-browser callers; a bad policy leaks data, a good one defends nothing on its own</td><td>Does not stop XSS, which reads the token from the page; SameSite does not cover same-site siblings or GET state changes</td><td>Does not stop CSRF, server-side injection, or an injection using allowed capabilities; a loose policy stops almost nothing</td></tr>
+<tr><th>Replaces the others?</th><td>No</td><td>No</td><td>No</td></tr>
+</tbody>
+</table></div>
+<p>The through-line: CORS is read permission for scripts, CSRF protection is write intent for requests, and CSP is an execution and loading limit for a page. An XSS defeats CSRF tokens because it reads the page. A CSP contains an XSS but does not stop CSRF. A CORS mistake leaks reads but is irrelevant to curl. Place each at its own layer and expect none to cover another’s gap.</p>
+
+<div class="exercise" data-best="b">
+<h4>Harden a new JSON endpoint for a partner widget</h4>
+<p>Leo wants a partner’s in-browser widget, served from <code>widget.partner.example</code>, to read a logged-in WorkSphere user’s task count from a new JSON route on <code>app.worksphere.example</code>. The route is authenticated by the session cookie. The partner is one named origin. What should the team ship?</p>
+<ol class="ex-options">
+<li data-key="a">Reflect the request <code>Origin</code> and set <code>Access-Control-Allow-Credentials: true</code>, so it works for the partner now and others later.<div class="ex-note">This is the reflected-Origin vulnerability. Every site can then read the user’s authenticated response. It fails the moment any other origin tries it, which is the attack.</div></li>
+<li data-key="b">Allowlist the one partner origin exactly, emit it only on a match with credentials allowed, keep the route’s own same-origin and CSRF checks, and return the minimum field.<div class="ex-note">Exact allowlist, no reflection, least data. CORS grants the partner read access; the route still authenticates and authorizes on its own. Adding an origin later is a config change, not a reflection.</div></li>
+<li data-key="c">Set <code>Access-Control-Allow-Origin: *</code> because the data is “only a count”.<div class="ex-note">A wildcard with credentials is refused by browsers, and without credentials the cookie is not sent so the route cannot identify the user. It also exposes the response to every origin, and a count can still be sensitive per user.</div></li>
+<li data-key="d">Issue the partner a scoped token and have their server call the API server-to-server, no browser CORS at all.<div class="ex-note">A strong option when the partner has a backend: it sidesteps browser CORS, keeps the user’s cookie out of a third party, and uses delegated authorization. It changes the integration shape, so it is the right answer only if the partner can call server-side.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>Given the stated constraint, an in-browser widget on one named origin reading on the user’s behalf, an exact-match allowlist with credentials and unchanged server-side auth is the least-privilege fit. D is better when the partner can move the call server-side, because it removes the browser and the user’s cookie from the partner entirely; it is listed second because it changes the requirement rather than meeting it as posed.</p>
+<h5>When this changes</h5>
+<p>If more partners appear, or the data grows sensitive, prefer D with delegated tokens and incremental scopes (<x-ref to="third-party-delegated-access"></x-ref>). If the widget needs to write, do not extend CORS to cover it without a per-action authorization review.</p>
+<h5>Common interview mistakes</h5>
+<p>Calling CORS a security feature; using reflection “to keep it flexible”; dropping the route’s own authentication because CORS is configured; pairing a wildcard with credentials and expecting it to work.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I would allowlist the partner’s exact origin, never reflect the Origin, and keep the endpoint’s own authentication and CSRF checks, because CORS only decides who may read the response, not who may call. If the partner has a backend, I would prefer a scoped server-to-server token so the user’s cookie never reaches them.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="browser-attacks-q2" data-answer="d">
+<p class="mcq-q">Which single change most reduces the blast radius of a future XSS in WorkSphere, assuming the encoding bug that caused it is not yet found?</p>
+<ol class="mcq-opts">
+<li data-key="a">Set <code>SameSite=Strict</code> on the session cookie.<span class="why">That is a CSRF and framing control. An XSS runs in the origin, so the cookie is sent on its same-origin requests regardless of SameSite.</span></li>
+<li data-key="b">Add a reflected-Origin CORS policy.<span class="why">That widens exposure, not narrows it, and is unrelated to containing script execution.</span></li>
+<li data-key="c">Move the session cookie into <code>localStorage</code>.<span class="why">That makes it worse: a readable credential can be copied and replayed offline, which an HttpOnly cookie cannot.</span></li>
+<li data-key="d">Deploy a strict nonce-based CSP with <code>strict-dynamic</code>, <code>object-src 'none'</code> and <code>base-uri 'none'</code>.<span class="why">Right. It does not fix the bug, but it stops the injected script from executing and reports the attempt, which is the largest independent reduction in impact available without finding the flaw.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="http-browsers-and-trust"></x-ref>: the cookie attributes, origin and site, CORS basics, and the first pass at CSRF and XSS this chapter deepens.</li>
+<li><x-ref to="session-lifecycle"></x-ref>: the session-hijacking walkthrough and the risk-signal re-authentication this chapter builds on.</li>
+<li><x-ref to="oauth-token-failures"></x-ref>: the OAuth and token implementation failures, including clickjacking on the authorization endpoint and credential leakage.</li>
+<li><x-ref to="mfa-passkeys-step-up"></x-ref>: step-up as the server-side backstop for high-risk actions that framing controls cannot fully protect.</li>
+<li><x-ref to="credential-compromise"></x-ref>: the Stage 11 incident playbook when a credential like the one hijacked here is found outside the system.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>XSS is one outcome by three routes. Reflected and stored are fixed by context-aware server encoding; DOM-based lives in browser code and needs safe sinks and Trusted Types.</li>
+<li>A strict CSP contains an injection, it does not fix it. Use nonces with <code>strict-dynamic</code>, set <code>object-src</code> and <code>base-uri</code>, and roll out with report-only before enforcing.</li>
+<li>Trusted Types turns DOM-XSS from a bug hiding in any sink into one that must pass through an audited policy. It reached Baseline in 2026, so treat it as defense in depth.</li>
+<li>SameSite is a default, not a CSRF defense: same-site siblings, GET state changes, method override and the fresh-cookie cross-site POST window all slip past it. A server-side same-origin check holds.</li>
+<li>Session hijacking after the cookie leaves the browser is a device, log or export problem. Redact at the logging layer; a credential is only as safe as the least careful place it is written.</li>
+<li>SameSite=Lax already withholds the cookie from a cross-site frame; <code>frame-ancestors 'none'</code> is the control that covers the None case, non-cookie state and the identity provider’s own screens.</li>
+<li>Reflecting the request Origin with credentials lets any site read a logged-in user’s responses. CORS is read permission for scripts, never authentication or authorization.</li>
+<li>CORS, CSRF protection and CSP sit at three different layers and none covers another’s gap.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>WorkSphere ships a nonce-based CSP but a page still has <code>div.innerHTML = userBio</code>. Is the site protected against that line, and what closes it?</summary><p>No. A nonce policy governs whole scripts, not what trusted code writes to a DOM sink. <code>userBio</code> written to <code>innerHTML</code> is DOM-based XSS. <code>require-trusted-types-for 'script'</code> makes that assignment throw unless the value came through a registered sanitizing policy; using <code>textContent</code>, or routing through a maintained sanitizer, also closes it. The CSP and the sink fix are separate controls.</p></details>
+<details><summary>Why does WorkSphere set <code>SameSite</code> explicitly rather than rely on the browser default?</summary><p>A cookie with no <code>SameSite</code> attribute is treated as Lax by Chromium but with a roughly two-minute exception that allows it on a top-level cross-site POST. An attacker who makes the victim obtain a fresh cookie and auto-submits a cross-site POST inside that window bypasses the default. Setting <code>SameSite=Lax</code> explicitly removes the exception. Other engines have historically defaulted differently, which is a second reason to be explicit.</p></details>
+<details><summary>A sibling subdomain <code>status.worksphere.example</code> has an XSS. How does that threaten <code>app.worksphere.example</code>, and which WorkSphere defenses still hold?</summary><p>The sibling is same-site, so a request it elicits to <code>app</code> carries the Lax session cookie and a Fetch Metadata check reports <code>same-site</code>, not <code>cross-site</code>. SameSite and a cross-site-only rejection do not stop it. The session-bound synchronizer token does, because the sibling’s script cannot read <code>app</code>’s page to get it. Hosting user content on a separate registrable domain removes the sibling as a vector in the first place.</p></details>
+<details><summary>Given WorkSphere’s <code>SameSite=Lax</code> session cookie, is clickjacking of a logged-in action still a concern, and why keep <code>frame-ancestors</code>?</summary><p>For that specific cookie, a cross-site frame is logged out because Lax withholds the cookie from the frame, so the classic attack is mostly closed. <code>frame-ancestors 'none'</code> is still needed: it protects pages whose state does not depend on a withheld cookie, it protects if a cookie is ever set <code>SameSite=None</code> by mistake, and RFC 9700 requires the identity provider to prevent clickjacking on its authorization and login screens, and recommends CSP for that, where clicking an unseen “Allow” grants an attacker’s client access.</p></details>
+<details><summary>An endpoint returns <code>Access-Control-Allow-Origin: *</code>. A teammate says this is the most dangerous possible setting. Are they right?</summary><p>Not quite. A wildcard cannot be combined with credentials: browsers refuse <code>*</code> together with <code>Access-Control-Allow-Credentials: true</code>, and without credentials the session cookie is not sent, so a wildcard on a cookie-authenticated route leaks nothing user-specific to a script. The more dangerous setting is reflecting the request Origin with credentials allowed, which passes the browser’s checks for every origin and leaks authenticated responses.</p></details>
+<details><summary>Why can a CSP violation report not be treated as an attack alert?</summary><p>Browser extensions, injected network content and legitimate inline code that was missed during rollout all generate violation reports. A report is a field signal to triage, useful for finding both attacks and gaps in the policy, not a one-to-one indicator that an injection occurred. This is also why report-only mode exists: to collect that noise before enforcing.</p></details>
+<details><summary>Infostealer malware copied Dana’s session cookie and her saved password. Support resets her password. Is the attacker locked out?</summary><p>Not reliably. A password reset revokes sessions and invalidates the stolen cookie, but if the attacker also has the password and there is no second factor, they can log in again. The reset must be paired with revoking all sessions and refresh-token families and with a second factor or passkey; otherwise the stolen password reopens access. Device-bound session credentials would have made the copied cookie fail elsewhere, but are not yet widely available.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html">Cross Site Scripting Prevention Cheat Sheet</a> and <a href="https://cheatsheetseries.owasp.org/cheatsheets/DOM_based_XSS_Prevention_Cheat_Sheet.html">DOM based XSS Prevention Cheat Sheet</a>. Checked October 2026.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Content_Security_Policy_Cheat_Sheet.html">Content Security Policy Cheat Sheet</a>, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html">CSRF Prevention Cheat Sheet</a> (Fetch Metadata as primary signal, SameSite limitations), and <a href="https://cheatsheetseries.owasp.org/cheatsheets/Clickjacking_Defense_Cheat_Sheet.html">Clickjacking Defense Cheat Sheet</a>.</li>
+<li>W3C, <a href="https://www.w3.org/TR/CSP3/">Content Security Policy Level 3</a>, Working Draft (editor’s draft at <a href="https://w3c.github.io/webappsec-csp/">w3c.github.io/webappsec-csp</a>); nonce and hash sources, <code>'strict-dynamic'</code> parser-inserted rule, <code>base-uri</code>, and <code>frame-ancestors</code> overriding <code>X-Frame-Options</code>. Checked October 2026.</li>
+<li>W3C, <a href="https://www.w3.org/TR/trusted-types/">Trusted Types</a>; MDN, <a href="https://developer.mozilla.org/en-US/docs/Web/API/Trusted_Types_API">Trusted Types API</a> (Baseline 2026, browser versions). Checked October 2026.</li>
+<li>Lukas Weichselbaum and others, <a href="https://research.google/pubs/pub45542/">CSP Is Dead, Long Live CSP! On the Insecurity of Whitelists and the Future of Content Security Policy</a>, ACM CCS 2016. The 94.72% bypass figure and the case for <code>'strict-dynamic'</code>.</li>
+<li>IETF, <a href="https://datatracker.ietf.org/doc/draft-ietf-httpbis-rfc6265bis/">draft-ietf-httpbis-rfc6265bis</a> (SameSite, the Lax-allowing-unsafe two-minute window); PortSwigger, <a href="https://portswigger.net/web-security/csrf/bypassing-samesite-restrictions">Bypassing SameSite cookie restrictions</a> (sibling domains, method override). Status checked October 2026.</li>
+<li>IETF, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025, Section 4.16 (clickjacking, <code>frame-ancestors</code> on the authorization endpoint).</li>
+<li>PortSwigger, <a href="https://portswigger.net/web-security/cors">Cross-origin resource sharing (CORS)</a>; MDN, <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS">CORS</a>. Reflected-Origin-with-credentials and the <code>null</code> origin.</li>
+<li>Google Security Blog, <a href="https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html">Improving the security of Chrome cookies on Windows</a>, July 2024 (app-bound encryption against infostealers). Checked October 2026.</li>
+</ol></section>

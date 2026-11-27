@@ -1,0 +1,533 @@
+<!--meta
+{ "description": "How a browser carries login state: cookies attribute by attribute and their specification status, origin versus site, what the same-origin policy and CORS do and do not block, cross-site request forgery and its defenses, what cross-site scripting gives an attacker, cookies versus Authorization headers, and what TLS and HSTS leave open.",
+  "lede": "A session is only as safe as the way the browser carries it. This chapter chooses WorkSphere’s session cookie attribute by attribute, draws the line between origin and site, traces a forged cross-site request through three defenses, and shows what an injected script can do with a cookie it cannot read and with a token it can. A lab lets you change each cookie attribute and see when the browser sends it.",
+  "stage": "stage 1",
+  "updated": "2026-10-21" }
+-->
+
+<h2 id="story">The second request</h2>
+<div class="dialogue">
+<p data-who="Maya">Login works. I check the password and render the dashboard. Then Dana clicks a project, and that request arrives with nothing to say she has logged in.</p>
+<p data-who="Daniel">That’s HTTP. So the browser has to send something with every request that lets you recognize her. The questions are what that something is, where it lives, and who else can see it or send it.</p>
+<p data-who="Nina">And which other websites can make her browser send it.</p>
+</div>
+<p>Whatever the browser sends is a <dfn>bearer credential</dfn>: a value that grants access to whoever presents it, with no further proof that the presenter is the party it was issued to. A session identifier is one, and so are most access tokens. Possession is enough, so the whole design question is about who can come into possession: by reading it, by having it attached for them, or by intercepting it. There are three places a browser request can carry one:</p>
+<table>
+<thead><tr><th>Carrier</th><th>How it travels</th><th>Main risks</th><th>Verdict for WorkSphere’s web app</th></tr></thead>
+<tbody>
+<tr><th>URL (<code>?sid=…</code>)</th><td>Part of the address</td><td>Leaks into browser history, server and proxy logs, analytics, screenshots, shared links, and to other sites through the <code>Referer</code> header. Enables session fixation by link.</td><td><span class="claim bp">Best practice</span> Never for credentials.</td></tr>
+<tr><th>Cookie</th><td>The browser stores it and attaches it to matching requests by itself</td><td>Automatic attachment enables forged cross-site requests. Scope mistakes leak it to other hosts.</td><td>Chosen. Page script never has to touch it.</td></tr>
+<tr><th><code>Authorization</code> header</th><td>Application code adds it to each request</td><td>The code must be able to read the credential, so an injected script can read it too</td><td>The natural fit for API clients and mobile apps; compared in detail below</td></tr>
+</tbody>
+</table>
+
+<h2 id="cookies">Anatomy of a cookie</h2>
+<p>A <dfn>cookie</dfn> is a name and value that a server asks the browser to store with a <code>Set-Cookie</code> response header, together with attributes that limit where and when the browser sends it back in the <code>Cookie</code> request header. The attributes are instructions to the browser; only the name and value come back. Here is the cookie WorkSphere ends up with.</p>
+<pre data-lang="http" data-kind="trace" data-title="The Stage 1 session cookie, set and returned">
+HTTP/1.1 303 See Other
+Location: /projects/p_19
+Set-Cookie: __Host-ws_sid=EXAMPLE-r8Jv2nQ0x-NOT-REAL; Path=/; Secure; HttpOnly; SameSite=Lax
+
+# Later: the browser sends back only the name and value, never the attributes
+GET /projects/p_19 HTTP/1.1
+Host: app.worksphere.example
+Cookie: __Host-ws_sid=EXAMPLE-r8Jv2nQ0x-NOT-REAL
+Sec-Fetch-Site: same-origin
+</pre>
+<table>
+<thead><tr><th>Attribute</th><th>What it does</th><th>What it does <em>not</em> do</th></tr></thead>
+<tbody>
+<tr><th><code>Secure</code></th><td>The browser sends the cookie only over HTTPS, and pages loaded over plain HTTP cannot set or overwrite a <code>Secure</code> cookie.</td><td>It does not encrypt the value or hide it from the user. TLS provides confidentiality in transit.</td></tr>
+<tr><th><code>HttpOnly</code></th><td>Page scripts cannot read the cookie through <code>document.cookie</code> or the Cookie Store API.</td><td>It does not stop an injected script from <em>sending requests</em> that carry the cookie. XSS can still act as the user.</td></tr>
+<tr><th><code>SameSite</code></th><td>Whether the cookie goes with requests started by <em>other sites</em>: <code>Strict</code> never; <code>Lax</code> only on top-level navigations with a safe method such as GET; <code>None</code> always, and only with <code>Secure</code>.</td><td>It does not separate origins within one site: a page on <code>files.worksphere.example</code> is same-site. It is not a complete CSRF defense.</td></tr>
+<tr><th><code>Domain</code></th><td>If set, the cookie goes to that domain <em>and all its subdomains</em>. If omitted, it is host-only: sent only to the exact host that set it.</td><td>Setting it never narrows scope; it always widens it. Omit it unless sharing across subdomains is the goal.</td></tr>
+<tr><th><code>Path</code></th><td>Limits which URL paths the cookie is sent to.</td><td>It is not a security boundary: pages on the same origin can read each other regardless of path.</td></tr>
+<tr><th><code>Expires</code> / <code>Max-Age</code></th><td>Makes the cookie persistent until that time. Without either, the browser drops it when its own session ends.</td><td>It does not control the server-side session. Browsers that restore tabs may keep “session cookies” across restarts.</td></tr>
+<tr><th><code>__Host-</code> prefix</th><td>The browser accepts the cookie only with <code>Secure</code>, <code>Path=/</code> and no <code>Domain</code>, which locks it to one host and stops a sibling subdomain from planting a cookie with the same name.</td><td>It adds no other protection. It guarantees that the attributes above are present.</td></tr>
+<tr><th><code>__Secure-</code> prefix</th><td>The browser accepts the cookie only with <code>Secure</code>.</td><td>A weaker guarantee: <code>Domain</code> is still allowed.</td></tr>
+</tbody>
+</table>
+<div class="note"><p><span class="label">Specification status, checked October 2026.</span> Cookies are specified in RFC 6265 (2011). Most of what browsers do today, including <code>SameSite</code>, the prefixes and stricter parsing, is in its revision, known as RFC 6265bis. The latest draft (draft-ietf-httpbis-rfc6265bis-22, December 2025) is approved and in the RFC Editor’s queue, not yet published as an RFC. Browsers implement it regardless. <span class="claim impl">Implementation-specific</span> Browsers differ on a cookie that omits <code>SameSite</code>: Chromium-based browsers (Chrome, Edge) treat it as <code>Lax</code>, with a two-minute exception that still sends a freshly set cookie on cross-site top-level POSTs; Firefox (only behind a setting) and Safari do not apply that default. Always set <code>SameSite</code> explicitly. <span class="claim emerging">Emerging</span> Two newer prefixes, <code>__Http-</code> and <code>__Host-Http-</code>, also require <code>HttpOnly</code>, so page script can never create such a cookie. Chrome and Edge 140 and Firefox 143 support them; Safari does not yet. WorkSphere keeps <code>__Host-ws_sid</code>: renaming the cookie would log everyone out for a guarantee one major browser does not enforce.</p></div>
+
+<h3 id="scope-mistake">A scope mistake that looks harmless</h3>
+<pre data-lang="ts" data-kind="flawed" data-title="Setting the session cookie with a Domain attribute">
+res.setHeader('Set-Cookie',
+  `sid=${sessionId}; Domain=worksphere.example; Path=/; HttpOnly`);   // ✗ every subdomain; ✗ no Secure; ✗ SameSite left to the browser
+</pre>
+<p>This cookie is sent to <code>www.worksphere.example</code> (the marketing site, run by a vendor), to any status page or preview host, and to every subdomain created later. An XSS bug or a compromised vendor on <em>any</em> of them can now use WorkSphere sessions, and any of them can set a cookie named <code>sid</code> for the whole domain, which is how session fixation from a sibling subdomain works. Without <code>Secure</code>, the first plain-HTTP request to any of those hosts sends the session in cleartext.</p>
+<pre data-lang="ts" data-kind="fixed" data-title="cookies/session.ts: host-only, prefixed, explicit">
+// One function in the codebase builds the session cookie. The name reveals no framework.
+export function sessionCookie(value: string): string {
+  return [
+    `__Host-ws_sid=${value}`,  // ✓ the prefix makes the browser enforce Secure, Path=/ and no Domain
+    'Path=/',
+    'Secure',
+    'HttpOnly',
+    'SameSite=Lax',            // ✓ explicit; Chapter 6 weighs Lax against Strict for WorkSphere
+  ].join('; ');                // no Max-Age: the server decides when the session ends
+}
+export const clearedSessionCookie = () =>
+  '__Host-ws_sid=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0';   // same attributes, or the browser keeps the old one
+</pre>
+<p><b>How to test.</b> Assert the exact header in an integration test. In a browser, check that the developer tools show <em>HttpOnly</em>, <em>Secure</em> and no domain, and that <code>document.cookie</code> in the console does not contain <code>__Host-ws_sid</code>. Then try the lab below with WorkSphere’s settings and with the flawed ones.</p>
+
+<div class="widget" data-widget="cookie-lab">
+<h4>Cookie lab: is it stored, sent or readable?</h4>
+<p>Choose the attributes of a session cookie set by <code>https://app.worksphere.example</code>, then a request or an access attempt. The lab applies the browser rules described in this chapter (Path is always <code>/</code>). It runs entirely in this page with a fictional value: it sets no cookies and sends nothing.</p>
+<div class="controls">
+  <label>Name prefix<select name="prefix"><option value="host" selected>__Host-</option><option value="secure">__Secure-</option><option value="none">no prefix</option></select></label>
+  <label>Domain attribute<select name="domain"><option value="unset" selected>not set (host-only)</option><option value="parent">Domain=worksphere.example</option></select></label>
+  <label>SameSite<select name="samesite"><option value="Strict">Strict</option><option value="Lax" selected>Lax</option><option value="None">None</option><option value="unset">not set</option></select></label>
+  <label>Browser<select name="engine"><option value="chromium" selected>Chromium (Chrome, Edge)</option><option value="other">Firefox or Safari</option></select></label>
+  <label><input type="checkbox" name="secure" checked> Secure</label>
+  <label><input type="checkbox" name="httponly" checked> HttpOnly</label>
+  <label>Request or access<select name="context">
+    <option value="same">Same-origin fetch from a WorkSphere page</option>
+    <option value="link">Top-level link from another site (GET)</option>
+    <option value="form" selected>Cross-site form POST from evil.example</option>
+    <option value="sibling">Request to www.worksphere.example</option>
+    <option value="http">Plain-HTTP request to the app</option>
+    <option value="script">Page script reads document.cookie</option>
+  </select></label>
+</div>
+<dl class="results">
+  <div><dt>Set-Cookie</dt><dd data-out="header">__Host-ws_sid=EXAMPLE; Path=/; Secure; HttpOnly; SameSite=Lax</dd></div>
+  <div><dt>Stored by the browser</dt><dd data-out="stored">Yes</dd></div>
+  <div><dt>Result</dt><dd data-out="result">Not sent</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">A cross-site form POST is not a top-level GET navigation, so SameSite=Lax keeps the cookie off it. This is the main CSRF protection SameSite gives, and it does not cover same-site pages or routes that change state on GET.</p>
+</div>
+
+<h2 id="origin-site">Origin, site and the same-origin policy</h2>
+<p>Two definitions decide which browser rules apply, and many CSRF and CORS mistakes come from mixing them up. An <dfn>origin</dfn> is the triple of scheme, host and port, for example <code>https://app.worksphere.example:443</code>. A <dfn>site</dfn> is coarser: the scheme plus the registrable domain, the part one label below a public suffix such as <code>.com</code>, <code>.co.uk</code> or, in this book, <code>.example</code>.</p>
+<table>
+<thead><tr><th></th><th>Origin</th><th>Site</th></tr></thead>
+<tbody>
+<tr><th>Defined as</th><td>Scheme + host + port</td><td>Scheme + registrable domain</td></tr>
+<tr><th><code>https://app.worksphere.example</code> vs <code>https://www.worksphere.example</code></th><td>Different origins</td><td>Same site</td></tr>
+<tr><th><code>https://app.worksphere.example</code> vs <code>http://app.worksphere.example</code></th><td>Different origins (scheme)</td><td>Different sites under RFC 6265bis and in Chromium (“schemeful same-site”)</td></tr>
+<tr><th><code>https://app.worksphere.example</code> vs <code>https://worksphere-usercontent.example</code></th><td>Different origins</td><td>Different sites</td></tr>
+<tr><th>Used by</th><td>The same-origin policy, CORS, <code>localStorage</code>, CSP sources, the origin a passkey signature names</td><td><code>SameSite</code> cookies, <code>Sec-Fetch-Site</code></td></tr>
+</tbody>
+</table>
+<p>The <dfn>same-origin policy</dfn> is the browser’s basic isolation rule: a script running in one origin cannot read the responses, documents or storage of another origin, unless that origin opts in. Teams often assume it blocks more than that. It does not stop a page from <em>sending</em> requests to other origins: forms post anywhere, <code>&lt;img&gt;</code> and <code>&lt;script&gt;</code> tags fetch anywhere, and <code>fetch()</code> can send many cross-origin requests. Step through both scenes.</p>
+
+<figure class="fig wide swap" id="fig-sop">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-labelledby="fig-sop-t fig-sop-d">
+<title id="fig-sop-t">What the same-origin policy blocks: reading, not sending</title>
+<desc id="fig-sop-d">Inside Dana’s browser, a page script calls fetch for WorkSphere’s project list. The browser consults its cookie jar, sends the request to app.worksphere.example, which processes it and returns the project list. In the first scene the script runs on evil.example: the Lax session cookie is left off, the request is still delivered and processed, and the browser withholds the response from the script. In the second scene the script runs on app.worksphere.example itself: the cookie is attached and the script may read the response.</desc>
+<rect class="grp" x="10" y="20" width="460" height="244" rx="10"/>
+<text class="ts" x="22" y="256">Dana’s browser</text>
+<rect class="n sig" x="270" y="100" width="170" height="60" rx="6"/><text class="tb mid" x="355" y="124">Same-origin check</text><text class="ts mid" x="355" y="141">inside the browser</text>
+<rect class="n store" x="30" y="176" width="180" height="56" rx="6"/><text class="tb mid" x="120" y="198">Cookie jar</text><text class="ts mid" x="120" y="215">__Host-ws_sid, Lax</text>
+<rect class="n" x="540" y="100" width="170" height="60" rx="6"/><text class="tb mid" x="625" y="124">app.worksphere</text><text class="ts mid" x="625" y="141">.example</text>
+<g data-scene="cross">
+<rect class="n fault" x="30" y="50" width="180" height="56" rx="6"/><text class="tb mid" x="120" y="72">Page on evil.example</text><text class="ts mid" x="120" y="89">script calls fetch()</text>
+<g data-s="1"><path class="e fault" d="M210 92L270 118"/></g>
+<g data-s="2"><path class="e store dash" d="M210 200L270 148"/><text class="ts" x="220" y="236">2. not attached</text></g>
+<g data-s="3"><path class="e sig" d="M440 122H540"/><text class="ts mid" x="490" y="114">3. sent anyway</text></g>
+<g data-s="4"><path class="e dash" d="M540 142H440"/><text class="ts mid" x="490" y="160">4. 200 + list</text><text class="ts mid" x="625" y="184">processed it</text></g>
+<g data-s="5"><path class="e fault" d="M300 100V40H120V50"/><text class="ts" x="310" y="58">5. body withheld from script</text></g>
+</g>
+<g data-scene="same" class="alt">
+<rect class="n sig" x="30" y="50" width="180" height="56" rx="6"/><text class="tb mid" x="120" y="72">Page on app.worksphere</text><text class="ts mid" x="120" y="89">script calls fetch()</text>
+<g data-s="1"><path class="e sig" d="M210 92L270 118"/></g>
+<g data-s="2"><path class="e store" d="M210 200L270 148"/><text class="ts" x="220" y="236">2. attached</text></g>
+<g data-s="3"><path class="e sig" d="M440 122H540"/><text class="ts mid" x="490" y="114">3. sent</text></g>
+<g data-s="4"><path class="e dash" d="M540 142H440"/><text class="ts mid" x="490" y="160">4. 200 + list</text></g>
+<g data-s="5"><path class="e sig" d="M300 100V40H120V50"/><text class="ts" x="310" y="58">5. script reads the list</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="cross" data-label="Script on another site">
+  <li data-msg="fetch /projects" data-state="Request: being built; Cookie attached: not yet; Script can read: not yet">A script on Eve’s page calls <code>fetch('https://app.worksphere.example/projects')</code>. The browser builds the request.</li>
+  <li data-msg="Lax: stays home" data-state="Request: being built; Cookie attached: no; Script can read: not yet">The cookie jar is consulted. A cross-site fetch is not a top-level navigation, so the <code>SameSite=Lax</code> session cookie is left off. A <code>None</code> cookie would have gone.</li>
+  <li data-msg="GET /projects" data-state="Request: delivered; Cookie attached: no; Script can read: not yet">The request is sent and delivered. The same-origin policy does not stop sending, and the server cannot tell from the request whether the response will be readable.</li>
+  <li data-msg="200 + list">The server processes the request and answers. Had the request changed state, it would already have changed.</li>
+  <li data-msg="TypeError" data-state="Request: delivered and processed; Cookie attached: no; Script can read: no">The browser withholds the response from the script, which sees an error. That withholding is the whole of what the policy did.</li>
+</ol>
+<ol class="steps" data-scene="same" data-label="Script on the same origin">
+  <li data-msg="fetch /projects" data-state="Request: being built; Cookie attached: not yet; Script can read: not yet">A script on WorkSphere’s own page calls the same <code>fetch()</code>. Origin, scheme and port all match the target.</li>
+  <li data-msg="cookie" data-state="Request: being built; Cookie attached: yes; Script can read: not yet">The request is same-origin, so the session cookie is attached, whatever its <code>SameSite</code> value.</li>
+  <li data-msg="GET /projects + cookie" data-state="Request: delivered; Cookie attached: yes; Script can read: not yet">The request is sent exactly as in the other scene, now with Dana’s session.</li>
+  <li data-msg="200 + list">The server authenticates the session, authorizes the read and returns Dana’s project list.</li>
+  <li data-msg="JSON" data-state="Request: delivered and processed; Cookie attached: yes; Script can read: yes">The browser hands the response to the script. Same origin, so reading is allowed. An injected script on this page would get the same privilege.</li>
+</ol>
+<figcaption>The same-origin policy protects the confidentiality of responses. It does not protect the server from receiving requests, which is the gap that cross-site request forgery uses.</figcaption>
+</figure>
+
+<div class="mcq" data-qid="http-browsers-and-trust-q1" data-answer="c">
+<p class="mcq-q">What does the same-origin policy prevent?</p>
+<ol class="mcq-opts">
+<li data-key="a">Any request to another origin.<span class="why">Forms, images, scripts and many <code>fetch</code> calls send cross-origin requests freely.</span></li>
+<li data-key="b">Cookies being sent to other origins.<span class="why">Which cookies go with a request is decided by cookie scope and <code>SameSite</code>, not by the same-origin policy.</span></li>
+<li data-key="c">A script reading responses, documents or storage that belong to another origin.<span class="why">Right. It protects the confidentiality of cross-origin data. It does not stop requests from being sent and processed.</span></li>
+<li data-key="d">Cross-site scripting.<span class="why">Injected script runs <em>in</em> your origin, so the policy treats it as yours.</span></li>
+</ol>
+</div>
+
+<h2 id="cors">CORS: a controlled exception, not a shield</h2>
+<p><dfn>CORS</dfn> (Cross-Origin Resource Sharing) is the protocol, defined in the WHATWG Fetch standard, by which a server tells the browser which other origins’ scripts may read its responses, and with which methods, headers and credentials. It <em>relaxes</em> the same-origin policy for named origins. It never adds protection the policy did not already give.</p>
+<p>WorkSphere at Stage 1 serves pages and form posts from one origin, so it needs no CORS configuration at all. The safest CORS policy is the one you never had to write. Part III adds <code>api.worksphere.example</code>, and the figure previews what happens then: a request that is not “simple” is preceded by a preflight, and a simple one is not.</p>
+
+<script type="text/x-seq" data-id="fig-cors" data-title="CORS preflight: allowed, refused, and not asked" data-caption="A refused preflight stops the real request from being sent. A simple request has no preflight, so the server receives and processes it whatever its CORS policy says; CORS only decides whether the script may read the answer." data-scenes="allowed=Preflight allowed|refused=Preflight refused|simple=Simple request, no preflight">
+actors: Page script | Browser | API server
+[allowed] Page script -> Browser : fetch PATCH, JSON, credentials @ fetch(PATCH) || A script on <code>https://app.worksphere.example</code> (Part III) asks to update a project on <code>api.worksphere.example</code> with a JSON body. ## Origin of the script: app.worksphere.example; Real request sent: no
+[refused simple] Page script -> Browser : fetch to the API {err} @ fetch(…) || A script on <code>https://evil.example</code> calls the same API. The browser handles both cases with the same rules. ## Origin of the script: evil.example; Real request sent: no
+[allowed refused] Browser -> API server : OPTIONS preflight, no cookies @ OPTIONS || PATCH and a JSON content type are not CORS-safelisted, so the browser first asks permission: <code>Origin</code>, <code>Access-Control-Request-Method</code> and <code>-Headers</code>, no credentials, no body.
+[allowed] API server --> Browser : 204 + Allow-Origin: app… {ok} @ 204, allowed || The answer names the exact origin, allows credentials and PATCH, and may be cached with <code>Access-Control-Max-Age</code>.
+[allowed] Browser -> API server : PATCH /v1/projects/p_19 + cookie @ PATCH || Only now is the real request sent, with credentials. ## Origin of the script: app.worksphere.example; Real request sent: yes
+[allowed] API server --> Browser : 200 + Allow-Origin @ 200 || The real response must carry the CORS headers again, or the script still cannot read it.
+[allowed] Browser --> Page script : response readable {ok} @ JSON body || The script receives the updated project. The server still authenticated and authorized the request itself; CORS decided nothing about Dana.
+[refused] API server --> Browser : 204, no CORS headers {ok} @ 204, not allowed || The server does not list <code>https://evil.example</code>, so its answer carries no <code>Access-Control-Allow-Origin</code>.
+[refused] note Browser : preflight failed: nothing sent {ok} || The browser never sends the PATCH. This is the one case where CORS keeps a request from reaching the server. ## Origin of the script: evil.example; Real request sent: no
+[refused] Browser --> Page script : TypeError @ TypeError || The script learns only that the request failed.
+[simple] Browser -> API server : POST, form-encoded, no preflight {err} @ POST, no preflight || A POST with a form-encoded body uses only safelisted parts, so there is no preflight. Cookies go along if their SameSite value allows it. ## Origin of the script: evil.example; Real request sent: yes
+[simple] note API server : processes the request {err} || The server acts before any CORS rule is consulted. If the endpoint changes state, the change has happened.
+[simple] API server --> Browser : 200, no Allow-Origin @ 200 || The response has no CORS headers, as for any origin the server does not list.
+[simple] Browser --> Page script : TypeError: body hidden @ TypeError || The script cannot read the answer. The side effect happened anyway, which is why CORS is not a CSRF defense.
+</script>
+
+<p>Two rules come from the Fetch standard and are enforced by browsers. <span class="claim req">Requirement</span> A response to a request with credentials must name one explicit origin in <code>Access-Control-Allow-Origin</code> and send <code>Access-Control-Allow-Credentials: true</code>; the wildcard <code>*</code> fails the check when credentials are included. And the most common CORS vulnerability comes from working around that rule:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="cors.ts: reflecting whatever origin asks">
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', req.headers.origin ?? '*');   // ✗ every origin, echoed back
+  res.setHeader('Access-Control-Allow-Credentials', 'true');                // ✗ with Dana's cookies
+  next();
+});
+</pre>
+<p>With this, a script on any site can read any response Dana’s session can read. It is worse than having no CORS policy, because without one the browser withholds responses by default.</p>
+<pre data-lang="ts" data-kind="fixed" data-title="cors.ts: an exact allowlist (Part III, for the API)">
+const ALLOWED = new Set(['https://app.worksphere.example']);                 // exact strings, no suffix matching
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && ALLOWED.has(origin)) {                                       // ✓ only named origins
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
+  res.setHeader('Vary', 'Origin');                                           // ✓ caches keep answers per origin
+  next();
+});
+</pre>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> “Our CORS policy allows only our domain, so other sites cannot call our API.” CORS is enforced by the browser, on behalf of the user, and it controls which scripts may <em>read</em> responses. curl, scripts and servers ignore it entirely, and simple cross-site requests are delivered and processed whatever the policy says. CORS is neither authentication nor authorization. A bad configuration is a serious vulnerability; a good one defends against nothing on its own.</p></div>
+
+<div class="mcq" data-qid="http-browsers-and-trust-q2" data-answer="d">
+<p class="mcq-q">The Part III API sends <code>Access-Control-Allow-Origin: https://app.worksphere.example</code>. Which claim is true?</p>
+<ol class="mcq-opts">
+<li data-key="a">Requests from curl are now rejected.<span class="why">CORS is a browser mechanism; curl never asks and never enforces it.</span></li>
+<li data-key="b">The API no longer needs to authenticate requests.<span class="why">CORS is neither authentication nor authorization.</span></li>
+<li data-key="c">Cross-site request forgery is now prevented.<span class="why">Simple cross-site requests are still delivered and processed; CORS only controls whether scripts can read the responses.</span></li>
+<li data-key="d">Scripts on other origins cannot read the API’s responses in a browser.<span class="why">Right. That is the only thing this header controls.</span></li>
+</ol>
+</div>
+
+<h2 id="csrf">Cross-site request forgery</h2>
+<p><dfn>CSRF</dfn> (cross-site request forgery) is an attack in which a page the attacker controls makes the victim’s browser send a state-changing request to a site where the victim is logged in, so that the request carries the victim’s credentials automatically. The server sees a valid session and an ordinary-looking request. Nothing about it says that Dana did not mean to send it.</p>
+<p>Two browser mechanisms help, and one of them needs a name. <dfn>Fetch Metadata</dfn> is a set of request headers (<code>Sec-Fetch-Site</code>, <code>Sec-Fetch-Mode</code>, <code>Sec-Fetch-Dest</code>, <code>Sec-Fetch-User</code>) that the browser adds to say where a request came from and how it was made, for example <code>Sec-Fetch-Site: cross-site</code> for a form submitted from another site. Page script cannot set them. Sec-Fetch-Site, Sec-Fetch-Mode and Sec-Fetch-Dest are supported in all major browsers since Safari 16.4 in March 2023, and MDN lists them as Baseline widely available since September 2025; Safari does not send Sec-Fetch-User (checked October 2026).</p>
+<p>Before the walkthrough, a prediction about the weakest point of <code>SameSite</code>.</p>
+
+<div class="mcq predict" data-qid="http-browsers-and-trust-p1" data-answer="b">
+<p class="mcq-q">Leo wants to show previews of user-uploaded HTML files from <code>files.worksphere.example</code>. One uploaded file contains a form that auto-submits a POST to the app’s <code>/settings/email</code>. The session cookie is <code>SameSite=Lax</code>, and suppose there were no other CSRF defense. What happens when Dana opens the preview?</p>
+<ol class="mcq-opts">
+<li data-key="a">Blocked: Lax prevents cross-origin POSTs.<span class="why">Lax is about <em>sites</em>, not origins. <code>files.</code> and <code>app.</code> share the registrable domain, so the request is same-site and the cookie goes along.</span></li>
+<li data-key="b">The cookie is sent and the email is changed, because the request is same-site.<span class="why">Right. <code>SameSite</code> cannot tell sibling subdomains apart. Fetch Metadata can: the request says <code>Sec-Fetch-Site: same-site</code>, not <code>same-origin</code>, so a server that accepts only same-origin state changes rejects it. The better fix is to host user content on a different registrable domain.</span></li>
+<li data-key="c">Blocked by CORS.<span class="why">A form POST is a simple request and is sent without a preflight. CORS never stops it from reaching the server.</span></li>
+<li data-key="d">Blocked by <code>HttpOnly</code>.<span class="why"><code>HttpOnly</code> controls whether script can read the cookie, not whether the browser attaches it.</span></li>
+</ol>
+</div>
+
+<p>Now the attack itself, against WorkSphere’s email-change form, in three scenes: no defense, the explicit <code>SameSite=Lax</code> cookie, and the server-side checks that hold even when the cookie is attached.</p>
+
+<script type="text/x-seq" data-id="fig-csrf" data-title="CSRF against the email-change form" data-caption="SameSite keeps the cookie off most cross-site requests in current browsers. The Fetch Metadata check and the form token hold even when the cookie is attached, which is why WorkSphere uses all three." data-scenes="vuln=No defense|lax=SameSite=Lax cookie|token=Fetch Metadata and token">
+actors: Dana’s browser | evil.example | WorkSphere app
+Dana’s browser -> evil.example : GET /free-template @ GET page || Dana is logged in to WorkSphere in another tab and opens a page Eve controls, linked from a forum post about project templates. ## Dana’s email: dana@studio-north.example; Cookie on the forged request: not yet
+evil.example --> Dana’s browser : page with an auto-submitting form @ hidden form || The hidden form targets <code>/settings/email</code> with <code>email=eve@mallory.example</code>, and a script submits it on load.
+[vuln] Dana’s browser -> WorkSphere app : POST /settings/email + Cookie {err} @ POST + cookie || The cookie was set without <code>SameSite</code> and Dana uses a browser with no Lax default, so the session cookie goes with the cross-site POST. ## Dana’s email: dana@studio-north.example; Cookie on the forged request: attached
+[vuln] note WorkSphere app : valid session: email changed {err} || The server sees a valid session and a well-formed body. Nothing tells it Dana did not intend this. ## Dana’s email: eve@mallory.example; Cookie on the forged request: attached
+[vuln] note evil.example : reset password, take over {err} || Eve asks for a password reset, which now arrives in her inbox. One forged request became an account takeover.
+[lax] Dana’s browser -> WorkSphere app : POST /settings/email, no cookie @ POST, no cookie || With <code>SameSite=Lax</code>, a cross-site POST is not a top-level GET navigation, so the browser leaves the session cookie off. ## Dana’s email: dana@studio-north.example; Cookie on the forged request: not attached
+[lax] WorkSphere app --> Dana’s browser : 303 to /login {ok} @ 303 /login || No session, no action. The defense held because the request came from a different <em>site</em>.
+[lax] note WorkSphere app : not covered: same-site pages, GET {err} || Lax would not have helped against a page on a sibling subdomain, or against any route that changes state on GET.
+[token] Dana’s browser -> WorkSphere app : POST + Cookie + Sec-Fetch-Site @ POST + cookie || Assume the cookie was attached anyway. The browser still reports <code>Sec-Fetch-Site: cross-site</code> and <code>Origin: https://evil.example</code>, which page script cannot change. ## Dana’s email: dana@studio-north.example; Cookie on the forged request: attached
+[token] note WorkSphere app : reject: cross-site, no valid token {ok} || The middleware rejects any state change that is not same-origin. The form also lacks the per-session token the real page embeds. Either check alone would refuse it.
+[token] WorkSphere app --> Dana’s browser : 403 Forbidden {ok} @ 403 || The rejection is logged with the check that fired and a request ID, never with the token. ## Dana’s email: dana@studio-north.example; Cookie on the forged request: attached, refused
+</script>
+
+<p>The forged request in the third scene, on the wire:</p>
+<pre data-lang="http" data-kind="trace" data-title="The forged request, and WorkSphere’s answer">
+POST /settings/email HTTP/1.1
+Host: app.worksphere.example
+Origin: https://evil.example
+Sec-Fetch-Site: cross-site
+Sec-Fetch-Mode: navigate
+Sec-Fetch-Dest: document
+Content-Type: application/x-www-form-urlencoded
+Cookie: __Host-ws_sid=EXAMPLE-r8Jv2nQ0x-NOT-REAL
+# assumed attached for this scene; with SameSite=Lax a current browser leaves it off
+
+email=eve%40mallory.example
+
+HTTP/1.1 403 Forbidden
+Content-Type: text/plain; charset=utf-8
+
+Forbidden
+</pre>
+<h3 id="csrf-walkthrough">Walkthrough</h3>
+<ol>
+  <li><b>Vulnerable assumption.</b> “If the request carries a valid session, the user meant to send it.”</li>
+  <li><b>Preconditions and attacker capability.</b> Dana is logged in; the target route changes state; the request can be expressed as a form, a link or a simple <code>fetch</code>; the browser attaches the cookie to it. Eve needs only a web page Dana visits. She never sees the cookie or the response.</li>
+  <li><b>Demonstration.</b> The first scene above, with fictional domains and values.</li>
+  <li><b>Impact.</b> Any action Dana could take: changing her email or password-reset settings, inviting Eve to a workspace, deleting projects.</li>
+  <li><b>How to test.</b> From a page on a different site, auto-submit a form to every state-changing route and assert a 403. Repeat from a same-site origin, such as a test subdomain, to prove you are not relying on <code>SameSite</code> alone. Assert that no route changes state on GET.</li>
+  <li><b>Preventive controls.</b> The four layers in the table below.</li>
+  <li><b>Detection and response.</b> Count rejections by check and route; a spike on one route usually means a live campaign.</li>
+  <li><b>Residual risk.</b> An XSS bug on WorkSphere’s own origin defeats every CSRF defense, because its requests are same-origin and it can read the form token. CSRF defenses assume the origin itself is not compromised.</li>
+</ol>
+
+<h3 id="csrf-defenses">The defenses, compared</h3>
+<table>
+<thead><tr><th>Defense</th><th>How it works</th><th>Covers</th><th>Gaps</th></tr></thead>
+<tbody>
+<tr><th>No state change on GET</th><td><span class="claim req">Requirement</span> RFC 9110 defines GET as safe; Lax cookies <em>are</em> sent on top-level GET navigations</td><td>Link-based CSRF, and it makes the other defenses meaningful</td><td>None; a prerequisite rather than a defense</td></tr>
+<tr><th><code>SameSite=Lax</code> or <code>Strict</code></th><td>The browser leaves the cookie off cross-site subrequests and POSTs (Lax), or every cross-site request (Strict)</td><td>Most cross-site CSRF in current browsers</td><td>Same-site attackers such as a user-content subdomain; the Chromium two-minute exception for cookies that <em>defaulted</em> to Lax; browsers without support</td></tr>
+<tr><th>Fetch Metadata check</th><td>Reject state-changing requests whose <code>Sec-Fetch-Site</code> is not <code>same-origin</code></td><td>Cross-site <em>and</em> same-site attackers, in one central function</td><td>Old browsers that do not send it: fall back to an <code>Origin</code> check, as OWASP requires</td></tr>
+<tr><th><code>Origin</code> check</th><td>Browsers send <code>Origin</code> on POST; reject unless it equals WorkSphere’s origin</td><td>The fallback for requests without Fetch Metadata</td><td>A missing <code>Origin</code> or <code>Origin: null</code> proves nothing; treat it as a failure</td></tr>
+<tr><th>Synchronizer token</th><td>A secret bound to the session is embedded in each form and must come back with the POST</td><td>All browsers, and same-site attackers who cannot read WorkSphere’s pages</td><td>Defeated by XSS on the same origin, which can read the token from the page</td></tr>
+</tbody>
+</table>
+<p><span class="claim bp">Best practice</span> OWASP’s CSRF cheat sheet (checked October 2026) treats the synchronizer token as the primary defense for stateful applications, accepts Fetch Metadata as a primary defense when it is backed by an <code>Origin</code> fallback, and counts <code>SameSite</code> as defense in depth. <b>WorkSphere’s decision:</b> no state changes on GET; <code>SameSite=Lax</code> set explicitly; one middleware that rejects state-changing requests unless <code>Sec-Fetch-Site</code> is <code>same-origin</code>, falling back to an exact <code>Origin</code> match; and a synchronizer token on every form. The login form uses the origin check only, because there is no session yet to bind a token to (<x-ref to="sessions"></x-ref> traces login CSRF). <span class="claim trade">Trade-off</span> That is several layers for one class of attack, and the justification is specific: Leo’s roadmap includes previews of uploaded files, and the Fetch Metadata check is one function while the forms already carry tokens.</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="middleware/csrf.ts: reject cross-site state changes">
+import { timingSafeEqual } from 'node:crypto';
+
+const SAFE = new Set(['GET', 'HEAD', 'OPTIONS']);       // GET handlers must never change state
+const APP_ORIGIN = 'https://app.worksphere.example';
+
+export function rejectCrossSite(req: Req, res: Res, next: Next) {
+  if (SAFE.has(req.method)) return next();
+
+  const site = req.headers['sec-fetch-site'];
+  if (site !== undefined) {
+    if (site !== 'same-origin') return deny(res, 'fetch-metadata', String(site));   // ✓ also refuses same-site
+  } else if (req.headers['origin'] !== APP_ORIGIN) {
+    return deny(res, 'origin', req.headers['origin'] ?? 'missing');                // ✓ missing counts as failure
+  }
+
+  const sent = Buffer.from(String(req.body?._csrf ?? ''));
+  const want = Buffer.from(formToken(req.session.csrfSecret));                     // derived from the session secret
+  if (sent.length !== want.length || !timingSafeEqual(sent, want)) return deny(res, 'token', 'mismatch');
+  next();
+}
+
+function deny(res: Res, check: string, detail: string) {
+  log.warn({ event: 'csrf.rejected', check, detail, requestId: res.locals.requestId });  // never log the token
+  res.status(403).type('text/plain').send('Forbidden');
+}
+</pre>
+<p><b>Left out:</b> the token’s derivation (often an HMAC of the session’s <code>csrfSecret</code>), JSON endpoints (Part III), and routes that must accept cross-site POSTs, such as a payment callback, which need their own authentication rather than an exemption.</p>
+
+<h3 id="user-content">Where user content lives</h3>
+<p>The prediction above is not hypothetical: it is the requirement Leo brought. The team settles it before the feature ships.</p>
+<div class="exercise" data-best="b">
+<h4>Host previews of uploaded files</h4>
+<p>Users upload HTML, SVG and PDF files to projects, and Leo wants them previewed in the browser. Files are untrusted: anyone in a workspace can upload, including guests. Constraints: the session cookie is <code>__Host-ws_sid</code> with <code>SameSite=Lax</code>; the CSRF middleware above is in place; the team is four people.</p>
+<ol class="ex-options">
+<li data-key="a">Serve previews from <code>files.worksphere.example</code>.<div class="ex-note">The host-only cookie is not sent there, and the Fetch Metadata check refuses its forms (<code>same-site</code>). But scripts there are same-site with the app, can set cookies for <code>worksphere.example</code> that other non-prefixed cookies would collide with, and any future cookie with a <code>Domain</code> attribute would be exposed. Every same-site protection now depends on an origin full of hostile content.</div></li>
+<li data-key="b">Serve previews from a separate registrable domain, <code>worksphere-usercontent.example</code>, with a sandboxing Content Security Policy and no cookies.<div class="ex-note">Uploaded content is cross-site to the app: <code>SameSite</code>, Fetch Metadata and the same-origin policy all treat it as a stranger. Costs a second domain, its certificate and signed short-lived URLs so that previews do not need a session.</div></li>
+<li data-key="c">Serve files from the app’s own origin with <code>Content-Disposition: attachment</code>.<div class="ex-note">Forcing download avoids rendering in the app’s origin, but there is no preview, which was the requirement. One mistake in the header and hostile HTML runs as WorkSphere.</div></li>
+<li data-key="d">Do not offer previews.<div class="ex-note">The safest option and a legitimate one to propose, but it drops a product requirement that has a well-understood safe design.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>Host untrusted content on a different <em>site</em>, so that every browser protection built on site and origin works in your favor. This is why major platforms serve user content from separate domains. The assumption is that previews never need the user’s session: access is granted by a signed, short-lived URL issued by the app after its own authorization check.</p>
+<h5>When this changes</h5>
+<p>If files were only ever downloaded, never rendered, C would be enough. If uploads were limited to trusted staff, A might be accepted with a written risk, though B costs little more.</p>
+<h5>Common interview mistakes</h5>
+<p>Saying “a subdomain is a different origin, so it’s isolated” (true for the same-origin policy, false for cookies and <code>SameSite</code>), and relying on file-type checks to make HTML safe.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “Untrusted content goes on a separate registrable domain, not a subdomain, because cookies and SameSite work per site. I’d serve it with a sandboxing CSP and no cookies, and grant access with short-lived signed URLs issued after the app’s own authorization check.”</p></div>
+</div>
+</div>
+<p>WorkSphere records the decision: from Stage 3, when previews ship, user content lives on <code>https://worksphere-usercontent.example</code>.</p>
+
+<h2 id="xss">Cross-site scripting: what an injected script can do</h2>
+<p><dfn>XSS</dfn> (cross-site scripting) is any flaw that lets an attacker run their script in your origin: unescaped user content in a template, an unsafe <code>innerHTML</code>, a vulnerable dependency, a compromised third-party script. Once it runs, the same-origin policy works <em>for</em> the attacker, because the script is your origin. ADR-001 chose an <code>HttpOnly</code> cookie partly for this case. Play both scenes to see what that bought.</p>
+
+<figure class="fig wide swap" id="fig-xss">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="fig-xss-t fig-xss-d">
+<title id="fig-xss-t">An injected script against a session in an HttpOnly cookie and against a token in localStorage</title>
+<desc id="fig-xss-d">Inside Dana’s browser tab on app.worksphere.example, an injected script sits next to the credential store and the page content. Outside are the WorkSphere app and Eve’s collection server. In the first scene the credential is an HttpOnly session cookie: the script cannot read it, but it reads the page and its form token, sends a request that the browser attaches the cookie to, and sends page data to Eve; the attack ends when Dana closes the tab. In the second scene the credential is a token in localStorage: the script reads it and sends it to Eve, who replays it from her own machine with an Authorization header and keeps access until the token expires.</desc>
+<rect class="grp" x="10" y="20" width="400" height="264" rx="10"/>
+<text class="ts" x="22" y="276">Dana’s tab on app.worksphere.example</text>
+<rect class="n fault" x="30" y="60" width="160" height="56" rx="6"/><text class="tb mid" x="110" y="83">Injected script</text><text class="ts mid" x="110" y="100">runs as the origin</text>
+<rect class="n" x="30" y="186" width="160" height="56" rx="6"/><text class="tb mid" x="110" y="209">Page content</text><text class="ts mid" x="110" y="226">projects, form token</text>
+<rect class="n sig" x="480" y="60" width="230" height="56" rx="6"/><text class="tb mid" x="595" y="83">WorkSphere app</text><text class="ts mid" x="595" y="100">accepts a valid credential</text>
+<rect class="n fault" x="480" y="190" width="230" height="56" rx="6"/><text class="tb mid" x="595" y="213">Eve’s server</text><text class="ts mid" x="595" y="230">collect.evil.example</text>
+<g data-scene="cookie">
+<rect class="n store" x="230" y="60" width="160" height="56" rx="6"/><text class="tb mid" x="310" y="83">Cookie jar</text><text class="ts mid" x="310" y="100">ws_sid, HttpOnly</text>
+<g data-s="1"><path class="e fault" d="M190 88H230"/><text class="ts mid" x="310" y="136">1. value not visible</text></g>
+<g data-s="2"><path class="e both" d="M110 116V186"/><text class="ts" x="118" y="156">2. reads page and token</text></g>
+<g data-s="3"><path class="e fault" d="M150 60V40H595V60"/><text class="ts mid" x="370" y="34">3. fetch POST: browser attaches the cookie</text></g>
+<g data-s="4"><path class="e fault" d="M170 116V170H440V218H480"/><text class="ts" x="250" y="164">4. page data to Eve</text></g>
+<g data-s="5" data-packet="none"><text class="ts mid" x="595" y="266">5. no credential to replay;</text><text class="ts mid" x="595" y="281">ends when the tab closes</text></g>
+</g>
+<g data-scene="storage" class="alt">
+<rect class="n store" x="230" y="60" width="160" height="56" rx="6"/><text class="tb mid" x="310" y="83">localStorage</text><text class="ts mid" x="310" y="100">ws_token, 12 hours</text>
+<g data-s="1"><path class="e fault" d="M190 88H230"/><text class="ts mid" x="310" y="136">1. token readable</text></g>
+<g data-s="2"><path class="e fault" d="M170 116V170H440V218H480"/><text class="ts" x="250" y="164">2. token to Eve</text></g>
+<g data-s="3"><path class="e fault" d="M580 190V116"/><text class="ts end" x="572" y="150">3. replay</text></g>
+<g data-s="4"><path class="e dash" d="M610 116V190"/><text class="ts" x="618" y="156">4. 200 data</text></g>
+<g data-s="5" data-packet="none"><text class="ts mid" x="595" y="266">5. works until the token expires,</text><text class="ts mid" x="595" y="281">tab open or not</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="cookie" data-label="Session in an HttpOnly cookie">
+  <li data-msg="document.cookie" data-state="Eve holds: nothing; Attack lasts: while the tab is open">The script tries <code>document.cookie</code>. The <code>HttpOnly</code> session cookie is not in the result, so the identifier itself cannot be copied.</li>
+  <li data-msg="DOM + token">The script reads everything the page shows, including the CSRF token in each form. Same origin, so nothing stops it.</li>
+  <li data-msg="POST /settings/email" data-state="Eve holds: nothing yet; Dana’s email: changed by the script">It sends <code>fetch('/settings/email', …)</code> with the token. The request is same-origin, so the browser attaches the cookie and every CSRF check passes.</li>
+  <li data-msg="project data" data-state="Eve holds: copies of page data; Attack lasts: while the tab is open">It sends what it read to Eve’s server. Data shown to Dana is lost, but the credential is not.</li>
+  <li data-state="Eve holds: copies of page data, no credential; Attack lasts: ended with the tab">When Dana closes the tab, the attack stops, unless it changed something lasting, such as the email that password resets go to.</li>
+</ol>
+<ol class="steps" data-scene="storage" data-label="Token in localStorage">
+  <li data-msg="localStorage.getItem" data-state="Eve holds: nothing yet; Attack lasts: not started">The script calls <code>localStorage.getItem</code>. The token is readable by design, because the app’s own code needs it to build the header.</li>
+  <li data-msg="ws_token" data-state="Eve holds: Dana’s token; Attack lasts: until expiry">The script sends the token to Eve’s server. One request, and the credential has left the browser.</li>
+  <li data-msg="Bearer ws_token">Eve sends requests from her own machine with <code>Authorization: Bearer</code> and the stolen token. The app cannot tell her from Dana.</li>
+  <li data-msg="200 data">Every response is Eve’s to read, at her own pace, with no page or tab involved.</li>
+  <li data-state="Eve holds: Dana’s token; Attack lasts: until expiry or revocation">Closing the tab changes nothing. Access lasts until the token expires or is revoked, which for a self-contained token usually means expiry.</li>
+</ol>
+<figcaption>HttpOnly turns credential theft into abuse through the victim’s open page. That is a real improvement, and it is still a full compromise of the user while it lasts.</figcaption>
+</figure>
+
+<table>
+<thead><tr><th>Attacker goal</th><th>Session in an <code>HttpOnly</code> cookie</th><th>Token in <code>localStorage</code> or a JS variable</th></tr></thead>
+<tbody>
+<tr><th>Act as the user while the page is open</th><td>Yes: requests carry the cookie, and the form token is readable</td><td>Yes: read the token, add the header</td></tr>
+<tr><th>Copy the credential and use it elsewhere</th><td>No</td><td>Yes, until it expires or is revoked (an in-memory token can still be copied while the page runs)</td></tr>
+<tr><th>Keep access after the tab closes</th><td>Only by changing something lasting, such as the account email</td><td>Yes, with the stolen token</td></tr>
+<tr><th>Read what the user sees</th><td>Yes</td><td>Yes</td></tr>
+</tbody>
+</table>
+<p>The defense that matters is preventing the script from running at all:</p>
+<ul>
+  <li><span class="claim bp">Best practice</span> Context-aware output encoding by default, from a template engine that escapes automatically; no raw HTML sinks such as <code>innerHTML</code>, <code>dangerouslySetInnerHTML</code> or <code>v-html</code> without a maintained sanitizer.</li>
+  <li><span class="claim bp">Best practice</span> A strict <dfn>Content Security Policy</dfn>: a response header that tells the browser which scripts, styles, frames and other resources a page may load and run, so that injected markup cannot execute. A nonce-based policy is practical for WorkSphere because every page is rendered on the server, which can put a fresh nonce on each of its own script tags.</li>
+  <li>Trusted Types, where supported, to make DOM injection sinks refuse plain strings (<x-ref to="browser-attacks"></x-ref>).</li>
+  <li>Fewer third-party scripts, each reviewed. Every script you include runs with your origin’s full power.</li>
+</ul>
+<pre data-lang="http" data-kind="config" data-title="WorkSphere’s page headers (the CSP rollout is in Chapter 33)">
+Content-Security-Policy: default-src 'self'; script-src 'nonce-EXAMPLE-r4nd0m' 'strict-dynamic'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
+X-Content-Type-Options: nosniff
+Referrer-Policy: strict-origin-when-cross-origin
+</pre>
+
+<div class="mcq" data-qid="http-browsers-and-trust-q3" data-answer="b">
+<p class="mcq-q">An XSS bug ships in WorkSphere, and the session is in an <code>HttpOnly</code> cookie. What can the attacker <em>not</em> do?</p>
+<ol class="mcq-opts">
+<li data-key="a">Change Dana’s email with a script-issued POST.<span class="why">They can: the browser attaches the cookie to the same-origin request, and the script reads the CSRF token from the page.</span></li>
+<li data-key="b">Copy the session identifier and use it later from their own machine.<span class="why">Right. <code>HttpOnly</code> stops script from reading the value, which removes offline replay, though not abuse through the open page.</span></li>
+<li data-key="c">Read projects displayed on the page.<span class="why">The script can read the whole page.</span></li>
+<li data-key="d">Send requests while Dana’s tab is open.<span class="why">Same-origin script can send authenticated requests freely.</span></li>
+</ol>
+</div>
+
+<h2 id="compare">Comparisons that come up in every design review</h2>
+<h3 id="cookie-vs-header">Cookie or <code>Authorization</code> header</h3>
+<p>These are <em>transports</em>. Either can carry an opaque session identifier or a signed token. Much of what is said about “sessions versus JWTs” is about the transport.</p>
+<table>
+<thead><tr><th></th><th>Cookie</th><th><code>Authorization</code> header</th></tr></thead>
+<tbody>
+<tr><th>Attached by</th><td>The browser, automatically, according to scope and <code>SameSite</code></td><td>Application code, explicitly, on each request</td></tr>
+<tr><th>CSRF exposure</th><td>Yes; needs the defenses above</td><td>No classic CSRF: other sites cannot make the browser add the header</td></tr>
+<tr><th>Credential readable by page script</th><td>Not if <code>HttpOnly</code></td><td>Yes, necessarily, unless a separate worker or a server holds it</td></tr>
+<tr><th>Cross-origin use</th><td>Limited by <code>SameSite</code>, CORS credential rules and third-party cookie restrictions</td><td>Works across origins with CORS; unaffected by cookie policy</td></tr>
+<tr><th>Non-browser clients</th><td>Workable but awkward</td><td>Natural; the standard for APIs (<code>Bearer</code>)</td></tr>
+<tr><th>Size and scope</th><td>About 4 KB; sent on every matching request, including static assets</td><td>Larger limits; sent only where code adds it</td></tr>
+<tr><th>Typical fit</th><td>Server-rendered apps, backends for frontends, same-site single-page apps</td><td>Mobile apps, service-to-service calls, third-party API clients, cross-site single-page apps</td></tr>
+</tbody>
+</table>
+<p>The consequential difference is the second and third rows together: a cookie is exposed to CSRF and protected from script; a header is the reverse. CSRF has cheap, central defenses, and XSS defenses are never complete across a large front end, which is why <span class="claim ctx">Context-dependent</span> an <code>HttpOnly</code> cookie is the default for browser credentials when the architecture allows it. Part III revisits this for the single-page app and backend-for-frontend decision (<x-ref to="spa-bff-server-rendered"></x-ref>).</p>
+<h3 id="cors-csrf-csp">CORS, CSRF protection and CSP</h3>
+<table>
+<thead><tr><th></th><th>CORS</th><th>CSRF protection</th><th>Content Security Policy</th></tr></thead>
+<tbody>
+<tr><th>Protects against</th><td>Nothing by itself; a controlled relaxation of the same-origin policy for reading responses</td><td>Unwanted requests sent with the victim’s automatic credentials</td><td>Execution of injected or unapproved scripts and resources</td></tr>
+<tr><th>Configured by</th><td>Server response headers</td><td>Server logic plus cookie attributes</td><td>A server response header</td></tr>
+<tr><th>Enforced by</th><td>The browser</td><td>The server (tokens, Fetch Metadata) and the browser (<code>SameSite</code>)</td><td>The browser</td></tr>
+<tr><th>Typical mistake</th><td>Reflecting any <code>Origin</code> with credentials allowed</td><td>Relying on <code>SameSite</code> alone with untrusted same-site hosts</td><td><code>'unsafe-inline'</code>, or host allowlists broad enough to include script gadgets</td></tr>
+<tr><th>Replaces the others?</th><td>No</td><td>No</td><td>No</td></tr>
+</tbody>
+</table>
+<p>CORS limits who may read, CSRF protection limits who may cause a write, and CSP limits what may run.</p>
+
+<h2 id="tls">TLS and HSTS: necessary, not sufficient</h2>
+<p>Without TLS, anyone on the network path can read and replay every cookie and password. With TLS, the channel to the TLS endpoint is confidential and authenticated. That says nothing about whether the client is honest, about traffic after TLS ends at the load balancer, or about credentials stolen at the endpoint by malware or XSS.</p>
+<p>It also leaves one gap that the browser can close. The first time someone types <code>app.worksphere.example</code>, the browser may try plain HTTP before being redirected, and an attacker on the network can answer that request. <dfn>HSTS</dfn> (HTTP Strict Transport Security, RFC 6797) is a response header with which a site tells the browser to use only HTTPS for its host, and optionally its subdomains, for a stated period, without ever trying HTTP. Adding the domain to the browsers’ preload list closes even the first-visit gap.</p>
+<pre data-lang="http" data-kind="config" data-title="HSTS for WorkSphere’s hosts">
+Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
+</pre>
+<p><span class="claim trade">Trade-off</span> <code>includeSubDomains</code> applies to every host under <code>worksphere.example</code>, including the vendor-run marketing site, so the team confirms that every subdomain serves HTTPS before turning it on. Preloading is hard to undo, so it comes after months with a long <code>max-age</code> and no incidents. <span class="claim bp">Best practice</span> HTTPS everywhere, HSTS once you are confident, <code>Secure</code> on every credential cookie whether or not HSTS is on, and internal hops treated as untrusted networks too, which Part VIII takes up.</p>
+
+<h2 id="where">Where should a browser credential live?</h2>
+<p>The chapter’s comparisons combine into one question every web architecture must answer. WorkSphere’s Stage 1 answer is the first leaf.</p>
+<div class="dtree">
+<h4>Where should a browser credential live?</h4>
+<script type="application/json">{"start":"a","nodes":{
+"a":{"q":"Does the code that calls your server run in a browser?","opts":[["Yes, browser pages","b"],["No: a mobile app, a CLI, a server or a partner integration","m"]]},
+"b":{"q":"Are your pages and the API they call on the same site, or can a server-side layer on that site make the API calls?","opts":[["Yes","c"],["No: a single-page app on one site calls an API on another site directly","d"]]},
+"c":{"r":"An HttpOnly, Secure, SameSite cookie holding an opaque session identifier","body":"<p>Keeps the credential out of reach of page script. Add CSRF defenses: SameSite, a Fetch Metadata check with an Origin fallback, and form tokens where same-site attackers are possible. This is WorkSphere’s Stage 1 choice.</p><p><b>Changes if:</b> the browser must call APIs on another site directly with user-specific tokens.</p>" },
+"d":{"q":"Can you add a small server-side component on your own site that holds tokens and calls the API for the browser?","opts":[["Yes","e"],["No, it must be a static single-page app","f"]]},
+"e":{"r":"A backend for frontend: a cookie session in the browser, tokens kept on the server","body":"<p>Covered in Chapter 19. It costs an extra component and a network hop. It buys tokens that never reach page script, so XSS cannot copy them.</p>" },
+"f":{"r":"Short-lived tokens held in memory and sent in the Authorization header","body":"<p>Use Authorization Code with PKCE, short access-token lifetimes and refresh-token protections (Parts III and V). Accept that XSS can copy tokens while the page runs, and invest in XSS prevention and a strict CSP. Avoid persistent storage for long-lived tokens.</p>" },
+"m":{"r":"Not a browser cookie question","body":"<p>Native and server clients send credentials in the Authorization header and keep them in platform-protected storage (the mobile keystore) or a secret manager. Chapters 18 and 27 cover these.</p>" }
+}}</script>
+<p class="dt-static">Without scripts: same-site browser pages use an HttpOnly cookie session; a cross-site API with a possible server-side layer uses a backend for frontend; a static single-page app uses short-lived in-memory tokens with PKCE; non-browser clients use the Authorization header with platform-protected storage.</p>
+</div>
+
+<div class="mcq" data-qid="http-browsers-and-trust-q4" data-answer="a">
+<p class="mcq-q">Why does WorkSphere omit the <code>Domain</code> attribute on its session cookie?</p>
+<ol class="mcq-opts">
+<li data-key="a">Without <code>Domain</code> the cookie is host-only; setting it would send the cookie to every subdomain.<span class="why">Right. <code>Domain</code> can only widen scope, and the <code>__Host-</code> prefix makes the browser enforce its absence.</span></li>
+<li data-key="b">Browsers reject cookies that have a <code>Domain</code> attribute.<span class="why">They accept them. Only <code>__Host-</code> cookies must omit it.</span></li>
+<li data-key="c">To make the cookie <code>HttpOnly</code>.<span class="why">Unrelated attributes.</span></li>
+<li data-key="d">To make the cookie expire with the browser session.<span class="why">Expiry is controlled by <code>Expires</code> and <code>Max-Age</code>.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="meet-worksphere"></x-ref>: ADR-001, which accepted CSRF exposure in exchange for keeping the credential away from script.</li>
+<li><x-ref to="sessions"></x-ref>: the identifier this cookie carries, session fixation and login CSRF.</li>
+<li><x-ref to="session-lifecycle"></x-ref>: Lax versus Strict for WorkSphere, expiry and logout.</li>
+<li><x-ref to="spa-bff-server-rendered"></x-ref>: where browser tokens should live when the architecture changes.</li>
+<li><x-ref to="browser-attacks"></x-ref>: XSS, CSRF and session hijacking in full, CSP strategies, Trusted Types and clickjacking.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A session cookie is a bearer credential: whoever can read it, intercept it or have it attached for them can use it.</li>
+<li>WorkSphere’s cookie is <code>__Host-ws_sid; Path=/; Secure; HttpOnly; SameSite=Lax</code>: host-only, HTTPS only, invisible to script, kept off most cross-site requests.</li>
+<li>Origin is scheme, host and port; site is scheme and registrable domain. SameSite works per site, so sibling subdomains are insiders.</li>
+<li>The same-origin policy stops reading, not sending. CORS can only relax it, and is never authentication, authorization or CSRF protection.</li>
+<li>CSRF defense in layers: no state change on GET, explicit SameSite, a same-origin Fetch Metadata check with an Origin fallback, and form tokens.</li>
+<li>HttpOnly turns XSS from credential theft into abuse through the open page. Preventing the script from running is the real defense.</li>
+<li>Untrusted content belongs on a separate registrable domain; TLS needs HSTS to close the first plain-HTTP request.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>A page on <code>evil.example</code> calls <code>fetch</code> on a WorkSphere route that deletes a project, with a form-encoded body. The cookie is <code>SameSite=None; Secure</code> and there is no other defense. Does the same-origin policy protect Dana?</summary><p>No. The request is simple, so there is no preflight; a <code>None</code> cookie is attached; the server processes the delete. The policy only stops the script from reading the response, after the damage is done. CSRF defenses on the server, or a <code>Lax</code> cookie, would have stopped it.</p></details>
+<details><summary>Why does WorkSphere’s CSRF middleware require <code>same-origin</code> instead of accepting <code>same-site</code> too?</summary><p>Because same-site includes every subdomain of <code>worksphere.example</code>, such as the vendor-run marketing site and any future preview host. Accepting <code>same-site</code> would trust pages WorkSphere does not fully control. The app has no legitimate reason to receive state changes from another origin.</p></details>
+<details><summary>A colleague removes the form tokens, arguing that SameSite and Fetch Metadata are enough. Which cases lose coverage?</summary><p>Few, as the middleware is written: requests without Fetch Metadata or a matching <code>Origin</code> are already refused. What is lost is independence. A bug in the header checks, an exemption added for one route, or a later decision to let requests without those headers through for compatibility would each leave forms unprotected. The token works in every browser and fails independently, which is the reason to keep it; it costs nothing extra because the forms already carry it.</p></details>
+<details><summary>What does <code>__Host-</code> add over writing <code>Secure; Path=/</code> without <code>Domain</code> yourself?</summary><p>An enforcement that another party cannot undo. Without the prefix, a sibling subdomain or an insecure page could set a cookie with the same name and a wider scope, and the browser would send both. With the prefix, the browser refuses any cookie of that name that lacks the required attributes, so nobody can plant one for the parent domain.</p></details>
+<details><summary>Does moving a token from <code>localStorage</code> to a JavaScript variable in memory protect it from XSS?</summary><p>Partly. It no longer survives a reload or sits where any script can read it later, so exposure is shorter. But an injected script running in the same page can still intercept it while it is used, for example by wrapping <code>fetch</code>, and send it away. Only keeping the token out of the browser entirely, as a backend for frontend does, removes the copy.</p></details>
+<details><summary>Why is <code>Secure</code> still needed on a site that sends HSTS with <code>includeSubDomains</code>?</summary><p>HSTS applies only after the browser has seen the header (or the domain is preloaded), and only to the hosts it covers. <code>Secure</code> protects the cookie in every case regardless: a browser that has not yet seen HSTS, or a configuration change that drops the header, still never sends it over HTTP.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Adam Barth, <a href="https://www.rfc-editor.org/rfc/rfc6265">RFC 6265: HTTP State Management Mechanism</a>, April 2011, and the IETF HTTP working group, <a href="https://datatracker.ietf.org/doc/draft-ietf-httpbis-rfc6265bis/">draft-ietf-httpbis-rfc6265bis</a> (draft 22, in the RFC Editor queue; checked October 2026).</li>
+<li>Adam Barth, <a href="https://www.rfc-editor.org/rfc/rfc6454">RFC 6454: The Web Origin Concept</a>, December 2011.</li>
+<li>WHATWG, <a href="https://fetch.spec.whatwg.org/">Fetch Standard</a>. The CORS protocol, preflight and credentials mode.</li>
+<li>W3C, <a href="https://www.w3.org/TR/fetch-metadata/">Fetch Metadata Request Headers</a>, and MDN, <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Fetch-Site">Sec-Fetch-Site</a> (browser support checked October 2026).</li>
+<li>MDN, <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie">Set-Cookie</a>, including SameSite defaults and the <code>__Http-</code> and <code>__Host-Http-</code> prefixes; Google, <a href="https://web.dev/articles/samesite-cookies-explained">SameSite cookies explained</a>. Checked October 2026.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html">Cross-Site Request Forgery Prevention Cheat Sheet</a>. Checked October 2026.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html">Cross Site Scripting Prevention Cheat Sheet</a> and <a href="https://cheatsheetseries.owasp.org/cheatsheets/Content_Security_Policy_Cheat_Sheet.html">Content Security Policy Cheat Sheet</a>.</li>
+<li>Jeff Hodges, Collin Jackson and Adam Barth, <a href="https://www.rfc-editor.org/rfc/rfc6797">RFC 6797: HTTP Strict Transport Security (HSTS)</a>, November 2012.</li>
+<li>W3C, <a href="https://www.w3.org/TR/CSP3/">Content Security Policy Level 3</a>.</li>
+</ol></section>

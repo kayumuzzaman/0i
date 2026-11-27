@@ -1,0 +1,345 @@
+<!--meta
+{ "description": "What a token is and why possession is enough: opaque reference tokens versus self-contained signed tokens, server-side sessions versus JWTs, stateful versus stateless validation, local validation versus introspection, token size and validation cost, and WorkSphere's format decision for the mobile API.",
+  "lede": "Chapters 10 and 11 gave WorkSphere signatures and published keys. This chapter asks whether the mobile API should use them at all. A token can be a meaningless reference that the API looks up, or a signed statement it checks alone. The two differ in revocation, latency, availability, size and who can read them, and the right answer depends on numbers you can compute. The chapter ends with the format WorkSphere chooses and the conditions that would change it.",
+  "stage": "stage 3",
+  "updated": "2026-10-21" }
+-->
+
+<h2 id="why">The question <x-ch to="encoding-hashing-signing-encryption"></x-ch> left open</h2>
+<p>At the start of <x-ref to="encoding-hashing-signing-encryption"></x-ref> the team listed three ways for the mobile API to trust a credential. The second, a shared-key MAC, fell in <x-ref to="keys-and-jwks"></x-ref>. Two remain: an opaque handle the API looks up, or claims signed with ES256 that the API verifies with a cached public key. Leo brings the numbers that make the choice concrete.</p>
+<div class="dialogue">
+<p data-who="Leo">We expect up to 2,000 API requests a second at peak once the app is out, mostly small reads from phones on cellular networks.</p>
+<p data-who="Maya">So signed tokens: no lookup per request, and the identity provider can be down for a minute without the API noticing.</p>
+<p data-who="Nina">Then answer my question from <x-ch to="meet-worksphere"></x-ch> for the phone. Support disables Dana at 14:02. Her token was issued at 14:00. When does the API stop serving her?</p>
+<p data-who="Daniel">Write both answers down, with the cost of each. Then we choose, and we write down what would make us change our minds.</p>
+</div>
+<p>This chapter answers in order: what a token is, the two families, how each is validated, what each costs, and the decision.</p>
+
+<h2 id="what">What a token is, and why possession is enough</h2>
+<p>In this book a token is a credential issued by one party to a client, to be presented to another party (or the same one) as evidence of an authentication or a grant. The session identifier in <code>__Host-ws_sid</code> is already a token in this sense: issued by the app at login, presented on every request. What varies between tokens is where their meaning lives, who can read it, and how the receiver checks it.</p>
+<p>The token the mobile app presents to the API is an access token. <x-ref to="access-id-refresh-tokens"></x-ref> owns that term and compares it with ID tokens and refresh tokens; here it is enough to know that it is the credential a client sends to a resource server, usually as <code>Authorization: Bearer …</code>.</p>
+<p>Almost all tokens in this part of the book are bearer tokens. RFC 6750 defines a bearer token as one with the property that any party in possession of it can use it “in any way that any other party in possession of it can”. The API does not ask who is presenting the token, because nothing in the request could prove it. The token is the proof. <x-ch to="http-browsers-and-trust"></x-ch> introduced the <x-ref to="http-browsers-and-trust">bearer credential</x-ref> for cookies; tokens in headers inherit every consequence.</p>
+
+<script type="text/x-seq" data-id="fig-bearer" data-title="A copied bearer token works for whoever holds it" data-caption="Nothing in a bearer token ties it to the device it was issued to. Expiry is the only control in this figure, which is why lifetime is a security parameter and why Chapter 24 adds sender-constrained tokens for the mobile app." data-scenes="replay=Replay within lifetime|expired=Replay after expiry">
+actors: Eve | Mobile app | API
+Mobile app -> API : GET /v1/projects + Bearer @ Bearer token || Dana’s app calls the API with a valid access token issued a minute ago. ## Holds the token: Dana’s phone; Token expires: in 14 minutes
+API --> Mobile app : 200 projects {ok} @ 200 || The API validates the token and serves the request. It never learns which device sent it.
+note Mobile app : crash report uploads request headers {err} || A crash reporter in a test build attaches the last request, headers included, and uploads it to a third-party dashboard. ## Holds the token: Dana’s phone, a crash dashboard
+note Eve : reads the token from the dashboard {err} || Eve has read access to the dashboard through a shared vendor account. She needs no password and no device. ## Holds the token: Dana’s phone, a crash dashboard, Eve
+[replay] Eve -> API : GET /v1/projects + same Bearer {err} @ same token || Eve sends the token from her own laptop, in another country, ten minutes later.
+[replay] note API : signature, issuer, audience, expiry: valid {err} || Every check passes, because every check is about the token, and the token is genuine.
+[replay] API --> Eve : 200 Dana’s projects {err} @ 200 || Eve reads what Dana can read until the token expires. Logging out on the phone does not help if the API validates locally.
+[expired] note Eve : waits 20 minutes, then tries {err} || The upload was noticed late, as most leaks are. By the time Eve uses the token, its lifetime has passed. ## Token expires: 5 minutes ago
+[expired] Eve -> API : GET /v1/projects + same Bearer @ same token || The same bytes as before, from the same laptop.
+[expired] API --> Eve : 401 invalid_token (expired) {ok} @ 401 || The expiry check fails. A short lifetime limited the damage; it did not prevent it.
+</script>
+
+<ol>
+<li><b>Vulnerable assumption.</b> “Only the app that received a token will ever send it.” Tokens are copied into logs, crash reports, proxies, browser history (when put in URLs) and support tickets.</li>
+<li><b>Preconditions.</b> Any read access to a place where a live token was written. No interaction with the victim.</li>
+<li><b>Demonstration.</b> The replay scene, with a fictional user and a test API.</li>
+<li><b>Impact.</b> Everything the token allows, for the rest of its lifetime, plus whatever the token can be exchanged for. A leaked refresh token (<x-ch to="access-id-refresh-tokens"></x-ch>) is worse, because it mints new access tokens: that is the Stage 11 incident.</li>
+<li><b>How to test.</b> Search logs, crash reports and analytics payloads in test environments for <code>Bearer </code> and <code>eyJ</code>. Replay a captured token from another machine and confirm it is accepted, so that you know your real exposure.</li>
+<li><b>Prevention.</b> Redact credentials before anything is logged or uploaded (<x-ref to="testing-and-observability"></x-ref>); never put tokens in URLs; keep access token lifetimes short; bind tokens to a key held by the device (<x-ref to="sender-constrained-tokens"></x-ref>).</li>
+<li><b>Detection and response.</b> The same token used from two networks at once is a signal. Response depends on the token type: an opaque token can be revoked at the issuer and stops on the next lookup; a locally validated JWT keeps working until expiry unless the API also checks a revocation list.</li>
+<li><b>Residual risk.</b> Between leak and expiry or revocation, the token works. The rest of this chapter is about how long that window is under each design.</li>
+</ol>
+
+<h2 id="families">Opaque tokens and self-contained tokens</h2>
+<p>An <dfn>opaque token</dfn> is a token whose value carries no information the receiver can use. It is a random reference to state kept by its issuer, and the only way to learn what it means is to ask the issuer or read the issuer’s store. The session identifier is an opaque token for the web app. For the mobile API it would be a 256-bit random string, stored hashed at the identity provider next to the user, client, scopes, expiry and revocation status.</p>
+<p>A <dfn>self-contained token</dfn> is a token that carries its own claims (who, for which audience, until when, with which permissions) plus integrity protection, so that a receiver holding the right key can validate it without contacting the issuer. The common format is a JWT signed as a JWS, which <x-ref to="jwt-jws-jwe"></x-ref> dissects. Opaque and self-contained describe where the meaning lives; JWT is one format for the second kind. An opaque token could be any string, and a JWT is not necessarily an access token.</p>
+<p>Step through the anatomy of each. The values are fictional.</p>
+
+<figure class="fig wide" id="fig-token-anatomy">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="fig-token-anatomy-t fig-token-anatomy-d">
+<title id="fig-token-anatomy-t">An opaque token and a signed JWT, part by part</title>
+<desc id="fig-token-anatomy-d">At the top, an opaque token is a single random string that points to a row in the identity provider’s token table holding the user, client, scopes, expiry and status. At the bottom, a JWT has three Base64URL parts separated by dots: a header naming the algorithm ES256, the key identifier and the type, a payload of claims with issuer, subject, audience, expiry and scope, and a 64-byte signature over the first two parts. Neither token says whether the user is still active at the moment of the request.</desc>
+<text class="tb" x="20" y="20">Opaque token</text>
+<rect class="n sunk" x="20" y="30" width="420" height="44" rx="6"/>
+<text class="ts mono" x="34" y="57">EXAMPLE-op_Q7vM2xR8kLw0NOT-REAL-9fK2cT4hPz</text>
+<rect class="n store" x="490" y="24" width="210" height="56" rx="6"/>
+<text class="tb mid" x="595" y="46">IdP token table</text>
+<text class="ts mid" x="595" y="63">user, client, scope, exp, status</text>
+<text class="tb" x="20" y="132">JWT (JWS compact form)</text>
+<rect class="n sig" x="20" y="150" width="150" height="40" rx="6"/>
+<text class="ts mono mid" x="95" y="175">eyJhbGciOiJF…</text>
+<rect class="n store" x="186" y="150" width="330" height="40" rx="6"/>
+<text class="ts mono mid" x="351" y="175">eyJpc3MiOiJodHRwczovL2lkLndv…</text>
+<rect class="n async" x="532" y="150" width="168" height="40" rx="6"/>
+<text class="ts mono mid" x="616" y="175">EXAMPLE-sig-R‖S…</text>
+<text class="tb mid" x="178" y="175">.</text><text class="tb mid" x="524" y="175">.</text>
+<g data-s="1"><text class="ts" x="20" y="96">1. 256 random bits, Base64URL: no meaning on its own</text></g>
+<g data-s="2"><path class="e store" d="M440 52H490"/><text class="ts" x="490" y="100">2. meaning lives here, at the issuer</text></g>
+<g data-s="3"><text class="ts mid" x="95" y="144">3. header</text><text class="ts mono" x="20" y="212">"alg":"ES256"</text><text class="ts mono" x="20" y="227">"kid":"ws-2026-10"</text><text class="ts mono" x="20" y="242">"typ":"at+jwt"</text></g>
+<g data-s="4"><text class="ts mid" x="351" y="144">4. payload: the claims</text><text class="ts mono" x="200" y="212">"iss":"https://id.worksphere.example"</text><text class="ts mono" x="200" y="227">"sub":"u_42", "aud":"https://api…"</text><text class="ts mono" x="200" y="242">"exp":1792571400, "scope":"projects:read"</text></g>
+<g data-s="5"><text class="ts mid" x="616" y="144">5. signature</text><text class="ts" x="546" y="212">64 bytes, ES256,</text><text class="ts" x="546" y="227">over header.payload</text></g>
+<g data-s="6" data-packet="none"><text class="tb" x="20" y="282">6. Neither token says whether Dana is still active right now.</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="none">The opaque token is 256 random bits, encoded as text. Anyone who reads it learns nothing except that a token exists.</li>
+  <li data-msg="lookup">Its meaning is a row at the issuer: user, client, scopes, expiry and status. Changing the row changes the token, immediately.</li>
+  <li data-msg="none">The JWT header names the algorithm, the key that signed it and the token type. The verifier compares these with its configuration.</li>
+  <li data-msg="none">The payload holds the claims, readable by anyone with the token. The API needs nothing else to know who and what.</li>
+  <li data-msg="none">The signature covers the header and payload bytes. It proves the issuer wrote them and nobody changed them since.</li>
+  <li data-msg="none">The claims were true when signed. Whether they are still true is a question only the issuer’s current state can answer.</li>
+</ol>
+<figcaption>The opaque token is a pointer; the JWT is a signed snapshot. A pointer always shows the current state and costs a lookup. A snapshot costs no lookup and can go stale.</figcaption>
+</figure>
+
+<h2 id="sessions-vs-tokens">Server-side sessions and self-contained tokens</h2>
+<p>This comparison is easy to frame badly. A server-side session is a <em>state model</em>: the facts live on the server and the client holds a reference. A self-contained token is a <em>credential format</em> that moves the facts into the credential. The two can be combined (the web app will keep its session and hold tokens inside it, as <x-ref to="spa-bff-server-rendered"></x-ref> explains), so the comparison is about where the facts live for a given client.</p>
+<table>
+<thead><tr><th></th><th>Server-side session (opaque reference)</th><th>Self-contained token (signed claims)</th></tr></thead>
+<tbody>
+<tr><th>Problem it solves</th><td>Remember an authenticated principal across requests, with the server as the source of truth</td><td>Let receivers validate a credential without contacting its issuer</td></tr>
+<tr><th>Where the facts live</th><td>A row in the server’s store</td><td>In the token, signed</td></tr>
+<tr><th>Validation</th><td>Look up the reference</td><td>Verify signature, check claims</td></tr>
+<tr><th>Ending it early</th><td>Change the row: effective on the next request</td><td>Not possible from the token alone; effective at expiry, or sooner only with extra state</td></tr>
+<tr><th>Account disabled</th><td>Next request, if the lookup reads account status (WorkSphere’s does)</td><td>At the token’s expiry, unless a revocation check is added</td></tr>
+<tr><th>Dependency per request</th><td>The store must be reachable</td><td>The cached public key must be present</td></tr>
+<tr><th>Who can read the facts</th><td>Only the server</td><td>Anyone holding the token</td></tr>
+<tr><th>Size on the wire</th><td>Tens of bytes</td><td>Hundreds of bytes to a few kilobytes</td></tr>
+<tr><th>Fits</th><td>One application or a few that share a store; strict revocation needs</td><td>Many independent verifiers, cross-organization verification, high request rates far from the issuer</td></tr>
+<tr><th>Misconception</th><td>“Sessions do not scale.” A keyed lookup in a shared store handles large loads</td><td>“Tokens are stateless.” Revocation, key sets and replay checks all bring state back</td></tr>
+</tbody>
+</table>
+<p>The consequential difference is the second-to-last row of ending early. A self-contained token is a promise the issuer made in the past, and promises cannot be taken back by the issuer alone. Every mechanism for early revocation (short lifetimes, revocation lists, introspection) is a way of adding back some of the server-side state the format removed. <x-ref to="refresh-and-revocation"></x-ref> compares them in full.</p>
+
+<div class="mcq predict" data-qid="what-a-token-is-p1" data-answer="d">
+<p class="mcq-q">Answer Nina before the next figure. Dana’s JWT access token was issued at 14:00 with a 15-minute lifetime. The API validates it locally with a cached key. Support disables Dana at 14:02. When does the API stop serving her requests?</p>
+<ol class="mcq-opts">
+<li data-key="a">At 14:02, because the identity provider stops signing for her.<span class="why">It stops signing new tokens. The existing token was signed at 14:00 and does not change.</span></li>
+<li data-key="b">At 14:12, when the API’s key cache refreshes.<span class="why">Refreshing the key set fetches the same public key. The token still verifies.</span></li>
+<li data-key="c">Never, because the signature remains valid forever.<span class="why">The signature remains valid, but the <code>exp</code> claim stops validation at 14:15.</span></li>
+<li data-key="d">At 14:15, when the token’s <code>exp</code> passes.<span class="why">Right. Nothing the API checks changed at 14:02. The window is the token’s remaining lifetime, here 13 minutes.</span></li>
+</ol>
+</div>
+
+<h2 id="validation">Stateful and stateless validation</h2>
+<p><b>Stateful validation</b> means the receiver consults state that can change after issuance: a session table, a token table, a revocation list. <b>Stateless validation</b> means the receiver decides from the token, its own configuration and the clock: signature, issuer, audience, expiry. Neither is a property of the token format alone. An opaque token forces stateful validation. A JWT allows stateless validation and can be validated statefully as well.</p>
+<p>Two forms of each are common for an API:</p>
+<ul>
+<li><b>Local validation</b>: the API verifies a self-contained token with a cached key and checks claims. No call to the issuer per request.</li>
+<li><dfn>Token introspection</dfn>: the API sends the token to the issuer’s introspection endpoint and receives its current status and metadata, as defined by RFC 7662. It works for opaque tokens and for JWTs, and it is the standard way for a resource server to learn whether a token is <em>currently</em> active.</li>
+</ul>
+<p>Play all four scenes. The first two are a normal request under each design. The last two are Nina’s question.</p>
+
+<script type="text/x-seq" data-id="fig-validate" data-title="Introspection and local validation, before and after an account is disabled" data-caption="Introspection answers with the issuer’s current state at the price of a call; local validation answers from a snapshot at no network cost. Caching introspection results moves the opaque design toward the JWT one: a cached “active” answer is stale for up to the cache lifetime." data-scenes="opq=Opaque, introspected|jwt=JWT, local check|opqd=Disabled user, opaque|jwtd=Disabled user, JWT">
+actors: Mobile app | API | Result cache* | id.worksphere.example
+[opqd jwtd] note id.worksphere.example : 14:02 support disables Dana {err} || The account is disabled at the identity provider. Her token from 14:00 is already on her phone. ## Dana’s account: disabled at 14:02
+[opq opqd] Mobile app -> API : Bearer EXAMPLE-op_Q7… @ opaque token || The app sends an opaque access token. The API cannot learn anything from its value.
+[jwt jwtd] Mobile app -> API : Bearer eyJhbGciOi… @ JWT || The app sends a signed JWT access token. The API can read and verify the claims itself.
+[opq opqd] API -> Result cache : cached answer for this token? @ cache lookup || The API keeps recent introspection answers, keyed by a hash of the token, for at most 60 seconds and never past <code>exp</code>.
+[opq opqd] Result cache --> API : miss @ miss || No answer from the last 60 seconds, so the API must ask the issuer.
+[opq opqd] API -> id.worksphere.example : POST /oauth2/introspect token=… @ POST /oauth2/introspect || The API authenticates as a client and sends the token. RFC 7662 requires the endpoint to demand some form of authorization.
+[opq] id.worksphere.example --> API : active: true, sub u_42 {ok} @ active: true || The issuer’s current answer, with the subject, client, scopes and expiry the API needs for authorization.
+[opq] API -> Result cache : store answer, 60 s @ store 60 s || Later requests with the same token skip the network until the entry expires.
+[opq] API --> Mobile app : 200 projects {ok} @ 200 || One network round trip on a miss, none on a hit.
+[opqd] id.worksphere.example --> API : active: false {ok} @ active: false || Disablement is visible on the first introspection after 14:02. A cached “active” answer would have delayed it by up to 60 s.
+[opqd] API --> Mobile app : 401 invalid_token {ok} @ 401 || Access ends within the cache lifetime of the disablement.
+[jwt jwtd] note API : verify ES256, check iss, aud, exp {ok} || A local computation with the cached public key and the clock. The identity provider is not contacted.
+[jwt] API --> Mobile app : 200 projects {ok} @ 200 || No network dependency per request. This is what Maya wanted.
+[jwtd] note API : the token has not changed: valid until 14:15 {err} || Every input to local validation is the same as at 14:00. The disablement happened somewhere the API does not look.
+[jwtd] API --> Mobile app : 200 projects until 14:15 {err} @ 200 until exp || Dana, or whoever has her phone, keeps API access for the token’s remaining lifetime.
+</script>
+
+<p>The introspection exchange on the wire, with fictional credentials. The path is whatever the identity provider’s metadata advertises; RFC 7662 does not fix it.</p>
+<pre data-lang="http" data-kind="trace" data-title="Introspecting an opaque access token (RFC 7662)">
+POST /oauth2/introspect HTTP/1.1
+Host: id.worksphere.example
+Authorization: Basic d3MtYXBpOkVYQU1QTEUtbm90LWEtc2VjcmV0
+Content-Type: application/x-www-form-urlencoded
+Accept: application/json
+
+token=EXAMPLE-op_Q7vM2xR8kLw0NOT-REAL-9fK2cT4hPz&amp;token_type_hint=access_token
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{"active":true,"sub":"u_42","client_id":"ws-mobile","scope":"projects:read projects:write",
+ "aud":"https://api.worksphere.example","iss":"https://id.worksphere.example",
+ "iat":1792570500,"exp":1792571400}
+
+# After 14:02, the same request returns only:
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"active":false}
+</pre>
+<ul>
+<li><span class="claim req">Requirement</span> The request is a POST with the token in the form body, so the token stays out of URLs. <code>token</code> is REQUIRED; <code>token_type_hint</code> is optional. The endpoint MUST require some form of authorization; here the API authenticates as client <code>ws-api</code> (the Basic credential decodes to <code>ws-api:EXAMPLE-not-a-secret</code>).</li>
+<li><span class="claim req">Requirement</span> <code>active</code> is the only REQUIRED member of the response. An inactive token gets no further detail, so the endpoint does not say whether a token is unknown, expired or revoked.</li>
+<li><span class="claim trade">Trade-off</span> RFC 7662 allows the resource server to cache responses and spells out the cost: a cache creates “a window during which a revoked token could be used”, a shorter timeout gives fresher information, and a response MUST NOT be cached beyond its <code>exp</code>.</li>
+<li><span class="claim bp">Best practice</span> The endpoint is a token oracle. RFC 7662 warns that an unprotected, unthrottled endpoint lets an attacker test guesses, so it is authenticated, rate-limited and never exposed to clients.</li>
+</ul>
+
+<h3 id="local-vs-introspection">Local validation or introspection</h3>
+<table>
+<thead><tr><th></th><th>Local validation (JWT)</th><th>Introspection (opaque or JWT)</th></tr></thead>
+<tbody>
+<tr><th>Network per request</th><td>None, after the key set is cached</td><td>One call on every cache miss</td></tr>
+<tr><th>Added latency</th><td>A signature check on CPU</td><td>One round trip to the issuer on a miss</td></tr>
+<tr><th>Freshness</th><td>As of issuance; changes reach the API at expiry</td><td>As of the call, or the cache lifetime</td></tr>
+<tr><th>Issuer outage</th><td>Known keys keep working; new keys cannot be fetched</td><td>Every miss fails; the API must fail closed or accept stale answers</td></tr>
+<tr><th>Load on the issuer</th><td>Key set fetches only</td><td>Proportional to request rate times miss rate</td></tr>
+<tr><th>What the API learns</th><td>Whatever the issuer put in the token</td><td>Current metadata, possibly more than the issuer would put in a token</td></tr>
+<tr><th>Credentials needed by the API</th><td>None (public keys)</td><td>A client credential for the introspection endpoint</td></tr>
+<tr><th>Privacy</th><td>Claims readable by the client and anything that logs the token</td><td>Token value reveals nothing</td></tr>
+</tbody>
+</table>
+<p>Local validation and introspection are not exclusive. A resource server can validate JWTs locally for most endpoints and introspect, or consult a short-lived revocation list, for a few high-risk ones. That combination is what WorkSphere adopts in Stage 5 (<x-ref to="refresh-and-revocation"></x-ref>), and its availability side, what to do when the issuer cannot be reached, is decided in <x-ref to="key-rotation"></x-ref>.</p>
+
+<div class="mcq" data-qid="what-a-token-is-q1" data-answer="b">
+<p class="mcq-q">An API introspects every opaque token and caches answers for 5 minutes. What is the worst-case delay between revoking a token at the issuer and the API rejecting it?</p>
+<ol class="mcq-opts">
+<li data-key="a">Zero, because introspection always returns current state.<span class="why">Only when the API asks. With a cache, it may not ask for up to 5 minutes.</span></li>
+<li data-key="b">About 5 minutes, the cache lifetime, or the token’s remaining lifetime if that is shorter.<span class="why">Right. A cached “active: true” answer is served until the entry expires, and RFC 7662 forbids caching it past <code>exp</code>.</span></li>
+<li data-key="c">The token’s full lifetime, as with a JWT.<span class="why">The cache bounds the delay. Only a cache longer than the token’s lifetime would behave like local validation.</span></li>
+<li data-key="d">It depends on the signing key rotation period.<span class="why">Opaque tokens are not verified with signing keys at all.</span></li>
+</ol>
+</div>
+
+<h2 id="opaque-vs-jwt">Opaque tokens and JWTs, side by side</h2>
+<table>
+<thead><tr><th></th><th>Opaque token</th><th>JWT (signed, JWS)</th></tr></thead>
+<tbody>
+<tr><th>Problem it solves</th><td>A credential that reveals nothing and can be changed or revoked at the issuer</td><td>A credential any holder of the public key can validate alone</td></tr>
+<tr><th>In common</th><td colspan="2">Both are bearer credentials; both need TLS, short lifetimes and redaction from logs; both are checked against audience and scope before use</td></tr>
+<tr><th>Validation</th><td>Lookup or introspection</td><td>Signature and claims; optionally introspection too</td></tr>
+<tr><th>Typical size</th><td>About 43 characters for 256 bits</td><td>About 800 to 1,500 characters for a modest claim set</td></tr>
+<tr><th>Revocation</th><td>Immediate, bounded by any cache</td><td>At expiry, unless extra state is checked</td></tr>
+<tr><th>Content visible to the client</th><td>Nothing</td><td>Every claim (encrypt as JWE if that matters)</td></tr>
+<tr><th>Issuer coupling</th><td>Every validation needs the issuer or its store</td><td>Validation needs only the key set</td></tr>
+<tr><th>Failure modes</th><td>Issuer outage stops the API; introspection endpoint abuse</td><td>Stale claims; algorithm and key confusion bugs; oversized tokens; claims leaking personal data</td></tr>
+<tr><th>Fits</th><td>Long-lived credentials that must be revocable (refresh tokens), low request rates, tokens leaving your control</td><td>High request rates, many verifiers, short lifetimes</td></tr>
+<tr><th>Misconception</th><td>“Opaque means legacy.” It is the default for many authorization servers</td><td>“JWT means encrypted” or “JWT means access token.” Neither is true</td></tr>
+</tbody>
+</table>
+<p>Two realistic choices show the conditions. A payments API at a bank, with a few hundred requests a second and a rule that a frozen account must stop immediately, uses opaque tokens and introspection: the latency is affordable and the revocation guarantee is the product. A content API serving millions of reads a second from many regions uses short-lived JWTs: a call to the issuer per read would cost more than the occasional stale minute.</p>
+
+<h2 id="cost">Size and validation cost, in numbers</h2>
+<p>Token size is easy to wave away and easy to compute. A JWT is Base64URL, so its length is about 4/3 of its header and claims, plus the signature. Every request carries it. Introspection cost is the request rate times the cache miss rate. The calculator puts WorkSphere’s expected numbers in; change them to match your own API.</p>
+
+<div class="widget" data-widget="token-cost">
+<h4>Opaque or JWT: bytes on the wire and calls to the issuer</h4>
+<p>Compares a 256-bit opaque token, introspected with a cache, against a signed JWT validated locally. The JWT header is assumed to be about 48 bytes.</p>
+<div class="controls">
+  <label>API requests per second<input type="number" name="rps" value="2000" min="1" max="1000000" step="1"></label>
+  <label>JWT claims, JSON bytes<input type="number" name="claims" value="600" min="50" max="8000" step="10"></label>
+  <label>Signature algorithm<select name="alg"><option value="43">HS256 (43 characters)</option><option value="86" selected>ES256 (86 characters)</option><option value="86.1">Ed25519 (86 characters)</option><option value="342">RS256, 2048-bit (342 characters)</option><option value="512">RS256, 3072-bit (512 characters)</option></select></label>
+  <label>Introspection round trip, ms<input type="number" name="lat" value="20" min="1" max="1000" step="1"></label>
+  <label>Introspection cache hit rate, %<input type="number" name="hit" value="90" min="0" max="100" step="1"></label>
+  <label>Introspection cache lifetime, s<input type="number" name="ttl" value="60" min="0" max="3600" step="5"></label>
+  <label>Access token lifetime, minutes<input type="number" name="life" value="15" min="1" max="1440" step="1"></label>
+</div>
+<dl class="results">
+  <div><dt>JWT length</dt><dd data-out="jwt">952 characters</dd></div>
+  <div><dt>Opaque token length</dt><dd data-out="opq">43 characters</dd></div>
+  <div><dt>Extra bytes a second with JWTs</dt><dd data-out="extra">1.82 MB</dd></div>
+  <div><dt>Extra bytes a day</dt><dd data-out="day">157 GB</dd></div>
+  <div><dt>Introspection calls a second</dt><dd data-out="calls">200</dd></div>
+  <div><dt>Average added latency, opaque</dt><dd data-out="avg">2 ms <small>(20 ms on a miss)</small></dd></div>
+  <div><dt>Worst-case delay after disable, JWT</dt><dd data-out="wjwt">15 min</dd></div>
+  <div><dt>Worst-case delay after disable, opaque</dt><dd data-out="wopq">60 s</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">The JWT design sends about 22 times more credential bytes per request and never calls the issuer. The opaque design adds 200 calls a second to the identity provider, which must be sized and kept available for them, and ends access 15 times sooner after an account is disabled.</p>
+</div>
+
+<p>Notes on the model. Header compression in HTTP/2 and HTTP/3 can reduce repeated header bytes on a long-lived connection, but implementations may decline to index credential headers, and mobile clients reconnect often, so treat the byte figures as an upper bound and measure. The latency average hides the tail: every miss pays the full round trip, and an identity provider under load makes the tail longer exactly when traffic peaks. CPU for local verification is not modeled; benchmark it on your servers rather than assuming.</p>
+<p>Token size has a second, harder limit. Servers and proxies cap request header size (limits of around 8 KB per header are common defaults, checked October 2026), and a token that grows with group memberships or permissions can cross it and fail in ways that look like network errors. <span class="claim bp">Best practice</span> Keep authorization data that grows (memberships, project grants) out of access tokens and look it up at the resource, which WorkSphere already does with its membership-scoped repositories from Part II.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Putting the user’s role in each workspace into the access token “to save a query”. The role then changes only when the token is reissued, the token grows with every workspace, and Part II’s fail-closed membership checks are bypassed by stale claims. Tokens should say who the caller is and what the client may do; the resource decides what that caller may do to this object, from current data.</p></div>
+
+<h2 id="decision">WorkSphere’s decision</h2>
+<p>Back to the team, with the calculator’s numbers and Nina’s answer written down: 13 minutes of continued access under local validation, at most a minute under cached introspection.</p>
+<div class="dialogue">
+<p data-who="Daniel">Keeping the lookup is the option we have not ruled out. Why not opaque tokens and introspection for everything?</p>
+<p data-who="Maya">200 calls a second to a component we have not run before, on the path of every mobile request, and the API goes down with it. For small reads, a few minutes of staleness is the better trade.</p>
+<p data-who="Nina">For access tokens, if they are short. Refresh tokens live for weeks. Those must be revocable at the identity provider, so they should be opaque and looked up there.</p>
+</div>
+
+<div class="note brief"><p><span class="label">Decision record: token formats for the mobile API.</span> <b>Context:</b> native mobile clients, about 2,000 requests a second at peak, more services planned, an identity provider to be introduced (<x-ch to="oauth2"></x-ch>) that will sign with ES256 keys published as a JWK Set (<x-ch to="keys-and-jwks"></x-ch>). <b>Decision:</b> access tokens for <code>https://api.worksphere.example</code> are signed JWTs (<code>iss</code> <code>https://id.worksphere.example</code>, <code>aud</code> the API, <code>kid</code> in the header) validated locally with a maintained library; initial lifetime 15 minutes. Refresh tokens are opaque and validated only by the identity provider at its token endpoint. The web app keeps its server-side session (ADR-001) and never sends tokens to the browser. Authorization data that changes stays out of tokens. <b>Alternatives:</b> opaque access tokens with introspection (rejected for the general API because of per-request dependency and load; kept as an option for a few high-value endpoints); JWT refresh tokens (rejected: long-lived and not revocable without state). <b>Consequences:</b> no per-request call to the identity provider; disablement reaches the API only at access token expiry, up to 15 minutes; tokens are readable by the app and must not carry data the user should not see. <b>Revisit when:</b> disablement or theft must end API access faster than the token lifetime (this happens in Stage 5); an endpoint’s risk justifies introspection; token size causes header limits to be hit; a verifier cannot validate ES256.</p></div>
+
+<p>This decision is conditional. With a single API service colocated with the identity provider, low request rates, or a strict requirement for immediate revocation of all access, opaque access tokens with introspection would be the better choice, and the extra round trip would be the price of the guarantee. Choosing JWTs here is not choosing the newer technology; it is choosing staleness bounded by 15 minutes over a dependency on every request, with a documented trigger to revisit.</p>
+
+<div class="dtree">
+<h4>Opaque or self-contained access tokens for an API</h4>
+<script type="application/json">{"start":"a","nodes":{
+"a":{"q":"Must every access end within seconds of revocation, for all endpoints?","opts":[["Yes","r1"],["No, minutes are acceptable for most endpoints","b"]]},
+"b":{"q":"Do several services, or parties you do not operate, need to validate the token?","opts":[["Yes","r2"],["No, one service validates","c"]]},
+"c":{"q":"Can that service reach the issuer cheaply and reliably on every request?","opts":[["Yes, low rate and colocated","r1"],["No, high rate or remote","r2"]]},
+"r1":{"r":"Opaque tokens with introspection","body":"<p>The issuer stays the source of truth on every request. Size and secure the introspection endpoint, cache answers for at most the delay you can accept, and decide in advance whether to fail closed when the issuer is down.</p>"},
+"r2":{"r":"Signed JWTs, validated locally, short-lived","body":"<p>Fix algorithm, issuer and audience in configuration; cache the JWK Set; keep lifetimes short. Add introspection or a revocation list only for the endpoints that need faster revocation. Keep refresh tokens opaque.</p>"}}}</script>
+<p class="dt-static">If every access must end within seconds, or a single service can cheaply reach the issuer on every request, use opaque tokens with introspection. Otherwise use short-lived signed JWTs validated locally, adding introspection or a revocation list for the few endpoints that need faster revocation.</p>
+</div>
+
+<div class="exercise" data-best="a">
+<h4>The billing service’s tokens</h4>
+<p>Constraints: in Stage 10 a billing service will handle about 5 requests a second: viewing invoices, changing payment details, canceling subscriptions. An enterprise customer requires that a disabled administrator cannot change payment details even one minute after being disabled. The rest of the API keeps the JWT design. The identity provider runs in the same region as billing.</p>
+<ol class="ex-options">
+<li data-key="a">Billing validates the JWT locally and also introspects it before payment changes, with no result caching for those operations.<div class="ex-note">Meets the requirement where it applies: a disabled admin is caught on the first payment change. At 5 requests a second the extra calls are negligible. Billing needs an introspection client credential and must fail closed when the identity provider is down for those operations.</div></li>
+<li data-key="b">Shorten all access tokens to 1 minute.<div class="ex-note">Still allows up to a minute, so it does not meet a “not even one minute” requirement, and it multiplies refresh traffic for every mobile client to fix one service’s endpoints.</div></li>
+<li data-key="c">Keep local validation and rely on the 15-minute expiry.<div class="ex-note">Fails the stated requirement by up to 15 minutes. Acceptable for invoices, not for payment changes.</div></li>
+<li data-key="d">Switch the whole API to opaque tokens.<div class="ex-note">Meets the requirement but adds introspection load and an availability dependency to every mobile read, to solve a problem of a few endpoints.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: A</h5>
+<p>Freshness is bought where it is required, at a request rate where its cost is trivial. The token format stays the same; the validation mode changes per operation. This is the pattern WorkSphere adopts in Stage 10.</p>
+<h5>When this changes</h5>
+<p>If many endpoints across services need near-immediate revocation, a pushed revocation list (Stage 5) is cheaper than introspection everywhere. If billing grew to thousands of requests a second, introspection would need caching, and the requirement would have to be renegotiated or met another way.</p>
+<h5>Common interview mistakes</h5>
+<p>Treating token format and validation mode as the same decision; answering “use short tokens” to a requirement stated in seconds; forgetting that introspection makes the identity provider a dependency that must fail closed for the operations it protects.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I’d keep JWT access tokens for the bulk of the API and add introspection only on the operations that need current state, like payment changes, uncached. That meets the revocation requirement where it matters without putting the identity provider on the path of every read. Refresh tokens stay opaque so they can be revoked centrally.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="what-a-token-is-q2" data-answer="c">
+<p class="mcq-q">Which statement about opaque tokens and JWTs is correct?</p>
+<ol class="mcq-opts">
+<li data-key="a">JWTs are more secure than opaque tokens because they are signed.<span class="why">An opaque token needs no signature: forging one means guessing 256 random bits that the issuer will find in its table. Security depends on the whole design, not on the presence of a signature.</span></li>
+<li data-key="b">Opaque tokens cannot be used with OAuth 2.0.<span class="why">OAuth 2.0 does not prescribe an access token format, and opaque tokens are common. Introspection exists for them.</span></li>
+<li data-key="c">The main trade is revocation and privacy (opaque) against independence from the issuer at validation time (JWT).<span class="why">Right. Size, latency and availability follow from that trade.</span></li>
+<li data-key="d">A JWT access token can be revoked by deleting it from the client.<span class="why">Deleting it from one client does nothing to copies elsewhere, and the API never knew which copy it was.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="sessions"></x-ref>: the opaque reference WorkSphere already runs for the web, and why the web keeps it.</li>
+<li><x-ref to="keys-and-jwks"></x-ref>: the keys and cached key set that local validation depends on.</li>
+<li><x-ref to="jwt-jws-jwe"></x-ref>: the structure of the JWT chosen here, its claims and the validation failures to test.</li>
+<li><x-ref to="oauth2"></x-ref>: the protocol that issues these tokens to the mobile app.</li>
+<li><x-ref to="access-id-refresh-tokens"></x-ref>: access tokens, ID tokens and refresh tokens compared.</li>
+<li><x-ref to="refresh-and-revocation"></x-ref>: shortening the 13-minute window: rotation, revocation lists and introspection compared.</li>
+<li><x-ref to="sender-constrained-tokens"></x-ref>: making a copied token useless without the device’s key.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A bearer token works for whoever holds it. Lifetime, redaction and, later, sender-constraining are the controls.</li>
+<li>An opaque token is a pointer to the issuer’s state; a self-contained token is a signed snapshot of it. JWT is one format for the second.</li>
+<li>Stateful validation sees current state at the cost of a lookup; stateless validation costs nothing per request and sees issuance-time state.</li>
+<li>Introspection (RFC 7662) is the standard lookup for resource servers. Caching its answers re-creates a staleness window, bounded by the cache lifetime and <code>exp</code>.</li>
+<li>Compute size and call volume before choosing: credential bytes per request and calls to the issuer per second are both easy to estimate.</li>
+<li>Keep changing authorization data out of tokens and check it at the resource.</li>
+<li>WorkSphere: JWT access tokens validated locally, opaque refresh tokens at the identity provider, the web session unchanged, and a written trigger to revisit when disablement must act faster than 15 minutes.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Maya says JWTs make the API stateless. Name three kinds of state the API still depends on.</summary><p>The cached JWK Set (and the fact that it must be refreshed when keys change); the clock, for <code>exp</code> and <code>nbf</code>; and, as soon as revocation matters, a revocation list or introspection results. Authorization data such as memberships also remains server-side state, by design.</p></details>
+<details><summary>Why is a 256-bit opaque token not forgeable even though it has no signature?</summary><p>Forging it would mean producing a value that exists in the issuer’s token table. With 256 random bits there are far too many possible values to guess any live one, so the table lookup itself is the integrity check. A signature is needed only when the receiver cannot look the token up.</p></details>
+<details><summary>An API caches introspection answers for 10 minutes, and its access tokens live for 5 minutes. What is the effective caching, and why?</summary><p>At most 5 minutes per token. RFC 7662 says a response must not be cached beyond its <code>exp</code>, so each cached entry ends when its token does. A 10-minute setting changes nothing except for tokens without <code>exp</code>.</p></details>
+<details><summary>Why are WorkSphere’s refresh tokens opaque when its access tokens are JWTs?</summary><p>Refresh tokens live for weeks and are presented only to the identity provider, which holds the state anyway. Opaque values let it revoke them instantly and reveal nothing if leaked. Access tokens are presented to the API thousands of times a second and live minutes, so local validation is worth their staleness.</p></details>
+<details><summary>A token leaks into a crash dashboard and is found 10 minutes later. Under WorkSphere’s design, what can be done immediately, and what cannot?</summary><p>The refresh token family and the user’s sessions can be revoked at the identity provider immediately, which stops new access tokens. The leaked access token itself keeps working at the API until its <code>exp</code>, up to 15 minutes from issuance, because the API validates it locally. Stage 5 shortens that window and adds a revocation list for high-risk endpoints.</p></details>
+<details><summary>Is “opaque versus JWT” the same decision as “introspection versus local validation”?</summary><p>No. Format and validation mode are related but separate. Opaque tokens require a lookup, but JWTs can be validated locally, introspected, or both depending on the endpoint. The billing exercise uses the same JWT with two validation modes.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Justin Richer (editor), <a href="https://www.rfc-editor.org/rfc/rfc7662">RFC 7662: OAuth 2.0 Token Introspection</a>, October 2015. Request and response members, authorization of callers, caching and token scanning considerations.</li>
+<li>Michael B. Jones and Dick Hardt, <a href="https://www.rfc-editor.org/rfc/rfc6750">RFC 6750: The OAuth 2.0 Authorization Framework: Bearer Token Usage</a>, October 2012. Definition of a bearer token, header usage, threats.</li>
+<li>Vittorio Bertocci, <a href="https://www.rfc-editor.org/rfc/rfc9068">RFC 9068: JSON Web Token (JWT) Profile for OAuth 2.0 Access Tokens</a>, October 2021. The <code>at+jwt</code> type and required claims.</li>
+<li>Michael B. Jones, John Bradley and Nat Sakimura, <a href="https://www.rfc-editor.org/rfc/rfc7519">RFC 7519: JSON Web Token (JWT)</a>, May 2015.</li>
+<li>Michael B. Jones, John Bradley and Nat Sakimura, <a href="https://www.rfc-editor.org/rfc/rfc7515">RFC 7515: JSON Web Signature (JWS)</a>, May 2015. Compact serialization.</li>
+<li>IETF, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025. Token leakage, replay and sender-constraining.</li>
+</ol></section>

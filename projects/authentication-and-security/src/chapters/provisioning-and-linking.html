@@ -1,0 +1,415 @@
+<!--meta
+{ "description": "Matching federated identities to accounts without takeovers, provisioning at first sign-in, SCIM 2.0 users and groups with real traces, deprovisioning that revokes sessions and refresh tokens, group-to-role mapping, break-glass accounts, and adding SSO without breaking local accounts.",
+  "lede": "Chapter 20 proved who a federated user is. This chapter decides which WorkSphere account that is, creates accounts and memberships safely, and makes sure that when Acme lets someone go, WorkSphere finds out within minutes and the person’s sessions and refresh tokens stop working. Along the way it closes the account takeover that comes from trusting an email claim.",
+  "stage": "stage 4",
+  "updated": "2026-10-27" }
+-->
+
+<h2 id="why">Who is this, in our database?</h2>
+<p>The broker from <x-ref to="enterprise-sso"></x-ref> now accepts a valid assertion from Acme that says “NameID <code>acme-7f3a91</code>, email <code>dana@acme.example</code>”. The apps need a WorkSphere user ID, because memberships, project grants and audit events all hang off one. Three facts make that mapping harder than it looks.</p>
+<ul>
+<li><b>Some Acme employees already have WorkSphere accounts.</b> During the trial, Priya and eleven colleagues signed up with passwords, using their <code>@acme.example</code> addresses. Their projects, comments and grants belong to those accounts.</li>
+<li><b>Some people belong to several organizations.</b> Dana is an admin in Studio North, where she signs in with a password and TOTP, and a member at Acme on a freelance contract. ADR-001A made users global with per-workspace memberships, so “Dana at Acme” and “Dana at Studio North” are one user, <code>u_42</code>.</li>
+<li><b>Every customer IdP is a different authority.</b> Acme can speak for <code>acme.example</code>. Nothing makes it, or any other customer’s IdP, an authority on a <code>studio-north.example</code> address.</li>
+</ul>
+<div class="dialogue">
+<p data-who="Maya">The assertion has an email. We look the user up by email and we are done.</p>
+<p data-who="Nina">Then anyone who can make an IdP say “dana@studio-north.example” is Dana. Who can configure an IdP connection?</p>
+<p data-who="Leo">Any workspace owner on the Business plan. It is a self-service setting.</p>
+<p data-who="Nina">So Eve can.</p>
+</div>
+<p>The requirement from <x-ch to="enterprise-sso"></x-ch> also has a second half that the broker alone does not meet. Acme’s contract now reads: access must end within one hour after an account is disabled in Acme’s IdP. A federated login only checks the customer’s IdP when someone signs in. Dana’s web session and her phone’s refresh token from this morning will not ask Acme anything for days.</p>
+
+<h2 id="linking">Account linking rules</h2>
+<p><dfn>Account linking</dfn> is the decision that an external identity, such as a subject at a customer’s IdP, and a WorkSphere account belong to the same person, recorded so that later logins through that identity reach that account. A wrong link is an account takeover with a valid signature on it, so the rules are strict and written down.</p>
+<ol>
+<li><b>The key is the connection plus the IdP’s stable subject.</b> For SAML that is the connection ID and a persistent NameID; for OIDC, the pinned issuer and <code>sub</code>. OpenID Connect Core says it plainly: <code>iss</code> and <code>sub</code> together are the only claims a relying party can rely on as a stable identifier, and claims such as <code>email</code> MUST NOT be used as unique identifiers, because an issuer may reassign an address to a different person over time. The same reasoning applies to SAML email attributes.</li>
+<li><b>A connection may only vouch for addresses in its workspace’s verified domains.</b> Acme’s connection can sign in <code>@acme.example</code> addresses and nothing else. A response that names any other domain is refused, whatever its signature.</li>
+<li><b>An existing local account is never linked automatically.</b> If a first federated login finds a local account with a matching verified address, the user must also prove control of that account (its password and second factor) in the same flow and confirm the link. Only then is the link written.</li>
+<li><b>Links are audited and reversible.</b> Creating or removing a link writes an audit event and notifies the account’s address. A workspace owner can see which members are linked to the connection; WorkSphere support can unlink, with a ticket.</li>
+</ol>
+<pre data-lang="sql" data-kind="illustrative" data-title="identity store: external identities">
+CREATE TABLE external_identities (
+  connection_id    text NOT NULL REFERENCES connections(id),   -- 'acme-saml', 'globex-oidc'
+  external_subject text NOT NULL,                              -- persistent NameID or OIDC sub
+  user_id          text NOT NULL REFERENCES users(id),
+  linked_at        timestamptz NOT NULL,
+  linked_how       text NOT NULL CHECK (linked_how IN ('jit', 'scim', 'confirmed_link')),
+  PRIMARY KEY (connection_id, external_subject)                -- ✓ the only lookup key for a federated login
+);
+-- users.email stays profile data and the address for notifications. It is never the join key.
+</pre>
+
+<h3 id="takeover">The email-claim takeover</h3>
+<p>Eve owns a WorkSphere workspace, Mallory Ltd, on a plan that lets owners configure SSO. She points it at an OIDC provider she runs herself at <code>idp.mallory.example</code>, where she can create any user with any email address, and she creates one with Dana’s Studio North address. Step through the vulnerable broker, then the one with WorkSphere’s rules.</p>
+
+<script type="text/x-seq" data-id="fig-takeover" data-title="Account takeover through an unverified email claim" data-caption="The attacker never touches Dana’s password, TOTP or IdP. The vulnerable broker hands over the account because it joined on a value that Eve’s IdP was free to invent. The defended broker never asks which account has this email: it asks whether this connection may speak for this domain." data-scenes="vuln=Auto-link on email|safe=Verified-domain policy">
+actors: Eve’s browser | id.worksphere.example | idp.mallory.example | Identity store*
+note idp.mallory.example : user e1, email dana@studio-north.example {err} || Eve’s own IdP lets her type any address and mark it verified. Nothing checks that she controls the mailbox. ## Eve’s IdP: e1 = dana@studio-north.example
+Eve’s browser -> id.worksphere.example : sign in to Mallory Ltd (SSO) @ SSO: Mallory Ltd || Eve starts a login through her workspace’s connection, which WorkSphere set up for her in self-service.
+id.worksphere.example --> Eve’s browser : 302 Mallory /authorize @ 302 to Mallory IdP || A correct OIDC request with state, nonce and PKCE. Every protocol check in this figure passes.
+Eve’s browser -> idp.mallory.example : GET /authorize @ GET /authorize || Eve signs in as e1 at her own provider, which has no reason to refuse her.
+idp.mallory.example --> Eve’s browser : 302 callback?code @ code || A real authorization code for the broker, bound to the broker’s state and PKCE challenge.
+Eve’s browser -> id.worksphere.example : GET /callback?code&state @ callback || The broker matches state and redeems the code at Mallory’s token endpoint.
+idp.mallory.example --> id.worksphere.example : ID token: sub e1, email Dana’s @ ID token || Signed with Mallory’s registered key, right issuer, right audience, right nonce. It is a valid token in which Eve’s IdP asserts an address.
+[vuln] id.worksphere.example -> Identity store : find user by email {err} @ find by email || The first draft from Chapter 20: <code>upsertByEmail</code>. It finds Dana’s user <code>u_42</code>, which has the same verified address.
+[vuln] note id.worksphere.example : link (mallory, e1) → u_42 {err} || A permanent link is written. From now on, every login through Eve’s connection is Dana. ## Link: (mallory, e1) → u_42 (Dana)
+[vuln] id.worksphere.example --> Eve’s browser : signed in as Dana {err} @ session as u_42 || Studio North has no SSO policy, so Eve reaches Dana’s admin role there, the client brief in <code>p_19</code> and the Globex launch site <code>p_31</code>.
+[safe] note id.worksphere.example : studio-north.example not verified here {ok} || Mallory Ltd has verified only <code>mallory.example</code>. Its connection may not speak for any other domain, so the response is refused before any account lookup.
+[safe] id.worksphere.example -> Identity store : audit: refused cross-domain claim @ audit event || The event names the connection, the asserted domain and the request ID. Repeated refusals from one connection raise a security alert.
+[safe] id.worksphere.example --> Eve’s browser : 403 sign-in refused {ok} @ 403 refused || No user is created, nothing is linked, and Dana’s account is untouched. ## Link: none; Dana’s account: unchanged
+</script>
+
+<ol>
+<li><b>Vulnerable assumption.</b> “The IdP verified the email, so the email identifies the account.” Each IdP can only be trusted about the identities it is authoritative for, and an email claim, even one marked <code>email_verified</code>, is only as good as the issuer’s verification process.</li>
+<li><b>Preconditions and attacker capability.</b> A broker that links or looks up users by email across connections, and an attacker who controls any trusted IdP: their own self-service connection, a compromised customer IdP, or a multi-tenant cloud IdP that lets users set their own email attribute.</li>
+<li><b>Demonstration.</b> The <i>Auto-link on email</i> scene above, using fictional resources only.</li>
+<li><b>Impact.</b> Full takeover of any account whose address is known, without any of the victim’s credentials, and a persistent link that survives password resets.</li>
+<li><b>How to test.</b> In staging, configure a test connection on a test workspace with one verified domain. Send assertions naming an address in another verified workspace, an unverified domain, a different case (<code>DANA@studio-north.example</code>), and a Unicode lookalike. Each must be refused with no lookup by email. Also assert that a second connection cannot reach users linked to the first.</li>
+<li><b>Prevention.</b> <span class="claim bp">Best practice</span> Key links on (connection, subject); restrict each connection to its verified domains; never auto-link to an existing local account; normalize and compare domains exactly after verification.</li>
+<li><b>Detection and response.</b> Alert on refused cross-domain claims and on links created for users who already have links elsewhere. On a confirmed abuse: remove the link, revoke the victim’s sessions and refresh tokens, disable the attacker’s connection and workspace, and notify the victim.</li>
+<li><b>Residual risk.</b> A customer’s IdP is authoritative for its own domain, so a compromised Acme IdP can still sign in as any Acme user to Acme’s workspace. That is federation working as designed; the blast radius is one workspace, and Acme’s own security owns it.</li>
+</ol>
+
+<aside class="sn"><b>The same bug, at a large provider</b><p>In June 2023 Descope disclosed “nOAuth”: applications using a large multi-tenant cloud IdP for “sign in with” buttons merged accounts on the email claim, while that provider let tenant administrators set a user’s email attribute without verifying it. The applications were the ones at fault, and the fix was the one above: key on the provider’s stable subject and tenant, and never on an email address.</p></aside>
+
+<div class="mcq" data-qid="provisioning-and-linking-q1" data-answer="b">
+<p class="mcq-q">Acme renames an employee’s address from <code>j.doe@acme.example</code> to <code>jane.doe@acme.example</code>. A year later it gives <code>j.doe@acme.example</code> to a new hire. Which design gives the new hire a fresh account instead of Jane’s?</p>
+<ol class="mcq-opts">
+<li data-key="a">Look users up by email, but only if <code>email_verified</code> is true.<span class="why">The new hire’s address is verified too. Verification proves current control of a mailbox, not that it is the same person as last year.</span></li>
+<li data-key="b">Key the link on the connection plus the persistent NameID, which Acme never reassigns.<span class="why">Right. Jane keeps her NameID through the rename; the new hire gets a new one and therefore a new account. Email becomes a profile attribute that can change freely.</span></li>
+<li data-key="c">Look users up by email and display name together.<span class="why">Two mutable values are not one stable one. Names collide and change too.</span></li>
+<li data-key="d">Use a <code>transient</code> NameID so that each login is independent.<span class="why">A transient identifier changes every session and cannot key an account at all. Every login would look like a new person.</span></li>
+</ol>
+</div>
+
+<h2 id="jit">Provisioning at first sign-in, and linking an existing account</h2>
+<p><dfn>JIT provisioning</dfn> creates the WorkSphere user and the workspace membership at the moment of a person’s first successful federated login, from the attributes in the assertion or ID token, instead of in advance. It needs nothing from the customer beyond the SSO connection, which is why it is how most enterprise SSO starts. The three scenes show a first login, a first login for someone who already has a local account, and a login for someone SCIM created in advance.</p>
+
+<script type="text/x-seq" data-id="fig-jit" data-title="First federated login: JIT, confirmed link, or pre-provisioned" data-caption="All three scenes start with the same valid assertion. What differs is what the identity store already holds, and in none of them does the email address decide which account is used." data-scenes="jit=New employee (JIT)|link=Existing local account|scim=Created by SCIM">
+actors: Browser | id.worksphere.example | Acme IdP | Identity store*
+Browser -> id.worksphere.example : sign in with an @acme.example address @ sign in || The address routes to Acme’s connection because <code>acme.example</code> is a verified domain of <code>w_acme</code>.
+id.worksphere.example --> Browser : 302 Acme with AuthnRequest @ AuthnRequest || The SP-initiated flow traced in Chapter 20, with a pending request ID for this browser.
+Browser -> Acme IdP : GET /sso?SAMLRequest @ AuthnRequest || The person signs in at Acme with Acme’s password policy and second factor.
+Acme IdP --> Browser : POST signed Response @ SAMLResponse || A persistent NameID, an email attribute and a groups attribute, inside a signed assertion.
+Browser -> id.worksphere.example : POST /saml/acme/acs @ POST SAMLResponse || The broker runs every check from the assertion checker in Chapter 20 before it looks at the identity store.
+id.worksphere.example -> Identity store : find (acme-saml, NameID) @ find link || The only lookup a federated login makes: connection plus external subject.
+[jit] Identity store --> id.worksphere.example : no link, no account @ not found || A new Acme employee who has never used WorkSphere. ## Store: nothing for this person
+[jit] id.worksphere.example -> Identity store : create user, link, member of w_acme {ok} @ create + link || User <code>u_301</code>, link <code>linked_how=jit</code>, membership in <code>w_acme</code> with the default role <code>member</code>. Groups are mapped only if Acme configured a mapping. ## Store: u_301 linked, member of w_acme
+[jit] id.worksphere.example --> Browser : signed in as a member {ok} @ code for ws-web || The OIDC flow to the web app completes. The new member sees workspace-visible projects and nothing private.
+[link] Identity store --> id.worksphere.example : no link; local account u_7 matches @ u_7 matches || Priya signed up with a password during the trial. Her verified address is in Acme’s verified domain. ## Store: u_7 (local), no link
+[link] note id.worksphere.example : do not link yet {ok} || A matching address is a reason to ask, not a reason to merge. The broker holds the validated assertion in the login transaction for five minutes.
+[link] id.worksphere.example --> Browser : confirm: sign in to your account @ confirm existing account || “An account with this address exists. Sign in to it to connect it to Acme’s single sign-on.”
+[link] Browser -> id.worksphere.example : password + TOTP for u_7 @ prove u_7 || Priya proves control of the old account in the same browser flow. A second person cannot complete this step for her.
+[link] id.worksphere.example -> Identity store : link (acme-saml, NameID) → u_7 {ok} @ write link || <code>linked_how=confirmed_link</code>, an audit event, and an email to Priya’s address. Her projects and grants are untouched. ## Store: u_7 linked to Acme
+[link] id.worksphere.example --> Browser : signed in, one account {ok} @ code for ws-web || From now on Priya signs in through Acme. Her old password can be removed once SSO is required.
+[scim] Identity store --> id.worksphere.example : link found: u_302, created by SCIM @ link found || Acme’s IdP pushed this user over SCIM at 08:00, before the person ever signed in. ## Store: u_302 linked (scim), admin of w_acme
+[scim] id.worksphere.example --> Browser : signed in with mapped role {ok} @ code for ws-web || The role came from Acme’s group mapping when SCIM added the user to a group, not from this assertion.
+</script>
+
+<p>JIT has two limits that decide whether a customer also needs SCIM. <b>It cannot remove anyone.</b> A person who never signs in again is never seen again, and a person who leaves keeps whatever sessions and refresh tokens they had. <b>It knows only what one login says.</b> The broker learns about a role change or a team move only at the next sign-in, and it cannot list who should have access before people arrive. For a ten-person customer that is often acceptable. For Acme’s one-hour requirement it is not.</p>
+<table>
+<thead><tr><th></th><th>Manual (workspace admin)</th><th>JIT at first sign-in</th><th>SCIM from the customer’s IdP</th></tr></thead>
+<tbody>
+<tr><th>Creates accounts</th><td>By invitation</td><td>At first login, from assertion attributes</td><td>In advance, from the directory</td></tr>
+<tr><th>Removes access</th><td>When someone remembers</td><td>Never; access ends when sessions and refresh tokens expire</td><td>When the IdP pushes <code>active=false</code>, typically minutes</td></tr>
+<tr><th>Role changes</th><td>By hand</td><td>At the next sign-in, if attributes are mapped</td><td>When group membership changes</td></tr>
+<tr><th>Customer effort</th><td>None</td><td>The SSO connection only</td><td>A SCIM app and token in their IdP</td></tr>
+<tr><th>WorkSphere effort</th><td>Admin pages</td><td>Mapping code in the broker</td><td>A SCIM endpoint, idempotent handlers, monitoring</td></tr>
+<tr><th>Fits</th><td>Small teams without an IdP</td><td>SSO customers with relaxed offboarding</td><td>Customers with deadlines for leavers</td></tr>
+</tbody>
+</table>
+<p>They complement each other rather than compete: Acme uses SCIM for its lifecycle and JIT as a fallback for anyone SCIM has not reached yet, and Studio North stays with invitations.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Granting <code>admin</code> to the first user who signs in through a new connection, “because someone has to manage the workspace”. The workspace already has an owner, the person who configured the connection. The first person through the door is whoever clicked first, which is how a misconfigured connection becomes an admin account for an intern.</p></div>
+
+<h2 id="scim">SCIM 2.0: telling WorkSphere about joiners and leavers</h2>
+<p><dfn>SCIM</dfn> (System for Cross-domain Identity Management) 2.0 is an IETF standard, published in September 2015 as RFC 7642 (concepts and requirements), RFC 7643 (core schema) and RFC 7644 (protocol), that lets an identity provider create, update and deactivate users and groups in another system over a REST API with JSON bodies. The customer’s IdP is the SCIM client; WorkSphere is the SCIM service provider. The vocabulary is small:</p>
+<ul>
+<li><b>Resources.</b> <code>/Users</code> and <code>/Groups</code>, with core schemas for users and groups (each identified by a URN, visible in the trace below), plus an optional enterprise extension for department, manager and employee number.</li>
+<li><b>Identifiers.</b> <code>id</code> is issued by the service provider and is stable and non-reassignable; the client must not set it. <code>externalId</code> is the client’s own identifier. <code>userName</code> must be unique across the service provider’s users.</li>
+<li><b>Operations.</b> <code>POST</code> creates, <code>GET</code> reads and filters (<code>filter=userName eq "…"</code>), <code>PUT</code> replaces, <code>PATCH</code> applies <code>add</code>, <code>remove</code> and <code>replace</code> operations, <code>DELETE</code> removes. The media type is <code>application/scim+json</code>.</li>
+<li><b>The lifecycle flag.</b> <code>active</code> is a Boolean for the user’s administrative status, and RFC 7643 leaves its definitive meaning to the service provider. Most IdPs deactivate a leaver with <code>PATCH</code> <code>active=false</code> rather than deleting them, so WorkSphere must decide, and document, what <code>false</code> does.</li>
+<li><b>Authentication.</b> SCIM does not define its own. RFC 7644 relies on TLS and standard HTTP authentication, and names OAuth bearer tokens as an option. WorkSphere issues one long random bearer token per workspace connection, shows it once, stores only its hash, and accepts it only on <code>/scim/v2</code> for that workspace.</li>
+</ul>
+<p>WorkSphere’s SCIM endpoint is part of <code>api.worksphere.example</code>, not the IdP. Users, memberships and roles are WorkSphere data in PostgreSQL; the SCIM handler writes them there and calls the IdP’s admin API for the things only the IdP holds, which are refresh token families and the external identity links.</p>
+<p>Acme’s IdP pre-provisions a new hire, then later deactivates a leaver. The values are fictional.</p>
+<pre data-lang="http" data-kind="trace" data-title="SCIM: create a user, find a user, deactivate a user">
+POST /scim/v2/Users HTTP/1.1
+Host: api.worksphere.example
+Authorization: Bearer EXAMPLE-scim-w_acme-not-a-real-token
+Content-Type: application/scim+json
+
+{ "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+  "externalId": "acme-5e10c2",
+  "userName": "sam.rivera@acme.example",
+  "name": { "givenName": "Sam", "familyName": "Rivera" },
+  "emails": [{ "value": "sam.rivera@acme.example", "primary": true }],
+  "active": true }
+
+HTTP/1.1 201 Created
+Content-Type: application/scim+json
+Location: https://api.worksphere.example/scim/v2/Users/2819c223-7f76-453a-919d-413861904646
+
+{ "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+  "id": "2819c223-7f76-453a-919d-413861904646",
+  "externalId": "acme-5e10c2", "userName": "sam.rivera@acme.example", "active": true,
+  "meta": { "resourceType": "User", "version": "W/\"1\"" } }
+
+GET /scim/v2/Users?filter=userName%20eq%20%22dana%40acme.example%22 HTTP/1.1
+Host: api.worksphere.example
+Authorization: Bearer EXAMPLE-scim-w_acme-not-a-real-token
+
+HTTP/1.1 200 OK
+Content-Type: application/scim+json
+
+{ "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"], "totalResults": 1,
+  "Resources": [{ "id": "7d2a91f0-3c1e-4b8e-9a51-0c5f2e7b1a44", "userName": "dana@acme.example", "active": true }] }
+
+PATCH /scim/v2/Users/7d2a91f0-3c1e-4b8e-9a51-0c5f2e7b1a44 HTTP/1.1
+Host: api.worksphere.example
+Authorization: Bearer EXAMPLE-scim-w_acme-not-a-real-token
+Content-Type: application/scim+json
+
+{ "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+  "Operations": [{ "op": "replace", "path": "active", "value": false }] }
+
+HTTP/1.1 200 OK
+Content-Type: application/scim+json
+
+{ "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+  "id": "7d2a91f0-3c1e-4b8e-9a51-0c5f2e7b1a44", "userName": "dana@acme.example", "active": false }
+</pre>
+<p>Three details from the trace. The SCIM <code>id</code> is WorkSphere’s, scoped to the Acme connection, and maps to WorkSphere user <code>u_42</code> internally; WorkSphere never exposes its global user ID to a customer’s IdP, because Dana is also a Studio North user. The <code>PATCH</code> succeeds with <code>200</code> and the resource (RFC 7644 also allows <code>204 No Content</code>). And Acme’s IdP retries when WorkSphere answers with a 5xx or times out, so the handler must be idempotent: deactivating an inactive user succeeds and changes nothing.</p>
+
+<div class="mcq" data-qid="provisioning-and-linking-q2" data-answer="c">
+<p class="mcq-q">Globex has SSO with JIT provisioning but has not enabled SCIM. Omar leaves Globex at 10:00 and Globex IT disables his account at Globex’s IdP. His WorkSphere web session was created at 09:00. When does his WorkSphere access end?</p>
+<ol class="mcq-opts">
+<li data-key="a">At 10:00, because his IdP account is disabled.<span class="why">WorkSphere does not hear about it. A federated IdP is consulted at sign-in, not on every request.</span></li>
+<li data-key="b">When his ID token expires, five minutes after login.<span class="why">The ID token is consumed once at login. The web app’s session, not the ID token, keeps him signed in.</span></li>
+<li data-key="c">When his WorkSphere session or refresh token next requires a sign-in at Globex, which may be days later.<span class="why">Right. Without SCIM, the next contact with Globex’s IdP is the next interactive sign-in, so access ends at the session’s idle or absolute timeout, or the refresh token family’s lifetime on the phone. That is the gap SCIM exists to close.</span></li>
+<li data-key="d">Never, until a Globex admin removes him in WorkSphere.<span class="why">Sessions do expire, so it is not never. But it is far longer than one day, which is why manual removal or SCIM is needed.</span></li>
+</ol>
+</div>
+
+<h2 id="deprovisioning">Deprovisioning: making access end</h2>
+<p><dfn>Deprovisioning</dfn> is removing a person’s access when they leave or change role: disabling or removing their accounts and memberships and ending the sessions and tokens they already hold. The last part is where most designs fall short, because disabling an account stops new logins and does nothing to credentials already issued.</p>
+<p>What WorkSphere does on <code>active=false</code> depends on whose account it is:</p>
+<ul>
+<li><b>A managed user</b>, created by Acme’s JIT or SCIM and with no membership outside <code>w_acme</code>: the WorkSphere user is disabled. Every session lookup checks account status (<x-ch to="sessions"></x-ch>), so the web app stops on the next request.</li>
+<li><b>A linked user with other workspaces</b>, like Dana: only the <code>w_acme</code> membership is suspended. Acme can end Dana’s access to Acme, and has no authority over her Studio North account.</li>
+<li><b>In both cases</b>, all of the user’s web sessions are revoked and the IdP revokes all of the user’s refresh token families. Dana signs in again with her password for Studio North; that is a small cost for a rare event, and it is far simpler than tracking which session came through which connection.</li>
+</ul>
+<p>Dana’s freelance contract with Acme ends on a Thursday. Acme IT disables her account at 14:02. Play both scenes: the design with revocation, and the first draft, which only updated the membership table.</p>
+
+<script type="text/x-seq" data-id="fig-scim-deprov" data-title="SCIM deprovisioning from Acme’s IdP to revoked sessions and refresh tokens" data-caption="The membership change alone already protects Acme’s data, because every request checks membership. Revoking sessions and refresh token families is what stops the person, and the device, from remaining signed in at all." data-scenes="full=Revoke everything|partial=Membership only">
+actors: Acme IdP | api.worksphere.example | PostgreSQL* | id.worksphere.example | Dana’s phone
+boundary: Acme IdP
+note Acme IdP : 14:02 disabled || Acme IT ends Dana’s contract. New sign-ins at Acme stop immediately. WorkSphere has not been told anything yet. ## Clock: 14:02; w_acme membership: active; Web sessions: 1; Refresh families: 1 (phone)
+Acme IdP -> api.worksphere.example : PATCH Users/7d2a… active=false @ PATCH active=false || Acme’s IdP pushes the change with the workspace’s SCIM bearer token. In this scene its provisioning queue delivers it five minutes later. ## Clock: 14:07
+api.worksphere.example -> PostgreSQL : suspend w_acme membership @ suspend membership || Dana also belongs to Studio North, so her user stays active and only the Acme membership is suspended, inside one transaction with an audit event. ## w_acme membership: suspended
+& [full] api.worksphere.example -> PostgreSQL : revoke u_42 sessions @ revoke sessions
+[full] api.worksphere.example -> id.worksphere.example : revoke u_42 refresh families @ revoke refresh tokens || A call to the IdP’s admin API. Every refresh token in every family for <code>u_42</code> becomes invalid, including the phone’s. ## Web sessions: 0; Refresh families: 0
+[full] id.worksphere.example --> api.worksphere.example : 204 No Content @ 204 || The IdP confirms that every family for u_42 is revoked. Only now may the SCIM request succeed.
+api.worksphere.example --> Acme IdP : 200 User, active=false @ 200 active=false || Only after the database commit and the revocation succeed. If the IdP call fails, WorkSphere returns 503 so that Acme’s IdP retries.
+Dana’s phone -> api.worksphere.example : GET Acme projects, valid token @ GET /v1/projects || The phone still holds an access token issued at 14:06, valid until 14:21. The API validates it locally and accepts the signature.
+api.worksphere.example -> PostgreSQL : membership of u_42 in w_acme? @ membership? || The authorization check from Part II runs on every request and reads the membership, which the token does not carry.
+api.worksphere.example --> Dana’s phone : 404 {ok} @ 404 || Suspended membership: Acme’s data is gone at 14:07 even though the token is valid. What remains until 14:21 is access to user-level endpoints such as her own profile.
+[full] Dana’s phone -> id.worksphere.example : POST /token (refresh) @ refresh || The app tries to renew its access token, as it does every few minutes.
+[full] id.worksphere.example --> Dana’s phone : 400 invalid_grant {ok} @ invalid_grant || The family was revoked at 14:07. The app signs Dana out and offers a fresh sign-in, where Studio North works with her own password.
+[partial] Dana’s phone -> id.worksphere.example : POST /token (refresh) @ refresh || Same refresh attempt. Nothing told the IdP about Acme’s decision.
+[partial] id.worksphere.example --> Dana’s phone : 200 new access token {err} @ new tokens || The family is still live and keeps renewing for up to 30 days. Acme’s data stays blocked, but the device stays signed in, and the web session too.
+[partial] note Dana’s phone : signed in for weeks {err} || For a managed user disabled in the database only, this is the Stage 5 incident in waiting: a token that outlives the account it was issued for.
+</script>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="scim/users.ts: deactivate">
+export async function setActive(conn: ScimConnection, scimId: string, active: boolean, reqId: string) {
+  const u = await scimUsers.find(conn.id, scimId);                     // scoped to this connection's token
+  if (!u) throw new ScimError(404, 'User not found');
+  if (active) return reactivate(conn, u, reqId);                        // membership back; sessions stay revoked
+
+  await db.tx(async (tx) =&gt; {
+    const managed = (await tx.memberships.countOtherWorkspaces(u.userId, conn.workspaceId)) === 0;
+    if (managed) await tx.users.disable(u.userId, 'scim:' + conn.id);   // ✓ session lookup checks status
+    await tx.memberships.suspend(u.userId, conn.workspaceId);           // ✓ every authorization check reads this
+    await tx.sessions.revokeAllForUser(u.userId, 'deprovisioned');      // ✓ web sessions end now
+    await tx.audit.write({ type: 'scim.deactivate', conn: conn.id, user: u.userId, managed, reqId });
+  });
+  await idpAdmin.revokeRefreshFamilies(u.userId, { reason: 'deprovisioned' }); // ✓ mobile stops at next refresh
+  // If this throws, the handler answers 503 and the IdP retries; the database part is idempotent.
+}
+</pre>
+<p><b>Left out:</b> request validation against the SCIM schema, ETag preconditions, rate limits per token, and the outbox that retries the IdP call independently of the customer’s retries. <b>How to test:</b> deactivate a test user who holds a web session, a mobile refresh token and an unexpired access token; assert that the next web request is sent to login, that a refresh returns <code>invalid_grant</code>, that a workspace API call with the still-valid access token returns 404, and that deactivating twice returns the same 200 response.</p>
+
+<h3 id="timeline">What stops when</h3>
+<div class="mcq predict" data-qid="provisioning-and-linking-p1" data-answer="a">
+<p class="mcq-q">The SCIM request arrives at 14:07. Dana’s phone holds an access token issued at 14:06 with a 15-minute lifetime, which the API validates locally without asking the IdP. When can she no longer read Acme’s projects from the phone?</p>
+<ol class="mcq-opts">
+<li data-key="a">At 14:07, on her next request.<span class="why">Right. The token proves who she is; whether she may read Acme’s projects is decided per request from the membership, which was suspended at 14:07. The token’s remaining lifetime matters only for endpoints that do not depend on a membership.</span></li>
+<li data-key="b">At 14:21, when the access token expires.<span class="why">That would be true if the API authorized from claims in the token. WorkSphere’s API reads memberships per request, so the token’s lifetime is not the limit for workspace data.</span></li>
+<li data-key="c">At her next refresh, a few minutes later.<span class="why">The refresh failing ends her session on the device, but data access ended earlier, at the membership check.</span></li>
+<li data-key="d">Only after the 30-day refresh token lifetime.<span class="why">Only in the design that forgot to revoke refresh tokens, and even then the membership check blocks Acme’s data.</span></li>
+</ol>
+</div>
+
+<figure class="fig wide" id="fig-leaver">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="fig-leaver-t fig-leaver-d">
+<title id="fig-leaver-t">Timeline of what stops when a leaver is deprovisioned</title>
+<desc id="fig-leaver-d">A timeline from 14:00 to 14:30 with six rows. New sign-ins at Acme stop at 14:02. A vertical line marks the SCIM request arriving at 14:07, where web sessions, Acme workspace data through the API, and refresh tokens all stop. A locally validated access token remains usable for user-level endpoints until 14:21. Data already downloaded to the phone stays there, because no token control reaches it.</desc>
+<text class="ts" x="10" y="48">Sign-in at Acme</text>
+<text class="ts" x="10" y="88">Web sessions</text>
+<text class="ts" x="10" y="128">Acme data, API</text>
+<text class="ts" x="10" y="168">Access token</text>
+<text class="ts" x="10" y="208">Refresh tokens</text>
+<text class="ts" x="10" y="248">Data on the phone</text>
+<path class="e none" d="M140 270H700"/>
+<text class="ts mid" x="140" y="288">14:00</text><text class="ts mid" x="327" y="288">14:10</text><text class="ts mid" x="513" y="288">14:20</text><text class="ts mid" x="700" y="288">14:30</text>
+<g data-s="1" data-packet="none"><rect class="n sig" x="140" y="36" width="37" height="16" rx="3"/><text class="ts" x="185" y="48">14:02</text></g>
+<g data-s="2" data-packet="none"><path class="e dash none" d="M271 28V266"/><text class="ts mid" x="271" y="20">14:07 SCIM PATCH arrives</text></g>
+<g data-s="3" data-packet="none"><rect class="n sig" x="140" y="76" width="131" height="16" rx="3"/><text class="ts" x="279" y="88">revoked at 14:07</text><rect class="n sig" x="140" y="116" width="131" height="16" rx="3"/><text class="ts" x="279" y="128">membership suspended</text><rect class="n sig" x="140" y="196" width="131" height="16" rx="3"/><text class="ts" x="279" y="208">families revoked</text></g>
+<g data-s="4" data-packet="none"><rect class="n async" x="140" y="156" width="392" height="16" rx="3"/><text class="ts" x="540" y="168">until 14:21, user-level only</text></g>
+<g data-s="5" data-packet="none"><rect class="n fault" x="140" y="236" width="560" height="16" rx="3"/><text class="ts" x="300" y="230">already downloaded: no token control reaches it</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="none" data-state="Clock: 14:02">Acme disables Dana at 14:02. Nobody can start a new sign-in through Acme’s IdP from now on, but existing WorkSphere credentials do not ask Acme anything.</li>
+  <li data-msg="none" data-state="Clock: 14:07">The SCIM request arrives five minutes later, the provisioning delay of Acme’s IdP. Everything WorkSphere can revoke is revoked inside this one request.</li>
+  <li data-msg="none">Web sessions, Acme workspace data through the API, and refresh token families all stop at 14:07, because each is checked server-side on every use.</li>
+  <li data-msg="none">The access token issued at 14:06 stays valid until 14:21 because the API validates it locally. It reaches only endpoints that do not depend on an Acme membership.</li>
+  <li data-msg="none">Files and projects already synced to the phone stay on the phone. That is a device-management question for Acme, not something any token lifetime can answer.</li>
+</ol>
+<figcaption>“Access ends” is several different moments. Name each one, say which control produces it, and state the worst case plainly; here it is 19 minutes after Acme’s decision in this run and at most 20 (SCIM delay plus one access-token lifetime), inside the one-hour contract.</figcaption>
+</figure>
+
+<p>The worst case is the sum of delays that WorkSphere does not control (when Acme acts, how fast its IdP pushes) and ones it does (access token lifetime, whether revocation reaches the IdP). Change them and see which one dominates.</p>
+
+<div class="widget" data-widget="leaver-time">
+<h4>How long a leaver keeps access</h4>
+<p>Measured from the moment the customer disables the account in its own IdP, against Acme’s one-hour requirement.</p>
+<div class="controls">
+  <label>SCIM delivery delay, in minutes <input type="number" name="sync" value="5" min="0" max="1440" step="1"></label>
+  <label>Access token lifetime, in minutes <input type="number" name="at" value="15" min="1" max="1440" step="1"></label>
+  <label>Refresh token family lifetime, in days <input type="number" name="rt" value="30" min="1" max="365" step="1"></label>
+  <label>On deactivation
+    <select name="revoke"><option value="yes" selected>Revoke sessions and refresh token families</option><option value="no">Update the membership table only</option></select></label>
+</div>
+<dl class="results">
+  <div><dt>Web sessions end</dt><dd data-out="web">5 min</dd></div>
+  <div><dt>Workspace data via the API</dt><dd data-out="data">5 min</dd></div>
+  <div><dt>Last valid access token</dt><dd data-out="token">20 min</dd></div>
+  <div><dt>Signed in anywhere, worst case</dt><dd data-out="worst">20 min</dd></div>
+</dl>
+<p class="verdict" data-out="verdict">Meets the one-hour requirement with 40 min to spare. Workspace data stops when SCIM arrives; the remaining access token reaches only user-level endpoints until it expires.</p>
+</div>
+
+<p>Three settings are worth trying. Set the delivery delay to 40 minutes, as a provisioning service that runs on a fixed cycle might: the total approaches the hour, and the access token lifetime becomes the margin. Set revocation to “membership only”: the worst case jumps to the refresh token lifetime, which is the Stage 5 incident in <x-ref to="refresh-and-revocation"></x-ref>. Set the token lifetime to 5 minutes, the value Part V adopts: the margin grows, at the cost of more refresh traffic. Some IdPs push changes within minutes and others run provisioning on a schedule; check the customer’s, because it is often the largest number in the sum.</p>
+<div class="note production"><p><span class="label">In production.</span> SCIM failures are silent: if WorkSphere’s endpoint returns errors for a day, Acme’s IdP may retry, back off or quarantine the connection depending on the product, and leavers keep access. Alert when a connection that normally sends changes daily goes quiet for 72 hours, when SCIM requests fail more than a few percent, and when the IdP call that revokes refresh families fails. Show Acme’s admins a “last SCIM change received” timestamp.</p></div>
+<p>One gap remains on purpose. A workspace admin can still click “Remove member” or “Disable user” in WorkSphere’s own admin pages, and in Stage 4 that path revokes web sessions but does not yet call the IdP to revoke refresh token families. Part V closes it after the support case that exposes it.</p>
+
+<h2 id="groups">Groups and roles</h2>
+<p>SCIM also carries groups. Acme’s IdP can push <code>/Groups</code> resources with members, and an assertion can carry a groups attribute. Neither is a WorkSphere role. A workspace owner maps them explicitly:</p>
+<table>
+<thead><tr><th>Acme group (SCIM <code>displayName</code>)</th><th>WorkSphere effect in <code>w_acme</code></th><th>Notes</th></tr></thead>
+<tbody>
+<tr><th><code>WorkSphere-Admins</code></th><td>Role <code>admin</code></td><td>Mapping created by an Acme owner; an audit event records who and when</td></tr>
+<tr><th><code>WorkSphere-Users</code></th><td>Role <code>member</code> (also the default)</td><td>Removing someone from every mapped group does not remove the membership; only <code>active=false</code> does</td></tr>
+<tr><th><code>Marketing</code></th><td>Editor grant on <code>p_14</code> “intranet”</td><td>Groups may map to project grants as well as roles</td></tr>
+<tr><th>Any other group</th><td>Nothing</td><td>Stored as an attribute, shown to owners as “unmapped”</td></tr>
+<tr><th>Any group</th><td>Never <code>owner</code></td><td>Ownership changes require an owner in WorkSphere and, from Stage 9, step-up</td></tr>
+</tbody>
+</table>
+<pre data-lang="http" data-kind="trace" data-title="SCIM: remove a member from a group">
+PATCH /scim/v2/Groups/0f3e6c2a-91b4-4c0d-8f7e-5a2b9d1c6e30 HTTP/1.1
+Host: api.worksphere.example
+Authorization: Bearer EXAMPLE-scim-w_acme-not-a-real-token
+Content-Type: application/scim+json
+
+{ "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+  "Operations": [{ "op": "remove",
+                   "path": "members[value eq \"2819c223-7f76-453a-919d-413861904646\"]" }] }
+
+HTTP/1.1 204 No Content
+</pre>
+<p>When that request removes Sam from <code>WorkSphere-Admins</code>, the mapping recomputes his role as <code>member</code>, and because a role went down, his sessions get new identifiers (privilege change, <x-ch to="sessions"></x-ch>) and his cached authorization decisions are dropped. Role changes that go up take effect on the next request; role changes that go down must not wait for anything.</p>
+<p>Group mapping is RBAC from <x-ref to="rbac-abac-rebac"></x-ref> with an external source of truth for one input. The authorization model does not change: code still checks permissions, never role names, and project grants stay per object.</p>
+
+<div class="mcq" data-qid="provisioning-and-linking-q3" data-answer="d">
+<p class="mcq-q">An Acme admin accidentally adds the group “All Employees” to the <code>WorkSphere-Admins</code> mapping. What limits the damage most?</p>
+<ol class="mcq-opts">
+<li data-key="a">The signature on Acme’s SAML assertions.<span class="why">The signatures are genuine. Nothing here is forged; it is a correct message carrying a bad configuration.</span></li>
+<li data-key="b">SCIM’s retry behavior.<span class="why">Retries deliver the change reliably. They do not judge whether it was wise.</span></li>
+<li data-key="c">Short access token lifetimes.<span class="why">Roles are read per request, so token lifetime has no bearing on whether the new admins can act.</span></li>
+<li data-key="d">That mappings never grant <code>owner</code>, mapping changes are audited and alerted, and the blast radius is one workspace.<span class="why">Right. The mistake makes many admins in <code>w_acme</code>, which is serious but recoverable: owners keep control, the audit log shows exactly when it happened, and no other workspace is affected.</span></li>
+</ol>
+</div>
+
+<h2 id="policy">SSO required, existing accounts and break-glass access</h2>
+<p><x-ch to="enterprise-sso"></x-ch> introduced the per-workspace “SSO required” policy and enforced it where data is served. Turning it on for Acme raises two questions: what happens to the local accounts that already exist, and how Acme gets in when its own IdP is the problem.</p>
+<p><b>Existing local accounts.</b> When Acme enables the policy, every Acme member whose account is not linked to the Acme connection loses access to <code>w_acme</code> until they link. Their accounts keep working everywhere else. On their next visit to Acme’s workspace they are routed through Acme’s IdP and shown the confirmed-link step from <x-fig to="fig-jit"></x-fig>. Members whose addresses are outside <code>acme.example</code>, such as contractors on personal domains, need an Acme account first or a documented exception.</p>
+<p><b>Break-glass accounts.</b> If Acme’s IdP is down, or its signing certificate rotates without notice, every Acme employee is locked out, and so is everyone who could fix the connection. Each SSO-required workspace therefore keeps two break-glass owner accounts that are exempt from the policy:</p>
+<ul>
+<li>Local credentials at <code>id.worksphere.example</code> with a long generated password and TOTP, held in the customer’s own vault, never used day to day.</li>
+<li>Not linked to any connection, so SCIM and the customer’s IdP can neither disable nor take them over.</li>
+<li>Every sign-in alerts all other owners and WorkSphere’s security channel, and the session is limited to the workspace’s SSO settings and member pages for one hour.</li>
+<li>Reviewed quarterly by the customer: still two, still the right people, credentials rotated after any use.</li>
+</ul>
+<p><span class="claim trade">Trade-off</span> Break-glass accounts are deliberate holes in the SSO policy. The alternative is WorkSphere support turning SSO off on request, which is a social-engineering target with an even larger hole. Two monitored accounts the customer controls are the smaller risk.</p>
+
+<div class="note brief"><p><span class="label">ADR-SSO-2: Linking, provisioning and deprovisioning.</span> <b>Context.</b> Federated logins must map to global users with per-workspace memberships; some customers’ employees already have local accounts; Acme requires access to end within one hour of disabling an account. <b>Decision.</b> Links keyed on (connection, external subject); a connection may vouch only for its workspace’s verified domains; existing local accounts link only after the user proves control of them in the same flow. JIT creates members with the default role <code>member</code>. SCIM 2.0 per workspace with a hashed bearer token. <code>active=false</code> disables managed users or suspends the membership of users with other workspaces, and always revokes the user’s sessions and refresh token families. Groups grant roles only through explicit, audited mappings, never <code>owner</code>. Two break-glass owners per SSO-required workspace. <b>Consequences.</b> Linked users re-authenticate elsewhere after a deprovision; customers must configure SCIM to get the one-hour guarantee; the manual admin path still lacks refresh token revocation (Part V). <b>Revisit when.</b> A customer needs partial deprovisioning per workspace for linked users at scale, or access token lifetime becomes the dominant term in the leaver timeline.</p></div>
+
+<div class="exercise" data-best="c">
+<h4>Add enterprise SSO without breaking existing local accounts</h4>
+<p>Acme’s pilot has 140 members with local accounts on <code>@acme.example</code> addresses, 6 contractors on personal domains, and Dana, who is also an admin in Studio North. Acme wants SSO required within a month. Constraints: no lost projects or grants, no account Acme does not own may be taken over, support load must stay manageable, and the leaver requirement must hold from the day SSO is required.</p>
+<ol class="ex-options">
+<li data-key="a">On switch-over day, enable SSO required and auto-link every local account whose verified email matches the Acme login.<div class="ex-note">Fast and quiet. But it links accounts without their owners’ consent, including accounts that hold other workspaces (Dana’s Studio North admin role would be reachable through Acme’s IdP), and it turns any IdP misconfiguration into instant account access. The contractors are locked out with no path.</div></li>
+<li data-key="b">Create fresh SSO accounts and ask people to move their work over.<div class="ex-note">No takeover risk, but projects, comments and grants are tied to the old users. Moving them is a migration nobody wants to do by hand, and two accounts per person confuse sharing for months.</div></li>
+<li data-key="c">Verify the domain, enable SSO as optional with SCIM on, prompt each local account to link with the confirmed-link flow, report progress to Acme’s owner, create break-glass owners, then enable SSO required; unlinked accounts lose only Acme access until they link.<div class="ex-note">Preserves every account and its data, needs consent from each person, and gives Acme a dashboard of who is left. Costs a few weeks and some support for people who forgot their old passwords (handled by normal recovery to their Acme address).</div></li>
+<li data-key="d">Keep local passwords for existing members and require SSO only for new ones.<div class="ex-note">Nothing breaks, and nothing is solved: 140 people keep passwords Acme cannot control, and Acme’s leavers among them keep access. Fails the contract.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>It meets every constraint: data stays with its accounts, links require the person to prove control of both sides, and the policy switches on only after Acme can see who has linked. SCIM is on before the switch, so leavers are covered from day one, including people who never link (deprovisioning suspends their membership whether or not they ever used SSO, matched through SCIM’s <code>userName</code> during setup and confirmed by Acme’s owner). The contractors get Acme accounts or a time-limited, documented exception.</p>
+<h5>When this changes</h5>
+<p>If the customer is small and every local account was created inside its workspace with no other memberships, an owner-approved bulk link with notification to each address can replace per-person confirmation. If a regulator requires a hard cut-over date, enable SSO required on that date anyway and accept that unlinked people link on their next visit.</p>
+<h5>Common interview mistakes</h5>
+<p>Linking on email “because the domain is verified”; forgetting people with several organizations; forgetting break-glass access until the IdP is down; treating JIT as deprovisioning.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I’d key identities on issuer plus subject, verify the customer’s domain, and run SSO optional with SCIM first. Existing users link by signing in through the IdP and proving the old account in the same flow, never by email match alone. Once the owner sees enough linked, switch to SSO required, keep two monitored break-glass owners, and make deprovisioning revoke sessions and refresh tokens. A domain’s IdP gets authority over that workspace, not over people’s other workspaces.”</p></div>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="enterprise-sso"></x-ref>: the validated assertion or ID token that this chapter turns into an account.</li>
+<li><x-ref to="sessions"></x-ref>: account status checked on every request, and new session identifiers at privilege changes.</li>
+<li><x-ref to="roles-and-ownership"></x-ref> and <x-ref to="rbac-abac-rebac"></x-ref>: memberships, roles and grants that federation feeds but never replaces.</li>
+<li><x-ref to="refresh-and-revocation"></x-ref>: refresh token families, their revocation, and the manual-disable gap that Stage 5 closes.</li>
+<li><x-ref to="openid-connect"></x-ref>: why <code>iss</code> and <code>sub</code>, not <code>email</code>, identify a user.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>Link external identities on (connection, stable subject). Email is a profile attribute that can be reassigned, invented or renamed.</li>
+<li>A connection may vouch only for its workspace’s verified domains. That single rule stops the email-claim takeover through a self-service or compromised IdP.</li>
+<li>Never auto-link an existing local account; make the person prove control of it in the same flow.</li>
+<li>JIT provisioning creates members with the default role and cannot remove anyone. SCIM is how leavers are reported.</li>
+<li>Deprovisioning must end existing credentials, not only future logins: suspend the membership or disable the managed user, revoke web sessions, and revoke refresh token families at the IdP.</li>
+<li>State “access ends” as several moments with their controls and the honest worst case, including what no token control can reach.</li>
+<li>Groups become roles only through explicit, audited mappings, never <code>owner</code>; keep two monitored break-glass owners per SSO-required workspace.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why is “the IdP marked the email as verified” not a reason to link accounts?</summary><p>Verification is a statement by that issuer about its own process at some moment. A different issuer, or a self-service IdP, can make the same statement about an address it has no authority over, and an address can be reassigned to a different person later. OIDC Core says only <code>iss</code> plus <code>sub</code> is a stable identifier. Linking needs the connection to be authoritative for the domain and, for existing accounts, proof of control of the account itself.</p></details>
+<details><summary>Dana is deprovisioned by Acme. Why does WorkSphere suspend her Acme membership instead of disabling her user, and what does it still revoke?</summary><p>Her user also belongs to Studio North, where Acme has no authority, so only the <code>w_acme</code> membership is suspended. WorkSphere still revokes all of her sessions and refresh token families, because they were usable for Acme until that moment and tracking which session came from which connection is more complex than asking her to sign in again.</p></details>
+<details><summary>An access token stays valid for 14 minutes after deprovisioning. Why is Acme’s data still safe during those minutes, and what is not?</summary><p>Every API request that touches workspace data checks the membership, which is suspended, so Acme’s data is refused even with a valid token. What the token can still reach is anything that does not depend on that membership, such as the user’s own profile. Data already on the device is outside every token control.</p></details>
+<details><summary>Acme’s SCIM connection has returned 500 errors since Friday because of a schema bug. What should have caught it, and what was the exposure?</summary><p>Alerts on the SCIM error rate and on a connection that normally changes daily going quiet, plus the “last change received” timestamp in Acme’s admin page. The exposure is that every leaver since Friday kept their sessions and refresh tokens, and joiners got only JIT access, until the bug is fixed and Acme’s IdP resends or a full reconciliation runs.</p></details>
+<details><summary>Why are break-glass accounts not linked to the customer’s IdP?</summary><p>Their purpose is access when that IdP is down, misconfigured or compromised. A linked account would fail with the IdP, and SCIM or a compromised IdP could disable or take it over. They are local, strongly protected, monitored on every use and reviewed by the customer.</p></details>
+<details><summary>Removing Sam from the admin group should take effect immediately. Which two mechanisms make that true?</summary><p>Roles are read from memberships on every request, so the next request sees <code>member</code>. And because a privilege went down, his sessions get new identifiers and cached authorization decisions are dropped, so nothing keeps acting on the old role.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>IETF, <a href="https://www.rfc-editor.org/rfc/rfc7642">RFC 7642: System for Cross-domain Identity Management: Definitions, Overview, Concepts, and Requirements</a>, September 2015.</li>
+<li>IETF, <a href="https://www.rfc-editor.org/rfc/rfc7643">RFC 7643: SCIM: Core Schema</a>, September 2015. <code>id</code>, <code>externalId</code>, <code>userName</code>, <code>active</code>, groups and the enterprise extension.</li>
+<li>IETF, <a href="https://www.rfc-editor.org/rfc/rfc7644">RFC 7644: SCIM: Protocol</a>, September 2015. Operations, filtering, PATCH, authentication.</li>
+<li>OpenID Foundation, <a href="https://openid.net/specs/openid-connect-core-1_0.html">OpenID Connect Core 1.0</a>, section 5.7, Claim Stability and Uniqueness, and the definition of <code>email_verified</code>.</li>
+<li>OASIS, <a href="https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf">Assertions and Protocols for SAML V2.0</a>, March 2005. Persistent and transient name identifiers.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/SAML_Security_Cheat_Sheet.html">SAML Security Cheat Sheet</a>. Checked October 2026.</li>
+</ol></section>

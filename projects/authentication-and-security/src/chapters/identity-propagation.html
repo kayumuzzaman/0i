@@ -1,0 +1,523 @@
+<!--meta
+{ "description": "Carrying a user's identity across services without trusting forgeable headers: gateway authentication versus downstream propagation, audience-restricted tokens, the confused deputy, OAuth 2.0 Token Exchange (RFC 8693) with the act claim, delegation versus impersonation, and mutual TLS between services.",
+  "lede": "WorkSphere splits its monolith into five services, and a question that used to be a function argument becomes a network message: who is this request for? This chapter shows why a header that says so is a liability, how one service gets tricked into using its own authority for someone else, and how token exchange gives each hop a short-lived, audience-restricted token that names both the user and the service acting for them.",
+  "stage": "stage 10",
+  "updated": "2026-10-23" }
+-->
+
+<h2 id="why">The monolith splits</h2>
+<p>Until now, one WorkSphere application validated the mobile app’s access token, ran <code>decide()</code> and called billing code as an ordinary function. The principal was a variable in memory. Nobody could forge it, because nobody outside the process could reach it.</p>
+<p>Stage 10 changes that. The team follows the ten-step sequence it uses for every architectural change:</p>
+<ol>
+<li><b>Current state.</b> One server-rendered app and one JSON API in the same codebase, validating JWT access tokens locally (<x-ref to="what-a-token-is"></x-ref>), with authorization in one in-process module (<x-ref to="authorization-decisions"></x-ref>).</li>
+<li><b>Observed behavior.</b> Search indexing slows every deploy, the billing team wants to ship on its own schedule, and the nightly digest competes with interactive traffic for the same database pool.</li>
+<li><b>New requirement.</b> Split into an API gateway and four services: <b>projects</b> (projects, tasks, files, comments), <b>billing</b> (plans, invoices, payment details), <b>notifications</b> (email and push, including digests) and <b>search</b>. More enterprise tenants arrive at the same time.</li>
+<li><b>Failure or limitation.</b> The principal now has to cross the network. Whatever carries it can be forged, replayed or sent somewhere it was never meant to go, and a service that receives a request from another service cannot tell, from the connection alone, whose authority the call carries.</li>
+<li><b>Alternatives.</b> Keep the monolith and scale it; validate at the gateway and forward an identity header; forward the user’s token unchanged; have the gateway mint an internal token; exchange the token for a narrower one at each hop. A service mesh and a central policy engine are also proposed.</li>
+<li><b>Decision criteria.</b> No service may act on an identity it cannot verify; a compromised service must not gain the user’s full authority everywhere; the mobile app must not change; the identity provider must not become a per-request bottleneck; a team of eight must be able to operate it.</li>
+<li><b>Decision.</b> The gateway authenticates and rate-limits, and every service validates the token again itself. No service trusts an identity header. Calls between services use OAuth 2.0 Token Exchange to obtain a token restricted to the callee, carrying the user as subject and the calling service as actor. Every hop uses mutual TLS.</li>
+<li><b>Flow before and after.</b> <x-fig to="fig-trust-boundaries"></x-fig> below.</li>
+<li><b>Consequences.</b> More validation work in each service, a token endpoint on the internal call path (cached), and a policy table at the identity provider saying which service may obtain which audience and scopes. In exchange, a forged header is worthless and a stolen internal token is narrow and short-lived.</li>
+<li><b>When the choice would differ.</b> With two services owned by one team, forwarding the edge token with audience checks can be enough. With hundreds of services in many languages, a mesh that automates certificates may pay for itself. Both are discussed below.</li>
+</ol>
+<div class="dialogue">
+<p data-who="Leo">Can we not adopt a service mesh and a policy engine now, while we are restructuring anyway?</p>
+<p data-who="Daniel">What problem would each one solve this quarter? Five services, one language, one team. Name the requirement, then the component. Otherwise we are buying two control planes to operate and calling it security.</p>
+<p data-who="Nina">And neither one answers the question that matters here: when billing gets a request from projects, on whose behalf is it?</p>
+</div>
+<p>The decision not to adopt a mesh is revisited in <a href="#mtls">Mutual TLS between services</a>, and the policy engine is the subject of <x-ref to="policy-engines"></x-ref>. Step through the before and after.</p>
+
+<figure class="fig wide swap" id="fig-trust-boundaries">
+<div class="frame">
+<svg class="dg" viewBox="0 -16.125 720 337.125" role="img" aria-labelledby="fig-tb-t fig-tb-d">
+<title id="fig-tb-t">Where the token is validated, before and after the split</title>
+<desc id="fig-tb-d">On the left the mobile app sits outside a dashed internal network boundary. In the first scene, a single monolith validates the access token once, decides in process and calls billing code as a function, reading PostgreSQL. In the second scene, the request passes through the gateway, which validates the token and strips identity headers, then to the projects service, which validates the same token again and authorizes Dana. Projects exchanges the token at the identity provider for a new token restricted to billing, naming Dana as subject and projects as actor, and calls billing, which validates audience, expiry, actor and scope before answering.</desc>
+<rect class="grp" x="134" y="6" width="582" height="262" rx="10"/>
+<text class="ts" x="144" y="286">internal network: mutual TLS on every hop</text>
+<g class="pill-tag"><rect x="13" y="110.875" width="82" height="37" rx="10"/></g><g class="iso iso-role-client" transform="translate(54 158) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><circle cx="0" cy="-6" r="5"/><path d="M-10 10c0-5.5 4.5-9 10-9s10 3.5 10 9"/></g></g>
+<text data-pill-lbl class="tb mid" x="54" y="121.875">Mobile app</text>
+<text data-pill-lbl class="ts mid" x="54" y="136.875">Dana</text>
+<g class="pill-tag"><rect x="326.6" y="-8.125" width="126.8" height="37" rx="10"/></g><g class="iso iso-role-security" transform="translate(390 39) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><path d="M-9 -2v-6a9 9 0 0 1 18 0v6"/><rect x="-12" y="-2" width="24" height="16" rx="3"/><circle cx="0" cy="5" r="2"/><path d="M0 7v3"/></g></g>
+<text data-pill-lbl class="tb mid" x="390" y="2.875">Identity provider</text>
+<text data-pill-lbl class="ts mid" x="390" y="17.875">token endpoint</text>
+<g data-scene="before">
+<g class="pill-tag"><rect x="163" y="110.875" width="274" height="37" rx="10"/></g><g class="iso iso-role-service" transform="translate(300 158) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><path d="M-12 -9h24M-12 -3h24M-12 3h24"/><circle cx="-8" cy="-9" r="1"/><circle cx="-8" cy="-3" r="1"/><circle cx="-8" cy="3" r="1"/></g></g>
+<text data-pill-lbl class="tb mid" x="300" y="121.875">WorkSphere app (monolith)</text>
+<text data-pill-lbl class="ts mid" x="300" y="136.875">projects, billing, notifications, search</text>
+<g class="pill-tag"><rect x="608.6" y="80.875" width="94.8" height="67" rx="10"/></g><g class="iso iso-role-data" transform="translate(656 158) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><ellipse cx="0" cy="-2" rx="13" ry="5.5"/><path d="M-13 -2v8c0 3 5.8 5.5 13 5.5S13 9 13 6v-8M-13 2c0 3 5.8 5.5 13 5.5S13 5 13 2"/></g></g>
+<text data-pill-lbl class="tb mid" x="656" y="91.875">PostgreSQL</text>
+<text data-pill-lbl class="ts mid" x="656" y="121.875">one database</text>
+<g data-s="1"><path class="e sig flow-path" d="M100 148H150"/><text class="ts" x="8" y="94">1. GET + Bearer</text></g>
+<g data-s="2" data-packet="none"><text class="ts mid" x="300" y="208">2. validate once, decide() in process,</text><text class="ts mid" x="300" y="223">billing is a function call: no token</text></g>
+<g data-s="3"><path class="e store both flow-path" d="M450 158H600"/><text class="ts mid" x="525" y="150">3. one query</text></g>
+<g data-s="4"><path class="e dash flow-path" d="M150 172H100"/><text class="ts" x="8" y="218">4. 200</text></g>
+</g>
+<g data-scene="after" class="alt">
+<g class="pill-tag"><rect x="173.6" y="110.875" width="62.8" height="37" rx="10"/></g><g class="iso iso-role-service" transform="translate(205 158) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><path d="M-12 -9h24M-12 -3h24M-12 3h24"/><circle cx="-8" cy="-9" r="1"/><circle cx="-8" cy="-3" r="1"/><circle cx="-8" cy="3" r="1"/></g></g>
+<text data-pill-lbl class="tb mid" x="205" y="121.875">Gateway</text>
+<text data-pill-lbl class="ts mid" x="205" y="136.875">edge</text>
+<g class="pill-tag"><rect x="355.4" y="110.875" width="69.2" height="37" rx="10"/></g><g class="iso iso-role-service" transform="translate(390 158) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><path d="M-12 -9h24M-12 -3h24M-12 3h24"/><circle cx="-8" cy="-9" r="1"/><circle cx="-8" cy="-3" r="1"/><circle cx="-8" cy="3" r="1"/></g></g>
+<text data-pill-lbl class="tb mid" x="390" y="121.875">Projects</text>
+<text data-pill-lbl class="ts mid" x="390" y="136.875">service</text>
+<g class="pill-tag"><rect x="608.6" y="80.875" width="94.8" height="67" rx="10"/></g><g class="iso iso-role-data" transform="translate(656 158) scale(0.75)"><ellipse class="iso-shadow" cx="0" cy="37" rx="29" ry="7"/><polygon class="iso-top" points="0,-17.5 30,0 0,17.5 -30,0"/><polygon class="iso-left" points="-30,0 0,17.5 0,47.5 -30,30"/><polygon class="iso-right" points="0,17.5 30,0 30,30 0,47.5"/><g class="iso-glyph"><ellipse cx="0" cy="-2" rx="13" ry="5.5"/><path d="M-13 -2v8c0 3 5.8 5.5 13 5.5S13 9 13 6v-8M-13 2c0 3 5.8 5.5 13 5.5S13 5 13 2"/></g></g>
+<text data-pill-lbl class="tb mid" x="656" y="106.875">Billing</text>
+<text data-pill-lbl class="ts mid" x="656" y="136.875">service</text>
+<g data-s="1"><path class="e sig flow-path" d="M100 148H150"/><text class="ts" x="8" y="122">1. GET + Bearer</text></g>
+<g data-s="2" data-packet="none"><text class="ts mid" x="205" y="250">2. sig, iss, aud=api,</text><text class="ts mid" x="205" y="265">exp, DPoP, rate limit;</text><text class="ts mid" x="205" y="308">strips X-User-* headers</text></g>
+<g data-s="3"><path class="e sig flow-path" d="M260 148H330"/><text class="ts mid" x="295" y="94">3. same token</text></g>
+<g data-s="4" data-packet="none"><text class="ts mid" x="390" y="250">4. validates again,</text><text class="ts mid" x="390" y="265">peer must be gateway,</text><text class="ts mid" x="390" y="308">decide() for Dana</text></g>
+<g data-s="5"><path class="e sig flow-path" d="M372 130V62"/><text class="ts end" x="420" y="96">5. exchange</text></g>
+<g data-s="6"><path class="e dash flow-path" d="M408 62V130"/><text class="ts" x="432" y="96">6. sub Dana, act projects</text></g>
+<g data-s="7"><path class="e sig flow-path" d="M450 148H600"/><text class="ts mid" x="525" y="126">7. exchanged token</text></g>
+<g data-s="8" data-packet="none"><text class="ts mid" x="638" y="208">8. aud=billing, exp,</text><text class="ts mid" x="656" y="223">act = mTLS peer,</text><text class="ts mid" x="656" y="238">scope, membership</text></g>
+<g data-s="9"><path class="e dash flow-path" d="M600 172H450"/><path class="e dash flow-path" d="M330 172H260"/><path class="e dash flow-path" d="M150 172H100"/><text class="ts mid" x="525" y="188">9. 200 plan limits</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="before" data-label="Before: monolith">
+  <li data-msg="Bearer (aud api)">Dana’s phone sends a request with her access token. There is one place it can arrive: the monolith’s API routes.</li>
+  <li data-msg="none">The token is validated once. The principal becomes a variable that only code inside the process can read, so it cannot be forged from outside.</li>
+  <li data-msg="SELECT">Projects and billing data come from the same database, in the same transaction if needed. No identity travels anywhere.</li>
+  <li data-msg="200">The answer goes back. The trust boundary is the edge of one process, and there is exactly one of it.</li>
+</ol>
+<ol class="steps" data-scene="after" data-label="After: services">
+  <li data-msg="Bearer (aud api)" data-state="Dana’s token: aud api, 5 min; Exchanged token: none">The same request, unchanged for the mobile app. It now lands on the gateway, which owns the public hostname.</li>
+  <li data-msg="none">The gateway checks signature, issuer, audience, expiry and the DPoP proof, applies rate limits, and deletes any identity header the client sent.</li>
+  <li data-msg="Bearer (same token)">The gateway forwards the original token to projects over mutual TLS. It adds no header that claims who the user is.</li>
+  <li data-msg="none">Projects validates the token again with its own library and keys, checks that the connection came from the gateway, then authorizes Dana on the project.</li>
+  <li data-msg="token exchange">Projects needs Dana’s plan limits. Instead of forwarding her token, it asks the identity provider for a token meant only for billing.</li>
+  <li data-msg="aud billing, 120 s" data-state="Dana’s token: aud api, 5 min; Exchanged token: aud billing, act projects, 120 s">The new token names Dana as subject and projects as actor, is restricted to billing, carries one scope and lives two minutes.</li>
+  <li data-msg="Bearer (aud billing)">Projects calls billing’s internal route with the exchanged token, over mutual TLS with its own workload certificate.</li>
+  <li data-msg="none">Billing validates the token itself, checks that the actor named in it is the service on the other end of the TLS connection, then authorizes Dana.</li>
+  <li data-msg="200">The answer travels back along the path. Every service made its own decision from evidence it could verify.</li>
+</ol>
+<figcaption>In the monolith, identity never left memory. After the split, each hop gets a token it can verify, and no service relies on another to have checked for it.</figcaption></figure>
+
+<h2 id="gateway-vs-propagation">Gateway authentication versus downstream propagation</h2>
+<p>An API gateway is a reverse proxy that owns the public hostname: it terminates TLS, routes by path, enforces rate limits and quotas, and can validate tokens. The temptation is to make it the only place that does authentication, and to pass the result inward in a form that is cheap to read. That is <em>gateway authentication</em>. The alternative is <em>downstream identity propagation</em>: carrying verifiable evidence of the user to each service, so that each one authenticates the request for itself. These are not competing products. They answer different questions: the gateway asks “should this traffic enter at all?”, the service asks “may this principal do this to this resource?”. The real choice is what the gateway hands inward.</p>
+<table>
+<thead><tr><th></th><th>A. Gateway validates, forwards <code>X-User-Id</code></th><th>B. Forward the edge token unchanged</th><th>C. Gateway mints an internal token</th><th>D. Token exchange per hop</th></tr></thead>
+<tbody>
+<tr><th>What a service receives</th><td>A plain header naming the user</td><td>The user’s access token, <code>aud=api</code></td><td>A token signed by the gateway or an internal issuer, often with extra context</td><td>A token from the identity provider, <code>aud</code> = this service, <code>act</code> = caller</td></tr>
+<tr><th>Can a service verify it?</th><td>No. Anyone who reaches the service can write the header</td><td>Yes: signature, issuer, audience, expiry</td><td>Yes, if it trusts the internal signing key</td><td>Yes, with the same keys as every other token</td></tr>
+<tr><th>Who is the caller?</th><td>Unknown</td><td>Unknown: any service holding the token looks like the user</td><td>The gateway, recorded in the token if designed so</td><td>Recorded in <code>act</code> and matched to the mTLS peer</td></tr>
+<tr><th>Blast radius of one compromised service</th><td>Every user, every service that trusts the header</td><td>Full authority of every token it sees, at every service that accepts <code>aud=api</code></td><td>Whatever the internal tokens it sees allow; the gateway’s key is a master key</td><td>Only the audiences and scopes the exchange policy grants that service, for minutes</td></tr>
+<tr><th>Extra latency</th><td>None</td><td>None</td><td>Signing at the gateway, every request</td><td>One token request per hop, cached for the token’s lifetime</td></tr>
+<tr><th>New components</th><td>None</td><td>None</td><td>An internal issuer and its keys</td><td>An exchange policy at the existing identity provider</td></tr>
+<tr><th>Fits</th><td>Nowhere a network separates the gateway from the service</td><td>A few services, one team, routes all equally sensitive</td><td>Large estates that want one internal format, at the cost of a second issuer</td><td>Services with different sensitivity, internal calls between services</td></tr>
+</tbody>
+</table>
+<p>Option A is the anti-pattern this chapter attacks next. Option B is more defensible than its reputation: every service still validates a real token, and for two or three services owned by one team it can be the right call. Its weakness is that a token is a <x-ref to="what-a-token-is">bearer credential</x-ref> valid wherever its audience is accepted, so projects holding Dana’s token can do everything Dana’s token allows at billing, and billing cannot tell whether Dana or projects decided to make the call. Option C, sometimes called a passport or phantom token pattern, fixes the format problem but adds a second token issuer whose key, if stolen, signs any identity for any service. WorkSphere already runs an identity provider whose keys rotate on a schedule (<x-ref to="key-rotation"></x-ref>); a second issuer would double that work.</p>
+<p>WorkSphere combines B at the edge with D inside. Public routes accept the token the mobile app already has, <code>aud=https://api.worksphere.example</code>, and each service behind the gateway validates it. <span class="claim bp">Best practice</span> RFC 9700 asks that access tokens be audience-restricted to a specific resource server, or, if that is not feasible, to a small set of them. The public API is that small set, and it is exposed only through the gateway. Internal routes, the ones services call on each other, accept only exchanged tokens whose audience is exactly that service.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “The gateway is a filter, not an authority. It rejects junk early and rate-limits, but every service validates the token itself and makes its own authorization decision, because the gateway can be bypassed and it doesn’t know the resource. For calls between services I’d exchange the token for one restricted to the callee, so that a compromised service only gets what the exchange policy gives it.”</p></div>
+
+<h2 id="headers">Attack: the trusted identity header</h2>
+<p>Maya’s first draft of the projects service is short. The gateway validated the token, so the service reads the user from a header the gateway adds:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="projects/src/middleware/principal.ts: first draft">
+export function principalFromGateway(req: Req, _res: Res, next: Next) {
+  const userId = req.headers['x-user-id'];                  // ✗ anyone who reaches this port can set it
+  if (typeof userId !== 'string') return next(new Unauthorized());
+  req.principal = { kind: 'user', userId };                 // ✗ authorization below is correct, its input is not
+  next();
+}
+</pre>
+<p>Nina tests it two ways. Step through all three scenes.</p>
+
+<script type="text/x-seq" data-id="fig-header-bypass" data-title="Bypassing the gateway with a forged X-User-Id header" data-caption="The projects service’s authorization logic is correct in every scene. What changes is whether its input is evidence it can verify or a string anyone can write." data-scenes="around=Around the gateway|through=Through the gateway|fixed=Every service validates">
+actors: Eve | Gateway | Projects service
+boundary: Eve
+[around] Eve -> Projects service : GET /v1/projects/p_12 + X-User-Id {err} @ X-User-Id: u_7 || An internal load balancer for projects was published during the migration. Eve finds it by scanning and sends no token at all, only the header the gateway would add. ## Eve sends: X-User-Id u_7; Projects believes: nothing yet
+[around] note Projects service : principal = Priya (from header) {err} || The service loads Priya’s memberships and runs decide() correctly. Priya is an Acme admin, so p_12 is allowed. ## Eve sends: X-User-Id u_7; Projects believes: Priya
+[around] Projects service --> Eve : 200 Acme project p_12 {err} @ 200 Acme data || Full read access to any tenant, by naming any user. Nothing in the logs looks wrong: the requests say Priya.
+[through] Eve -> Gateway : GET p_12 + Bearer (Eve) + X-User-Id {err} @ Bearer + X-User-Id || Now Eve goes through the front door with her own valid token, and adds an X-User-Id header naming Priya. ## Eve sends: own token and X-User-Id u_7; Projects believes: nothing yet
+[through] note Gateway : token valid (Eve); appends X-User-Id || The gateway validates Eve’s token and adds its own header, but does not delete the one Eve sent. The request now carries two.
+[through] Gateway -> Projects service : forwards both X-User-Id headers {err} @ two X-User-Id headers || Proxies and frameworks differ: some keep the first value, some the last, some join them with a comma.
+[through] note Projects service : reads the first: u_7 {err} || The gateway thinks the user is Eve. The service thinks it is Priya. Any disagreement between two parsers is an attack surface. ## Eve sends: own token and X-User-Id u_7; Projects believes: Priya
+[through] Projects service --> Gateway : 200 Acme project p_12 {err} @ 200 Acme data || The gateway’s logs record Eve, authenticated, with a 200. The data belongs to another tenant.
+[fixed] Eve -> Projects service : GET p_12 + X-User-Id, no token @ X-User-Id only || The same direct path. The service now requires mutual TLS on its listener and a bearer token on every request.
+[fixed] Projects service --> Eve : handshake refused: no client cert {ok} @ TLS refused || Eve has no certificate from WorkSphere’s internal certificate authority, so no HTTP request is ever read. ## Eve sends: X-User-Id u_7; Projects believes: nothing
+[fixed] Eve -> Gateway : GET p_12 + Bearer (Eve) + X-User-Id @ Bearer + X-User-Id || Eve tries the front door again with the extra header.
+[fixed] note Gateway : validate token; delete X-User-* headers {ok} || Defense in depth: the gateway strips client-supplied identity headers, although the service no longer reads them.
+[fixed] Gateway -> Projects service : Authorization: Bearer (Eve) @ Eve’s token || Only the original token is forwarded.
+[fixed] note Projects service : verifies token: sub = u_91 {ok} || Signature, issuer, audience, expiry and peer identity. decide() then finds no membership for Eve in Acme. ## Eve sends: own token; Projects believes: Eve
+[fixed] Projects service --> Gateway : 404 Not Found {ok} @ 404 || The same answer as for a project that does not exist, as Part II decided. The attempt is logged with Eve’s subject.
+</script>
+
+<ol>
+<li><b>Vulnerable assumption.</b> “Only the gateway can reach this service, and the gateway sets this header.” Both halves fail: networks change, and the gateway may not remove what the client sent.</li>
+<li><b>Preconditions and attacker capability.</b> Any one of: a network path to the service that avoids the gateway (a published internal load balancer, a debug port, server-side request forgery in another service, a compromised neighbor), or a gateway that forwards client-supplied headers with the same name. The attacker needs an identifier to name, and user IDs appear in URLs and API responses.</li>
+<li><b>Demonstration.</b> The first two scenes, with fictional tenants. In a test environment, send <code>X-User-Id</code> directly to each service’s internal address, and through the gateway with a duplicate header.</li>
+<li><b>Impact.</b> Impersonation of any user, in any tenant, with no credential. Audit logs record the impersonated user, so the trail points at the victim.</li>
+<li><b>How to detect or test.</b> Contract tests per service: a request with only an identity header must get 401 or a refused handshake; a request with a valid token for user A and a header naming user B must be processed as A. A network test from outside the cluster against every service port. A search of the codebase for reads of <code>x-user</code>, <code>x-forwarded-user</code> and similar names.</li>
+<li><b>Preventive controls.</b> Every service validates a token itself. Listeners require mutual TLS from known workloads. The gateway deletes client-supplied identity headers before adding anything. Network policy denies traffic that does not come from expected peers.</li>
+<li><b>Detection and response.</b> Alert on requests to internal listeners from unexpected sources, and on 401s at services that should only see gateway traffic. Compare the subject the gateway logged with the subject the service logged for the same correlation ID: they must match.</li>
+<li><b>Residual risk.</b> A compromised service that holds valid tokens can still use them within their audience and lifetime. That is the problem the rest of this chapter narrows.</li>
+</ol>
+
+<p>The corrected middleware validates the token with a maintained library and checks who is on the other end of the connection:</p>
+<pre data-lang="ts" data-kind="fixed" data-title="packages/service-auth/src/authenticate.ts: shared by every service">
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+
+const JWKS = createRemoteJWKSet(new URL('https://id.worksphere.example/.well-known/jwks.json'));
+const ISSUER = 'https://id.worksphere.example';
+
+interface RouteAuth {
+  audience: string;               // 'https://api.worksphere.example' on public routes,
+                                  // 'https://billing.internal.worksphere.example' on billing's internal routes
+  allowedPeers: string[];         // workload identities allowed on this route, from the mTLS client certificate
+  requireActor: boolean;          // internal routes: the token must name the calling service in `act`
+}
+
+export function authenticate(cfg: RouteAuth) {
+  return async (req: Req, res: Res, next: Next) => {
+    const peer = peerWorkload(req.socket);                       // ✓ from the verified client certificate, never a header
+    if (!peer || !cfg.allowedPeers.includes(peer)) return res.status(403).end();
+
+    const m = /^Bearer ([A-Za-z0-9._~+/-]+=*)$/.exec(req.headers.authorization ?? '');
+    if (!m) return challenge(res, 'invalid_request');
+    try {
+      const { payload } = await jwtVerify(m[1], JWKS, {
+        issuer: ISSUER, audience: cfg.audience,                   // ✓ this service's audience only
+        algorithms: ['ES256'], typ: 'at+jwt', clockTolerance: 30,
+        requiredClaims: ['sub', 'exp', 'iat', 'jti', 'client_id'],
+      });
+      const actor = (payload.act as { sub?: string } | undefined)?.sub;
+      if (cfg.requireActor && actor !== peer) return challenge(res, 'invalid_token'); // ✓ token used by the service it was issued to
+      req.principal = { kind: 'user', userId: String(payload.sub), actor: actor ?? null,
+                        scopes: String(payload.scope ?? '').split(' ').filter(Boolean) };
+      next();
+    } catch {
+      return challenge(res, 'invalid_token');
+    }
+  };
+}
+</pre>
+<p><b>Assumptions:</b> TLS is terminated by the service itself or by a local proxy that passes the verified peer identity through a channel the network cannot write; <code>peerWorkload</code> reads the workload name from the certificate’s subject alternative name. <b>Configuration:</b> each route declares its audience and allowed peers, and a lint rule fails the build if a route has neither. <b>Left out:</b> the DPoP proof check, which the gateway performs for public routes (<x-ref to="sender-constrained-tokens"></x-ref>), the revoked-subjects list for high-risk routes (<x-ref to="refresh-and-revocation"></x-ref>), and metrics. <b>How to test:</b> the contract tests in point 5 above, plus a token for the right user with the wrong audience, which must fail.</p>
+
+<h2 id="audience">One audience per service</h2>
+<p>The <x-ref to="jwt-jws-jwe"><code>aud</code> claim</x-ref> says which resource server a token is for. In a monolith it was a formality: one API, one audience. With five services it becomes the line between “a token for projects” and “a token for anything”.</p>
+<p><span class="claim req">Requirement</span> RFC 9068, the JWT profile for OAuth access tokens, says a resource server MUST reject a JWT access token whose <code>aud</code> does not contain an identifier it expects for itself, and that an authorization server MUST use a distinct <code>aud</code> value for each resource, so that a token for one cannot be confused with a token for another. The same profile requires seven claims (<code>iss</code>, <code>exp</code>, <code>aud</code>, <code>sub</code>, <code>client_id</code>, <code>iat</code>, <code>jti</code>) and the <code>typ</code> header <code>at+jwt</code>, which stops an ID token from being accepted where an access token is expected (<x-ref to="access-id-refresh-tokens"></x-ref>).</p>
+<p>WorkSphere’s internal audiences:</p>
+<table>
+<thead><tr><th>Service</th><th>Audience on internal routes</th><th>Public routes behind the gateway</th></tr></thead>
+<tbody>
+<tr><th>Projects</th><td><code>https://projects.internal.worksphere.example</code></td><td>Yes, <code>aud=https://api.worksphere.example</code></td></tr>
+<tr><th>Billing</th><td><code>https://billing.internal.worksphere.example</code></td><td>Yes, plus introspection for high-value operations (Stage 5)</td></tr>
+<tr><th>Notifications</th><td><code>https://notifications.internal.worksphere.example</code></td><td>Yes (preferences, previews)</td></tr>
+<tr><th>Search</th><td><code>https://search.internal.worksphere.example</code></td><td>Yes (queries)</td></tr>
+</tbody>
+</table>
+<p>Audience restriction answers “which service may accept this token”. It does not answer “which service is presenting it”. A token with <code>aud=billing</code> works for whoever holds it. That is why billing’s internal routes also require the <code>act</code> claim to match the mTLS peer, and why <x-ref to="sender-constrained-tokens"></x-ref> binds the mobile app’s tokens to a key with DPoP.</p>
+
+<div class="mcq" data-qid="identity-propagation-q1" data-answer="b">
+<p class="mcq-q">Projects forwards Dana’s edge token, whose audience is the public API, to billing’s internal plan-limits route. What should happen?</p>
+<ol class="mcq-opts">
+<li data-key="a">Billing accepts it: the signature and issuer are valid and Dana is a member.<span class="why">Signature and issuer say who issued the token, not who it is for. The audience check is what fails here.</span></li>
+<li data-key="b">Billing rejects it with 401 <code>invalid_token</code>, because internal routes accept only billing’s internal audience.<span class="why">Right. RFC 9068 requires rejection when <code>aud</code> does not name the resource server. Projects must exchange the token for one restricted to billing.</span></li>
+<li data-key="c">Billing rejects it with 403, because projects lacks a role.<span class="why">Roles are an authorization question. The request never gets that far: the credential is not meant for this service.</span></li>
+<li data-key="d">Billing accepts it if the mTLS peer is projects.<span class="why">The peer check is a second condition, not a substitute for the audience. Otherwise any service could reuse any edge token internally.</span></li>
+</ol>
+</div>
+
+<h2 id="confused-deputy">The confused deputy</h2>
+<p>Header forgery is an outsider’s attack. The next one needs no forgery at all, and every service involved behaves correctly by its own rules.</p>
+<p>A <dfn>confused deputy</dfn> is a program that holds authority of its own and is tricked by a less privileged caller into using that authority on the caller’s behalf. Norm Hardy named the problem in 1988 after a compiler that could write to a billing file: a user asked it to write its output to that file’s name, and the compiler, using its own permission, overwrote the bill. The compiler was not compromised. It was confused about whose authority each action used.</p>
+<p>In WorkSphere the deputy is the notifications service. To build nightly digests it was given a service credential with <code>projects:read</code> for every workspace. Leo then adds a feature: “email me a preview of this project’s digest”.</p>
+
+<div class="mcq predict" data-qid="identity-propagation-p1" data-answer="c">
+<p class="mcq-q">Eve has her own valid WorkSphere account. She calls <code>POST /v1/digest/preview</code> with <code>projectId=p_12</code>, an Acme project. Notifications validates Eve’s token, then fetches the activity from projects with its own service token. Projects authorizes correctly. What happens?</p>
+<ol class="mcq-opts">
+<li data-key="a">Projects returns 404, because Eve is not a member of Acme.<span class="why">Projects never sees Eve. It sees the notifications service, and authorizes that principal.</span></li>
+<li data-key="b">Notifications returns 401, because Eve’s token has the wrong audience.<span class="why">Eve called a public route with a valid edge token. Authentication succeeds.</span></li>
+<li data-key="c">Eve receives an email with Acme’s task titles.<span class="why">Right. Each service decided correctly for the principal it was shown, and the deputy’s broad authority was used for Eve’s request.</span></li>
+<li data-key="d">The gateway blocks the request, because <code>p_12</code> belongs to another tenant.<span class="why">The gateway does not know which tenant owns a project. Resource-level checks belong to the service that owns the resource.</span></li>
+</ol>
+</div>
+
+<script type="text/x-seq" data-id="fig-confused-deputy" data-title="The notifications service as a confused deputy, and the fix" data-caption="The vulnerable scene has no forged credential and no broken check. The fix makes the downstream decision about the user, by giving projects a token whose subject is the user and whose actor is the deputy." data-scenes="vuln=Deputy uses its own authority|fixed=Token exchange, Eve as subject">
+actors: Eve | Notifications | Identity provider | Projects service
+boundary: Eve
+Eve -> Notifications : POST /v1/digest/preview (p_12) @ preview p_12 || Eve is signed in with her own valid token and asks for a digest preview of p_12, an Acme project. She is not a member of Acme. ## Notifications holds: Eve’s token; Projects is shown: nothing yet
+[vuln] note Notifications : Eve is authenticated: continue || Her token is validated correctly. Nobody asks whether Eve may see p_12, because “projects does authorization”.
+[vuln] Notifications -> Projects service : GET p_12/activity, service token {err} @ service token || The token says sub ws-svc-notifications with projects:read for every workspace, granted so the nightly digest could read any project. ## Notifications holds: Eve’s token and its own broad token; Projects is shown: notifications
+[vuln] note Projects service : caller is notifications: allow {err} || Projects decides correctly for the principal it was shown. It was shown the deputy, not Eve.
+[vuln] Projects service --> Notifications : 200 activity of p_12 {err} @ 200 activity
+[vuln] Notifications --> Eve : email with Acme’s task titles {err} @ Acme data by email || A cross-tenant disclosure, and the projects audit log says the notifications service read p_12, which it does every night.
+[fixed] Notifications -> Identity provider : exchange: subject Eve, actor notifications @ token exchange || The deputy asks for a token that carries Eve’s identity, restricted to projects, with one read scope.
+[fixed] Identity provider --> Notifications : token: sub Eve, act notifications @ sub Eve, act notifications || Allowed by policy: notifications may obtain projects:read for projects, for the user who called it. ## Notifications holds: Eve’s token and an exchanged token; Projects is shown: nothing yet
+[fixed] Notifications -> Projects service : GET p_12/activity, exchanged token @ exchanged token || Same request, different evidence.
+[fixed] note Projects service : decide(Eve, read, p_12): deny {ok} || The subject is Eve. She has no membership in Acme, so the answer is the same 404 she would get by calling projects herself. ## Notifications holds: Eve’s token and an exchanged token; Projects is shown: Eve, acting through notifications
+[fixed] Projects service --> Notifications : 404 Not Found {ok} @ 404
+[fixed] Notifications --> Eve : 404 Not Found {ok} @ 404 || No email is sent. Projects logs Eve as subject and notifications as actor, so the attempt is attributable.
+</script>
+
+<p>The fixes, in the order a senior reviewer would ask for them:</p>
+<ul>
+<li><b>Make the downstream decision about the user.</b> When a service acts because a user asked, the call carries the user as subject. Projects then applies Dana’s or Eve’s permissions, not the deputy’s. This is what token exchange is for.</li>
+<li><b>Shrink the deputy’s own authority.</b> “Read every project” was granted for convenience. Notifications needs, at most, to read what each recipient may see. Remove the broad scope entirely once the per-user path works.</li>
+<li><b>Name the resource the deputy may act on, not only the action.</b> A deputy that takes a resource identifier from a caller must check the caller’s right to that resource, or pass the caller’s authority along. Hardy’s compiler accepted a file name; the preview endpoint accepts a project ID.</li>
+<li><b>Record both parties.</b> Logs and decision logs keep subject and actor separately, so “notifications read p_12 for Eve” is distinguishable from the nightly digest.</li>
+</ul>
+<p>The nightly digest has no user request and no user token at 02:00. Holding a copy of each user’s token is ruled out by Stage 7. WorkSphere’s design: when Dana turns the digest on, notifications performs a token exchange with her live token and receives, besides a short access token, a refresh token issued to the notifications client with the single scope <code>projects:digest</code>. <span class="claim impl">Implementation-specific</span> RFC 8693 allows a refresh token in an exchange response but notes it is not typical between short-lived credentials; WorkSphere issues one only for this use, so that the existing machinery applies: rotation, reuse detection, and revocation when Dana unsubscribes, leaves the workspace or is deprovisioned (<x-ref to="refresh-and-revocation"></x-ref>). Each night the worker refreshes it to get a two-minute token with <code>sub</code> Dana and <code>act</code> notifications, and projects filters activity by Dana’s permissions at that moment.</p>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> “The fix is to check permissions in notifications before calling projects.” A pre-check helps, but it duplicates a rule that projects owns and will drift from it, and it does nothing for the next deputy someone writes. Passing the user’s authority downstream fixes the class of bug at the service that owns the data.</p></div>
+
+<h2 id="token-exchange">Token exchange, step by step</h2>
+<p><dfn>Token exchange</dfn> is an OAuth 2.0 grant, defined in RFC 8693, in which a client presents a token it already has and receives a new one from the authorization server, typically with a different audience, narrower scope or shorter lifetime, and optionally naming a second party who will act for the subject. It is a request to the token endpoint like any other grant, so it reuses client authentication, the issuer’s keys and the resource servers’ existing validation code.</p>
+<p>The parameters, with RFC 8693’s requirement levels:</p>
+<table>
+<thead><tr><th>Parameter</th><th>Level</th><th>Meaning</th><th>WorkSphere’s use</th></tr></thead>
+<tbody>
+<tr><th><code>grant_type</code></th><td>REQUIRED</td><td><code>urn:ietf:params:oauth:grant-type:token-exchange</code></td><td>As specified</td></tr>
+<tr><th><code>subject_token</code></th><td>REQUIRED</td><td>The party on whose behalf the request is made</td><td>The user’s access token</td></tr>
+<tr><th><code>subject_token_type</code></th><td>REQUIRED</td><td>Its type, as a URI</td><td><code>…:token-type:access_token</code> only; ID tokens are refused</td></tr>
+<tr><th><code>actor_token</code></th><td>OPTIONAL</td><td>The party that will act on the subject’s behalf</td><td>Required by WorkSphere’s policy: the calling service’s workload token</td></tr>
+<tr><th><code>actor_token_type</code></th><td>REQUIRED when <code>actor_token</code> is present, and MUST NOT be sent otherwise</td><td>Its type</td><td><code>…:token-type:jwt</code></td></tr>
+<tr><th><code>resource</code></th><td>OPTIONAL</td><td>An absolute URI of the target service (also defined by RFC 8707)</td><td>The callee’s internal audience URI</td></tr>
+<tr><th><code>audience</code></th><td>OPTIONAL</td><td>A logical name of the target that client and server both understand</td><td>Not used: <code>resource</code> is a URI and matches <code>aud</code></td></tr>
+<tr><th><code>scope</code></th><td>OPTIONAL</td><td>The scopes wanted</td><td>Always sent, always narrower than the subject token</td></tr>
+<tr><th><code>requested_token_type</code></th><td>OPTIONAL</td><td>The kind of token wanted</td><td>Omitted (access token), except for the digest refresh token</td></tr>
+</tbody>
+</table>
+<p>Client authentication uses the normal OAuth mechanisms. WorkSphere’s services authenticate with mutual TLS, RFC 8705’s <code>tls_client_auth</code>, using the workload certificates of <x-ref to="machine-identity"></x-ref>. The actor token must name the same workload as the client certificate. Without that check, a service could present a neighbor’s leaked workload token as its actor.</p>
+
+<pre data-lang="http" data-kind="trace" data-title="Projects exchanges Dana’s token for a token billing will accept (body wrapped for reading)">
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+(mutual TLS: client certificate for workload ws-svc-projects)
+
+grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange
+&amp;client_id=ws-svc-projects
+&amp;subject_token=eyJhbGciOi...EXAMPLE-dana-access-token
+&amp;subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token
+&amp;actor_token=eyJhbGciOi...EXAMPLE-projects-workload
+&amp;actor_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt
+&amp;resource=https%3A%2F%2Fbilling.internal.worksphere.example
+&amp;scope=billing%3Aread
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{
+  "access_token": "eyJhbGciOi...EXAMPLE-token-B",
+  "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+  "token_type": "Bearer",
+  "expires_in": 120,
+  "scope": "billing:read"
+}
+
+GET /internal/v1/workspaces/w_studio/plan-limits HTTP/1.1
+Host: billing.internal.worksphere.example
+Authorization: Bearer eyJhbGciOi...EXAMPLE-token-B
+X-Request-Id: req_4f2a91
+(mutual TLS: client certificate for workload ws-svc-projects)
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{ "workspaceId": "w_studio", "plan": "team", "seats": 12, "storageGb": 200 }
+</pre>
+<p>Token B, decoded. It is an example payload, not a credential:</p>
+<pre data-lang="js" data-kind="illustrative" data-title="Token B: header and payload">
+{ "typ": "at+jwt", "alg": "ES256", "kid": "ws-2026-10" }
+{
+  "iss": "https://id.worksphere.example",
+  "sub": "u_42",                                       // the subject: whose authority this is
+  "aud": "https://billing.internal.worksphere.example",    // ✓ one service
+  "client_id": "ws-svc-projects",
+  "scope": "billing:read",                                 // ✓ internal scope, granted by the exchange policy only
+  "act": { "sub": "ws-svc-projects" },                     // the actor: who is using it
+  "iat": 1792742400,
+  "exp": 1792742520,                                       // ✓ 120 seconds, never past Dana's own exp
+  "jti": "tx_8c1f0e2a"
+}
+</pre>
+<p>Three rules govern the result. The identity provider evaluates an <b>exchange policy</b>, a table keyed by actor and target that lists the scopes each service may obtain; billing’s internal routes are reachable only by projects, with <code>billing:read</code>. Scopes of the public API (<code>projects:read</code>, <code>projects:write</code>) can only be narrowed: the issued scope is the intersection of what was requested, what the policy allows and what the subject token had. Internal scopes such as <code>billing:read</code> appear in no user’s token (Dana’s mobile token carries <code>projects:read projects:write</code>); they exist only on internal audiences, and the policy alone grants them, so an exchange never widens what the user’s token could reach on public routes. And the lifetime is the shorter of 120 seconds and the subject token’s remaining life, so an exchange never extends a user’s access.</p>
+
+<h3 id="act">The act and may_act claims</h3>
+<p><span class="claim req">Requirement</span> The <code>act</code> claim is a JSON object whose members identify the current actor. A chain of delegation is written by nesting: if search calls projects, which calls billing, billing’s token says <code>"act": {"sub": "ws-svc-projects", "act": {"sub": "ws-svc-search"}}</code>. RFC 8693 says the consumer of a token MUST consider only the top-level claims and the current actor for access control; prior actors in nested <code>act</code> claims are informational only. Billing decides on Dana (subject) and projects (current actor), and logs search as history.</p>
+<p>The <code>may_act</code> claim states, inside a token, that a named party is authorized to become the actor for its subject. It suits a case where the issuer of the subject token knows in advance who may act, such as a support tool. WorkSphere keeps that knowledge in the exchange policy instead, because the set of services changes and a user’s access token should not list them.</p>
+
+<h3 id="delegation">Delegation and impersonation</h3>
+<table>
+<thead><tr><th></th><th>Delegation</th><th>Impersonation</th></tr></thead>
+<tbody>
+<tr><th>RFC 8693’s description</th><td>A still has its own identity separate from B, and acts as B’s agent</td><td>A is given all the rights B has within a defined context, and is indistinguishable from B there</td></tr>
+<tr><th>Token shape</th><td><code>sub</code> = user, <code>act</code> = service</td><td><code>sub</code> = user, no <code>act</code></td></tr>
+<tr><th>What the callee can apply</th><td>Rules about the user and about the actor (“only projects may read plan limits”)</td><td>Rules about the user only</td></tr>
+<tr><th>Audit trail</th><td>Both parties recorded</td><td>The actor disappears from the record</td></tr>
+<tr><th>Where it fits</th><td>Service-to-service calls on a user’s behalf</td><td>Rare, tightly controlled cases, such as a legacy system that cannot read <code>act</code></td></tr>
+<tr><th>WorkSphere</th><td>Every internal call</td><td>Refused: an exchange without an actor token fails</td></tr>
+</tbody>
+</table>
+<p>Support staff asked for a “view as customer” feature. Daniel’s answer: delegation with the agent as actor, read-only scopes, a ticket number in the request, and a banner on the customer’s side. Impersonation would make the agent’s actions indistinguishable from the customer’s, which is the property an auditor will ask about first.</p>
+
+<p>Step through the exchange, a refusal, and a token used by the wrong service.</p>
+<script type="text/x-seq" data-id="fig-token-exchange" data-title="Token exchange between projects and billing" data-caption="An exchange can only narrow authority: the identity provider grants only what its policy allows for this caller and target, for minutes. The act claim, checked against the TLS peer, keeps a leaked token from working for anyone else." data-scenes="ok=Exchange accepted|scope=Scope beyond policy|replay=Used by another service">
+actors: Projects service | Identity provider | Billing | Search service
+Projects service -> Identity provider : POST /token (token-exchange) @ POST /token || Over mutual TLS as client ws-svc-projects. The subject token is Dana’s access token, the actor token is projects’ workload token, the resource is billing. ## Projects holds: Dana’s token (aud api); Billing has seen: nothing
+note Identity provider : validate subject and actor tokens || Signatures, issuers and expiry of both. The actor token must name the same workload as the client certificate on this connection.
+[ok replay] note Identity provider : policy: projects to billing, billing:read {ok} || The policy grants projects the internal scope billing:read for billing, so it is issued. Lifetime: 120 seconds, capped at Dana’s expiry.
+[ok replay] Identity provider --> Projects service : 200 token B (aud billing, 120 s) @ token B || The response also says issued_token_type is an access token. ## Projects holds: Dana’s token; token B (sub Dana, act projects, aud billing)
+[ok] Projects service -> Billing : GET plan-limits, Bearer token B @ Bearer token B || The internal route, over mutual TLS with projects’ certificate.
+[ok] note Billing : aud, exp, scope, act = TLS peer {ok} || Then decide(): Dana is a member of Studio North, and projects is an allowed actor for plan limits. ## Projects holds: Dana’s token; token B; Billing has seen: Dana via projects
+[ok] Billing --> Projects service : 200 plan limits {ok} @ 200
+[scope] note Identity provider : billing:write not allowed for projects {err} || Projects asked for billing:write to change a seat count. The policy grants projects billing:read only.
+[scope] Identity provider --> Projects service : 400 invalid_scope {err} @ 400 invalid_scope || Projects gets no token. Seat changes go through billing’s own public route, where Dana’s role and step-up are checked. ## Projects holds: Dana’s token only; Billing has seen: nothing
+[replay] note Search service : finds token B in a debug log {err} || A compromised or misconfigured search service obtains token B within its two minutes of life.
+[replay] Search service -> Billing : GET plan-limits, Bearer token B {err} @ Bearer token B || Signature, issuer, audience and expiry are all valid.
+[replay] note Billing : act is projects, peer is search: reject {ok} || The token names projects as actor, but the TLS client certificate says search.
+[replay] Billing --> Search service : 401 invalid_token {ok} @ 401 || The rejection is logged with both identities and raises an alert: a valid token arriving from the wrong workload is never an accident.
+</script>
+
+<div class="widget" data-widget="token-exchange">
+<h4>Token exchange explorer</h4>
+<p>Choose what a service presents to WorkSphere’s identity provider. The lab applies the exchange policy, shows the claims of the token it would issue, and says whether billing’s plan-limits route for Studio North would accept it. Every token here is fictional; nothing is sent anywhere.</p>
+<div class="controls">
+  <label>Subject token<select name="subject">
+    <option value="dana" selected>Dana’s access token (member of Studio North)</option>
+    <option value="priya">Priya’s access token (Acme admin)</option>
+    <option value="expired">Dana’s access token, expired</option>
+    <option value="idtoken">Dana’s ID token</option>
+  </select></label>
+  <label>Actor (calling service)<select name="actor">
+    <option value="projects" selected>projects</option>
+    <option value="notifications">notifications</option>
+    <option value="search">search</option>
+    <option value="none">none (no actor token)</option>
+  </select></label>
+  <label>Requested resource (audience)<select name="aud">
+    <option value="billing" selected>billing</option>
+    <option value="projects">projects</option>
+    <option value="notifications">notifications</option>
+  </select></label>
+  <label>Requested scope<select name="scope">
+    <option value="billing:read" selected>billing:read</option>
+    <option value="billing:write">billing:write</option>
+    <option value="projects:read">projects:read</option>
+  </select></label>
+</div>
+<dl class="results">
+  <div><dt>Identity provider</dt><dd data-out="status">200: token issued</dd></div>
+  <div><dt>sub</dt><dd><code data-out="sub">u_42</code></dd></div>
+  <div><dt>act</dt><dd><code data-out="act">sub: ws-svc-projects</code></dd></div>
+  <div><dt>aud</dt><dd><code data-out="aud" style="font-size:.78rem;overflow-wrap:anywhere">https://billing.internal.worksphere.example</code></dd></div>
+  <div><dt>scope</dt><dd><code data-out="scope">billing:read</code></dd></div>
+  <div><dt>exp</dt><dd><code data-out="exp">iat + 120 s</code></dd></div>
+</dl>
+<p class="verdict" data-out="verdict">Billing accepts: the audience is billing, the actor is projects and matches the TLS peer, the scope includes billing:read, and Dana is a member of Studio North.</p>
+</div>
+
+<p>Try Priya’s token with the default settings. The exchange succeeds, because Priya’s token is valid and projects may obtain <code>billing:read</code>, but billing refuses: Priya is not a member of Studio North. An exchanged token carries authority; it does not replace the callee’s resource check.</p>
+
+<div class="mcq" data-qid="identity-propagation-q2" data-answer="d">
+<p class="mcq-q">Search calls projects, which calls billing. Billing’s token has <code>sub=u_42</code> and <code>act={"sub":"ws-svc-projects","act":{"sub":"ws-svc-search"}}</code>. Billing’s policy says only projects may read plan limits. What should billing decide?</p>
+<ol class="mcq-opts">
+<li data-key="a">Deny, because search appears in the chain and is not allowed.<span class="why">RFC 8693 says the consumer MUST consider only the top-level claims and the current actor; nested actors are informational only. Billing logs search but decides on the current actor.</span></li>
+<li data-key="b">Allow without checking Dana, because projects is trusted.<span class="why">The actor check is in addition to the subject’s permissions, never instead of them.</span></li>
+<li data-key="c">Reject the token, because nested act claims are invalid.<span class="why">Nesting is how RFC 8693 expresses a delegation chain.</span></li>
+<li data-key="d">Decide on Dana and the current actor, projects; allow if Dana may read the plan limits, and log search as a prior actor.<span class="why">Right. Only the top-level claims and the current actor count. If billing needs to refuse chains through search, the exchange policy at the identity provider is where to say so.</span></li>
+</ol>
+</div>
+
+<h2 id="mtls">Mutual TLS between services</h2>
+<p>Ordinary TLS proves the server’s identity to the client. Mutual TLS also proves the client’s, with a certificate the server verifies against a certificate authority it trusts. Between services it gives three things: encryption on the internal network, which no longer has to be assumed safe; an authenticated peer identity for every connection, which is what <code>act</code> is checked against; and a way to refuse connections from anything that is not a known workload, which closed the first scene of <x-fig to="fig-header-bypass"></x-fig>.</p>
+<p>It does not say which user a request is for, whether that user may touch this resource, or whether the calling service should be making this call at all. A valid certificate on a compromised service is still valid. mTLS authenticates channels; tokens carry authority; the service decides.</p>
+<table>
+<thead><tr><th></th><th>mTLS alone</th><th>Tokens alone</th><th>Both (WorkSphere)</th></tr></thead>
+<tbody>
+<tr><th>Who is calling</th><td>Yes, per connection</td><td>Only as a claim inside the token</td><td>Yes, and matched to <code>act</code></td></tr>
+<tr><th>For which user</th><td>No</td><td>Yes</td><td>Yes</td></tr>
+<tr><th>Stolen token reusable elsewhere</th><td>Not applicable</td><td>Yes, within audience and lifetime</td><td>No: the peer would not match</td></tr>
+<tr><th>Operational cost</th><td>Certificate issuance and rotation</td><td>Token endpoint, keys</td><td>Both</td></tr>
+</tbody>
+</table>
+<p>RFC 8705 can go further and bind a token to a certificate: the token carries a <code>cnf</code> claim with the certificate’s SHA-256 thumbprint (<code>x5t#S256</code>), and the resource server checks it against the presented certificate (<x-ref to="sender-constrained-tokens"></x-ref>). WorkSphere’s check of <code>act</code> against the peer gives a similar property for internal tokens with less machinery. Certificate-bound tokens become worth it if tokens start crossing to partners, where workload names are not shared.</p>
+<p><b>Why not a service mesh.</b> A mesh puts a proxy next to every service (or on every node) and runs a control plane that issues certificates, enforces mTLS, routes traffic and collects telemetry. For WorkSphere today that is a second distributed system to upgrade, debug and secure, to deliver mainly one feature: certificates. The platform’s workload identity already issues short-lived certificates (<x-ref to="machine-identity"></x-ref>), and the shared <code>service-auth</code> package terminates mTLS in each service. A mesh also would not remove token validation, exchange or authorization from any service. <span class="claim ctx">Context-dependent</span> The revisit triggers: services in several languages where a shared library cannot be maintained, traffic policy (retries, circuit breaking) becoming a problem on its own, or more services than the team can configure by hand.</p>
+
+<h2 id="tenants">Cross-tenant risks when identity travels</h2>
+<p>Dana belongs to two workspaces, Studio North and Acme. Her access token says who she is, not which workspace a request is about. That is deliberate (Part II), and propagation adds new ways to get it wrong:</p>
+<ul>
+<li><b>A tenant header next to the token.</b> <code>X-Workspace-Id</code> has every flaw of <code>X-User-Id</code>. The workspace comes from the resource: billing reads <code>w_studio</code> from the path and checks Dana’s membership in it, and projects loads the project, then its workspace, then the membership.</li>
+<li><b>An “active workspace” claim in the token.</b> Tempting, because every service could read it. But a token minted while Dana worked in Acme would carry Acme into a request about Studio North, and any service that trusts the claim instead of checking membership repeats the BOLA incident (<x-ref to="bola-incident"></x-ref>) in a new place.</li>
+<li><b>Service authority across tenants.</b> A service credential with access to every workspace is a cross-tenant deputy by construction. Exchanged tokens confine each call to what the user can see.</li>
+<li><b>Caches keyed without the tenant.</b> A decision or response cache keyed by user and project ID alone is fine until IDs collide across tenants or a key omits the subject. Keys include subject, tenant, resource, action and policy version (<x-ref to="policy-engines"></x-ref>).</li>
+<li><b>Events that carry identity.</b> Notifications consumes “task assigned” events from a queue. The event says which user and workspace it concerns; a consumer that turns that into an email must treat it as a claim from projects, verified by the queue’s producer authentication, not as a user request.</li>
+<li><b>Search indexes.</b> One index across tenants returns whatever matches. Search filters by the caller’s memberships at query time, fetched for the subject of the exchanged token, never for the search service itself.</li>
+</ul>
+
+<div class="mcq" data-qid="identity-propagation-q3" data-answer="a">
+<p class="mcq-q">Which change would reintroduce a confused deputy into the fixed design?</p>
+<ol class="mcq-opts">
+<li data-key="a">Giving notifications a service token with <code>projects:read</code> for all workspaces “as a fallback when token exchange is slow”.<span class="why">Right. The fallback is the original deputy. Any request that takes the fallback path is decided on the service’s authority.</span></li>
+<li data-key="b">Caching exchanged tokens per user and audience for their 120-second lifetime.<span class="why">Caching does not change whose authority the token carries. Key the cache by subject token and audience, and never past expiry.</span></li>
+<li data-key="c">Logging subject and actor on every internal request.<span class="why">Logging helps detection and changes no decision.</span></li>
+<li data-key="d">Having billing reject tokens whose <code>act</code> does not match the TLS peer.<span class="why">That closes token replay by another service. It does not create a deputy.</span></li>
+</ol>
+</div>
+
+<h2 id="decision">WorkSphere’s decision</h2>
+<div class="note brief"><p><span class="label">ADR-SVC-1: Identity propagation between services.</span> Context: the monolith is split into gateway, projects, billing, notifications and search; the principal must cross the network; a header-based draft was shown to allow impersonation, and a digest preview feature made notifications a confused deputy. Decision: the gateway validates the edge token, rate-limits and deletes client-supplied identity headers; every service validates tokens itself with the shared <code>service-auth</code> package; no service reads identity from headers; public routes accept <code>aud=https://api.worksphere.example</code> only from the gateway’s mTLS identity; internal routes accept only tokens obtained by RFC 8693 token exchange, with <code>aud</code> = the callee’s internal URI, <code>sub</code> = the user, <code>act</code> = the caller, scope narrowed by an exchange policy at the identity provider, lifetime at most 120 seconds and never past the subject token; the callee checks <code>act</code> against the mTLS peer; impersonation (no actor) is refused; every hop uses mutual TLS with platform-issued workload certificates; no service mesh. Consequences: forged headers and leaked internal tokens are useless outside their narrow use; the identity provider is on the internal call path (exchanges are cached per subject token and audience); the exchange policy becomes a reviewed artifact. Revisit when: many languages or many more services make a shared library impractical (consider a mesh for certificates and mTLS); tokens must cross to partners (consider certificate-bound tokens); exchange latency or identity-provider load shows up in p99 (consider gateway-side exchange with caching).</p></div>
+
+<div class="exercise" data-best="c">
+<h4>Permission-filtered search across services</h4>
+<p>Search answers <code>GET /v1/search?q=launch</code> for the mobile app. Results come from one shared index covering every tenant, and each hit must be checked against projects’ rules (guests see only shared projects, share links expire). Constraints: p99 target 400 ms for search; a query returns up to 50 candidate hits; projects offers a batch endpoint, <code>POST /internal/v1/projects:filter</code>, that returns the subset a subject may read; the team will not run a second authorization store this year.</p>
+<ol class="ex-options">
+<li data-key="a">Search forwards Dana’s edge token to the projects batch endpoint.<div class="ex-note">Works with one change: internal routes would have to accept <code>aud=api</code>. Then every internal route accepts edge tokens, any service holding a user token can call any internal route with the user’s full scopes, and billing can no longer tell callers apart. Low effort, wide blast radius.</div></li>
+<li data-key="b">Search calls the batch endpoint with its own service token and a <code>subjectUserId</code> field.<div class="ex-note">The trusted-header pattern in a request body. A compromised or buggy search service can name any user and read whatever they can. Projects cannot distinguish a real query from a fabricated one.</div></li>
+<li data-key="c">Search exchanges Dana’s token for <code>aud=projects</code>, scope <code>projects:read</code>, actor search, caches it for its lifetime, and calls the batch endpoint once per query.<div class="ex-note">Projects decides with Dana’s permissions and logs search as actor. One batch call per query keeps latency bounded; the exchange is cached, so most queries pay nothing for it. Cost: a cold exchange adds a round trip to the identity provider on the first query in two minutes.</div></li>
+<li data-key="d">Copy each project’s readers into the search index and filter inside search.<div class="ex-note">Fast, but it makes the index a second source of authorization truth with replication lag: a removed guest keeps finding titles until reindexing. It also needs the rules (expiry, guests) reimplemented in search, which is how the Ch 32 incident starts.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>It keeps the decision with the service that owns the rules and the data, and carries the user’s authority rather than the service’s. Assumptions: the batch endpoint answers 50 candidates in tens of milliseconds, and exchanges are cached per subject token and audience.</p>
+<h5>When this changes</h5>
+<p>If result sets grow to thousands of candidates, post-filtering gets slow and pagination becomes wrong (pages come back short). Then pre-filtering inside the index becomes necessary: index each document with its workspace, filter by the caller’s workspace memberships in the query, and still post-filter the final page through projects for fine-grained rules. That is an argument for a relationship service with fast reverse lookups, and it is weighed in <x-ref to="policy-engines"></x-ref>.</p>
+<h5>Common interview mistakes</h5>
+<p>Treating “the call is internal” as authorization; passing a user ID beside a service credential; forgetting that a filter applied after pagination produces short pages; copying permissions into an index without saying how revocation reaches it.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “Search shouldn’t decide permissions or vouch for users. It exchanges the user’s token for one scoped to projects, with itself as actor, and asks projects to filter candidates in one batch call. Projects applies the user’s permissions and logs both identities. If the candidate sets get large, I’d pre-filter by tenant in the index and keep the final check in projects.”</p></div>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="what-a-token-is"></x-ref>: why a bearer token works for whoever holds it, and local validation.</li>
+<li><x-ref to="jwt-jws-jwe"></x-ref>: the <code>aud</code>, <code>iss</code> and <code>exp</code> checks every service now performs.</li>
+<li><x-ref to="authorization-decisions"></x-ref>: <code>decide()</code>, the decision point that each service still runs.</li>
+<li><x-ref to="sender-constrained-tokens"></x-ref>: DPoP at the edge and certificate-bound tokens.</li>
+<li><x-ref to="machine-identity"></x-ref>: the workload credentials behind the actor tokens and mTLS certificates.</li>
+<li><x-ref to="enforcement-boundaries"></x-ref>: gateway checks versus enforcement at the resource-owning service.</li>
+<li><x-ref to="policy-engines"></x-ref>: where the authorization rules live once five services need them.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A gateway is a filter, not an authority. Every service validates the token itself, because the gateway can be bypassed and does not know the resource.</li>
+<li>An identity header is a claim anyone on the network can write. Never read the principal from one; strip client-supplied copies at the edge anyway.</li>
+<li>Restrict each token to one audience, and have each service reject tokens not meant for it (RFC 9068).</li>
+<li>A confused deputy uses its own authority for a caller who lacks it. The fix is to make downstream decisions about the user, and to shrink the deputy’s own authority.</li>
+<li>Token exchange (RFC 8693) gives each hop a token with the user as subject, the caller as actor, a narrower scope and a short life. Decisions use the top-level claims and the current actor only.</li>
+<li>Prefer delegation to impersonation: the actor stays visible to policy and to auditors.</li>
+<li>Mutual TLS authenticates the channel and the calling workload. It says nothing about the user or the resource.</li>
+<li>The tenant comes from the resource, never from a header or a token claim the caller controls.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>The gateway already validates every token. Why validate again in each service, and what does it cost?</summary><p>The gateway can be bypassed (a published internal address, SSRF, a compromised neighbor) and it may forward headers it should not. A service that validates for itself depends only on evidence it can check. The cost is a signature verification and claim checks per request, with keys cached locally, which is small next to a database query.</p></details>
+<details><summary>Why is forwarding the user’s edge token to other services weaker than exchanging it, if every service validates the token anyway?</summary><p>The forwarded token carries all of the user’s scopes and is accepted by every service in its audience, so any service that holds it can use it anywhere, and the callee cannot tell which service made the call. An exchanged token is restricted to one callee and a narrow scope, lives minutes, and names the caller in <code>act</code>, which the callee checks against the TLS peer.</p></details>
+<details><summary>In the confused-deputy scene, which service made the wrong decision?</summary><p>None, in its own terms. Notifications authenticated Eve correctly; projects authorized the principal it was shown correctly. The flaw was architectural: the downstream decision was made about the deputy instead of the user, using authority the deputy held for an unrelated purpose.</p></details>
+<details><summary>A colleague suggests sending <code>X-Workspace-Id</code> with exchanged tokens so services do not have to look up the project’s workspace. What goes wrong?</summary><p>The header is a claim the caller controls, so a buggy or compromised service can point a request at another tenant, and the callee would check membership in the wrong workspace or skip the lookup. The workspace must come from the resource being accessed, loaded through the tenant-scoped repository.</p></details>
+<details><summary>Why does WorkSphere refuse token exchanges without an actor token?</summary><p>Without an actor the issued token is impersonation: the callee sees only the user and cannot apply rules about which service may call it, and the audit trail loses the service. Requiring an actor, matched to the client certificate, keeps both identities visible to policy and to logs.</p></details>
+<details><summary>Billing receives a token with valid signature, issuer, audience and expiry, but its <code>act.sub</code> is projects and the TLS peer is search. What happened, and what should billing do?</summary><p>The token was most likely leaked or copied from projects, for example through a log, and replayed by search. Billing rejects it with 401 <code>invalid_token</code>, logs both identities and raises an alert, because a valid token from the wrong workload has no innocent explanation.</p></details>
+<details><summary>What would make WorkSphere adopt a service mesh, and what would the mesh still not do?</summary><p>Many services in several languages where one shared mTLS library cannot be maintained, or traffic-management needs that justify the proxies. The mesh would automate certificates and mTLS. It would still not validate user tokens, perform token exchange, or decide whether a user may act on a resource.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Michael B. Jones, Anthony Nadalin, Brian Campbell (ed.), John Bradley and Chuck Mortimore, <a href="https://www.rfc-editor.org/rfc/rfc8693">RFC 8693: OAuth 2.0 Token Exchange</a>, January 2020. Request and response parameters, token type identifiers, <code>act</code>, <code>may_act</code>, delegation versus impersonation.</li>
+<li>Vittorio Bertocci, <a href="https://www.rfc-editor.org/rfc/rfc9068">RFC 9068: JSON Web Token (JWT) Profile for OAuth 2.0 Access Tokens</a>, October 2021. Required claims, <code>at+jwt</code>, audience validation.</li>
+<li>Brian Campbell, John Bradley, Nat Sakimura and Torsten Lodderstedt, <a href="https://www.rfc-editor.org/rfc/rfc8705">RFC 8705: OAuth 2.0 Mutual-TLS Client Authentication and Certificate-Bound Access Tokens</a>, February 2020.</li>
+<li>Brian Campbell, John Bradley and Hannes Tschofenig, <a href="https://www.rfc-editor.org/rfc/rfc8707">RFC 8707: Resource Indicators for OAuth 2.0</a>, February 2020. The <code>resource</code> parameter.</li>
+<li>Torsten Lodderstedt, John Bradley, Andrey Labunets and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025. Section 2.3, access token privilege restriction and audience restriction.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Microservices_Security_Cheat_Sheet.html">Microservices Security Cheat Sheet</a>. Edge-level and service-level authorization, propagating user context in a form each service can validate, mTLS and token-based service authentication. Checked October 2026.</li>
+<li>Norm Hardy, <a href="https://doi.org/10.1145/54289.871709">The Confused Deputy (or why capabilities might have been invented)</a>, ACM SIGOPS Operating Systems Review 22(4), 1988.</li>
+</ol></section>

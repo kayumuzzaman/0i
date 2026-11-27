@@ -1,0 +1,553 @@
+<!--meta
+{ "description": "Document databases with MongoDB on a small shop: documents and collections, find and update, embedding versus referencing, the aggregation pipeline, indexes, schema validation and transactions. Every command is a real session.",
+  "lede": "Jhuri’s products have different attributes: a router has bands and a battery, a saree has a length and a color. A table with one column for every possible attribute is mostly empty. This chapter shows how MongoDB stores each product as it is, how to decide what goes inside a document and what stays outside, and what you give up in return.",
+  "level": "Intermediate",
+  "updated": "2026-11-17" }
+-->
+
+<h2 id="document">A product as it is</h2>
+<p>Jhuri sells routers, rice cookers, sarees and tea. A router has frequency bands and a battery size. A saree has a length and a fabric. A tea pack has a weight and an origin. In a table, every product would need a column for every attribute of every kind of product, and most cells would be <code>NULL</code>. MongoDB takes the other route: each product is stored with exactly the attributes it has.</p>
+<p>MongoDB is a <x-ref to="why-nosql">document database</x-ref>. A <dfn>document</dfn> is one record made of named fields; a field can hold a number, text, a date, a list, or another document. Documents live in a <dfn>collection</dfn>, which plays the role of a table but does not force its documents to have the same fields. Documents are stored in <dfn>BSON</dfn>, a binary form of JSON that adds types JSON lacks, such as dates, 64-bit integers and the ObjectId you will meet in a moment.</p>
+<p>All sessions below ran on MongoDB 9.0.8 with <code>mongosh</code>, on the same Jhuri data. Here are two products from the <code>products</code> collection.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="Two products, two shapes">
+db.products.find({_id: {$in: [1, 9]}}, {name: 1, attrs: 1})
+</pre>
+<pre data-lang="json" data-title="Output">
+[
+  {
+    _id: 1,
+    name: 'Pocket Wi-Fi router',
+    attrs: { bands: [ '2.4 GHz', '5 GHz' ], battery_mah: 3000 }
+  },
+  {
+    _id: 9,
+    name: 'Sylhet black tea 400 g',
+    attrs: { weight_g: 400, origin: 'Sylhet' }
+  }
+]
+</pre>
+
+<p>The router has a list of bands and the tea has an origin; neither has a column the other lacks, and adding a new kind of product needs no migration. The second argument of <code>find</code> is a projection: it names the fields to return (<code>_id</code> always comes along unless you switch it off with <code>_id: 0</code>).</p>
+<p>This freedom has a price. Nothing stops a product from having <code>price: "1800"</code> as text, or no price at all. The shape of the data is now partly your application’s job; a later section adds rules back.</p>
+
+<h3 id="id">The _id field and ObjectId</h3>
+<p>Every document has an <code>_id</code>, unique within its collection, which acts as its primary key. If you do not supply one, the driver generates an <dfn>ObjectId</dfn>: a 12-byte value made of a 4-byte creation time in seconds, a 5-byte random value fixed per client process, and a 3-byte counter. Jhuri’s seed data uses the same numbers as the SQL ids (<code>_id: 9</code> is the tea) so that the two versions of the shop can be compared. A new customer gets the default.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="No _id given: the driver makes an ObjectId">
+db.customers.insertOne({name: "Rima Sen", email: "rima@mail.example", city: "Dhaka"})
+db.customers.findOne({email: "rima@mail.example"})._id.getTimestamp()
+</pre>
+<pre data-lang="json" data-title="Output">
+{
+  acknowledged: true,
+  insertedId: ObjectId('6afc63300b9899e72c8c25ad')
+}
+ISODate('2026-11-17T14:22:40.000Z')
+</pre>
+
+<p>Because the first four bytes are a timestamp, ObjectIds sort roughly by creation time, and you can read the creation time back out of one.</p>
+<div class="note production"><p><span class="label">In real life.</span> A product catalog is the textbook fit. A marketplace sells phones, shirts and furniture, and each kind has its own attributes. Storing each item with the fields it has keeps the catalog readable and lets sellers add a new kind of item without a schema change.</p></div>
+
+<h2 id="find">Finding documents</h2>
+<p>The queries use JSON-shaped filters. A plain field is an equality test; operators that start with <code>$</code> express everything else. Marketing wants the three most expensive products above 2,000 taka.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="Filter, projection, sort, limit">
+db.products.find({price: {$gt: 2000}}, {name: 1, price: 1}).sort({price: -1}).limit(3)
+</pre>
+<pre data-lang="json" data-title="Output">
+[
+  { _id: 3, name: 'Smartphone 128 GB', price: 21500 },
+  { _id: 8, name: 'Handloom saree', price: 4200 },
+  { _id: 5, name: 'Rice cooker 1.8 L', price: 3400 }
+]
+</pre>
+
+<p>Several conditions in one filter are combined with AND. <code>$in</code> tests membership in a list and <code>$or</code> combines whole filters.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="$in and $or">
+db.products.find({"category.name": {$in: ["Audio", "Cookware"]}, stock: {$gt: 0}}, {name: 1, stock: 1, _id: 0}).sort({name: 1})
+db.customers.find({$or: [{city: "Sylhet"}, {referred_by: 1}]}, {name: 1, city: 1, _id: 0}).sort({_id: 1})
+</pre>
+<pre data-lang="json" data-title="Output">
+[
+  { name: 'Bluetooth speaker', stock: 11 },
+  { name: 'Rice cooker 1.8 L', stock: 9 },
+  { name: 'Wireless earbuds', stock: 25 }
+]
+[
+  { name: 'Nusrat Karim', city: 'Dhaka' },
+  { name: 'Rafiq Islam', city: 'Sylhet' },
+  { name: 'Farhana Akter', city: 'Dhaka' },
+  { name: 'Arif Khan', city: 'Sylhet' }
+]
+</pre>
+
+<p>The frying pan and the pressure cooker, both at stock 0, are filtered out of the first result. Notice <code>"category.name"</code>: dot notation reaches into an embedded document. It also reaches into arrays. A filter on an array field matches when any element matches.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="Dot notation into documents and arrays">
+db.products.find({"attrs.water_resistance": "IPX5"}, {name: 1, _id: 0})
+db.products.find({"attrs.colors": "blue"}, {name: 1, _id: 0})
+</pre>
+<pre data-lang="json" data-title="Output">
+[ { name: 'Bluetooth speaker' } ]
+[ { name: 'Smartphone 128 GB' } ]
+</pre>
+
+<h3 id="elemmatch">Two conditions, one array element</h3>
+<p>An order embeds its lines in an array <code>items</code>. Support wants orders with at least 3 packs of tea (product 9) on a single line. The natural filter has two conditions on the lines.</p>
+
+<div class="mcq predict" data-qid="mongodb-p1" data-answer="c">
+<p class="mcq-q">The filter <code>{"items.product_id": 9, "items.quantity": {$gte: 3}}</code> is run on <code>orders</code>. Order 1020 has tea × 2 and mustard oil × 3. Is order 1020 in the result?</p>
+<ol class="mcq-opts">
+<li data-key="a">No, because no line is tea with quantity 3 or more.<span class="why">That is what you meant, but it is not what this filter says.</span></li>
+<li data-key="b">No, because MongoDB rejects two conditions on the same array.<span class="why">It accepts them and reads them independently.</span></li>
+<li data-key="c">Yes: one line has product 9, and a different line has quantity 3 or more.<span class="why">Right. Each condition on an array is tested separately, and each can be satisfied by a different element.</span></li>
+<li data-key="d">Yes, but only because tea appears in an earlier line.<span class="why">Position does not matter. Any element may satisfy either condition.</span></li>
+</ol>
+</div>
+
+<p>The operator <code>$elemMatch</code> says that all its conditions must hold for the same element.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="Without and with $elemMatch">
+db.orders.find({"items.product_id": 9, "items.quantity": {$gte: 3}}, {_id: 1}).sort({_id: 1})
+db.orders.find({items: {$elemMatch: {product_id: 9, quantity: {$gte: 3}}}}, {_id: 1}).sort({_id: 1})
+</pre>
+<pre data-lang="json" data-title="Output">
+[ { _id: 1011 }, { _id: 1014 }, { _id: 1020 }, { _id: 1029 } ]
+[ { _id: 1011 }, { _id: 1014 }, { _id: 1029 } ]
+</pre>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Writing two conditions on array elements with dot notation and expecting them to apply to one element. The query runs, returns plausible rows and includes order 1020, which has no line of three or more tea packs. Use <code>$elemMatch</code> whenever “the same element” is what you mean.</p></div>
+
+<h3 id="missing">A missing field is not the same as null</h3>
+<p>Customers 3, 7 and 12 have no phone. In the MongoDB seed the field is absent from their documents; it is not stored as null. Three filters behave differently.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="null, absent and the null type">
+db.customers.countDocuments({phone: null})
+db.customers.countDocuments({phone: {$exists: false}})
+db.customers.countDocuments({phone: {$type: "null"}})
+</pre>
+<pre data-lang="json" data-title="Output">
+3
+3
+0
+</pre>
+
+<p><code>{phone: null}</code> matches both an absent field and a field holding <code>null</code>. <code>$exists: false</code> matches only absence, and <code>$type: "null"</code> matches only a stored null. Here all three people are absent, so the last count is 0. The SQL version of the same question is <code>WHERE phone IS NULL</code>, which <x-ref to="tables-keys-types"></x-ref> and <x-ref to="select"></x-ref> cover.</p>
+
+<h2 id="update">Changing documents in place</h2>
+<p>A <dfn>update operator</dfn> is a <code>$</code>-word that describes a change to a field instead of replacing the whole document. <code>$set</code> sets a field, <code>$inc</code> adds to a number and <code>$push</code> appends to an array. The restock of the frying pan and the payment on order 1030 each need one.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="$inc, then $set and $push together">
+db.products.updateOne({_id: 6}, {$inc: {stock: 20}})
+db.products.findOne({_id: 6}, {name: 1, stock: 1})
+db.orders.updateOne({_id: 1030}, {$push: {payments: {method: "mobile_wallet", status: "captured", amount: 2750}}, $set: {status: "paid"}})
+db.orders.findOne({_id: 1030}, {status: 1, payments: 1})
+</pre>
+<pre data-lang="json" data-title="Output">
+{
+  acknowledged: true,
+  insertedId: null,
+  matchedCount: 1,
+  modifiedCount: 1,
+  upsertedCount: 0
+}
+{ _id: 6, name: 'Steel frying pan 26 cm', stock: 20 }
+{
+  acknowledged: true,
+  insertedId: null,
+  matchedCount: 1,
+  modifiedCount: 1,
+  upsertedCount: 0
+}
+{
+  _id: 1030,
+  status: 'paid',
+  payments: [ { method: 'mobile_wallet', status: 'captured', amount: 2750 } ]
+}
+</pre>
+
+<p><code>$inc</code> is computed by the database, so two concurrent restocks both count; reading the stock, adding 20 in your code and writing it back would lose one of them. The second update changed the status and the payments list of order 1030 together, and it either happened completely or not at all. A write to one document is atomic, however many fields it touches. That fact shapes the rest of the chapter.</p>
+<p>An <em>upsert</em> updates the document that matches the filter, or inserts one if none does: add <code>{upsert: true}</code> as the third argument. When it inserts, the new document is built from the filter and the update, and gets an ObjectId as before.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="Upsert: nothing matches, so it inserts">
+db.customers.updateOne({email: "tahmid@mail.example"}, {$set: {name: "Tahmid Rahman", city: "Dhaka"}}, {upsert: true})
+</pre>
+<pre data-lang="json" data-title="Output">
+{
+  acknowledged: true,
+  insertedId: ObjectId('6afc66e1b379e2764419723e'),
+  matchedCount: 0,
+  modifiedCount: 0,
+  upsertedCount: 1
+}
+</pre>
+
+<p>Run it a second time and <code>matchedCount</code> is 1, with no new document. An upsert is the usual way to write “create or update” in one command.</p>
+
+<h2 id="embed">Embed or reference?</h2>
+<p>The central design question in MongoDB is where related data lives. <dfn>Embedding</dfn> stores it inside the parent document: Jhuri’s order carries its lines and payments. <dfn>Referencing</dfn> stores it in a separate document and keeps its id: a review carries <code>product_id</code>. The SQL chapters had no such choice; <x-ref to="schema-design"></x-ref> normalized everything into tables and joins put it back together. Here is order 1017, the one with three lines and two payments, in both worlds.</p>
+
+<figure class="fig wide swap" id="fig-order-doc">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="fig-order-doc-t fig-order-doc-d">
+<title id="fig-order-doc-t">Order 1017 as rows in four tables and as one document</title>
+<desc id="fig-order-doc-d">In the relational version, the order, its customer, its three lines and its two payments are rows in four tables, read with separate lookups. In the document version, all of it is one document read in one operation.</desc>
+<g data-scene="rows">
+<g data-s="1" data-packet="none"><rect class="n sig" x="20" y="20" width="320" height="56" rx="6"/><text class="tb" x="36" y="42">orders</text><text class="ts mono" x="36" y="62">1017 | customer 5 | delivered | Dhaka</text></g>
+<g data-s="2" data-packet="none"><path class="e sig" d="M180 76V108"/><rect class="n sig" x="20" y="110" width="320" height="56" rx="6"/><text class="tb" x="36" y="132">customers</text><text class="ts mono" x="36" y="152">5 | Farhana Akter</text></g>
+<g data-s="3" data-packet="none"><path class="e sig" d="M340 48H380"/><rect class="n sig" x="380" y="20" width="320" height="86" rx="6"/><text class="tb" x="396" y="42">order_items</text><text class="ts mono" x="396" y="62">1017 | 2 | 1 | 1800</text><text class="ts mono" x="396" y="80">1017 | 14 | 1 | 2600</text><text class="ts mono" x="396" y="98">1017 | 4 | 1 | 950</text></g>
+<g data-s="4" data-packet="none"><path class="e sig" d="M540 106V130"/><rect class="n sig" x="380" y="130" width="320" height="68" rx="6"/><text class="tb" x="396" y="152">payments</text><text class="ts mono" x="396" y="172">5016 | card | failed | 5350</text><text class="ts mono" x="396" y="190">5017 | wallet | captured | 5350</text></g>
+</g>
+<g data-scene="doc" class="alt">
+<rect class="grp" x="20" y="16" width="680" height="268" rx="8"/>
+<g data-s="1" data-packet="none"><rect class="n store" x="36" y="30" width="648" height="40" rx="6"/><text class="ts mono" x="50" y="55">_id: 1017, status: "delivered", ship_city: "Dhaka", total: 5350</text></g>
+<g data-s="2" data-packet="none"><rect class="n store" x="36" y="78" width="648" height="36" rx="6"/><text class="ts mono" x="50" y="101">customer: { id: 5, name: "Farhana Akter" }</text></g>
+<g data-s="3" data-packet="none"><rect class="n store" x="36" y="122" width="648" height="82" rx="6"/><text class="ts mono" x="50" y="142">items: [ { product_id: 2, name: "Wireless earbuds", quantity: 1, unit_price: 1800 },</text><text class="ts mono" x="50" y="162">         { product_id: 14, name: "Bluetooth speaker", quantity: 1, unit_price: 2600 },</text><text class="ts mono" x="50" y="182">         { product_id: 4, name: "USB-C charger 30 W", quantity: 1, unit_price: 950 } ]</text></g>
+<g data-s="4" data-packet="none"><rect class="n store" x="36" y="212" width="648" height="62" rx="6"/><text class="ts mono" x="50" y="232">payments: [ { method: "card", status: "failed", amount: 5350 },</text><text class="ts mono" x="50" y="252">            { method: "mobile_wallet", status: "captured", amount: 5350 } ]</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="rows" data-label="Four tables">
+<li data-state="Tables read: 1">The order page starts with one row of <code>orders</code>: status, ship city and the customer id.</li>
+<li data-msg="none" data-state="Tables read: 2">The customer’s name is in another table, so a second lookup follows the <code>customer_id</code>.</li>
+<li data-msg="none" data-state="Tables read: 3">The three lines are three rows of <code>order_items</code>, found by order id.</li>
+<li data-msg="none" data-state="Tables read: 4">The two payments, one failed and one captured, are rows of <code>payments</code>. Four tables are touched to show one order, and a fifth, <code>products</code>, if the page shows product names.</li>
+</ol>
+<ol class="steps" data-scene="doc" data-label="One document">
+<li data-state="Documents read: 1">The order’s own fields are the top of the document.</li>
+<li data-msg="none" data-state="Documents read: 1">The customer id and a copy of the name sit inside it. There is no lookup.</li>
+<li data-msg="none" data-state="Documents read: 1">The three lines are an array inside the order, each with its own copy of the product name and price at that moment.</li>
+<li data-msg="none" data-state="Documents read: 1">The two payments are an array too. One read returned the whole order, and one write can change all of it atomically.</li>
+</ol>
+<figcaption>The same order, drawn twice. Switch between the scenes: what a SQL page assembles from four tables with joins, MongoDB returns as one document that was stored whole.</figcaption>
+</figure>
+
+<p>Embedding wins here because of how the order is used. Lines and payments are read with the order, never on their own; there are a handful of them; and an order is never edited by two systems at once. Stored together they are fetched together, and a single write to the document is atomic. The copies are deliberate: <code>name</code> and <code>unit_price</code> inside each line record what the customer saw, which is the snapshot the SQL version also kept in <code>order_items.unit_price</code>.</p>
+<p>Reviews go the other way. Tea has three reviews today, but a popular product collects thousands, and you read them in pages, not with the product. They live in their own collection and carry a <code>product_id</code>. Each review also copies the customer’s name, as in the order. The product keeps a small stored summary, <code>rating: {count, avg}</code>, so the product page needs no scan.</p>
+
+<table>
+<thead><tr><th></th><th>Embed</th><th>Reference</th></tr></thead>
+<tbody>
+<tr><td>Read together?</td><td>Yes, nearly always: an order and its lines</td><td>Often not: a product page and all its reviews</td></tr>
+<tr><td>How many?</td><td>A few, with a clear upper bound</td><td>Many, or no upper bound</td></tr>
+<tr><td>Change together?</td><td>Yes: one write is atomic</td><td>No: separate writes, separate failure points</td></tr>
+<tr><td>Read on its own?</td><td>Rarely</td><td>Yes: all reviews by one customer</td></tr>
+<tr><td>Cost</td><td>Copies to update; document grows</td><td>A second query or <code>$lookup</code> to put it back together</td></tr>
+</tbody>
+</table>
+
+<p>The rule of thumb: data read together is stored together, and anything that grows without a limit is referenced. The table is a set of questions about your own access patterns.</p>
+
+<h3 id="size">Size limits and the cost of copies</h3>
+<p>A document has a <dfn>document size limit</dfn> of 16 mebibytes, and nesting is limited to 100 levels. Order 1017 is far from either.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="How big is an order, and what happens at the limit">
+bsonsize(db.orders.findOne({_id: 1017}))
+db.tmp.insertOne({s: "x".repeat(16*1024*1024)})
+</pre>
+<pre data-lang="json" data-title="Output">
+569
+MongoServerError: object to insert too large. size in bytes: 16777246, max size: 16777216
+</pre>
+
+<p>569 bytes is the size of the whole order. The failure is the other half of the story: the limit is hard, and an array that grows with every event, such as every review of a product or every login of a user, eventually reaches it. The manual lists unbounded arrays as an anti-pattern for that reason, and it adds that an unbounded array can strain application resources and decrease index performance.</p>
+<p>Copies have their own cost. Farhana changes her name. Her customer document changes in one write; the copies in her orders need another, and the copies in her reviews a third.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="A rename touches every copy">
+db.customers.updateOne({_id: 5}, {$set: {name: "Farhana A. Khan"}})
+db.orders.updateMany({"customer.id": 5}, {$set: {"customer.name": "Farhana A. Khan"}})
+db.reviews.find({"customer.id": 5}, {_id: 0, product_id: 1, customer: 1})
+</pre>
+<pre data-lang="json" data-title="Output">
+{
+  acknowledged: true,
+  insertedId: null,
+  matchedCount: 1,
+  modifiedCount: 1,
+  upsertedCount: 0
+}
+{
+  acknowledged: true,
+  insertedId: null,
+  matchedCount: 4,
+  modifiedCount: 4,
+  upsertedCount: 0
+}
+[ { product_id: 3, customer: { id: 5, name: 'Farhana Akter' } } ]
+</pre>
+
+<p>Four orders were updated, and the review still carries the old name because nobody updated it. Whether that is a bug depends on the field. A name on an invoice should stay as it was; a name shown next to a review should follow the customer. Decide per copy.</p>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Embedding because it is convenient, without asking how many. A <code>reviews</code> array inside each product works for ten reviews and fails for ten thousand: every new review rewrites a larger document, every read of the product pulls all of them, and the 16 MiB limit is a hard stop.</p></div>
+
+<div class="mcq" data-qid="mongodb-q1" data-answer="b">
+<p class="mcq-q">Jhuri wants the delivery events of an order (packed, in transit, out for delivery, attempted). Order 1027 has five today and a stuck parcel could collect dozens. Where do they go?</p>
+<ol class="mcq-opts">
+<li data-key="a">Embedded in the order, because they are read with it.<span class="why">They are read with it, but the count has no clear bound, and every event rewrites the growing order document.</span></li>
+<li data-key="b">In their own collection with an <code>order_id</code>, perhaps with the latest event copied onto the order.<span class="why">Right. Events are appended over time and read in a timeline, and the order page needs only the latest one.</span></li>
+<li data-key="c">Embedded in the customer.<span class="why">That mixes data that changes at different speeds into another growing array.</span></li>
+<li data-key="d">In the <code>products</code> collection.<span class="why">Events belong to an order, not to a product.</span></li>
+</ol>
+</div>
+
+<h2 id="pipeline">The aggregation pipeline</h2>
+<p>Finance wants revenue per month and the units sold per product. The tool is the <dfn>aggregation pipeline</dfn>: documents flow through a list of <dfn>pipeline stages</dfn>, and each stage transforms what the previous stage sent. <code>$match</code> filters, <code>$unwind</code> turns an array into one document per element, <code>$group</code> collects documents under a key and computes totals, and <code>$sort</code> and <code>$limit</code> work as they do elsewhere. The figure follows three of Jhuri’s orders through the units query.</p>
+
+<script type="text/x-rows" data-id="fig-pipeline" data-title="Orders flowing through $match, $unwind and $group" data-caption="Each stage hands a new stream of documents to the next. $unwind multiplies an order into its lines, and $group folds the lines back into one row per product.">
+table orders "orders": _id | status | items
+1014 | delivered | tea x4
+1015 | cancelled | cooker x1
+1020 | delivered | tea x2, oil x3
+
+result unw "After $unwind": _id | item | qty
+1014 | tea | 4
+1020 | tea | 2
+1020 | oil | 3
+
+result out "After $group": item | units
+tea | 6
+oil | 3
+
+layout: orders | unw | out
+step -orders.2 || $match with status not equal to <code>cancelled</code> drops order 1015, which is <code>cancelled</code>. Two orders go on. ## Documents in: 2; Documents out: 0
+step orders.1 -> unw.1 || $unwind on items makes one document per line. Order 1014 has one line, tea × 4, so one document comes out. ## Documents in: 2; Documents out: 1
+step orders.3 -> unw.2..3 || Order 1020 has two lines, so it becomes two documents, each repeating the order’s other fields. ## Documents in: 2; Documents out: 3
+step +unw.1 +unw.2 -> out.1 || $group by item name: both tea documents land in one group, and $sum over qty gives 4 + 2 = 6 units. ## Documents in: 3; Groups: 1
+step +unw.3 -> out.2 || The oil document starts a second group with 3 units. Three documents went in and two groups came out. ## Documents in: 3; Groups: 2
+</script>
+
+<p>Revenue by month groups on the month of <code>placed_at</code>. MongoDB stores dates in UTC, so the stage must be told which clock the shop keeps: order 1017 was placed at 13:15 in Dhaka, stored as 07:15Z. The <code>timezone</code> option does that. The totals match the SQL figures from <x-ref to="group-by"></x-ref>.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="Revenue by month, in Dhaka time">
+db.orders.aggregate([
+  {$match: {status: {$ne: "cancelled"}}},
+  {$group: {
+    _id: {$dateToString: {format: "%Y-%m", date: "$placed_at", timezone: "Asia/Dhaka"}},
+    orders: {$sum: 1},
+    revenue: {$sum: "$total"}
+  }},
+  {$sort: {_id: 1}}
+])
+</pre>
+<pre data-lang="json" data-title="Output">
+[
+  { _id: '2026-07', orders: 6, revenue: 14460 },
+  { _id: '2026-08', orders: 7, revenue: 38870 },
+  { _id: '2026-09', orders: 8, revenue: 26110 },
+  { _id: '2026-10', orders: 7, revenue: 38410 }
+]
+</pre>
+
+<p>The query reads <code>total</code>, a value stored on each order. Here is the SQL beside it. Remove the <code>WHERE</code> line and run it again to see <code>cancelled</code> orders counted.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="The same revenue by month in SQL">
+SELECT to_char(o.placed_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') AS month,
+       count(*) AS orders,
+       sum(t.total) AS revenue
+FROM orders AS o
+JOIN (SELECT order_id, sum(quantity * unit_price) AS total
+      FROM order_items GROUP BY order_id) AS t ON t.order_id = o.id
+WHERE o.status <> 'cancelled'
+GROUP BY 1
+ORDER BY 1;
+</pre>
+
+<p>For units per product, <code>$unwind</code> comes first, because the quantities are inside the lines.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="Units per product, top three">
+db.orders.aggregate([
+  {$match: {status: {$ne: "cancelled"}}},
+  {$unwind: "$items"},
+  {$group: {_id: "$items.name", units: {$sum: "$items.quantity"}}},
+  {$sort: {units: -1, _id: 1}},
+  {$limit: 3}
+])
+</pre>
+<pre data-lang="json" data-title="Output">
+[
+  { _id: 'Sylhet black tea 400 g', units: 17 },
+  { _id: 'Notebook A5, pack of 5', units: 10 },
+  { _id: 'Mustard oil 1 L', units: 8 }
+]
+</pre>
+
+<p>Tea sold 17 units, as in the SQL chapters. The group key is the product <em>name copied into the line</em>. If a product were renamed and old orders kept the old name, this report would split it in two. Grouping on <code>items.product_id</code> avoids that, and a second stage can fetch the current name.</p>
+
+<h3 id="lookup">$lookup: a join when you need one</h3>
+<p>The stage <dfn>$lookup</dfn> is a left outer join to another collection in the same database: for each incoming document, it adds an array with the matching documents. The product page needs the ratings with their authors.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="A product with its reviews">
+db.products.aggregate([
+  {$match: {_id: 3}},
+  {$lookup: {from: "reviews", localField: "_id", foreignField: "product_id", as: "reviews"}},
+  {$project: {name: 1, "reviews.rating": 1, "reviews.customer.name": 1}}
+])
+</pre>
+<pre data-lang="json" data-title="Output">
+[
+  {
+    _id: 3,
+    name: 'Smartphone 128 GB',
+    reviews: [
+      { customer: { name: 'Farhana Akter' }, rating: 5 },
+      { customer: { name: 'Nusrat Karim' }, rating: 4 }
+    ]
+  }
+]
+</pre>
+
+<p>It works, and when nothing matches the array is empty, as with a SQL left join. But a design that needs <code>$lookup</code> on every request has recreated the joins of a relational database without their tools: no foreign keys check that <code>product_id</code> exists. Use it for reports and rare views, and design the common reads so that one document answers them.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> User profiles and settings. A profile has a name, a few preferences, a list of notification channels and optional parts such as a work address that only some users fill in. It is read whole when the page loads and changed in small steps. A document per user holds that naturally.</p></div>
+
+<h2 id="indexes">Indexes</h2>
+<p>A query on a field with no index reads every document in the collection. The query planner reports that as <code>COLLSCAN</code>. Support looks up orders that contain tea.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="Before and after an index on the lines">
+db.orders.find({"items.product_id": 9}).explain("executionStats").executionStats
+db.orders.createIndex({"items.product_id": 1})
+db.orders.find({"items.product_id": 9}).explain("executionStats").executionStats
+</pre>
+<pre data-lang="json" data-title="Output (shortened)">
+{
+  executionSuccess: true,
+  nReturned: 6,
+  totalKeysExamined: 0,
+  totalDocsExamined: 30,
+  executionStages: {
+    stage: 'COLLSCAN',
+    filter: { 'items.product_id': { '$eq': 9 } },
+    …
+  }
+}
+items.product_id_1
+{
+  executionSuccess: true,
+  nReturned: 6,
+  totalKeysExamined: 6,
+  totalDocsExamined: 6,
+  executionStages: {
+    stage: 'FETCH',
+    …
+    inputStage: {
+      stage: 'IXSCAN',
+      indexName: 'items.product_id_1',
+      isMultiKey: true,
+      indexBounds: { 'items.product_id': [ '[9, 9]' ] },
+      …
+    }
+  }
+}
+</pre>
+
+<p>On this small data set, the collection scan examined all 30 orders to return 6, and the index scan examined 6 keys and 6 orders. The flag <code>isMultiKey: true</code> is the other thing to read. The index is on a field inside an array, so MongoDB made a <dfn>multikey index</dfn>: one entry for each element’s value, each pointing back to its order. You did not ask for that; indexing an array field creates it. One rule follows: a compound index may have at most one array field, and MongoDB refuses to create it, or to insert a document that breaks it, if two fields in the index are arrays.</p>
+<p>The ideas are those of <x-ref to="indexes-explain"></x-ref>: an index trades write time and space for read speed, and <code>explain</code> shows which plan won. The queries differ, not the economics.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Creating the collection, loading data and never looking at the plans. A query that returns 6 documents in a test with 30 orders stays fast on 30 million only if an index answers it. Run <code>explain("executionStats")</code> on the queries your application sends and compare <code>totalDocsExamined</code> with <code>nReturned</code>.</p></div>
+
+<h2 id="rules">Rules, and transactions</h2>
+<p>Flexible does not have to mean unchecked. <dfn>Schema validation</dfn> attaches a rule to a collection, written as a JSON Schema in <code>$jsonSchema</code>, that every insert and update must satisfy. By default it is strict: it applies to all inserts and updates, and a failing write is rejected with an error. The setting <code>validationLevel: "moderate"</code> relaxes that for documents that were already invalid, which helps when you add rules to an existing collection.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="A rating must be a whole number from 1 to 5">
+db.createCollection("ratings", {validator: {$jsonSchema: {
+  bsonType: "object",
+  required: ["product_id", "rating"],
+  properties: {
+    product_id: {bsonType: "int"},
+    rating: {bsonType: "int", minimum: 1, maximum: 5}
+  }
+}}})
+db.ratings.insertOne({product_id: 9, rating: 5})
+db.ratings.insertOne({product_id: 9, rating: 6})
+</pre>
+<pre data-lang="json" data-title="Output">
+{ ok: 1 }
+{
+  acknowledged: true,
+  insertedId: ObjectId('6afc633e2d18a41cd431e3ec')
+}
+MongoServerError: Document failed validation
+</pre>
+
+<p>Try <code>rating: "5"</code> or no <code>product_id</code>: the type is checked too. Fields you do not name stay free, so a router and a saree can still differ.</p>
+<p>Updates that touch several documents are the other place where the model hurts. MongoDB supports multi-document transactions, but they need a replica set or a sharded cluster; a standalone server does not support them. This chapter’s server is a standalone, so the attempt fails.</p>
+
+<pre data-lang="mongo" data-kind="session" data-title="A transaction on a standalone server">
+const s = db.getMongo().startSession()
+s.startTransaction()
+s.getDatabase("jhuri").products.updateOne({_id: 8}, {$inc: {stock: -1}})
+</pre>
+<pre data-lang="json" data-title="Output">
+MongoServerError: This MongoDB deployment does not support retryable writes. Please add retryWrites=false to your connection string.
+</pre>
+
+<p>Where they are available, transactions run for under one minute by default, and the manual says a distributed transaction usually costs more than a single-document write and should not replace good schema design. The better answer is the order document itself: its lines, payments and status change in one atomic write, so most of what a SQL schema needs a transaction for never arises. The stock counters on <code>products</code> and the orders that consume them are separate documents, though, and that case, with its lost updates, is the subject of <x-ref to="transactions"></x-ref>. Replica sets and sharding belong to <a href="../system-design/">The System Design Fieldbook</a>.</p>
+
+<div class="note interview"><p><span class="label">In an interview.</span> “I embed what is read together, bounded and changed together, and reference what grows or is read alone. I copy a field only when I can say who keeps the copy up to date.”</p></div>
+
+<h2 id="five">Five questions, two answers</h2>
+<table>
+<thead><tr><th>Question</th><th>SQL</th><th>MongoDB</th></tr></thead>
+<tbody>
+<tr><td>Which attributes does product 9 have?</td><td>Columns, or a side table, or <code>jsonb</code></td><td><code>findOne({_id: 9})</code>: <code>attrs</code> is in the document</td></tr>
+<tr><td>Order 1017 with lines and payments</td><td>Joins on three tables, then fan-out care</td><td>One <code>find</code> on <code>orders</code></td></tr>
+<tr><td>Revenue per month</td><td><code>GROUP BY</code> on a formatted date</td><td><code>$group</code> with <code>$dateToString</code></td></tr>
+<tr><td>Units per product</td><td><code>JOIN order_items</code>, <code>GROUP BY</code></td><td><code>$unwind</code>, then <code>$group</code></td></tr>
+<tr><td>Customers without a phone</td><td><code>WHERE phone IS NULL</code></td><td><code>find({phone: {$exists: false}})</code></td></tr>
+</tbody>
+</table>
+<p>The document model is shaped for the questions you planned; <x-ref to="choosing"></x-ref> turns that into a way to pick.</p>
+
+<div class="exercise" data-best="b">
+<h4>Where do Jhuri’s reviews live?</h4>
+<p>The product page shows the average rating, the number of reviews and the review list in pages of 10. Customers can also see all their own reviews. Popular products may reach thousands of reviews. Which design do you choose?</p>
+<ol class="ex-options">
+<li data-key="a">Embed every review in its product document.<div class="ex-note">One read returns everything, but the array is unbounded, each review rewrites a growing document, and “all reviews by one customer” must scan every product.</div></li>
+<li data-key="b">A <code>reviews</code> collection with <code>product_id</code>, indexed, plus <code>rating: {count, avg}</code> stored on the product.<div class="ex-note">The product read is small and fast, and review pages are an index query. Cost: adding a review is two writes, and they can drift apart if one fails.</div></li>
+<li data-key="c">A <code>reviews</code> collection only, with <code>$lookup</code> and an average computed on every product view.<div class="ex-note">Nothing is duplicated, but every view repeats a join and a group, which is the work a stored summary avoids.</div></li>
+<li data-key="d">Embed reviews in the customer document.<div class="ex-note">Fits the customer’s own list, but the product page would need a query over every customer.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p>Reviews are many, unbounded, paged and read from two directions, so they are referenced. The summary is a deliberate copy: it is read on every product view and changes only when a review is added. This is also how the seed data is built.</p>
+<h5>When this changes</h5>
+<p>If the page always shows the three newest reviews, embed those in the product (a bounded subset) and keep all reviews in the collection, accepting that a new review is written twice. If the summary must never disagree with the reviews, use a transaction or recompute it with an aggregation on a schedule.</p>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="why-nosql"></x-ref>: where document databases sit among the NoSQL families.</li>
+<li><x-ref to="schema-design"></x-ref>: normalization is the opposite choice, and the same questions about copies apply.</li>
+<li><x-ref to="transactions"></x-ref>: what a transaction guarantees, and the stock problem across documents.</li>
+<li><x-ref to="choosing"></x-ref>: when a document store is the right place for data, and when to keep a copy elsewhere.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A document stores a record with the fields it has, so products with different attributes need no empty columns. The cost is that shape and types become your application’s job, unless you add schema validation.</li>
+<li>Array conditions apply to any element separately. Use <code>$elemMatch</code> when several conditions must hold for one element.</li>
+<li>A single-document write is atomic. Embed what is read and changed together and is bounded; reference what grows or is read on its own.</li>
+<li>Copies are fast to read and costly to change. Decide per field whether the copy is a snapshot or must follow the original.</li>
+<li>A document is limited to 16 MiB, so arrays that grow without bound will eventually fail.</li>
+<li>The aggregation pipeline passes documents through stages; mind time zones, because dates are stored in UTC.</li>
+<li>Index array fields as multikey indexes and read <code>explain</code> to see COLLSCAN or IXSCAN. Transactions need a replica set.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why does <code>find({phone: null})</code> return the same three customers as <code>$exists: false</code> here, and when would the two differ?</summary><p><code>{phone: null}</code> matches documents where the field is absent or stored as null. Customers 3, 7 and 12 have no <code>phone</code> field, so both filters match them. If one document stored <code>phone: null</code>, the first filter would match it and <code>$exists: false</code> would not.</p></details>
+<details><summary>An order embeds payments. A finance report wants every failed payment across all orders. What is the pipeline?</summary><p>Unwind the payments array and filter: <code>$unwind: "$payments"</code>, then <code>$match: {"payments.status": "failed"}</code>. Put a <code>$match: {"payments.status": "failed"}</code> first as well: a multikey index on <code>payments.status</code> can serve that first stage, and the second filter then keeps only the failed payments after the unwind. The embedded design makes this report slower than a payments table would, which is the price of reading whole orders fast.</p></details>
+<details><summary>Order 1017 has a copy of the product name in each line. A product is renamed. What do you update, and what do you leave?</summary><p>The product document, and nothing in old orders, because a line records what the customer bought at the time. Update the copies only where they should follow the product, such as a catalog page that denormalizes the name. Reports that group on name should group on <code>product_id</code>.</p></details>
+<details><summary>Why can a standalone MongoDB server not run the transaction in the chapter, and why might you not need one?</summary><p>Multi-document transactions need a replica set or a sharded cluster, and the standalone server rejects the session’s write. You may not need one because a single document is written atomically, and an order with its lines and payments is one document.</p></details>
+<details><summary>You add a compound index on <code>{"items.product_id": 1, "payments.status": 1}</code>. Why will it fail?</summary><p>Both <code>items</code> and <code>payments</code> are arrays, and a compound multikey index can have at most one array field. Index one of them, or split the query.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+  <li>MongoDB, <a href="https://www.mongodb.com/docs/manual/core/document/">MongoDB manual: Documents</a>, on BSON, <code>_id</code>, and dot notation.</li>
+  <li>MongoDB, <a href="https://www.mongodb.com/docs/manual/reference/method/ObjectId/">MongoDB manual: ObjectId</a>.</li>
+  <li>MongoDB, <a href="https://www.mongodb.com/docs/manual/reference/limits/">MongoDB manual: Limits</a>, for the 16 mebibyte document size and the nesting depth.</li>
+  <li>MongoDB, <a href="https://www.mongodb.com/docs/manual/data-modeling/design-antipatterns/unbounded-arrays/">MongoDB manual: Avoid unbounded arrays</a>.</li>
+  <li>MongoDB, <a href="https://www.mongodb.com/docs/manual/reference/operator/aggregation/lookup/">MongoDB manual: $lookup (aggregation)</a>.</li>
+  <li>MongoDB, <a href="https://www.mongodb.com/docs/manual/core/indexes/index-types/index-multikey/">MongoDB manual: Multikey indexes</a>.</li>
+  <li>MongoDB, <a href="https://www.mongodb.com/docs/manual/core/schema-validation/specify-json-schema/">MongoDB manual: Specify JSON Schema validation</a>.</li>
+  <li>MongoDB, <a href="https://www.mongodb.com/docs/manual/core/transactions/">MongoDB manual: Transactions</a> and <a href="https://www.mongodb.com/docs/manual/core/transactions-production-consideration/">Production considerations</a>.</li>
+</ol></section>

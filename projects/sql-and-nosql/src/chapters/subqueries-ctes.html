@@ -1,0 +1,405 @@
+<!--meta
+{ "description": "Subqueries and common table expressions in SQL, taught on a small shop: scalar subqueries, IN, EXISTS and NOT EXISTS, the NOT IN trap with NULL, correlated subqueries, derived tables, WITH, and recursive CTEs for trees and chains. With queries you can run.",
+  "lede": "Some questions need the answer to another question first: orders above the average order, customers who never ordered, the whole chain of who referred whom. This chapter shows how to put one query inside another, how to name the steps with WITH, and how to walk a tree of any depth with a recursive query.",
+  "level": "Intermediate",
+  "updated": "2026-11-17" }
+-->
+
+<h2 id="why">A query that needs another query</h2>
+<p>Jhuri’s finance team asks for the orders that are bigger than the average order. You cannot write that as one filter, because the number to compare with does not exist yet: it is the answer to a different question. A <dfn>subquery</dfn> is a query written inside another query, in parentheses, so that its result can be used by the outer one. This chapter covers the places a subquery can sit, the one trap that costs people real data, and how <code>WITH</code> turns a pile of nested parentheses into steps you can read top to bottom.</p>
+<p>The simplest kind is a <dfn>scalar subquery</dfn>: a subquery that returns exactly one value (one row, one column), so it can be used anywhere a single value could be. First, the average. The inner <code>FROM (…) AS t</code> adds up each order’s lines into one total; we come back to that shape later.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="The average order value">
+SELECT round(avg(t.total)) AS avg_order_value, count(*) AS orders
+FROM (
+  SELECT sum(quantity * unit_price) AS total
+  FROM order_items
+  GROUP BY order_id
+) AS t;
+</pre>
+
+<p>The average is about 4,758 taka over all 30 orders (cancelled ones included, to keep the query short). Now put that whole query where a number would go.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Orders above the average order value">
+SELECT order_id, sum(quantity * unit_price) AS total
+FROM order_items
+GROUP BY order_id
+HAVING sum(quantity * unit_price) > (
+  SELECT avg(t.total)
+  FROM (
+    SELECT sum(quantity * unit_price) AS total
+    FROM order_items
+    GROUP BY order_id
+  ) AS t
+)
+ORDER BY total DESC, order_id;
+</pre>
+
+<p>Six orders pass. Read it from the inside out: the innermost query totals every order, the middle one averages those totals, and the outer query keeps the orders whose total is higher. The database runs the inner part once, gets one number, and uses it as a constant.</p>
+<p>The word “scalar” is a promise. If the subquery returns two rows, PostgreSQL does not guess which one you meant.</p>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-kind="flawed" data-title="A scalar subquery that returns three rows">
+SELECT id, name, price
+FROM products
+WHERE price > (SELECT price FROM products WHERE category_id = 5);   -- ✗ Cookware has three products
+</pre>
+
+<p>Change the inner query to <code>SELECT max(price)</code> and run it again: now it is one value, and the query means “more expensive than every cookware product”.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Writing <code>= (SELECT …)</code> against a column that happens to be unique today. It works for months, then someone inserts a second matching row and the query starts failing in production. If the inner query is meant to return one row, make that certain with an aggregate such as <code>max()</code> or with <code>LIMIT 1</code> and an explicit <code>ORDER BY</code>. The other half of the rule is quiet: a scalar subquery that finds no rows is not an error, its value is <code>NULL</code>, and a comparison with <code>NULL</code> keeps no rows.</p></div>
+
+<div class="mcq" data-qid="subqueries-ctes-q1" data-answer="c">
+<p class="mcq-q">The query <code>SELECT name FROM products WHERE price > (SELECT price FROM products WHERE id = 99)</code> runs against Jhuri, which has no product 99. What happens?</p>
+<ol class="mcq-opts">
+<li data-key="a">An error, because the subquery returned nothing.<span class="why">Only a result with more than one row (or column) is an error. A scalar subquery with no rows is allowed.</span></li>
+<li data-key="b">Every product is returned, because there is nothing to compare against.<span class="why">The comparison is not skipped. It is made against a value, and that value is <code>NULL</code>.</span></li>
+<li data-key="c">No rows. The subquery’s value is <code>NULL</code>, and <code>price > NULL</code> is never true.<span class="why">Right. “No rows” becomes <code>NULL</code>, and a comparison with <code>NULL</code> is unknown, which <code>WHERE</code> treats as not true. No error is raised, which is why this bug is quiet.</span></li>
+<li data-key="d">One row: the cheapest product.<span class="why">Nothing in the query asks for the cheapest product. The inner query is a lookup of one value.</span></li>
+</ol>
+</div>
+
+<h2 id="in-exists">IN, EXISTS and the idea of a partner</h2>
+<p>Marketing wants the customers who bought tea (product 9). That list is a question about <code>customers</code>, and the answer lives in <code>orders</code> and <code>order_items</code>. A subquery can return a whole column of values, and <code>IN</code> tests whether a value is in that column.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Customers who bought tea, with IN">
+SELECT c.id, c.name
+FROM customers AS c
+WHERE c.id IN (
+  SELECT o.customer_id
+  FROM orders AS o
+  JOIN order_items AS oi ON oi.order_id = o.id
+  WHERE oi.product_id = 9
+)
+ORDER BY c.id;
+</pre>
+
+<p>Four customers: Ayesha, Rafiq, Imran and Mitu. Try product <code>2</code> (the earbuds) instead of <code>9</code>. This pattern is the core of “customers who bought this also bought”: take the customers who bought one product, then look at what else they bought.</p>
+<p>The same question can be asked with <code>EXISTS</code>. It is true for an outer row when the inner query finds at least one row for it, and it ignores what that row contains.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Customers who bought tea, with EXISTS">
+SELECT c.id, c.name
+FROM customers AS c
+WHERE EXISTS (
+  SELECT 1
+  FROM orders AS o
+  JOIN order_items AS oi ON oi.order_id = o.id
+  WHERE o.customer_id = c.id
+    AND oi.product_id = 9
+)
+ORDER BY c.id;
+</pre>
+
+<p>Same four rows. The <code>SELECT 1</code> is a convention: the PostgreSQL documentation says the output list of an <code>EXISTS</code> subquery is normally unimportant, because only “did any row come back” matters. Notice <code>o.customer_id = c.id</code> inside: the inner query refers to the outer row. We come back to that in a moment.</p>
+<p>This is a <dfn>semi-join</dfn>: keep a row of one table if at least one partner exists in another table, without bringing the partner’s columns along and without repeating the row. Compare this with an ordinary join. Ayesha bought tea in two orders (1001 and 1011), so <code>customers JOIN orders JOIN order_items</code> would list her twice, the fan-out of <x-ref to="joins"></x-ref>. A semi-join cannot repeat her, however many partners she has.</p>
+<p>The mirror image is the <dfn>anti-join</dfn>: keep a row only if no partner exists. It is written <code>NOT EXISTS</code>.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Customers who have never ordered">
+SELECT c.id, c.name
+FROM customers AS c
+WHERE NOT EXISTS (
+  SELECT 1
+  FROM orders AS o
+  WHERE o.customer_id = c.id
+)
+ORDER BY c.id;
+</pre>
+
+<p>Shirin and Joy: the same two rows as the <code>LEFT JOIN … WHERE o.id IS NULL</code> query in <x-ref to="joins"></x-ref>. You now have three ways to ask for “rows with no partner”.</p>
+
+<table>
+<thead><tr><th>Form</th><th>Reads as</th><th>Watch for</th></tr></thead>
+<tbody>
+<tr><td><code>LEFT JOIN … WHERE x.id IS NULL</code></td><td>Join, then keep the rows where the join found nothing</td><td>The column you test must never be <code>NULL</code> in a real match. Easy to test the wrong one.</td></tr>
+<tr><td><code>NOT EXISTS (SELECT 1 …)</code></td><td>Keep the row if the inner query finds nothing</td><td>Nothing, <code>NULL</code> in the other table does not affect it. The safest of the three.</td></tr>
+<tr><td><code>NOT IN (SELECT …)</code></td><td>Keep the row if its value is not in the list</td><td>One <code>NULL</code> in the list makes it return no rows at all. See below.</td></tr>
+</tbody>
+</table>
+
+<div class="note production"><p><span class="label">In real life.</span> “Users who have not logged in this month”, “products that have never been ordered”, “invoices with no payment”: every report that asks for the missing ones is an anti-join.</p></div>
+
+<h2 id="not-in">The NOT IN trap</h2>
+<p>The referral team wants customers who have never referred anyone, so they can be invited to the program. <code>customers.referred_by</code> holds the id of the person who invited you. A customer who never referred anyone is one whose id appears nowhere in that column. That sounds like <code>NOT IN</code>.</p>
+
+<div class="mcq predict" data-qid="subqueries-ctes-p1" data-answer="b">
+<p class="mcq-q">Before you run it: <code>SELECT id, name FROM customers WHERE id NOT IN (SELECT referred_by FROM customers)</code>. Imran, Kamal, Mitu, Arif, Shirin and Joy have never referred anyone. How many rows come back?</p>
+<ol class="mcq-opts">
+<li data-key="a">6, those six customers.<span class="why">That is the answer you want, and the one you get if the column has no <code>NULL</code> in it. It does have some, because several customers joined without a referrer.</span></li>
+<li data-key="b">0.<span class="why">Right. The list contains <code>NULL</code>, and then <code>NOT IN</code> can never be true. The explanation follows.</span></li>
+<li data-key="c">An error, because the subquery can return <code>NULL</code>.<span class="why">A <code>NULL</code> in a list is legal. The query runs without complaint, which is the problem.</span></li>
+<li data-key="d">12, every customer.<span class="why">Nobody is returned as “not in the list” on the strength of a missing value. If anything, the <code>NULL</code> removes rows rather than adding them.</span></li>
+</ol>
+</div>
+
+<pre data-lang="sql" data-run="shop" data-kind="flawed" data-title="Who has never referred anyone? (NOT IN)">
+SELECT id, name
+FROM customers
+WHERE id NOT IN (SELECT referred_by FROM customers)   -- ✗ referred_by contains NULL
+ORDER BY id;
+</pre>
+
+<p>Zero rows, and no error. The cause is three-valued logic, from <x-ref to="tables-keys-types"></x-ref>. <code>5 NOT IN (1, 2, NULL)</code> means <code>5 &lt;&gt; 1 AND 5 &lt;&gt; 2 AND 5 &lt;&gt; NULL</code>. The first two parts are true, the last is unknown (is 5 different from a value nobody knows?), and true AND unknown is unknown. <code>WHERE</code> keeps only rows where the condition is true.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="One NULL spoils the list">
+SELECT 5 NOT IN (1, 2, 3)    AS without_null,
+       5 NOT IN (1, 2, NULL) AS with_null;
+</pre>
+
+<p>The PostgreSQL documentation states the rule for <code>NOT IN</code>: if there are no equal values on the right and at least one right-hand value is null, the result is null, not true. <code>IN</code> is safer: a <code>NULL</code> in the list only fails to match, and a real match still returns true. The anti-join form does not have the problem, because <code>NOT EXISTS</code> asks whether a row was found, not whether a comparison was true.</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="fixed" data-title="Who has never referred anyone? (NOT EXISTS)">
+SELECT c.id, c.name
+FROM customers AS c
+WHERE NOT EXISTS (
+  SELECT 1
+  FROM customers AS r
+  WHERE r.referred_by = c.id
+)
+ORDER BY c.id;
+</pre>
+
+<p>Six rows, as expected. Adding <code>WHERE referred_by IS NOT NULL</code> inside the <code>NOT IN</code> subquery also works, but only while someone remembers it.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Using <code>NOT IN (SELECT …)</code> on a column that allows <code>NULL</code>. The query is correct while the column is clean and returns nothing the first day a <code>NULL</code> appears, with no error and no warning. Use <code>NOT EXISTS</code> for “has none”. <code>NOT IN</code> with a short list of literal values is fine.</p></div>
+
+<div class="note production"><p><span class="label">In real life.</span> A newsletter tool sends a campaign to “everyone not on the unsubscribe list”. A year later one row in the list has an empty email stored as <code>NULL</code>, and the campaign reaches nobody. Nothing fails; the send count is zero.</p></div>
+
+<h2 id="correlated">A subquery that depends on the outer row</h2>
+<p>The support team wants every customer with their most recent order. “Most recent” is a different answer for each customer, so no single value will do. The inner query has to know which customer it is working for. A <dfn>correlated subquery</dfn> refers to a column of the outer query, so its result can change from one outer row to the next. You have already met one: the <code>EXISTS</code> queries use <code>c.id</code> inside.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Each customer’s latest order" data-max="12">
+SELECT c.id, c.name,
+       (SELECT o.id
+        FROM orders AS o
+        WHERE o.customer_id = c.id
+        ORDER BY o.placed_at DESC, o.id DESC
+        LIMIT 1) AS latest_order
+FROM customers AS c
+ORDER BY c.id;
+</pre>
+
+<p>Think of it as a loop: for each customer, run the inner query with that customer’s <code>c.id</code> filled in, and put its one value in the <code>latest_order</code> column. The documentation puts it the same way: outer values act as constants during one evaluation. The figure plays four customers; watch the hidden cells fill in.</p>
+
+<script type="text/x-rows" data-id="fig-correlated" data-title="A correlated subquery runs once per customer" data-caption="For each customer the inner query looks only at that customer’s orders and returns the newest. Shirin has no orders, so her cell becomes NULL rather than the row disappearing. The orders table shows only some of each customer’s orders.">
+table customers: id | name | latest_order
+1 | Ayesha | ?1030
+2 | Tanvir | ?1028
+4 | Rafiq | ?1023
+11 | Shirin | ?NULL
+
+table orders: id | customer_id | placed
+1019 | 1 | Sep 10
+1030 | 1 | Oct 29
+1002 | 2 | Jul 6
+1028 | 2 | Oct 27
+1014 | 4 | Aug 23
+1023 | 4 | Sep 25
+
+layout: customers | orders
+step customers.1 orders.1 +orders.2 !orders.3..6 -> customers.1.latest_order || For Ayesha the inner query keeps only orders with customer_id 1. Of those, 1030 is the newest, so that is her value. ## Inner query runs: 1
+step customers.2 !orders.1..2 orders.3 +orders.4 !orders.5..6 -> customers.2.latest_order || The outer row changed, so c.id is now 2. Only Tanvir’s orders match, and 1028 is the newest of his orders (the figure shows two of his four). ## Inner query runs: 2
+step customers.3 !orders.1..4 orders.5 +orders.6 -> customers.3.latest_order || Rafiq, customer 4: his orders include 1014 and 1023, and 1023 is the latest. ## Inner query runs: 3
+step customers.4 !orders.* -> customers.4.latest_order || Shirin matches no order at all. A scalar subquery with no rows gives NULL, so she stays in the result with an empty cell. ## Inner query runs: 4
+</script>
+
+<p>That is what the query <em>means</em>. How PostgreSQL carries it out is its own decision, as with joins: it may rewrite a correlated query into a join, and <x-ref to="indexes-explain"></x-ref> shows how to see the plan and why an index on <code>orders.customer_id</code> matters once the table is large. The same “latest per group” answer can also be written with window functions, which <x-ref to="window-functions"></x-ref> covers.</p>
+<p>The <code>o.id DESC</code> after <code>placed_at DESC</code> is a tie-breaker: if two orders carried the same timestamp, the result would otherwise depend on which row the database found first.</p>
+
+<h2 id="derived">A query in FROM: the derived table</h2>
+<p>Finance asks for the average spend per city, counting only customers who bought something and ignoring cancelled orders. First you need each customer’s spend, then the average of those by city. An aggregate cannot take another aggregate directly, so the first step must finish before the second begins. A <dfn>derived table</dfn> is a subquery in the <code>FROM</code> clause: its result is treated as a table that exists only for this query.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Average spend per city, from a derived table">
+SELECT s.city, round(avg(s.spend)) AS avg_spend, count(*) AS customers
+FROM (
+  SELECT c.id, c.city, sum(oi.quantity * oi.unit_price) AS spend
+  FROM customers AS c
+  JOIN orders AS o ON o.customer_id = c.id
+  JOIN order_items AS oi ON oi.order_id = o.id
+  WHERE o.status &lt;&gt; 'cancelled'
+  GROUP BY c.id, c.city
+) AS s
+GROUP BY s.city
+ORDER BY avg_spend DESC, s.city;
+</pre>
+
+<p>The inner query makes one row per customer; the outer query groups those rows by city. Dhaka comes out at 18,203 over four customers, pulled up by Farhana and Nusrat, whose big orders are phones. Give the derived table an alias (<code>AS s</code>): the standard requires one, though PostgreSQL lets you omit it.</p>
+
+<h2 id="with">Naming the steps: WITH</h2>
+<p>Nested parentheses work, but each extra level makes the query harder to read, and you cannot reuse an inner result without writing it twice. A <dfn>common table expression</dfn> (CTE) is a named subquery declared before the main query with <code>WITH</code>. Each CTE can read the ones above it, so a report becomes a list of steps. Finance now wants the customers whose total spend is above the average customer’s spend.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="A three-step report with WITH">
+WITH order_totals AS (
+  SELECT o.id, o.customer_id, sum(oi.quantity * oi.unit_price) AS total
+  FROM orders AS o
+  JOIN order_items AS oi ON oi.order_id = o.id
+  WHERE o.status &lt;&gt; 'cancelled'
+  GROUP BY o.id, o.customer_id
+),
+customer_spend AS (
+  SELECT customer_id, count(*) AS orders, sum(total) AS spend
+  FROM order_totals
+  GROUP BY customer_id
+)
+SELECT c.name, s.orders, s.spend
+FROM customer_spend AS s
+JOIN customers AS c ON c.id = s.customer_id
+WHERE s.spend &gt; (SELECT avg(spend) FROM customer_spend)
+ORDER BY s.spend DESC, c.id;
+</pre>
+
+<p>Step one totals each order. Step two adds the orders up per customer. The last query uses <code>customer_spend</code> twice: once as a table to join, and once inside a scalar subquery for the average (11,785 taka). Four customers are above it. To debug a long report, replace the final query with <code>SELECT * FROM order_totals</code> and check one step at a time.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> Monthly business reports, cohort tables and funnel counts are mostly chains of CTEs: “orders this month”, then “first order per customer”, then “share of customers who came back”. A colleague can read the steps top to bottom and check each one.</p></div>
+
+<h3 id="choose">Subquery, derived table, CTE or join?</h3>
+<table>
+<thead><tr><th>Tool</th><th>Use it when</th><th>Cost</th></tr></thead>
+<tbody>
+<tr><td>Scalar subquery</td><td>You need one value from another query: an average, a maximum, a latest id.</td><td>Must return at most one row, or the query fails.</td></tr>
+<tr><td><code>IN</code> / <code>EXISTS</code></td><td>You filter rows by whether related rows exist, and want no repeated rows.</td><td>You cannot show the partner’s columns. Use a join for that.</td></tr>
+<tr><td>Derived table</td><td>One step must finish before the next, used once.</td><td>Deeper nesting reads inside out.</td></tr>
+<tr><td><code>WITH</code> (CTE)</td><td>A report has several steps, or one result is used more than once.</td><td>Needs a name for every step. See the next paragraph for how PostgreSQL runs it.</td></tr>
+<tr><td>Join</td><td>You need columns from both tables.</td><td>Can fan out. Summarize the many side first.</td></tr>
+</tbody>
+</table>
+<p>Pick by meaning first: a join combines columns, a semi-join or anti-join filters, a CTE names a step.</p>
+<p>A CTE is not a saved result that is computed once and kept. According to the PostgreSQL documentation, a non-recursive, side-effect-free CTE can be folded into the main query so both are optimized together, and by default that happens when the main query refers to it once but not when it refers to it more than once. You can override the choice with <code>MATERIALIZED</code> (compute it separately) or <code>NOT MATERIALIZED</code> (merge it). Here is the difference in two plans on the same CTE. Run them and compare.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="A CTE used once is folded into the query">
+EXPLAIN
+WITH t AS (SELECT * FROM orders)
+SELECT * FROM t WHERE id = 1001;
+</pre>
+
+<pre data-lang="sql" data-run="shop" data-title="The same CTE, forced to be computed separately">
+EXPLAIN
+WITH t AS MATERIALIZED (SELECT * FROM orders)
+SELECT * FROM t WHERE id = 1001;
+</pre>
+
+<p>In the first plan there is only a scan of <code>orders</code> with the filter applied to it: the CTE has disappeared into the query. In the second, <code>CTE t</code> reads all of <code>orders</code> (the plan estimates 30 rows) and the filter is applied afterwards to <code>CTE Scan on t</code>. On a big table, reading everything and then filtering is the expensive shape. Change <code>MATERIALIZED</code> to <code>NOT MATERIALIZED</code> and compare again. The documentation’s advice: leave the default unless a plan shows a reason, such as an expensive function you want evaluated only once.</p>
+
+<h2 id="recursive">A query that calls itself: recursive CTEs</h2>
+<p>Jhuri’s categories form a tree: Electronics contains Phones and accessories and Audio. The product page wants a breadcrumb, “Electronics &gt; Audio”. Each row knows only its parent. To build the full path you must follow parents, and the number of levels is not fixed. Joins cannot do that, because a join has a fixed number of tables. A <dfn>recursive CTE</dfn> is a CTE that refers to itself, so it can repeat a step until there is nothing left to add.</p>
+<p>It has two parts joined by <code>UNION ALL</code>. The first part, the anchor, runs once and returns the starting rows. The second part, the recursive term, reads the rows produced in the previous round and finds the next ones.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="The category tree with full paths">
+WITH RECURSIVE tree AS (
+  SELECT id, name, 0 AS depth, name::text AS path
+  FROM categories
+  WHERE parent_id IS NULL                                  -- anchor: the top level
+  UNION ALL
+  SELECT c.id, c.name, t.depth + 1, t.path || ' &gt; ' || c.name
+  FROM categories AS c
+  JOIN tree AS t ON c.parent_id = t.id                     -- recursive term: children of the last round
+)
+SELECT id, depth, path
+FROM tree
+ORDER BY path;
+</pre>
+
+<p>The anchor returns the five top-level categories. Round one finds the children of those, which are the four second-level categories. Round two looks for children of those and finds none, so the query ends. Nine rows in all. The same shape answers the referral question: starting from Ayesha, who is in her chain of referrals, and how many steps away?</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Everyone Ayesha brought in, directly or not">
+WITH RECURSIVE chain AS (
+  SELECT id, name, 1 AS depth
+  FROM customers
+  WHERE id = 1
+  UNION ALL
+  SELECT c.id, c.name, ch.depth + 1
+  FROM customers AS c
+  JOIN chain AS ch ON c.referred_by = ch.id
+)
+SELECT depth, id, name
+FROM chain
+ORDER BY depth, id;
+</pre>
+
+<p>The chain Ayesha, Nusrat, Sadia, Joy reaches depth 4, and a second branch, Farhana then Mitu, reaches depth 3. Change <code>id = 1</code> to <code>id = 3</code> to see only Nusrat’s branch. The figure shows the rows appearing round by round.</p>
+
+<script type="text/x-rows" data-id="fig-recursive" data-title="A recursive CTE grows one level at a time" data-caption="Each round feeds on the rows the previous round produced. The query stops when a round finds nothing new: here, after Joy, who has referred no one.">
+table customers: id | name | referred_by
+1 | Ayesha | NULL
+3 | Nusrat | 1
+5 | Farhana | 1
+7 | Sadia | 3
+9 | Mitu | 5
+12 | Joy | 7
+
+result chain "chain": depth | id | name
+1 | 1 | Ayesha
+2 | 3 | Nusrat
+2 | 5 | Farhana
+3 | 7 | Sadia
+3 | 9 | Mitu
+4 | 12 | Joy
+
+layout: customers | chain
+step customers.1 -> chain.1 || The anchor runs once: the row with id 1. It joins the result and also becomes the working table for the next round. ## Round: 0; Rows out: 1
+step chain.1 +customers.2..3 -> chain.2..3 || Round 1: who has referred_by equal to Ayesha’s id? Nusrat and Farhana. They are added at depth 2 and replace Ayesha as the working table. ## Round: 1; Rows out: 3
+step chain.2..3 +customers.4..5 -> chain.4..5 || Round 2 looks for people referred by Nusrat or Farhana: Sadia and Mitu, both at depth 3. ## Round: 2; Rows out: 5
+step chain.4..5 +customers.6 -> chain.6 || Round 3: only Sadia has referred anyone. Her referral is Joy, at depth 4. Mitu has brought in nobody. ## Round: 3; Rows out: 6
+step chain.6 !customers.* || Round 4: nobody has referred_by 12, so the recursive term returns no rows. The working table is empty and the query ends. ## Round: 4; Rows out: 6
+</script>
+
+<p>The PostgreSQL documentation describes the loop this way: run the anchor, put its rows in a working table, then, as long as the working table is not empty, evaluate the recursive term against it, add the new rows to the result, and make them the next working table. Recursion stops when a round produces no rows. Walking the other way is a one-word change: start at Joy (<code>id = 12</code>) and join on <code>c.id = u.referred_by</code>, and the rows come back as Joy, Sadia, Nusrat, Ayesha.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> A recursive term that never runs out of rows. The documentation warns that it must eventually return no rows, “or else the query will loop indefinitely”. With a tree, the parent links end at the top. With real data, a loop can sneak in: if one row’s parent is its own descendant, every round finds more rows. Guard against it by collecting the visited ids in an array, or with PostgreSQL’s <code>CYCLE</code> clause. Changing <code>UNION ALL</code> to <code>UNION</code> does not help when each round adds a <code>depth</code> column, because the rows then differ.</p></div>
+
+<div class="note production"><p><span class="label">In real life.</span> Recursive queries sit behind breadcrumbs on shop category pages, comment threads where replies answer replies, an org chart that shows “reports to” up to the CEO, and a folder tree in a file-sharing app. Each holds a parent pointer per row and needs a level count.</p></div>
+
+<div class="mcq" data-qid="subqueries-ctes-q3" data-answer="a">
+<p class="mcq-q">Someone edits the data so that Ayesha’s <code>referred_by</code> is 12 (Joy). What happens to the <code>chain</code> query that starts at <code>id = 1</code>?</p>
+<ol class="mcq-opts">
+<li data-key="a">It never finishes by itself: the chain loops 1, 3, 7, 12, 1, … and the working table is never empty.<span class="why">Right. Ayesha is now a descendant of herself, so each lap finds the same people again, one depth deeper. You need a cycle guard.</span></li>
+<li data-key="b">It stops when it sees a repeated row.<span class="why">Not with <code>UNION ALL</code>, which keeps duplicates. Even <code>UNION</code> would not catch it here, because <code>depth</code> makes each lap’s rows different.</span></li>
+<li data-key="c">PostgreSQL raises an error about circular references.<span class="why">Only if you ask: the <code>CYCLE</code> clause detects it. Without a guard the query simply keeps going.</span></li>
+<li data-key="d">It returns the same six rows as before.<span class="why">The new link adds a way back to the start, so the rows keep growing instead of staying at six.</span></li>
+</ol>
+</div>
+
+<div class="exercise" data-best="b">
+<h4>Inviting customers who have not referred anyone</h4>
+<p>The referral team will run a saved query every Monday for the customers who have never referred anyone. It must keep working as customers are added, with and without referrers. Which shape do you save?</p>
+<ol class="ex-options">
+<li data-key="a"><code>WHERE id NOT IN (SELECT referred_by FROM customers)</code>.<div class="ex-note">Reads naturally, and returns no rows today, because <code>referred_by</code> contains <code>NULL</code> for everyone who joined without a referrer. The Monday email goes to nobody.</div></li>
+<li data-key="b"><code>WHERE NOT EXISTS (SELECT 1 FROM customers r WHERE r.referred_by = c.id)</code>.<div class="ex-note">Returns the six customers today, and <code>NULL</code> in <code>referred_by</code> cannot affect it. Nothing to remember when the query is copied.</div></li>
+<li data-key="c"><code>customers c LEFT JOIN customers r ON r.referred_by = c.id WHERE r.id IS NULL</code>.<div class="ex-note">Also returns six rows and is safe, as long as you test <code>r.id</code>, a column that is never <code>NULL</code> in a real match. Testing <code>r.referred_by</code> instead would be wrong.</div></li>
+<li data-key="d"><code>NOT IN (SELECT referred_by FROM customers WHERE referred_by IS NOT NULL)</code>.<div class="ex-note">Returns six rows today. It depends on the filter surviving every future edit, and a teammate who “simplifies” it brings back the empty result.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: B</h5>
+<p><code>NOT EXISTS</code> says what you mean (no row refers to this customer) and has no <code>NULL</code> edge case. Option C is as correct and equally good if your team prefers joins. Option D works while nobody touches it.</p>
+<h5>When this changes</h5>
+<p>If the table grows and the query is slow, read the plan before rewriting; an index on <code>referred_by</code> is the usual fix (<x-ref to="indexes-explain"></x-ref>). If you need columns from the referred customer, use the join.</p>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="joins"></x-ref>: <code>LEFT JOIN … IS NULL</code> is the join form of an anti-join, and fan-out is why semi-joins exist.</li>
+<li><x-ref to="group-by"></x-ref>: the inner queries here summarize first; derived tables and CTEs are where that happens.</li>
+<li><x-ref to="window-functions"></x-ref>: another way to get the latest row per group, and running totals over a CTE’s rows.</li>
+<li><x-ref to="indexes-explain"></x-ref>: how PostgreSQL plans subqueries and CTEs, and when an index helps a correlated lookup.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A subquery is a query in parentheses. A scalar subquery returns one value, and PostgreSQL raises an error if it returns more than one row. No rows becomes <code>NULL</code>.</li>
+<li><code>EXISTS</code> and <code>NOT EXISTS</code> filter by whether a partner row exists (semi-join and anti-join). They never repeat the outer row.</li>
+<li><code>NOT IN (subquery)</code> returns nothing if the subquery returns any <code>NULL</code>. Use <code>NOT EXISTS</code>.</li>
+<li>A correlated subquery refers to the outer row and is, in meaning, run once per outer row. The planner may choose a different method.</li>
+<li><code>WITH</code> names the steps of a query. PostgreSQL may fold a CTE into the main query, and <code>MATERIALIZED</code> or <code>NOT MATERIALIZED</code> overrides that.</li>
+<li>A recursive CTE is an anchor, <code>UNION ALL</code>, and a recursive term. It stops when a round finds no new rows, so make sure the data can run out.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why can <code>WHERE price &gt; (SELECT price FROM products WHERE category_id = 5)</code> pass today’s tests and still fail next month?</summary><p>It is valid only while the inner query returns at most one row. Cookware has three products here, so it already fails; with a category that has one product it would work until a second one is added. Use an aggregate such as <code>max(price)</code>, or an explicit <code>ORDER BY … LIMIT 1</code>, to make “one value” a property of the query rather than of the data.</p></details>
+<details><summary>A customer table has 1,000 rows and the <code>orders</code> table has 10 rows, all for customer 1. How many rows does <code>customers WHERE id NOT IN (SELECT customer_id FROM orders)</code> return, if <code>orders.customer_id</code> is <code>NOT NULL</code>? And if one order had a <code>NULL</code> customer?</summary><p>999 rows in the first case: only customer 1 is in the list. In the second case none, because the list holds a <code>NULL</code> and <code>x NOT IN (…, NULL)</code> is never true. In Jhuri <code>orders.customer_id</code> is <code>NOT NULL</code>, which is the schema protecting this query; <code>referred_by</code> has no such protection.</p></details>
+<details><summary>What is the difference between <code>IN (subquery)</code> and a join for “customers who bought tea”?</summary><p>A join returns one row per matching pair, so a customer with two tea orders appears twice, and you may then reach for <code>DISTINCT</code>. <code>IN</code> and <code>EXISTS</code> only test whether a match exists, so each customer appears once. The join is the right choice when you also want columns from the matching rows, for example the order dates.</p></details>
+<details><summary>Write the anchor and the recursive term to list all of Nusrat’s referrals, direct and indirect, with a depth column. What stops it?</summary><p>Anchor: <code>SELECT id, name, 1 FROM customers WHERE id = 3</code>. Recursive term: <code>SELECT c.id, c.name, ch.depth + 1 FROM customers c JOIN chain ch ON c.referred_by = ch.id</code>. Joy has referred nobody, so the last round finds no rows and the query ends. It returns Nusrat, Sadia and Joy.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/queries-with.html">PostgreSQL documentation: WITH Queries (Common Table Expressions)</a>, on recursive evaluation, <code>MATERIALIZED</code> and cycles.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/functions-subquery.html">PostgreSQL documentation: Subquery Expressions</a>, on <code>EXISTS</code>, <code>IN</code> and <code>NOT IN</code> with null values.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/sql-expressions.html">PostgreSQL documentation: Value Expressions</a>, section on scalar subqueries.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/queries-table-expressions.html">PostgreSQL documentation: Table Expressions</a>, section on subqueries in <code>FROM</code>.</li>
+</ol></section>

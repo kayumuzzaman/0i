@@ -1,0 +1,76 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { PrivacyGovernanceSuite, runDemo } from "./privacy_governance.ts";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const run = (args: string[]) =>
+  execFileSync(process.execPath, ["node_modules/tsx/dist/cli.mjs", ...args], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+
+describe("Chapter 33 Example: Privacy, Governance & Compliance", () => {
+  it("matches its recording and the Python track", () => {
+    const expected = readFileSync(
+      new URL("privacy_governance.txt", import.meta.url),
+      "utf8",
+    );
+    expect(run(["examples/33/privacy_governance.ts"])).toBe(expected);
+    expect(expected).toBe(
+      readFileSync(
+        new URL(
+          "../../../py/examples/33/privacy_governance.txt",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+  });
+  it("redacts PII tokens from user input", () => {
+    const suite = new PrivacyGovernanceSuite();
+    const raw =
+      "Contact me at user@domain.com or call 555-123-4567. Key: sk-live-1234567890abcdefghijk.";
+    const res = suite.redactPii(raw);
+    expect(res.redactedText).toContain("<REDACTED_EMAIL>");
+    expect(res.redactedText).toContain("<REDACTED_API_KEY>");
+    expect(res.detectedTokens.some((t) => t.type === "EMAIL")).toBe(true);
+    expect(res.detectedTokens.some((t) => t.type === "API_KEY")).toBe(true);
+  });
+
+  it("evaluates counterfactual fairness using four-fifths rule", () => {
+    const suite = new PrivacyGovernanceSuite();
+    const pairs = [
+      {
+        baseline: "male candidate lead",
+        counterfactual: "female candidate lead",
+        groupA: "male",
+        groupB: "female",
+      },
+    ];
+    const res = suite.evaluateCounterfactualFairness(() => true, pairs);
+    expect(res.isFair).toBe(true);
+    expect(res.disparateImpactRatio).toBe(1.0);
+  });
+
+  it("cascades forget-this-user deletions across four distinct stores", () => {
+    const suite = new PrivacyGovernanceSuite();
+    const receipts = suite.cascadeForgetThisUser("usr_abc");
+    expect(receipts).toHaveLength(4);
+    const stores = receipts.map((r) => r.store);
+    expect(stores).toContain("POSTGRES");
+    expect(stores).toContain("VECTOR_INDEX");
+    expect(stores).toContain("REDIS_CACHE");
+    expect(stores).toContain("AUDIT_LOG");
+  });
+
+  it("generates deterministic demo output", () => {
+    const out = runDemo();
+    expect(out).toContain(
+      "=== Chapter 33: Privacy, Governance & Compliance ===",
+    );
+    expect(out).toContain("Verdict: PASSED_COMPLIANT");
+  });
+});

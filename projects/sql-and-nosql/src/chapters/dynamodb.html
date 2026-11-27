@@ -1,0 +1,438 @@
+<!--meta
+{ "description": "DynamoDB taught on Jhuri's delivery tracking: partition and sort keys, designing from access patterns, Query versus Scan, single-table design, sparse secondary indexes, conditional writes, capacity, hot partitions, and the same questions in SQL. Real sessions on DynamoDB Local.",
+  "lede": "Every shipped order produces tracking events, and customers refresh the tracking page all day. The questions are simple and there are very many of them. This chapter shows how DynamoDB answers them at any size, why you design its keys from the questions before you write a single item, and what you give up in return.",
+  "level": "Intermediate",
+  "updated": "2026-11-17" }
+-->
+
+<h2 id="need">The tracking page</h2>
+<p>When an order ships, Jhuri’s riders and hubs record events: packed, in transit, arrived at hub, out for delivery, delivery attempted. Customers open the tracking page again and again, and the operations team watches the list of orders on the road. Look at what the page asks.</p>
+<ol>
+<li>A customer’s orders, newest first.</li>
+<li>One order’s tracking history, in time order.</li>
+<li>The latest event of one order.</li>
+<li>Every order that is being shipped right now.</li>
+</ol>
+<p>Each question names one thing (a customer, an order, a status) and wants what belongs to it. None asks for a join or a total. A relational database answers all four, and DynamoDB is built for this shape of workload at a scale where one machine is not enough. In return it makes you decide the questions first. <x-ref to="why-nosql"></x-ref> placed it among the NoSQL families; here you use it. Everything below ran on DynamoDB Local, a copy of the service for your own machine, through the AWS command line.</p>
+
+<h2 id="model">Tables, items and keys</h2>
+<p>A DynamoDB table holds <dfn>items</dfn>, the counterpart of rows. Unlike rows, items in one table need not share columns. Each piece of data on an item is an <dfn>attribute (DynamoDB)</dfn>: a name and a value, such as <code>status</code> and <code>shipped</code>. The only attributes every item must have are the ones that make up its primary key. Jhuri’s table uses a composite key of two attributes.</p>
+<ul>
+<li>The <dfn>partition key</dfn> (here <code>pk</code>) decides where an item is stored. DynamoDB spreads items across machines by this value, so every read and write names it exactly.</li>
+<li>The <dfn>sort key</dfn> (here <code>sk</code>) orders the items that share a partition key. The pair (<code>pk</code>, <code>sk</code>) is unique.</li>
+</ul>
+
+<pre data-lang="sh" data-kind="session" data-title="Create the table (DynamoDB Local)">
+$ aws dynamodb create-table --endpoint-url http://localhost:8000 --table-name jhuri \
+    --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
+                            AttributeName=gsi1pk,AttributeType=S AttributeName=gsi1sk,AttributeType=S \
+    --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE \
+    --global-secondary-indexes 'IndexName=gsi1,KeySchema=[{AttributeName=gsi1pk,KeyType=HASH},{AttributeName=gsi1sk,KeyType=RANGE}],Projection={ProjectionType=ALL}' \
+    --billing-mode PAY_PER_REQUEST
+</pre>
+
+<p>The command returns the table description, with <code>TableStatus</code> <code>ACTIVE</code>. Only the key attributes are declared. <code>status</code>, <code>total</code> and the rest are free-form on each item. The command line calls the partition key <code>HASH</code> and the sort key <code>RANGE</code>, which are older names for the same two roles. The index named <code>gsi1</code> is explained two sections on; ignore it for now.</p>
+
+<h2 id="patterns">Write the questions first</h2>
+<p>In SQL you model the facts and let queries come later; an index fixes a slow one. In DynamoDB the primary key is the only fast path into the data, so you list the <dfn>access patterns</dfn>, the exact questions the application will ask, and then choose keys that answer each with one lookup. Jhuri’s list is the four questions above.</p>
+
+<table>
+<thead><tr><th>Access pattern</th><th><code>pk</code></th><th><code>sk</code></th><th>How it is asked</th></tr></thead>
+<tbody>
+<tr><td>1. A customer’s orders, newest first</td><td><code>CUSTOMER#7</code></td><td><code>ORDER#2026-10-26T13:40#1027</code></td><td>Query one partition, newest first</td></tr>
+<tr><td>2. One order’s history</td><td><code>ORDER#1027</code></td><td><code>EVENT#2026-10-28T10:20</code></td><td>Query one partition, oldest first</td></tr>
+<tr><td>3. Latest event of an order</td><td><code>ORDER#1027</code></td><td>same</td><td>The same query, newest first, one item</td></tr>
+<tr><td>4. Orders being shipped</td><td colspan="2">an index, see below</td><td>Query the index</td></tr>
+</tbody>
+</table>
+
+<p>The text before <code>#</code> says what kind of thing the value names, so kinds never collide. The sort keys hold the time as ISO text in Dhaka local time, which sorts in time order as plain text, and <code>#1027</code> after the time separates two orders placed in the same minute.</p>
+
+<pre data-lang="sh" data-kind="session" data-title="One order header, read by its full key">
+$ aws dynamodb get-item --endpoint-url http://localhost:8000 --table-name jhuri \
+    --key '{"pk":{"S":"CUSTOMER#7"},"sk":{"S":"ORDER#2026-10-26T13:40#1027"}}'
+</pre>
+<pre data-lang="json" data-title="The item (shortened)">
+{
+    "Item": {
+        "pk": { "S": "CUSTOMER#7" },
+        "sk": { "S": "ORDER#2026-10-26T13:40#1027" },
+        "status": { "S": "shipped" },
+        "ship_city": { "S": "Chattogram" },
+        "total": { "N": "4400" },
+        "items": { "L": [ { "M": { "product_id": { "N": "14" }, "quantity": { "N": "1" }, "unit_price": { "N": "2600" } } }, … ] },
+        …
+    }
+}
+</pre>
+
+<p>The order lines are not rows in another table. They are a list of maps inside the item, the same embedding choice <x-ref to="mongodb"></x-ref> made for orders. The tags <code>S</code>, <code>N</code> and <code>L</code> are DynamoDB’s type markers: string, number, list.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> “Out for delivery” tracking is this table. A parcel, a ride or a food order has a stream of timestamped events, and the page asks for the events of one id in time order. A chat app is the same: one partition per conversation, the message time as sort key. Sensors are the same, with one partition per device.</p></div>
+
+<h2 id="query-scan">Query reads a slice, Scan reads everything</h2>
+<p>A <dfn>Query (DynamoDB)</dfn> names one partition key value and, optionally, a condition on the sort key: equals, a range, <code>BETWEEN</code>, or a prefix with <code>begins_with</code>. DynamoDB goes straight to that partition and reads items in sort order from the start of the range. A <dfn>Scan (DynamoDB)</dfn> has no key. It reads every item in the table, one page at a time, and can filter what it returns afterward. The figure plays both on ten of Jhuri’s items, grouped by partition key. Inside one partition the items are kept in sort-key order; the partitions themselves are in no useful order.</p>
+
+<script type="text/x-rows" data-id="fig-query-scan" data-title="A Query reads one slice; a Scan reads the table" data-caption="Items are grouped by partition key and, inside each partition, kept in sort-key order. A Query touches only the slice it names, and narrowing the sort key narrows the slice. A Scan reads every item, and its filter only decides what is returned, not what is read.">
+table items "Items of table jhuri": pk | sk | status
+CUSTOMER#7 | ORDER#2026-08-08T12:45#1010 | delivered
+CUSTOMER#7 | ORDER#2026-09-07T09:50#1018 | delivered
+CUSTOMER#7 | ORDER#2026-10-26T13:40#1027 | shipped
+ORDER#1026 | EVENT#2026-10-27T10:00 | packed
+ORDER#1026 | EVENT#2026-10-29T08:15 | out_for_delivery
+ORDER#1027 | EVENT#2026-10-27T09:05 | packed
+ORDER#1027 | EVENT#2026-10-27T18:30 | in_transit
+ORDER#1027 | EVENT#2026-10-28T07:45 | arrived_at_hub
+ORDER#1027 | EVENT#2026-10-28T10:20 | out_for_delivery
+ORDER#1027 | EVENT#2026-10-28T16:10 | delivery_attempted
+
+layout: items
+step items.6 || Query with pk = ORDER#1027. DynamoDB finds that partition by its key and starts at its first item, without looking at the items before it. ## Items read: 1; Items returned: 1
+step +items.6..10 || It reads on in sort order until the partition ends. This is the whole tracking history of order 1027. The five items of the other two partitions were never touched. ## Items read: 5; Items returned: 5
+step +items.8..10 || Add a sort key condition, sk &gt; EVENT#2026-10-28, and the slice shrinks to the events of the last day. Only those three are read. ## Items read: 3; Items returned: 3
+step items.* || A Scan has no key to start from. It reads all ten items, whatever question you are asking. On a real table this is every item you own. ## Items read: 10; Items returned: 10
+step +items.5 +items.9 -items.1..4 -items.6..8 -items.10 || Add a filter, status = out_for_delivery. Two items pass. The other eight were still read, and still counted in the cost. ## Items read: 10; Items returned: 2
+</script>
+
+<p>Here is the same pair on the real table. The first command is access pattern 2 with a sort key prefix; the second asks for newest first and only one item, which is access pattern 3.</p>
+
+<pre data-lang="sh" data-kind="session" data-title="Order 1027: history, then the latest event">
+$ aws dynamodb query --endpoint-url http://localhost:8000 --table-name jhuri \
+    --key-condition-expression 'pk = :p AND begins_with(sk, :e)' \
+    --expression-attribute-values '{":p":{"S":"ORDER#1027"},":e":{"S":"EVENT#"}}' \
+    --projection-expression 'sk, #s, place' --expression-attribute-names '{"#s":"status"}' \
+    --query '{Count:Count,ScannedCount:ScannedCount,Items:Items}'
+</pre>
+<pre data-lang="json" data-title="Five events, oldest first (shortened)">
+{
+    "Count": 5,
+    "ScannedCount": 5,
+    "Items": [
+        { "sk": { "S": "EVENT#2026-10-27T09:05" }, "place": { "S": "Dhaka warehouse" }, "status": { "S": "packed" } },
+        { "sk": { "S": "EVENT#2026-10-27T18:30" }, "place": { "S": "Dhaka hub" }, "status": { "S": "in_transit" } },
+        …
+        { "sk": { "S": "EVENT#2026-10-28T16:10" }, "place": { "S": "Chattogram" }, "status": { "S": "delivery_attempted" } }
+    ]
+}
+</pre>
+<pre data-lang="sh" data-kind="session" data-title="The latest event: newest first, one item">
+$ aws dynamodb query --endpoint-url http://localhost:8000 --table-name jhuri \
+    --key-condition-expression 'pk = :p' \
+    --expression-attribute-values '{":p":{"S":"ORDER#1027"}}' \
+    --no-scan-index-forward --limit 1
+</pre>
+<pre data-lang="json" data-title="One item, and a bookmark for the next page">
+{
+    "Items": [
+        { "sk": { "S": "EVENT#2026-10-28T16:10" }, "note": { "S": "nobody home" }, "status": { "S": "delivery_attempted" }, … }
+    ],
+    "Count": 1,
+    "ScannedCount": 1,
+    "LastEvaluatedKey": { … }
+}
+</pre>
+<p><code>--no-scan-index-forward</code> reads the sort order backward. <code>LastEvaluatedKey</code> says more items remain after this page; send it back as <code>ExclusiveStartKey</code> to continue. Every Query and Scan returns at most 1 MB per call, so a long history is read in pages. A Query that leaves out the partition key is refused with a <code>ValidationException</code>.</p>
+
+
+<div class="mcq predict" data-qid="dynamodb-p1" data-answer="b">
+<p class="mcq-q">Customer 7 has 3 orders, one of them shipped. You Query <code>pk = CUSTOMER#7</code> with a filter <code>status = shipped</code>. What do <code>Count</code> and <code>ScannedCount</code> report?</p>
+<ol class="mcq-opts">
+<li data-key="a">Count 1, ScannedCount 1.<span class="why">The filter does not change what the Query reads. It runs on items after they are read.</span></li>
+<li data-key="b">Count 1, ScannedCount 3.<span class="why">Right. All three items of the partition are read, and the filter keeps one. <code>ScannedCount</code> is what was read, <code>Count</code> is what was returned.</span></li>
+<li data-key="c">Count 3, ScannedCount 3.<span class="why">Then the filter would do nothing. It removes the two delivered orders from the answer.</span></li>
+<li data-key="d">An error, because <code>status</code> is not a key.<span class="why">Filters exist for non-key attributes. Only the key condition is restricted to key attributes.</span></li>
+</ol>
+</div>
+
+<pre data-lang="sh" data-kind="session" data-title="A filter on a Query, and the same idea on a Scan">
+$ aws dynamodb query --endpoint-url http://localhost:8000 --table-name jhuri \
+    --key-condition-expression 'pk = :p' --filter-expression '#s = :s' \
+    --expression-attribute-names '{"#s":"status"}' \
+    --expression-attribute-values '{":p":{"S":"CUSTOMER#7"},":s":{"S":"shipped"}}' \
+    --select COUNT --return-consumed-capacity TOTAL
+{
+    "Count": 1,
+    "ScannedCount": 3,
+    "ConsumedCapacity": { "TableName": "jhuri", "CapacityUnits": 0.5 }
+}
+
+$ aws dynamodb scan --endpoint-url http://localhost:8000 --table-name jhuri \
+    --filter-expression 'ship_city = :c' --expression-attribute-values '{":c":{"S":"Chattogram"}}' \
+    --select COUNT --return-consumed-capacity TOTAL
+{
+    "Count": 6,
+    "ScannedCount": 40,
+    "ConsumedCapacity": { "TableName": "jhuri", "CapacityUnits": 1.0 }
+}
+</pre>
+
+<p>The Scan found six Chattogram orders and read all 40 items to do it. On this table that costs 1.0 unit, which is nothing; the cost grows with the size of the table, not with the answer. The table below puts the two side by side.</p>
+
+<table>
+<thead><tr><th></th><th>Query</th><th>Scan</th></tr></thead>
+<tbody>
+<tr><td>Needs</td><td>One partition key value, optional sort key condition</td><td>Nothing</td></tr>
+<tr><td>Reads</td><td>Only the matching slice of one partition</td><td>Every item in the table (or index), page by page</td></tr>
+<tr><td>Cost grows with</td><td>The size of the slice</td><td>The size of the whole table</td></tr>
+<tr><td>A filter</td><td>Trims what is returned, not what is read</td><td>The same</td></tr>
+<tr><td>Fits</td><td>Every request on the hot path</td><td>One-off exports, small tables, maintenance jobs</td></tr>
+</tbody>
+</table>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Treating <code>FilterExpression</code> as a way to search. It removes items from the response after they were read and paid for. A Query plus filter over a partition of a million items reads a million items. If a question matters, give it a key or an index.</p></div>
+
+
+<div class="mcq" data-qid="dynamodb-q1" data-answer="c">
+<p class="mcq-q">The tracking page needs “the events of order 1027 from the last day”. Which request is right?</p>
+<ol class="mcq-opts">
+<li data-key="a">A Scan with <code>pk = ORDER#1027 AND sk &gt; EVENT#2026-10-28</code> as the filter.<span class="why">It returns the right items, but it reads the whole table first.</span></li>
+<li data-key="b">A Query on <code>pk = ORDER#1027</code>, filtered on <code>sk</code> afterward.<span class="why">The sort key belongs in the key condition. As a filter it would read the full history of the order every time.</span></li>
+<li data-key="c">A Query with <code>pk = ORDER#1027 AND sk &gt; EVENT#2026-10-28</code> as the key condition.<span class="why">Right. A range on the sort key is part of the lookup, so only the matching events are read.</span></li>
+<li data-key="d">Add an index on <code>sk</code> alone.<span class="why">An index on a time alone would put every order’s events in one pile and answer a different question.</span></li>
+</ol>
+</div>
+
+<h2 id="single-table">One table, two kinds of item</h2>
+<p>Access patterns 1 and 2 ask about different things, customers’ orders and orders’ events, yet both live in the table <code>jhuri</code>. This is <dfn>single-table design</dfn>: items of different kinds share one table, told apart by the prefix in their keys (<code>CUSTOMER#</code>, <code>ORDER#</code>, <code>EVENT#</code>). DynamoDB has no joins, so if a page needs a customer’s profile and their orders, you want both from one Query. That works when the items share a partition key and differ in sort key. </p>
+
+<p>Single-table design has a price. The table is hard to read without the key convention, and a new access pattern may need new keys and a rewrite of existing items. It earns its keep when several kinds of item are fetched together. When they are not, separate tables are easier to understand.</p>
+
+
+<h2 id="gsi">A second way in: secondary indexes</h2>
+<p>Pattern 4 asks for orders by status, and the order headers are stored by customer. A Query by status has no partition to go to. A <dfn>global secondary index</dfn> (GSI) is a second copy of the table’s items under a different key, kept in step by DynamoDB, that you can Query like a table. Jhuri’s <code>gsi1</code> uses <code>gsi1pk</code> and <code>gsi1sk</code>. An order header carries these two attributes only while it is undelivered, and they are removed when the order arrives.</p>
+<p>DynamoDB adds an item to an index only if the item has the index’s key attributes. An index that holds only a subset of the table is a <dfn>sparse index</dfn>, and here it holds only the orders still on their way: the two shipped orders, the paid one and the two placed, not the 23 delivered ones. The operations team’s question reads a handful of items however large the table grows.</p>
+
+<pre data-lang="sh" data-kind="session" data-title="Orders being shipped, from the sparse index">
+$ aws dynamodb query --endpoint-url http://localhost:8000 --table-name jhuri --index-name gsi1 \
+    --key-condition-expression 'gsi1pk = :p' --expression-attribute-values '{":p":{"S":"STATUS#shipped"}}' \
+    --projection-expression 'order_id, ship_city, placed_at'
+{
+    "Items": [
+        { "ship_city": { "S": "Dhaka" }, "placed_at": { "S": "2026-10-25T11:15" }, "order_id": { "N": "1026" } },
+        { "ship_city": { "S": "Chattogram" }, "placed_at": { "S": "2026-10-26T13:40" }, "order_id": { "N": "1027" } }
+    ],
+    "Count": 2,
+    "ScannedCount": 2
+}
+</pre>
+
+<p>A GSI reads only eventually consistent data. A <dfn>local secondary index</dfn> (LSI) is the other kind: it keeps the table’s partition key and gives the items a second sort order. It must be created with the table, and it caps the data sharing one partition key value (the item collection) at 10 GB, so a GSI is usually the tool you want.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> A ride-hailing app has millions of finished trips and a few thousand active ones. The dispatcher’s screen asks for the active ones, so the active attribute is set while a trip runs and removed when it ends. The index stays small and fast because history never enters it.</p></div>
+
+<h2 id="writes">Conditional writes, consistency and transactions</h2>
+<p>DynamoDB’s safe pattern is to attach a condition to the write; DynamoDB checks it and applies the write in one step. That is a <dfn>conditional write</dfn>. Two uses cover most needs. The first is “create only if it does not exist”. The check <code>attribute_not_exists(pk)</code> is evaluated against the item that has the same full key, so it passes for a new key and fails for an existing one.</p>
+
+<pre data-lang="sh" data-kind="session" data-title="Place an order only if its key is free">
+$ aws dynamodb put-item --endpoint-url http://localhost:8000 --table-name jhuri \
+    --item '{"pk":{"S":"CUSTOMER#1"},"sk":{"S":"ORDER#2026-10-29T08:50#1030"},"status":{"S":"placed"}}' \
+    --condition-expression 'attribute_not_exists(pk)'
+
+An error occurred (ConditionalCheckFailedException) when calling the PutItem operation: The conditional request failed
+
+$ aws dynamodb put-item --endpoint-url http://localhost:8000 --table-name jhuri \
+    --item '{"pk":{"S":"CUSTOMER#1"},"sk":{"S":"ORDER#2026-10-29T09:10#1031"},"status":{"S":"placed"},"ship_city":{"S":"Dhaka"},"total":{"N":"1800"}}' \
+    --condition-expression 'attribute_not_exists(pk)'
+$ aws dynamodb delete-item --endpoint-url http://localhost:8000 --table-name jhuri \
+    --key '{"pk":{"S":"CUSTOMER#1"},"sk":{"S":"ORDER#2026-10-29T09:10#1031"}}'
+$
+</pre>
+
+<p>The first call named order 1030, which exists, so it was refused and nothing changed. The second named a new key. It printed nothing, which is how a successful write looks. The last command deletes that test order again, because the counts and revenue totals in the chapter on choosing assume the table holds exactly the 30 order headers. The second use is the last-item case from <x-ref to="transactions"></x-ref>: one handloom saree left (product 8, stock 1) and two buyers.</p>
+
+<script type="text/x-seq" data-id="fig-last-saree" data-title="Two buyers, one saree, one conditional write" data-caption="Each buyer sends the change itself with a condition. DynamoDB checks and applies each request one at a time on that item, so the first wins and the second is refused. The application never reads the stock first.">
+actors: Buyer A | Buyer B | DynamoDB*
+Buyer A -> DynamoDB : UpdateItem IF stock >= 1 || Buyer A’s checkout sends a decrement with the condition that stock is at least 1. ## Saree stock: 1
+note DynamoDB : stock 1 >= 1 {ok} || The condition holds on the stored value, so the write is applied in the same step. ## Saree stock: 0
+DynamoDB --> Buyer A : updated, stock = 0 {ok} || Buyer A gets the new value back. The saree is sold. ## Saree stock: 0
+Buyer B -> DynamoDB : UpdateItem IF stock >= 1 || Buyer B sent the same request a moment later. ## Saree stock: 0
+note DynamoDB : stock 0 >= 1 {err} || The stored stock is now 0, so the condition is false and nothing is written. ## Saree stock: 0
+DynamoDB --> Buyer B : ConditionalCheckFailed {err} || The app tells Buyer B the saree is gone. No oversell is possible, and no lock was taken. ## Saree stock: 0
+</script>
+
+<pre data-lang="sh" data-kind="session" data-title="Decrement stock only while it is positive, twice">
+$ aws dynamodb put-item --endpoint-url http://localhost:8000 --table-name jhuri \
+    --item '{"pk":{"S":"PRODUCT#8"},"sk":{"S":"STOCK"},"name":{"S":"Handloom saree"},"stock":{"N":"1"}}'
+$ aws dynamodb update-item --endpoint-url http://localhost:8000 --table-name jhuri \
+    --key '{"pk":{"S":"PRODUCT#8"},"sk":{"S":"STOCK"}}' \
+    --update-expression 'SET stock = stock - :one' --condition-expression 'stock >= :one' \
+    --expression-attribute-values '{":one":{"N":"1"}}' --return-values UPDATED_NEW
+{
+    "Attributes": { "stock": { "N": "0" } }
+}
+
+$ aws dynamodb update-item … (the same command again)
+
+An error occurred (ConditionalCheckFailedException) when calling the UpdateItem operation: The conditional request failed
+</pre>
+
+<p>The session first created a small extra item, <code>PRODUCT#8</code> / <code>STOCK</code>, for the saree’s stock. Run the same <code>put-item</code> again afterwards to reset the stock to 1; the later saree session starts from there, and the table then holds 41 items. <x-ref to="redis"></x-ref> showed a stock counter for flash sales, and <x-ref to="transactions"></x-ref> solved the same race with row locks.</p>
+<p>On <strong>consistency</strong>: DynamoDB’s default for <code>GetItem</code>, <code>Query</code> and <code>Scan</code> is an eventually consistent read, which may not show a write finished a moment ago. Pass <code>ConsistentRead</code> as true for the latest data. Strongly consistent reads work on tables and local secondary indexes but not on global secondary indexes, and they cost twice as much as eventually consistent reads. A slightly old tracking page is fine; the stock check is decided by the conditional write, not a read.</p>
+<p>Transactions apply a group of writes together or not at all. One can hold at most 100 unique items and 4 MB of data, and each write costs double. How DynamoDB spreads data over machines and keeps copies in step is the subject of <a href="../system-design/">The System Design Fieldbook</a>.</p>
+
+<div class="mcq" data-qid="dynamodb-q2" data-answer="a">
+<p class="mcq-q">The tracking page reads the latest event of an order with default settings right after a rider’s app wrote it. What can the page show?</p>
+<ol class="mcq-opts">
+<li data-key="a">The previous latest event, briefly, because the default read is eventually consistent.<span class="why">Right. The default read may lag the newest write. Pass <code>ConsistentRead</code> as true on the table when freshness matters, at twice the read cost.</span></li>
+<li data-key="b">Always the newest event, because DynamoDB reads are always strongly consistent.<span class="why">That is the opposite of the default, which is eventually consistent for tables and indexes.</span></li>
+<li data-key="c">An error until the write is replicated.<span class="why">Reads never fail for this reason. They return the data they have, possibly slightly old.</span></li>
+<li data-key="d">Nothing, because Query cannot read an item written a second ago.<span class="why">It can, and usually does. The risk is a short lag, not a blackout.</span></li>
+</ol>
+</div>
+
+<h2 id="capacity">What a read and a write cost</h2>
+<p>DynamoDB meters work in units, not in time. A <dfn>read capacity unit</dfn> is one strongly consistent read per second of an item up to 4 KB, or two eventually consistent reads of such an item; a transactional read costs two units. A <dfn>write capacity unit</dfn> is one write per second of an item up to 1 KB, and a transactional write costs two. Sizes round up, so a 500-byte item still costs a full write unit. The Query above reported 0.5: three small items, one 4 KB step, at the half price of an eventually consistent read.</p>
+<p>You choose how to pay for them. In <strong>on-demand</strong> mode you pay per request and set nothing; it is the mode the table above uses (<code>PAY_PER_REQUEST</code>) and suits traffic that is new or hard to forecast. In <strong>provisioned</strong> mode you state the reads and writes per second you need and pay for that amount whether you use it or not, which suits steady, predictable traffic.</p>
+<p>Two size limits shape the design. An item can be at most 400 KB, counting attribute names and values, so an order with its lines fits easily but an ever-growing list of events inside one item would not. That is the reason the events are separate items.</p>
+
+
+<h2 id="hot">Hot partitions</h2>
+<p>Each partition is designed to deliver at most 3,000 read units and 1,000 write units per second, however much capacity the table has overall. DynamoDB spreads items over partitions by the partition key, so the spreading only works when the keys are spread. A <dfn>hot partition</dfn> is one that receives far more traffic than its neighbors, usually because many requests share one partition key. The key decides, not the table size.</p>
+
+<p>Suppose the events were stored with <code>pk = EVENT#2026-10-29</code>, the date, with the time in the sort key. One Query would list the day’s events, but every rider and hub now writes to today’s single key. The figure compares it with the original design.</p>
+
+<figure class="fig wide swap" id="fig-hot-partition">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="fig-hot-partition-t fig-hot-partition-d">
+<title id="fig-hot-partition-t">Two partition keys for delivery events</title>
+<desc id="fig-hot-partition-d">On the left a box of delivery events written by every order. In the first picture all arrows go to one partition keyed by today’s date, which hits its write limit while three other partitions are idle. In the second picture the events are keyed by order, and the arrows spread over four partitions.</desc>
+<g data-scene="date">
+<rect class="n sig" x="20" y="100" width="190" height="80" rx="6"/><text class="tb mid" x="115" y="135">Delivery events</text><text class="ts mid" x="115" y="155">from every order</text>
+<rect class="n store" x="450" y="20" width="250" height="50" rx="6"/><text class="tb mid" x="575" y="42">pk = EVENT#2026-10-29</text><text class="ts mid" x="575" y="58">today’s events</text>
+<rect class="n ghost" x="450" y="90" width="250" height="50" rx="6"/><text class="ts mid" x="575" y="120">pk = EVENT#2026-10-28</text>
+<rect class="n ghost" x="450" y="160" width="250" height="50" rx="6"/><text class="ts mid" x="575" y="190">pk = EVENT#2026-10-27</text>
+<rect class="n ghost" x="450" y="230" width="250" height="50" rx="6"/><text class="ts mid" x="575" y="260">pk = EVENT#2026-10-26</text>
+<g data-s="1"><path class="e sig" d="M210 125L450 45"/><path class="e sig" d="M210 140L450 48"/><path class="e sig" d="M210 155L450 52"/><text class="ts mid" x="115" y="205">every write, one key</text></g>
+<g data-s="2" data-packet="none"><rect class="n fault" x="450" y="20" width="250" height="50" rx="6"/><text class="tb mid" x="575" y="42">pk = EVENT#2026-10-29</text><text class="ts mid" x="575" y="58">at the write limit</text></g>
+<g data-s="3" data-packet="none"><text class="ts mid" x="575" y="296">The other three partitions are idle.</text></g>
+</g>
+<g data-scene="order" class="alt">
+<rect class="n sig" x="20" y="100" width="190" height="80" rx="6"/><text class="tb mid" x="115" y="135">Delivery events</text><text class="ts mid" x="115" y="155">from every order</text>
+<rect class="n store" x="450" y="20" width="250" height="50" rx="6"/><text class="tb mid" x="575" y="42">pk = ORDER#1024</text><text class="ts mid" x="575" y="58">3 events</text>
+<rect class="n store" x="450" y="90" width="250" height="50" rx="6"/><text class="tb mid" x="575" y="112">pk = ORDER#1026</text><text class="ts mid" x="575" y="128">2 events</text>
+<rect class="n store" x="450" y="160" width="250" height="50" rx="6"/><text class="tb mid" x="575" y="182">pk = ORDER#1027</text><text class="ts mid" x="575" y="198">5 events</text>
+<rect class="n store" x="450" y="230" width="250" height="50" rx="6"/><text class="tb mid" x="575" y="252">pk = ORDER#1028</text><text class="ts mid" x="575" y="268">next order’s events</text>
+<g data-s="1"><path class="e sig" d="M210 125L450 45"/><path class="e sig" d="M210 135L450 115"/><path class="e sig" d="M210 145L450 185"/><path class="e sig" d="M210 155L450 255"/><text class="ts mid" x="115" y="205">one key per order</text></g>
+<g data-s="2" data-packet="none"><text class="ts mid" x="575" y="296">Each partition takes a small share of the writes.</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="date" data-label="Key = date">
+<li data-state="Keys written to: 1">Every order’s events carry today’s date as the partition key, so all writes address the same key.</li>
+<li data-msg="none" data-state="Share of writes on one partition: all">That partition is held to its limit of 1,000 write units per second, however much the table could take.</li>
+<li data-msg="none" data-state="Idle partitions: 3">Writes are throttled while partitions with older dates sit unused. More table capacity would not help.</li>
+</ol>
+<ol class="steps" data-scene="order" data-label="Key = order">
+<li data-state="Keys written to: many">Keyed by order, each order’s events go to that order’s own partition, so the writes land on many keys.</li>
+<li data-msg="none" data-state="Share of writes per partition: small">Each partition carries only its own order’s traffic. A Query for one order still reads one partition.</li>
+</ol>
+<figcaption>The date key makes every write land on one partition. The order key keeps the same Query for an order’s history and spreads the writes.</figcaption>
+</figure>
+
+<p>The cure is a key with many values that traffic reaches roughly evenly: an order id, a customer id, a device id. Poor choices have few values (a status, a country, a date) or one far more popular than the rest. The same test applies to a GSI’s keys.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> A partition key such as <code>STATUS#shipped</code> on the base table. Every shipped order shares it, and so does every write when it changes. Status is fine as an index key on a small, sparse index like <code>gsi1</code>, which holds only undelivered orders. It is a trap as the key of the table that stores them all.</p></div>
+
+<h2 id="no-joins">No joins, no ad-hoc totals: the same questions in SQL</h2>
+<p>PostgreSQL answers the same patterns, and more. Here are three on the same Jhuri data.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Pattern 1: a customer’s orders, newest first">
+SELECT id, status, placed_at
+FROM orders
+WHERE customer_id = 7
+ORDER BY placed_at DESC;
+</pre>
+
+<pre data-lang="sql" data-run="shop" data-title="Pattern 4: orders being shipped">
+SELECT id, ship_city, placed_at
+FROM orders
+WHERE status = 'shipped'
+ORDER BY placed_at;
+</pre>
+
+<pre data-lang="sql" data-run="shop" data-title="The conditional write: sell the last saree twice">
+BEGIN;
+UPDATE products SET stock = stock - 1 WHERE id = 8 AND stock >= 1 RETURNING id, stock;
+UPDATE products SET stock = stock - 1 WHERE id = 8 AND stock >= 1 RETURNING id, stock;
+ROLLBACK;
+</pre>
+
+<p>The second <code>UPDATE</code> matches no row, so it reports nothing, the SQL way of saying the condition failed. Change <code>stock >= 1</code> to <code>stock >= 0</code> in both and see how the guard changes. In PostgreSQL the first two queries need an index (<x-ref to="indexes-explain"></x-ref>) to stay fast; in DynamoDB the key design is that index. Now a question the keys were not designed for:</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Ad-hoc: orders per ship city">
+SELECT ship_city, count(*) AS orders
+FROM orders
+WHERE status <> 'cancelled'
+GROUP BY ship_city
+ORDER BY orders DESC, ship_city;
+</pre>
+
+<p>DynamoDB has no <code>GROUP BY</code>, no join and no <code>sum</code>. You could Scan and count in your application, which is the trap above. The DynamoDB answer is to plan ahead: keep a counter item per city, updated with each order, or export the data to a system built for analysis. SQL makes new questions cheap. DynamoDB makes the planned questions cost the same at any size, and an unplanned one needs new keys, an index or a copy.</p>
+
+
+<h2 id="cassandra">Cassandra, a close relative</h2>
+<p>Apache Cassandra is the other well-known store of this partitioned, sorted-key kind. It is often grouped with DynamoDB as <em>wide-column</em>, the family <x-ref to="why-nosql"></x-ref> described, though AWS itself calls DynamoDB key-value and document. DynamoDB is a managed service; Cassandra is usually software you run yourself. The modeling idea is the same, with different names. Cassandra’s primary key combines <em>partition key</em> columns, which choose the partition, with <em>clustering columns</em>, which keep the rows distinct and set the order in which they are stored within it. Its documentation also begins from the queries: define them, then design a table for each.</p>
+
+<table>
+<thead><tr><th>Idea</th><th>DynamoDB</th><th>Cassandra</th></tr></thead>
+<tbody>
+<tr><td>Chooses the partition</td><td>Partition key</td><td>Partition key columns</td></tr>
+<tr><td>Orders items inside it</td><td>Sort key</td><td>Clustering columns</td></tr>
+<tr><td>Tracking history of one order</td><td><code>pk = ORDER#1027</code>, sort by <code>sk</code></td><td>Partition on the order, cluster on the time</td></tr>
+</tbody>
+</table>
+
+
+
+<div class="note interview"><p><span class="label">In an interview.</span> “I list the access patterns first. Each one has to be a Query on one partition key, with the sort key for ordering and ranges, or a sparse index. A Scan on the request path means the keys are wrong. Then I check that no key concentrates traffic, because a hot partition limits you however big the table is.”</p></div>
+
+<div class="exercise" data-best="c">
+<h4>The operations team’s shipping list</h4>
+<p>Operations wants a screen of all undelivered orders, oldest first, and expects thousands of orders in the table next year, of which a few hundred are undelivered at any time. Which design do you ship?</p>
+<ol class="ex-options">
+<li data-key="a">A Scan of the table with a filter on <code>status</code>.<div class="ex-note">Correct, and it reads every order ever placed on each refresh, though the answer stays small.</div></li>
+<li data-key="b">Put <code>gsi1pk = STATUS#&lt;status&gt;</code> on every order, delivered ones included, and Query the index.<div class="ex-note">The index keeps all orders ever placed, and <code>STATUS#delivered</code> becomes one enormous key.</div></li>
+<li data-key="c">Set <code>gsi1pk</code> and <code>gsi1sk</code> only on undelivered orders and remove them on delivery. Query <code>STATUS#shipped</code> and the other statuses on the sparse index.<div class="ex-note">The index holds a few hundred items. Each status is oldest first by <code>gsi1sk</code>; the screen runs one Query per undelivered status and merges the results (or uses one constant <code>gsi1pk</code> such as <code>OPEN</code> for every undelivered order, if status need not be a key). The cost is a write that removes the two attributes at delivery.</div></li>
+<li data-key="d">Keep a second table of undelivered orders and write to both tables.<div class="ex-note">You now keep two stores in step yourself. The sparse index does that for you.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>The sparse index answers the question with the least data, and DynamoDB keeps it in step. Your delivery code must clear the two attributes.</p>
+<h5>When this changes</h5>
+<p>If one status ever receives thousands of changes per second, <code>STATUS#shipped</code> itself becomes a hot key. Then you spread it over several values, such as <code>STATUS#shipped#3</code>, and Query each. If operations needs new filters every week, a SQL database or an analytics export serves them better than more indexes.</p>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="why-nosql"></x-ref>: where wide-column and key-value stores sit among the families.</li>
+<li><x-ref to="mongodb"></x-ref>: embedding order lines in one item or document, the choice made here again.</li>
+<li><x-ref to="indexes-explain"></x-ref>: an index in PostgreSQL does the job the key design does here.</li>
+<li><x-ref to="choosing"></x-ref>: the same shop in PostgreSQL, MongoDB and DynamoDB, and how to choose.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A DynamoDB table is items found by a partition key and ordered by a sort key. The key design is the only fast path, so you write the access patterns first.</li>
+<li>A Query reads one partition, optionally a range of the sort key, forward or backward. A Scan reads everything. A filter trims the response, not the reading.</li>
+<li>One table can hold several kinds of item, told apart by key prefixes. Use it when items are fetched together.</li>
+<li>A sparse global secondary index holds only items that carry its key attributes, which makes “orders being shipped” cheap at any size.</li>
+<li>Conditional writes do the check and the change in one step: create only if absent, decrement only if stock is positive.</li>
+<li>Reads are eventually consistent by default, items are limited to 400 KB, and a partition can take only about 1,000 writes per second, so keys with few values make hot partitions.</li>
+<li>There are no joins or ad-hoc totals. Plan the questions, precompute, or copy the data elsewhere.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why are the events of an order stored as separate items under <code>ORDER#1027</code> and not as a list inside the order header?</summary><p>An item is limited to 400 KB, and a list that grows with every event would be rewritten whole on each update. Separate items keep each write small, and a Query can read them in time order, newest first, or by range. The header’s lines are a list because they are written once and have a bounded size.</p></details>
+<details><summary>A teammate adds <code>FilterExpression</code> to a Query to find delivered orders of customer 7, and says it “only reads delivered ones”. What is wrong?</summary><p>The Query reads every item of the partition <code>CUSTOMER#7</code> and the filter removes items afterward. <code>ScannedCount</code> shows what was read and <code>Count</code> what survived. Filters save network traffic, not read cost. To read only delivered orders, you need a key, a sort key prefix or an index for them.</p></details>
+<details><summary>Why can adding capacity to a table not fix a hot partition?</summary><p>Capacity is shared across partitions, but each partition has its own ceiling of roughly 1,000 write units and 3,000 read units per second. When all traffic uses one partition key, it hits that ceiling while the others stay idle. The fix is a different key.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+  <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Constraints.html">DynamoDB Developer Guide: Service, account, and table quotas</a>: 400 KB item size, key value sizes, 1 MB per Query or Scan call, transaction limits.</li>
+  <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/read-write-operations.html">DynamoDB Developer Guide: Read and write operations</a>: read and write capacity units and their sizes.</li>
+  <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/capacity-mode.html">DynamoDB Developer Guide: Capacity modes</a>: on-demand and provisioned.</li>
+  <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html">DynamoDB Developer Guide: Read consistency</a>: eventually consistent by default; no strong reads on global secondary indexes.</li>
+  <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html">DynamoDB Developer Guide: Designing partition keys</a>: uniform key use and the per-partition limits of 3,000 read units and 1,000 write units per second.</li>
+  <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-indexes-general-sparse-indexes.html">DynamoDB Developer Guide: Sparse indexes</a>.</li>
+  <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/LSI.html">DynamoDB Developer Guide: Local secondary indexes</a>: created with the table; 10 GB item collection limit.</li>
+  <li>The Apache Software Foundation, <a href="https://cassandra.apache.org/doc/latest/cassandra/developing/data-modeling/data-modeling_logical.html">Apache Cassandra documentation: Logical data modeling</a>: partition key and clustering columns, designing a table for each query.</li>
+</ol></section>

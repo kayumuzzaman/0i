@@ -1,0 +1,438 @@
+<!--meta
+{ "description": "Window functions in SQL, taught on a small shop: per-customer totals without collapsing rows, running totals, RANK vs DENSE_RANK vs ROW_NUMBER with ties, top-N per group, LAG for month-over-month change, moving averages and the frame pitfalls. With queries you can run.",
+  "lede": "GROUP BY answers “how much did each customer spend?” but throws the orders away to do it. This chapter shows how to keep every row and still put a total, a running balance, a rank or the previous row’s value beside it. You will also learn the two traps: ties, and the default frame.",
+  "level": "Intermediate",
+  "updated": "2026-11-17" }
+-->
+
+<h2 id="why">What GROUP BY throws away</h2>
+<p>Finance wants each order shown next to everything that customer has bought. Start with what you already know: one number per customer. The inner query below is the order total from <x-ref to="joins"></x-ref>, one row per order, and the outer part is the <code>GROUP BY</code> from <x-ref to="group-by"></x-ref>.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="GROUP BY: one row per customer">
+WITH ot AS (
+  SELECT o.id, o.customer_id, sum(oi.quantity * oi.unit_price) AS total
+  FROM orders AS o
+  JOIN order_items AS oi ON oi.order_id = o.id
+  WHERE o.status &lt;&gt; 'cancelled'
+  GROUP BY o.id
+)
+SELECT customer_id, count(*) AS orders, sum(total) AS spend
+FROM ot
+WHERE customer_id IN (1, 2)
+GROUP BY customer_id
+ORDER BY customer_id;
+</pre>
+
+<p>Nine orders went in and two rows came out. The order ids, the dates and the individual totals are gone, so you cannot show “order 1019 is 34% of Ayesha’s spending”. You would have to join the summary back to the orders. A <dfn>window function</dfn> does that in one step: it computes a value from a set of related rows, like an aggregate does, but writes the result next to each row instead of collapsing them.</p>
+
+<table>
+<thead><tr><th></th><th><code>GROUP BY</code> with an aggregate</th><th>Aggregate as a window function</th></tr></thead>
+<tbody>
+<tr><td>Rows out</td><td>One per group</td><td>The same rows that went in</td></tr>
+<tr><td>Individual row values</td><td>Gone, unless they are part of the key</td><td>Still there, with the total beside them</td></tr>
+<tr><td>Syntax</td><td><code>sum(total)</code> then <code>GROUP BY</code></td><td><code>sum(total) OVER (…)</code>, no <code>GROUP BY</code></td></tr>
+<tr><td>Use it for</td><td>A summary table</td><td>Comparing each row with its group, ranking, running values</td></tr>
+</tbody>
+</table>
+
+<p>The word <code>OVER</code> is what turns a function into a window function. What follows it, in parentheses, describes the <dfn>window</dfn>: the set of rows the function looks at for the current row. Three parts can appear inside the parentheses, always in this order: <code>PARTITION BY</code> (which rows are related), <code>ORDER BY</code> (in what order) and a frame clause (how far to look). The rest of the chapter adds them one at a time.</p>
+
+<div class="note interview"><p><span class="label">In an interview.</span> “<code>GROUP BY</code> collapses rows into one per group. A window function computes the same kind of value but keeps every row, so I can show a row next to its group’s total, its rank or the row before it.”</p></div>
+
+<h2 id="partition">OVER and PARTITION BY</h2>
+<p>The simplest window is empty: <code>OVER ()</code> means “all the rows”. Adding <code>PARTITION BY customer_id</code> splits the rows into <dfn>partitions</dfn> (the groups of a window), and the function runs separately inside each one. Here is each order of customers 1 and 2 with three numbers beside it.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Each order beside its customer’s total">
+WITH ot AS (
+  SELECT o.id, o.customer_id, sum(oi.quantity * oi.unit_price) AS total
+  FROM orders AS o
+  JOIN order_items AS oi ON oi.order_id = o.id
+  WHERE o.status &lt;&gt; 'cancelled'
+  GROUP BY o.id
+)
+SELECT id, customer_id, total,
+       sum(total) OVER ()                                  AS both_customers,
+       sum(total) OVER (PARTITION BY customer_id)          AS customer_total,
+       round(100.0 * total / sum(total) OVER (PARTITION BY customer_id)) AS pct_of_customer
+FROM ot
+WHERE customer_id IN (1, 2)
+ORDER BY customer_id, id;
+</pre>
+
+<p>Nine rows, as many as there are orders. <code>customer_total</code> is 9,530 on every row of customer 1 and 13,200 on every row of customer 2: the same two numbers the <code>GROUP BY</code> printed. <code>both_customers</code> is 22,730 on every row, their sum.</p>
+<p>Look at that last column again. It adds up only these two customers because the <code>WHERE</code> ran first. A window function sees the rows that survive <code>FROM</code>, <code>WHERE</code>, <code>GROUP BY</code> and <code>HAVING</code>, and nothing else. A row removed by <code>WHERE</code> never reaches the window. Change <code>IN (1, 2)</code> to <code>IN (1, 2, 3)</code> and run it again: <code>both_customers</code> changes, the per-customer totals do not.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Expecting <code>sum(...) OVER ()</code> to be the total of the whole table while a <code>WHERE</code> clause is filtering the query. It is the total of the filtered rows. To compare a filtered row with an unfiltered total, compute the total in a separate step first.</p></div>
+
+<div class="note production"><p><span class="label">In real life.</span> “You have spent 34% of your monthly budget on food” and “this order is 12% of your cart” are windows: each row (a transaction, a line) shown next to the total of its group, with the rows still visible below.</p></div>
+
+<h2 id="running">Running totals and the frame</h2>
+<p>A bank statement has a balance column: after each transaction, the sum of everything so far. Finance wants the same for one customer’s orders. A <dfn>running total</dfn> is a sum that grows row by row in a given order. In a window, you get it by adding <code>ORDER BY</code> inside <code>OVER</code>.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Ayesha’s spending so far">
+WITH ot AS (
+  SELECT o.id, o.customer_id, o.placed_at, sum(oi.quantity * oi.unit_price) AS total
+  FROM orders AS o
+  JOIN order_items AS oi ON oi.order_id = o.id
+  WHERE o.status &lt;&gt; 'cancelled'
+  GROUP BY o.id
+)
+SELECT id, placed_at::date AS day, total,
+       sum(total) OVER (ORDER BY placed_at, id) AS running_total
+FROM ot
+WHERE customer_id = 1
+ORDER BY placed_at, id;
+</pre>
+
+<script type="text/x-rows" data-id="fig-running" data-title="A running total, one row at a time" data-caption="Each running total is the sum of the current row and every row above it. The window grows by one row at each step; the total of the last row equals the GROUP BY answer, 9,530.">
+table o "Ayesha’s orders, in order": id | total | running
+1001 | 990 | ?990
+1004 | 720 | ?1710
+1011 | 1870 | ?3580
+1019 | 3200 | ?6780
+1030 | 2750 | ?9530
+
+layout: o
+step o.1 -> o.1.running || For the first order the window holds only that row, so the running total is 990. ## Rows in window: 1; Running total: 990
+step o.1..2 -> o.2.running || For order 1004 the window is the first two rows: 990 plus 720 gives 1,710. ## Rows in window: 2; Running total: 1710
+step o.1..3 -> o.3.running || Order 1011 adds 1,870 to what came before. Each step reuses the same rows and adds one more. ## Rows in window: 3; Running total: 3580
+step o.1..4 -> o.4.running || After four orders Ayesha has spent 6,780. ## Rows in window: 4; Running total: 6780
+step o.1..5 -> o.5.running || The last row’s running total is her whole spending, the same 9,530 that the grouped query gave. ## Rows in window: 5; Running total: 9530
+</script>
+
+<p>Why does the window grow? Because every window has a <dfn>window frame</dfn>: the part of the partition the function reads for the current row. The frame is not the partition. When <code>OVER</code> has no <code>ORDER BY</code>, the frame is the whole partition, so <code>sum</code> gives the same total on every row, as above. When it has <code>ORDER BY</code>, the PostgreSQL documentation says the default frame runs from the start of the partition through the current row, which is what makes a running total. You can also write the frame yourself, which you will do for a moving average below.</p>
+<p>Two details matter in the query above. The order inside <code>OVER</code> and the order of the final <code>ORDER BY</code> are different things: the first decides what “so far” means, the second only sorts the output. And <code>id</code> is the tie-breaker. Without it, two orders placed at the same instant could swap places between runs.</p>
+
+<h3 id="peers">The peers surprise</h3>
+<p>That default frame says “through the current row”, but the exact wording in the documentation is “through the current row’s last <code>ORDER BY</code> peer”. A <dfn>peer</dfn> is a row that the window’s <code>ORDER BY</code> sorts as equal to the current row. Jhuri sold 4 units each of the cotton panjabi and the dictionary. Here is a running total of units sold for the products at 3 to 5 units, best seller first.</p>
+
+<div class="mcq predict" data-qid="window-functions-p1" data-answer="c">
+<p class="mcq-q">Charger 5 units, then panjabi 4, dictionary 4, rice cooker 3. With <code>sum(units) OVER (ORDER BY units DESC)</code>, what running total appears on the panjabi row?</p>
+<ol class="mcq-opts">
+<li data-key="a">9, because 5 + 4 = 9.<span class="why">That would be right if the frame stopped at the current row itself. The default frame goes to the last peer of the current row instead.</span></li>
+<li data-key="b">4, because the sum restarts for each value.<span class="why">Only <code>PARTITION BY</code> restarts a sum. <code>ORDER BY</code> keeps accumulating.</span></li>
+<li data-key="c">13, because the dictionary ties with the panjabi and counts as part of the frame.<span class="why">Right. Both rows sort as equal, so they are peers. The frame for each of them ends after the last peer: 5 + 4 + 4 = 13 on both rows.</span></li>
+<li data-key="d">An error, because the order is ambiguous.<span class="why">No error: ties are allowed and the query is valid. It is the result that surprises you.</span></li>
+</ol>
+</div>
+
+<pre data-lang="sql" data-run="shop" data-title="Peers share a running total">
+WITH u AS (
+  SELECT oi.product_id, p.name, sum(oi.quantity) AS units
+  FROM order_items AS oi
+  JOIN orders   AS o ON o.id = oi.order_id
+  JOIN products AS p ON p.id = oi.product_id
+  WHERE o.status &lt;&gt; 'cancelled'
+  GROUP BY oi.product_id, p.name
+)
+SELECT name, units,
+       sum(units) OVER (ORDER BY units DESC) AS default_frame,
+       sum(units) OVER (ORDER BY units DESC, product_id
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS by_row
+FROM u
+WHERE units BETWEEN 3 AND 5
+ORDER BY units DESC, product_id;
+</pre>
+
+<script type="text/x-rows" data-id="fig-peers" data-title="RANGE sees peers, ROWS does not" data-caption="Two running totals over the same rows. When the ORDER BY value ties, the default frame jumps over both tied rows at once. ROWS counts one row at a time.">
+table u "Units sold": product | units | default | by_row
+Charger | 5 | ?5 | ?5
+Panjabi | 4 | ?13 | ?9
+Dictionary | 4 | ?13 | ?13
+Rice cooker | 3 | ?22 | ?16
+Frying pan | 3 | ?22 | ?19
+Speaker | 3 | ?22 | ?22
+
+layout: u
+step u.1 -> u.1.default u.1.by_row || The charger has no tie. Both frames end at its own row, so both totals are 5. ## Default frame: 5; ROWS frame: 5
+step u.2 -> u.2.by_row || With ROWS, the frame for the panjabi ends at the panjabi row itself: 5 + 4 = 9. ## Default frame: 5; ROWS frame: 9
+step u.2..3 -> u.2.default u.3.default || The default frame ends at the last peer. The dictionary also has 4 units, so it is a peer, and both rows get 5 + 4 + 4 = 13. ## Default frame: 13; ROWS frame: 9
+step u.3 -> u.3.by_row || With ROWS, the dictionary row is the next row, so its total is 13. The two columns now agree again. ## Default frame: 13; ROWS frame: 13
+step u.4..6 -> u.4.default u.5.default u.6.default || The rice cooker, the pan and the speaker all sold 3, so they are peers. The default frame gives all three 5 + 4 + 4 + 3 + 3 + 3 = 22. ## Default frame: 22; ROWS frame: 13
+step u.4 -> u.4.by_row || With ROWS, the rice cooker is the fourth row, so its total is 13 + 3 = 16. ## Default frame: 22; ROWS frame: 16
+step u.5 -> u.5.by_row || The pan is the fifth row: 16 + 3 = 19. ## Default frame: 22; ROWS frame: 19
+step u.6 -> u.6.by_row || The speaker is the sixth row: 19 + 3 = 22. Only on the last row of a tie do the two frames agree again. ## Default frame: 22; ROWS frame: 22
+</script>
+
+<table>
+<thead><tr><th></th><th><code>RANGE</code> (the default)</th><th><code>ROWS</code></th></tr></thead>
+<tbody>
+<tr><td>“Current row” means</td><td>The current row and all its peers</td><td>Exactly the current row</td></tr>
+<tr><td>With ties in <code>ORDER BY</code></td><td>Tied rows get the same value</td><td>Rows get different values, in an order the tie-breaker decides</td></tr>
+<tr><td>Without ties</td><td colspan="2">No difference</td></tr>
+<tr><td>Use it for</td><td>When tied rows should share one value</td><td>A running balance, one row at a time</td></tr>
+</tbody>
+</table>
+
+<p>Press <b>Edit</b> and remove <code>, product_id</code> from the second <code>OVER</code>. The two tied products may now swap places in <code>by_row</code>: that order is up to PostgreSQL.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Building a statement balance with a plain <code>sum(amount) OVER (ORDER BY created_at)</code> when two transactions can share a timestamp. Both rows show the same balance, and the line between them is missing. Add the id to the <code>ORDER BY</code> and write <code>ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW</code> so each row gets its own balance.</p></div>
+
+<div class="note production"><p><span class="label">In real life.</span> The balance column of a bank statement is a running total in a <code>ROWS</code> frame, ordered by time and then by transaction id. A cumulative sales chart is the same query over days.</p></div>
+
+<div class="mcq" data-qid="window-functions-q1" data-answer="b">
+<p class="mcq-q">You run <code>sum(total) OVER (PARTITION BY customer_id)</code> with no <code>ORDER BY</code>. What does each row show?</p>
+<ol class="mcq-opts">
+<li data-key="a">A running total within the customer.<span class="why">A running total needs an order. Without <code>ORDER BY</code> there is no “so far”.</span></li>
+<li data-key="b">The customer’s total on every one of their rows.<span class="why">Right. With no <code>ORDER BY</code> every row of the partition is a peer of every other, so the frame is the whole partition.</span></li>
+<li data-key="c">One row per customer.<span class="why">That is <code>GROUP BY</code>. A window function never reduces the number of rows.</span></li>
+<li data-key="d">The grand total over all customers.<span class="why">That is <code>OVER ()</code>. <code>PARTITION BY</code> keeps each customer separate.</span></li>
+</ol>
+</div>
+
+<h2 id="ranking">Ranking and ties</h2>
+<p>The homepage wants a “most bought” list, and the data has ties on purpose. A <dfn>ranking function</dfn> numbers the rows of a partition in the window’s order. There are three, and they differ only in what they do with ties.</p>
+
+<script type="text/x-rows" data-id="fig-ranking" data-title="Three ways to number a tie" data-caption="The panjabi and the dictionary both sold 4. ROW_NUMBER splits them anyway. RANK gives both 2 and skips 3. DENSE_RANK gives both 2 and carries on with 3.">
+table u "Units sold, best first": product | units | row_number | rank | dense_rank
+Charger | 5 | ?1 | ?1 | ?1
+Panjabi | 4 | ?2 | ?2 | ?2
+Dictionary | 4 | ?3 | ?2 | ?2
+Rice cooker | 3 | ?4 | ?4 | ?3
+Pan | 3 | ?5 | ?4 | ?3
+Speaker | 3 | ?6 | ?4 | ?3
+
+layout: u
+step u.1 -> u.1.row_number u.1.rank u.1.dense_rank || The charger sold 5, the most. Nobody ties it, so every function says 1. ## Rows numbered: 1
+step u.2 -> u.2.row_number u.2.rank u.2.dense_rank || The panjabi sold 4. It is the second row, and no earlier row has the same value, so all three functions say 2. ## Rows numbered: 2
+step u.3 -> u.3.row_number u.3.rank u.3.dense_rank || The dictionary also sold 4. ROW_NUMBER says 3, because it is the third row. RANK and DENSE_RANK say 2, because it ties with the panjabi. ## Rows numbered: 3
+step u.4 -> u.4.row_number u.4.rank u.4.dense_rank || The rice cooker sold 3. RANK jumps to 4, since three rows are ahead of it. DENSE_RANK takes the next number, 3. ## Rows numbered: 4
+step u.5..6 -> u.5.row_number u.5.rank u.5.dense_rank u.6.row_number u.6.rank u.6.dense_rank || The pan and the speaker also sold 3. Both tie with the rice cooker, so RANK says 4 and DENSE_RANK says 3 for all three. ## Rows numbered: 6
+</script>
+
+<pre data-lang="sql" data-run="shop" data-title="ROW_NUMBER, RANK and DENSE_RANK on units sold">
+WITH u AS (
+  SELECT oi.product_id, p.name, sum(oi.quantity) AS units
+  FROM order_items AS oi
+  JOIN orders   AS o ON o.id = oi.order_id
+  JOIN products AS p ON p.id = oi.product_id
+  WHERE o.status &lt;&gt; 'cancelled'
+  GROUP BY oi.product_id, p.name
+)
+SELECT name, units,
+       row_number() OVER (ORDER BY units DESC, product_id) AS row_number,
+       rank()       OVER (ORDER BY units DESC)             AS rank,
+       dense_rank() OVER (ORDER BY units DESC)             AS dense_rank
+FROM u
+WHERE units BETWEEN 3 AND 5
+ORDER BY units DESC, product_id;
+</pre>
+
+<p>The query ranks only the six products at 3 to 5 units, to match the figure. Delete the <code>WHERE</code> line to rank all 14. The three functions in one table:</p>
+
+<table>
+<thead><tr><th>Function</th><th>Values for units 5, 4, 4, 3</th><th>Ties</th><th>Use it for</th></tr></thead>
+<tbody>
+<tr><td><code>row_number()</code></td><td>1, 2, 3, 4</td><td>Broken arbitrarily, unless you add a tie-breaker</td><td>Exactly one row per rank: “the latest”, de-duplication</td></tr>
+<tr><td><code>rank()</code></td><td>1, 2, 2, 4</td><td>Tied rows share a rank, then a gap</td><td>Sports-style “joint second place”</td></tr>
+<tr><td><code>dense_rank()</code></td><td>1, 2, 2, 3</td><td>Tied rows share a rank, no gap</td><td>“Top 3 distinct values”</td></tr>
+</tbody>
+</table>
+
+<p>Notice that <code>row_number()</code> got <code>product_id</code> as a tie-breaker inside <code>OVER</code>, so the panjabi (product 7) always comes before the dictionary (product 12). <code>rank()</code> and <code>dense_rank()</code> do not need one: ties are their point.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> A game leaderboard where two players on 4,200 points both show “2nd” and the next player shows “4th” is <code>rank()</code>. A “top 3 prices” filter that should show three distinct price levels, however many items share each, is <code>dense_rank()</code>.</p></div>
+
+<div class="mcq" data-qid="window-functions-q2" data-answer="d">
+<p class="mcq-q">Scores are 90, 80, 80, 70. What does <code>dense_rank() OVER (ORDER BY score DESC)</code> give for the 70?</p>
+<ol class="mcq-opts">
+<li data-key="a">4.<span class="why">That is what <code>rank()</code> and <code>row_number()</code> give: three rows are ahead of the 70. <code>dense_rank()</code> counts values, not rows.</span></li>
+<li data-key="b">2.<span class="why">The 80s have rank 2. The 70 is a different value further down.</span></li>
+<li data-key="c">1.<span class="why">Rank 1 belongs to the highest score only.</span></li>
+<li data-key="d">3.<span class="why">Right. <code>dense_rank()</code> counts distinct values: 90 is 1, 80 is 2, 70 is 3.</span></li>
+</ol>
+</div>
+
+<h2 id="top-n">Top N per group</h2>
+<p>Support wants each customer’s latest order. “Latest per customer” is a <dfn>top-N per group</dfn> problem: keep the first N rows of each partition under some ordering. Here N is 1. The recipe is to number the rows with <code>row_number()</code> and keep number 1. The obvious attempt filters in the same query:</p>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-kind="flawed" data-title="Filtering on a window function">
+SELECT id, customer_id
+FROM orders
+WHERE row_number() OVER (PARTITION BY customer_id ORDER BY placed_at DESC) = 1;  -- ✗ not allowed here
+</pre>
+
+<p>PostgreSQL refuses. A query is processed in a fixed logical order, and window functions run after <code>FROM</code>, <code>WHERE</code>, <code>GROUP BY</code> and <code>HAVING</code>; the documentation says they are permitted only in the <code>SELECT</code> list and in <code>ORDER BY</code>. When <code>WHERE</code> runs, the numbers do not exist yet. Give the numbers a name in a query of their own, and filter in the query around it.</p>
+
+<pre data-lang="sql" data-run="shop" data-kind="fixed" data-title="Latest order per customer">
+WITH numbered AS (
+  SELECT id, customer_id, placed_at, status,
+         row_number() OVER (PARTITION BY customer_id
+                            ORDER BY placed_at DESC, id DESC) AS rn
+  FROM orders
+)
+SELECT customer_id, id AS latest_order, placed_at, status
+FROM numbered
+WHERE rn = 1
+ORDER BY customer_id;
+</pre>
+
+<p>Customers 11 and 12 have no orders, so they have no partition and do not appear. The <code>id DESC</code> after <code>placed_at DESC</code> decides the winner if two orders share a timestamp. For top 3, filter <code>rn &lt;= 3</code>.</p>
+
+<p>Now the shop page needs the best seller in each category. The data has a tie: the rice cooker and the frying pan both sold 3 in Cookware. Which function you choose decides whether the shop shows one badge or two.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Best seller per category, with RANK">
+WITH u AS (
+  SELECT p.category_id, p.id AS product_id, p.name AS product, sum(oi.quantity) AS units
+  FROM order_items AS oi
+  JOIN orders   AS o ON o.id = oi.order_id
+  JOIN products AS p ON p.id = oi.product_id
+  WHERE o.status &lt;&gt; 'cancelled'
+  GROUP BY p.category_id, p.id, p.name
+), ranked AS (
+  SELECT category_id, product, units,
+         rank() OVER (PARTITION BY category_id ORDER BY units DESC) AS rk
+  FROM u
+)
+SELECT c.name AS category, r.product, r.units
+FROM ranked AS r
+JOIN categories AS c ON c.id = r.category_id
+WHERE r.rk = 1
+ORDER BY c.id, r.product;
+</pre>
+
+<p>Cookware shows both products. Change <code>rank()</code> to <code>row_number()</code>, add <code>, product_id</code> after <code>units DESC</code>, and run it again: now every category has exactly one winner, and the rice cooker (the lower product id) takes the badge. Neither answer is wrong. They answer different questions: “who is joint first?” and “pick one”.</p>
+
+<div class="mcq" data-qid="window-functions-q3" data-answer="a">
+<p class="mcq-q">You need each customer’s three most expensive orders. Which is correct?</p>
+<ol class="mcq-opts">
+<li data-key="a">Number the orders in a CTE with <code>row_number() OVER (PARTITION BY customer_id ORDER BY total DESC)</code>, then <code>WHERE rn &lt;= 3</code> in the outer query.<span class="why">Right. The window function is computed in the inner level; the filter runs on its result in the outer level.</span></li>
+<li data-key="b">Put <code>row_number() OVER (…) &lt;= 3</code> in the <code>WHERE</code> clause.<span class="why">PostgreSQL rejects window functions in <code>WHERE</code>.</span></li>
+<li data-key="c">Use <code>LIMIT 3</code>.<span class="why"><code>LIMIT 3</code> returns three rows in total, not three per customer.</span></li>
+<li data-key="d">Use <code>GROUP BY customer_id</code> and <code>max(total)</code>.<span class="why">That returns the single largest order per customer, not three of them.</span></li>
+</ol>
+</div>
+
+<h2 id="neighbors">Looking at the neighboring row: LAG and LEAD</h2>
+<p>Marketing wants to know how long customers wait between orders. <code>lag(x)</code> returns <code>x</code> from the previous row of the partition, and <code>lead(x)</code> from the next one. If there is no such row, both return <code>NULL</code> unless you give a default as the third argument.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Days since the customer’s previous order">
+SELECT id, customer_id,
+       (placed_at AT TIME ZONE 'Asia/Dhaka')::date AS day,
+       (placed_at AT TIME ZONE 'Asia/Dhaka')::date
+         - lag((placed_at AT TIME ZONE 'Asia/Dhaka')::date) OVER w AS days_since_previous,
+       lead(id) OVER w AS next_order
+FROM orders
+WHERE customer_id IN (1, 2) AND status &lt;&gt; 'cancelled'
+WINDOW w AS (PARTITION BY customer_id ORDER BY placed_at, id)
+ORDER BY customer_id, placed_at, id;
+</pre>
+
+<p>The first order of each customer has <code>NULL</code> for “days since previous”, because there is no previous row inside that partition. That is correct: <code>PARTITION BY</code> stops customer 2’s first order from looking at customer 1’s last. The query also names the window once with a <code>WINDOW</code> clause (see the side note below) so it is not written twice.</p>
+<p>The same trick compares months. First reduce the data to one row per month, then ask each row for the previous one.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Revenue, and the change from last month">
+WITH m AS (
+  SELECT date_trunc('month', o.placed_at AT TIME ZONE 'Asia/Dhaka')::date AS month,
+         sum(oi.quantity * oi.unit_price) AS revenue
+  FROM orders AS o
+  JOIN order_items AS oi ON oi.order_id = o.id
+  WHERE o.status &lt;&gt; 'cancelled'
+  GROUP BY 1
+)
+SELECT month, revenue,
+       lag(revenue) OVER (ORDER BY month) AS previous,
+       round(100.0 * (revenue - lag(revenue) OVER (ORDER BY month))
+             / lag(revenue) OVER (ORDER BY month), 1) AS change_pct
+FROM m
+ORDER BY month;
+</pre>
+
+<p>July has no previous month, so its change is <code>NULL</code> and not 0: there is nothing to compare against. September is down 32.8% and October up 47.1%.</p>
+
+<div class="note production"><p><span class="label">In real life.</span> “Up 12% on last month” on a sales dashboard, “days since last login” in a retention report, and “time between two sensor readings” are all <code>lag()</code> over rows sorted by time.</p></div>
+
+<h2 id="frames">Choosing a frame: a moving average, and the LAST_VALUE trap</h2>
+<p>Monthly revenue jumps around. A two-month moving average smooths it. For that you write the frame yourself: from one row before the current row to the current row.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Two-month moving average">
+WITH m AS (
+  SELECT date_trunc('month', o.placed_at AT TIME ZONE 'Asia/Dhaka')::date AS month,
+         sum(oi.quantity * oi.unit_price) AS revenue
+  FROM orders AS o
+  JOIN order_items AS oi ON oi.order_id = o.id
+  WHERE o.status &lt;&gt; 'cancelled'
+  GROUP BY 1
+)
+SELECT month, revenue,
+       round(avg(revenue) OVER (ORDER BY month
+                                ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)) AS avg_2_months,
+       count(*) OVER (ORDER BY month
+                      ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)            AS months_in_frame
+FROM m
+ORDER BY month;
+</pre>
+
+<p>The first month averages itself, because only one row is available: <code>months_in_frame</code> shows 1. The others average two. Change <code>1 PRECEDING</code> to <code>2 PRECEDING</code> for a three-month window. A frame counts rows, not months: a month with no orders has no row, so the frame would silently reach back further in time.</p>
+<p>A frame also decides what <code>first_value</code> and <code>last_value</code> return, and here the default frame sets a trap. <code>last_value</code> returns the value from the last row <em>of the frame</em>, and the default frame ends at the current row.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="LAST_VALUE with the default frame, and with a full frame">
+WITH ot AS (
+  SELECT o.id, o.customer_id, sum(oi.quantity * oi.unit_price) AS total
+  FROM orders AS o
+  JOIN order_items AS oi ON oi.order_id = o.id
+  WHERE o.status &lt;&gt; 'cancelled'
+  GROUP BY o.id
+)
+SELECT id, total,
+       first_value(total) OVER w AS first_order,
+       last_value(total)  OVER w AS last_default,
+       last_value(total)  OVER (PARTITION BY customer_id ORDER BY id
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_order
+FROM ot
+WHERE customer_id = 1
+WINDOW w AS (PARTITION BY customer_id ORDER BY id)
+ORDER BY id;
+</pre>
+
+<p><code>last_default</code> repeats <code>total</code>: for each row, the “last row of the frame” is the row itself. <code>last_order</code> reads the real last row because the frame was widened to the whole partition. <code>first_value</code> works with the default frame because the default frame always starts at the first row. The PostgreSQL documentation warns that the default frame “is likely to give unhelpful results for <code>last_value</code>”.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Using <code>last_value(x) OVER (PARTITION BY g ORDER BY t)</code> to get “the latest value in the group” and receiving the current row’s own value. Either widen the frame to <code>UNBOUNDED FOLLOWING</code>, or sort in the opposite direction and use <code>first_value</code>.</p></div>
+
+<aside class="sn"><b>The WINDOW clause</b><p>When several functions use the same window, give it a name once, at the end of the query, and use it by name: <code>SELECT lag(x) OVER w, lead(x) OVER w FROM t WINDOW w AS (PARTITION BY g ORDER BY t)</code>. The <code>LAG</code> query above does this. <code>OVER (w ROWS …)</code> adds a frame to a named window, but PostgreSQL rejects it if <code>w</code> already has a frame of its own. Other frame modes exist: <code>GROUPS</code> counts peer groups, and <code>EXCLUDE</code> options leave out the current row or its peers.</p></aside>
+
+<div class="exercise" data-best="c">
+<h4>One badge per category</h4>
+<p>The shop page should show a “Best seller” badge on exactly one product per category that has sold anything. A category’s best seller is the one with the most units; Cookware has a tie between the rice cooker and the pan at 3. The business wants a stable choice, the same product every time the query runs. Which shape do you ship?</p>
+<ol class="ex-options">
+<li data-key="a"><code>rank() OVER (PARTITION BY category_id ORDER BY units DESC)</code>, keep <code>rk = 1</code>.<div class="ex-note">Returns 8 rows for 7 categories, because Cookware has two winners. Right if “joint first” is acceptable, wrong when the page has one badge slot.</div></li>
+<li data-key="b"><code>row_number() OVER (PARTITION BY category_id ORDER BY units DESC)</code>, keep <code>rn = 1</code>.<div class="ex-note">One row per category, but the tie is broken arbitrarily. It may show the rice cooker today and the pan tomorrow, after an unrelated change to the data or the plan.</div></li>
+<li data-key="c"><code>row_number() OVER (PARTITION BY category_id ORDER BY units DESC, product_id)</code>, keep <code>rn = 1</code>.<div class="ex-note">One row per category, and the same one each time: the lower product id wins a tie. The tie-breaker is arbitrary but written down, and can be changed to something meaningful.</div></li>
+<li data-key="d"><code>dense_rank()</code> and keep <code>dr = 1</code>.<div class="ex-note">Behaves like <code>rank()</code> for rank 1: every tied product gets it, so Cookware again shows two. <code>dense_rank()</code> differs from <code>rank()</code> only for the ranks after a tie.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>The requirement is exactly one row per category and a repeatable answer. That needs <code>row_number()</code> with a complete ordering: units, then something that is never equal between two products. You can count the rows from options A and C yourself: 8 and 7.</p>
+<h5>When this changes</h5>
+<p>If the business says a tie should show both products, use <code>rank()</code>. If the tie should be decided by revenue, put <code>sum(quantity * unit_price) DESC</code> before <code>product_id</code>. Categories with no sales, like Lighting, do not appear in any option: no sold rows, no partition. A <code>LEFT JOIN</code> from <code>categories</code> would be needed to list them.</p>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="group-by"></x-ref>: aggregates and <code>HAVING</code>. A window function runs after them, and can wrap an aggregate.</li>
+<li><x-ref to="subqueries-ctes"></x-ref>: the subquery or CTE you need to filter on a rank, and the other way to ask for the latest row per group.</li>
+<li><x-ref to="select"></x-ref>: the logical order of a query, which explains why <code>WHERE</code> cannot see a window function.</li>
+<li><x-ref to="indexes-explain"></x-ref>: windows sort their rows, and an index on the partition and order columns can save that sort.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A window function computes a value from related rows and keeps every row. <code>GROUP BY</code> collapses them.</li>
+<li><code>PARTITION BY</code> splits the rows into independent groups. A window sees only the rows left after <code>WHERE</code>, <code>GROUP BY</code> and <code>HAVING</code>.</li>
+<li>With <code>ORDER BY</code> inside <code>OVER</code>, the default frame runs from the partition start through the last peer of the current row. Tied rows get the same running value. Use <code>ROWS</code> and a tie-breaker for one row at a time.</li>
+<li><code>row_number()</code> never ties, <code>rank()</code> ties and leaves gaps, <code>dense_rank()</code> ties and leaves none.</li>
+<li>You cannot filter on a window function in the same query. Compute it in a CTE or subquery, and filter outside: that is top N per group.</li>
+<li><code>lag()</code> and <code>lead()</code> read the previous and next row of the partition. Remember <code>last_value()</code> with the default frame returns the current row.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>A query has <code>WHERE status = 'delivered'</code> and <code>sum(total) OVER ()</code>. Does the window total include cancelled orders?</summary><p>No. <code>WHERE</code> runs before the window function, so cancelled orders never reach it. The total covers only the rows that survived the filter.</p></details>
+<details><summary>Why does a running total with <code>ORDER BY placed_at</code> show the same value on two rows, and how do you fix it?</summary><p>Two rows with the same <code>placed_at</code> are peers, and the default frame ends at the last peer, so both rows include both amounts. Add a unique column such as <code>id</code> to the <code>ORDER BY</code>, and write <code>ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW</code> so each row stops at itself.</p></details>
+<details><summary>Products A, B, C have 9, 9 and 5 units. What do <code>rank()</code> and <code>dense_rank()</code> give for C?</summary><p><code>rank()</code> gives 3: two rows are ahead of it, so it takes the third place. <code>dense_rank()</code> gives 2: there is one distinct value above it.</p></details>
+<details><summary>Why can <code>HAVING</code> not filter on a window function, when it can filter on <code>sum()</code>?</summary><p>An ordinary aggregate is computed in the grouping step, before <code>HAVING</code>. A window function is computed after <code>HAVING</code>, in the select-list step, so its value does not exist yet. Put it in a CTE and filter in the outer query.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/tutorial-window.html">PostgreSQL documentation: Window Functions</a> (tutorial), on rows keeping their identity and on filtering with a sub-select.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/sql-expressions.html">PostgreSQL documentation: Value Expressions</a>, section 4.2.8 Window Function Calls: the default frame, peers, <code>ROWS</code>, <code>RANGE</code> and <code>GROUPS</code>, and the <code>WINDOW</code> clause.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/functions-window.html">PostgreSQL documentation: Window Functions</a> (reference), for <code>row_number</code>, <code>rank</code>, <code>dense_rank</code>, <code>lag</code>, <code>lead</code>, <code>first_value</code> and <code>last_value</code>.</li>
+</ol></section>

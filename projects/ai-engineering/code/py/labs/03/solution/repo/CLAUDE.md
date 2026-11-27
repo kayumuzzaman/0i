@@ -1,0 +1,3 @@
+# Kestrel notes
+
+@AGENTS.md

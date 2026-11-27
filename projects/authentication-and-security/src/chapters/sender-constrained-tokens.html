@@ -1,0 +1,535 @@
+<!--meta
+{ "description": "Bearer tokens versus sender-constrained tokens: DPoP (RFC 9449) proof JWTs, the cnf.jkt binding, server nonces, replay windows and their limits, certificate-bound access tokens with mutual TLS (RFC 8705), and how WorkSphere chose between them.",
+  "lede": "Chapter 23 made a stolen refresh token die quickly. A copied access token still works for anyone, anywhere, until it expires, because possession is all it asks for. This chapter binds the token to a key that never leaves its owner, traces DPoP and mutual TLS message by message, and is precise about what each one stops, what it does not, and what it costs to run.",
+  "stage": "stage 5",
+  "updated": "2026-10-23" }
+-->
+
+<h2 id="why">A token in the wrong hands</h2>
+<p>After the work in <x-ref to="refresh-and-revocation"></x-ref>, Omar’s stolen phone stops being a 30-day problem. Disabling him revokes his refresh token family at the identity provider at once, and the access tokens already issued die within 5 minutes, sooner on the endpoints that check the revoked-subjects list. Nina’s review of the incident did not stop there.</p>
+<div class="dialogue">
+<p data-who="Nina">We shortened the window. We did not change what the token is. Anyone who copies it can use it from anywhere for those 5 minutes, and they do not need the phone.</p>
+<p data-who="Maya">Where would they copy it from? It only travels over TLS.</p>
+<p data-who="Nina">From the places TLS does not cover: a debug log in the app’s HTTP client, a crash report, a proxy that terminates TLS, a backup of the app’s storage. Last month a mobile build shipped with request logging on. The headers went to the log aggregator.</p>
+<p data-who="Daniel">Then the question is not how short the token lives. It is whether a copy of the token should be enough. What would it take for a copy to be useless on its own?</p>
+</div>
+<p>The tokens WorkSphere issues today are bearer tokens: <x-ref to="what-a-token-is#what"></x-ref> explains why possession is enough, and <x-ref to="http-browsers-and-trust"></x-ref> introduced the general idea of a bearer credential. The resource server checks the signature, issuer, audience and expiry, and then serves whoever presented the token. Nothing in the request says who is sending it.</p>
+<p>A <dfn>sender-constrained token</dfn> is an access or refresh token that the server accepts only together with proof that the sender holds a particular secret, normally a private key, that was bound to the token when it was issued. A copy of the token without the key is rejected. The secret stays with the legitimate client, ideally in hardware that will not hand it out at all.</p>
+<p><span class="claim bp">Best practice</span> RFC 9700, the OAuth 2.0 Security Best Current Practice (January 2025), says authorization and resource servers SHOULD use a mechanism for sender-constraining access tokens, naming mutual TLS (RFC 8705) and DPoP (RFC 9449). It is a SHOULD, not a MUST, and the same document notes that architecture and performance can prevent it. For refresh tokens issued to public clients it is stricter: <span class="claim req">Requirement</span> they MUST be sender-constrained <em>or</em> rotated (RFC 9700 §2.2.2). WorkSphere already rotates mobile refresh tokens, so it meets that requirement today. This chapter is about going further where the threat justifies it.</p>
+
+<h3 id="before">What existed before, and why it was not enough</h3>
+<p>Short lifetimes, audience restriction and TLS are the classic answer to bearer leakage, and they remain the base layer. Each limits the damage of a leak without preventing the use of a leaked token: a 5-minute token is still a 5-minute window; an audience-restricted token still works at the API it was meant for; TLS protects the token on the wire and nowhere else. Attempts to bind tokens below the application did exist. OAuth 1.0a signed every request with a client secret, which public clients cannot keep. Token Binding (RFCs 8471 to 8473) tied tokens to TLS connections, but it needed support in browsers and TLS stacks that did not arrive, and its OAuth profile stayed a draft. DPoP was designed as a plain application-layer mechanism: a signed JWT in an HTTP header, which a mobile app or a single-page app can produce with standard crypto APIs.</p>
+
+<h2 id="replay">The replay problem, made concrete</h2>
+<p>The log leak is the case to study, because it is the one sender-constraining is built for: the attacker has a copy of what crossed the wire and nothing else. Play the first scene to see why a bearer token is a complete credential, then the others to see what changes when the token is bound to a key and what a copied proof is still worth.</p>
+
+<script type="text/x-seq" data-id="fig-replay" data-title="A token leaked through a log, replayed with and without DPoP" data-caption="The bearer token works for Eve exactly as it does for Omar. A DPoP-bound token needs a fresh signature from a key that never left the phone, so the copy from the log is worth nothing. Even the copied proof fails: it names one method and URL, it is single-use and it carries an old nonce." data-scenes="bearer=Bearer|dpop=DPoP-bound|proof=Same proof|nonce=Old nonce|downgrade=As Bearer">
+actors: Omar’s app | Log aggregator* | Eve | api.worksphere.example
+[bearer] Omar’s app -> api.worksphere.example : GET /v1/projects + Bearer token @ Bearer token || Omar’s app calls the API. The debug build’s HTTP client logs the request headers, including <code>Authorization</code>. ## Eve holds: nothing; Token: valid for 5 more minutes
+[dpop proof nonce downgrade] Omar’s app -> api.worksphere.example : GET /v1/projects + DPoP token + proof @ token + proof || The same call with a DPoP-bound token. The proof is a JWT signed by a private key that lives in the phone’s secure hardware. ## Eve holds: nothing; Token: valid for 5 more minutes, bound to the phone’s key
+Omar’s app -> Log aggregator : request headers {async} @ headers to log || The log line, headers included, is shipped to a third-party log aggregator. This is the leak: TLS protected the request on the wire, not after it arrived in a log.
+Eve -> Log aggregator : search logs {err} @ search logs || Eve has read access to the aggregator through a leaked support login. She searches for <code>Authorization</code>.
+[bearer] Log aggregator --> Eve : the access token {err} @ access token || She copies one header value. ## Eve holds: Omar’s bearer token; Token: valid for 4 more minutes
+[dpop proof nonce downgrade] Log aggregator --> Eve : access token + one proof {err} @ token + proof || She copies both headers. She does not get the private key: it was never in any request. ## Eve holds: Omar’s token and one used proof; Token: valid for 4 more minutes
+[bearer] Eve -> api.worksphere.example : GET /export + Bearer token {err} @ Bearer token || From her own laptop she asks for a project export, within the token’s lifetime.
+[bearer] api.worksphere.example --> Eve : 200 export {err} @ 200 export || Signature, issuer, audience and expiry are all valid. Nothing ties the token to Omar’s phone, so the API treats Eve as Omar.
+[dpop] Eve -> api.worksphere.example : GET /export + token + Eve’s proof {err} @ token + Eve’s proof || She signs a new proof for the export URL with a key she generated, and embeds her public key in it.
+[dpop] note api.worksphere.example : thumbprint of proof key ≠ cnf.jkt {ok} || The proof is well formed and its signature verifies, but with Eve’s key. The token says it belongs to a different key.
+[dpop] api.worksphere.example --> Eve : 401 invalid_token {ok} @ 401 invalid_token || Rejected. To make an acceptable proof she would need Omar’s private key, which is not in the log. ## Eve holds: a useless token
+[proof] Eve -> api.worksphere.example : the logged request, byte for byte {err} @ same token + proof || Ten seconds later she replays the exact request she found, hoping the server accepts the proof a second time.
+[proof] note api.worksphere.example : jti seen within the window {ok} || The API remembers every proof identifier it accepted in the last 60 seconds. This one is already there.
+[proof] api.worksphere.example --> Eve : 401 invalid_dpop_proof {ok} @ 401 invalid_dpop_proof || Rejected as a replay. Changing the URL to <code>/export</code> would fail too: the proof names <code>GET /v1/projects</code> and the signature covers it.
+[nonce] note api.worksphere.example : export requires a nonce {ok} || The export endpoint is high risk, so the API demands a server nonce in every proof and rotates it every few minutes.
+[nonce] Eve -> api.worksphere.example : GET /export + token + old proof {err} @ token + old proof || She tries the copied proof anyway, edited to point at the export. She cannot re-sign it, so the signature breaks too.
+[nonce] api.worksphere.example --> Eve : 401 use_dpop_nonce + new nonce {ok} @ 401 + DPoP-Nonce || The API answers with a fresh nonce, as it would to any client. Using it needs a new signature, which needs the private key. ## Eve holds: a nonce she cannot use
+[downgrade] Eve -> api.worksphere.example : GET /export + Bearer copied token {err} @ Bearer + bound token || She drops the proof and sends the bound token with the old <code>Bearer</code> scheme, hoping the API still accepts bearer tokens.
+[downgrade] note api.worksphere.example : token has cnf.jkt: refuse Bearer {ok} || A server that accepts both schemes must reject a DPoP-bound token sent as a bearer token. The <code>cnf</code> claim is how it knows.
+[downgrade] api.worksphere.example --> Eve : 401 invalid_token {ok} @ 401 invalid_token || Rejected. A server that ignored <code>cnf</code> would have given Eve the export, which is why this check is a protocol requirement.
+</script>
+
+<p>Walk the attack through the eight questions this book asks of every attack:</p>
+<ol>
+  <li><b>Vulnerable assumption.</b> “The token only travels over TLS, so only the client has it.” TLS ends at each endpoint and at every proxy that terminates it. Logs, crash reports, backups and debugging tools see the plaintext.</li>
+  <li><b>Preconditions and attacker capability.</b> Read access to anywhere a request was recorded, during the token’s lifetime. No access to the device, no code on the device.</li>
+  <li><b>Demonstration.</b> The first scene above, with fictional services. In a test environment: copy an access token from a captured request and replay it from another machine with <code>curl</code>.</li>
+  <li><b>Impact.</b> Full use of the token’s scopes as the user until expiry: 5 minutes of reading and exporting Omar’s projects. With a leaked bearer refresh token and no rotation, much longer.</li>
+  <li><b>How to detect or test.</b> Search log pipelines for <code>Authorization:</code>, <code>access_token=</code> and <code>eyJ</code>; replay a captured token from a second client in staging and assert it fails once sender-constraining is on. Note the limit: a replay from another network looks like a normal request unless you correlate the token’s <code>jti</code> across client addresses.</li>
+  <li><b>Prevention.</b> Redact credentials in every logger (<x-ref to="testing-and-observability"></x-ref>), short access-token lifetimes, audience restriction, and binding the token to a key so that a copy is not enough.</li>
+  <li><b>Detection and response.</b> Revoke the user’s refresh token family and add the subject to the revoked-subjects list (<x-ref to="refresh-and-revocation"></x-ref>); purge the logs; fix the redaction. Stage 11 runs this playbook in full.</li>
+  <li><b>Residual risk.</b> Sender-constraining makes the copy useless, but not the device. Someone who can run code inside Omar’s app, or who holds his unlocked phone, can make valid proofs. That is a different attack, and disablement and revocation are what end it.</li>
+</ol>
+
+<div class="mcq predict" data-qid="sender-constrained-tokens-p1" data-answer="c">
+<p class="mcq-q">The thief has Omar’s stolen phone, unlocked, with the WorkSphere app signed in. The app uses DPoP with a key in the phone’s secure hardware. What does DPoP do about this thief?</p>
+<ol class="mcq-opts">
+<li data-key="a">Blocks every request, because the thief is not Omar.<span class="why">DPoP proves possession of a key, not who is holding the phone. The key is on the phone, and so is the thief.</span></li>
+<li data-key="b">Blocks requests after the first one, because each proof can be used once.<span class="why">Single use applies to a proof, not to the key. The app signs a new proof for every request, whoever taps the screen.</span></li>
+<li data-key="c">Nothing: the app on the stolen phone signs valid proofs, so its requests succeed until the account is disabled and the tokens die.<span class="why">Right. Sender-constraining stops copies of the token from being used elsewhere. It does not stop the legitimate device from being used by the wrong person. Disablement, refresh family revocation and the 5-minute lifetime handle that, as in <x-ch to="refresh-and-revocation"></x-ch>.</span></li>
+<li data-key="d">Prevents the thief from refreshing tokens, because refresh tokens are not bound.<span class="why">For a public client, a DPoP-bound refresh token is bound to the same key, which is on the phone. The thief can refresh until the family is revoked.</span></li>
+</ol>
+</div>
+
+<h2 id="dpop">DPoP: a fresh signature on every request</h2>
+<p><dfn>DPoP</dfn> (Demonstrating Proof of Possession, RFC 9449, September 2023) binds an access token, and for public clients the refresh token, to a public key chosen by the client. On every request the client sends a <em>DPoP proof</em>: a small JWT, signed with the matching private key, that names the request it belongs to. The server accepts the token only if the proof is fresh, names this request, and was signed by the key the token is bound to.</p>
+<p>Three things are worth fixing in mind before the details:</p>
+<ul>
+  <li><b>DPoP is not client authentication.</b> The key is generated by the app on the device and is not registered anywhere in advance. The authorization server learns it from the first proof and binds tokens to it. Anyone can make a key; what they cannot do is use a token bound to someone else’s. RFC 9449 says so directly, and it is why DPoP suits public clients.</li>
+  <li><b>DPoP needs TLS.</b> <span class="claim req">Requirement</span> RFC 9449 §2: DPoP “MUST always be used in conjunction with HTTPS”. The proof covers only the method and URL, not the body or other headers, so TLS still provides confidentiality and integrity of the message itself.</li>
+  <li><b>A valid proof is not an authorization decision.</b> It only says that whoever sent this request holds the key. The token’s scopes, the user’s membership and the resource’s ownership are checked exactly as before (<x-ref to="roles-and-ownership"></x-ref>).</li>
+</ul>
+
+<h3 id="proof">The proof JWT, field by field</h3>
+<p>A decoded proof for Omar’s request (fictional values; the signature is omitted):</p>
+<pre data-lang="json" data-kind="illustrative" data-title="A DPoP proof, decoded">
+{ "typ": "dpop+jwt",                      // explicit type: this JWT is a DPoP proof and nothing else
+  "alg": "ES256",                         // asymmetric only; never none, never HS256
+  "jwk": { "kty": "EC", "crv": "P-256",   // the PUBLIC key; the private half stays on the device
+           "x": "EXAMPLE-l8tFrhx-34tV3hRICRDY9zCkDlpBh",
+           "y": "EXAMPLE-9VE4jf_Ok_o64zbTTlcuNJajHmt6v9" } }
+.
+{ "jti": "EXAMPLE-7Hq2xP9vKc0aZmR4nT1w",     // unique per proof: at least 96 random bits
+  "htm": "GET",                           // the HTTP method of this request
+  "htu": "https://api.worksphere.example/v1/projects",  // the target URI, without query or fragment
+  "iat": 1792653600,                      // when the proof was made
+  "ath": "EXAMPLE-fUHyO2r2Z3DZ53EsNrWBb0xWXoaNy5",      // base64url(SHA-256(access token)), when a token is sent
+  "nonce": "EXAMPLE-n-4f1c"               // only after a server has supplied one in DPoP-Nonce
+}
+</pre>
+<p><span class="claim req">Requirement</span> RFC 9449 §4.2 makes the header fields <code>typ</code> (exactly <code>dpop+jwt</code>), <code>alg</code> (a registered asymmetric signature algorithm, not <code>none</code> and not a MAC) and <code>jwk</code> (which MUST NOT contain a private key) mandatory, and the claims <code>jti</code>, <code>htm</code>, <code>htu</code> and <code>iat</code>. <code>ath</code> is required whenever the proof accompanies an access token, and <code>nonce</code> whenever the server has provided a nonce. Each one closes a specific gap:</p>
+<table>
+<thead><tr><th>Field</th><th>What it binds</th><th>What goes wrong without it</th></tr></thead>
+<tbody>
+<tr><th><code>typ: dpop+jwt</code></th><td>The JWT to its purpose</td><td>A JWT signed for another purpose (an ID token, a client assertion) could be presented as a proof. RFC 9449 §11.5 requires the check.</td></tr>
+<tr><th><code>jwk</code> and the signature</th><td>The proof to a key pair</td><td>Nothing would show that the sender holds a private key at all.</td></tr>
+<tr><th><code>htm</code>, <code>htu</code></th><td>The proof to one method and URL</td><td>A proof captured from <code>GET /v1/projects</code> could authorize <code>POST /v1/projects/p_19/export</code>.</td></tr>
+<tr><th><code>iat</code></th><td>The proof to a moment</td><td>A proof would work forever. Servers MUST accept proofs only for a limited time after creation (§11.1).</td></tr>
+<tr><th><code>jti</code></th><td>The proof to a single use</td><td>The same proof could be replayed to the same URL inside the time window. Tracking it is optional and costs state.</td></tr>
+<tr><th><code>ath</code></th><td>The proof to one access token</td><td>A client holding two tokens with one key could have a proof for token A replayed with token B, and a proof made in advance would work with tokens that do not exist yet.</td></tr>
+<tr><th><code>nonce</code></th><td>The proof to a value only the server chose</td><td>Code running on the device could make proofs dated in the future and smuggle them out for later use (§11.2).</td></tr>
+</tbody>
+</table>
+<p>The last link is the token itself. A DPoP-bound JWT access token carries a confirmation claim with the hash of the key it is bound to:</p>
+<pre data-lang="json" data-kind="illustrative" data-title="Payload of a DPoP-bound access token (fictional)">
+{ "iss": "https://id.worksphere.example",
+  "aud": "https://api.worksphere.example",
+  "sub": "u_88",
+  "client_id": "ws-mobile",
+  "scope": "projects:read projects:export",
+  "exp": 1792653900, "iat": 1792653600, "jti": "EXAMPLE-at-91c2",
+  "cnf": { "jkt": "EXAMPLE-0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I" }   // SHA-256 JWK thumbprint of the device key
+}
+</pre>
+<p><code>jkt</code> is the base64url SHA-256 <em>JWK thumbprint</em> of the public key (RFC 7638): take only the required members of the key (for an EC key <code>crv</code>, <code>kty</code>, <code>x</code>, <code>y</code>), write them as JSON in lexicographic order with no whitespace, and hash the UTF-8 bytes. Everyone who computes it gets the same 43 characters, so the issuer, the API and the client can compare keys without agreeing on any other format. For opaque access tokens the same <code>cnf.jkt</code> comes back in the introspection response (RFC 9449 §6.2; introspection is <x-ref to="what-a-token-is#validation"></x-ref>).</p>
+
+<figure class="fig wide" id="fig-binding">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-labelledby="fig-binding-t fig-binding-d">
+<title id="fig-binding-t">The six bindings a resource server checks for one DPoP request</title>
+<desc id="fig-binding-d">Five boxes. On the left, the access token with its cnf.jkt claim. In the middle, the DPoP proof header with the public key, and below it the proof payload with htm, htu, iat, jti, ath and nonce. On the right, the HTTP request line, the API’s cache of recently seen proof identifiers, and the server’s current nonce and clock. Numbered arrows show each check: the key’s thumbprint matches cnf.jkt, the signature verifies with the embedded key, htm and htu match the request, ath matches the hash of the token presented, the jti has not been seen, and iat or nonce is current.</desc>
+<rect class="n sig" x="10" y="40" width="180" height="128" rx="6"/>
+<text class="tb mid" x="100" y="62">Access token</text>
+<text class="ts mid" x="100" y="80">issued by the IdP</text>
+<text class="mono" x="24" y="104">aud: api.worksphere…</text>
+<text class="mono" x="24" y="122">sub: u_88</text>
+<text class="mono" x="24" y="140">exp: +5 min</text>
+<text class="mono" x="24" y="158">cnf.jkt: 0ZcO…A4I</text>
+<rect class="n" x="280" y="40" width="180" height="96" rx="6"/>
+<text class="tb mid" x="370" y="62">Proof header</text>
+<text class="mono" x="294" y="86">typ: dpop+jwt</text>
+<text class="mono" x="294" y="104">alg: ES256</text>
+<text class="mono" x="294" y="122">jwk: {crv,kty,x,y}</text>
+<rect class="n" x="280" y="176" width="180" height="148" rx="6"/>
+<text class="tb mid" x="370" y="198">Proof payload</text>
+<text class="mono" x="294" y="220">htm: GET</text>
+<text class="mono" x="294" y="238">htu: …/v1/projects</text>
+<text class="mono" x="294" y="256">iat: 1792653600</text>
+<text class="mono" x="294" y="274">jti: 7Hq2…1w</text>
+<text class="mono" x="294" y="292">ath: fUHy…5</text>
+<text class="mono" x="294" y="310">nonce: n-4f1c</text>
+<rect class="n sig" x="550" y="40" width="160" height="96" rx="6"/>
+<text class="tb mid" x="630" y="62">HTTP request</text>
+<text class="mono" x="562" y="86">GET /v1/projects</text>
+<text class="mono" x="562" y="104">Host: api.worksph…</text>
+<text class="mono" x="562" y="122">Authorization: DPoP</text>
+<rect class="n store" x="550" y="196" width="160" height="50" rx="6"/>
+<text class="tb mid" x="630" y="216">Seen jti values</text>
+<text class="ts mid" x="630" y="234">last 60 seconds</text>
+<rect class="n store" x="550" y="268" width="160" height="56" rx="6"/>
+<text class="tb mid" x="630" y="290">Clock and nonce</text>
+<text class="ts mid" x="630" y="308">server time, n-4f1c</text>
+<g data-s="1"><path class="e sig" d="M280 116H190"/><text class="ts mid" x="235" y="108">1. thumbprint</text></g>
+<g data-s="2"><path class="e sig" d="M370 136V176"/><text class="ts" x="378" y="160">2. signed by jwk’s key</text></g>
+<g data-s="3"><path class="e sig" d="M460 222H505V88H550"/><text class="ts" x="512" y="166">3. htm, htu</text></g>
+<g data-s="4"><path class="e sig" d="M280 288H100V168"/><text class="ts" x="20" y="306">4. ath = SHA-256 of the</text><text class="ts" x="20" y="320">token in Authorization</text></g>
+<g data-s="5"><path class="e store" d="M460 270H520V221H550"/><text class="ts" x="466" y="262">5. jti</text></g>
+<g data-s="6"><path class="e store" d="M460 304H550"/><text class="ts" x="472" y="298">6. iat, nonce</text></g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="thumbprint = cnf.jkt" data-state="Checks passed: key matches token">The API computes the RFC 7638 thumbprint of the key in the proof header and compares it with the token’s <code>cnf.jkt</code>. A different key fails here.</li>
+  <li data-msg="verify signature" data-state="Checks passed: key matches token, signature">The proof’s signature must verify with that same embedded key, using an algorithm the API allows. Only the holder of the private key can produce it.</li>
+  <li data-msg="GET /v1/projects" data-state="Checks passed: key, signature, method and URL">The proof’s <code>htm</code> and <code>htu</code> must equal this request’s method and URL, ignoring query and fragment, after normalizing the URL.</li>
+  <li data-msg="SHA-256(token)" data-state="Checks passed: key, signature, method and URL, token hash">The proof’s <code>ath</code> must equal the hash of the token in the <code>Authorization</code> header, so the proof cannot travel with any other token.</li>
+  <li data-msg="jti unseen?" data-state="Checks passed: key, signature, method and URL, token hash, not replayed">Optionally, the <code>jti</code> must not have been seen in the acceptance window. This is the check that needs shared state across API instances.</li>
+  <li data-msg="iat or nonce fresh" data-state="Checks passed: all six; then the usual token and authorization checks">The proof must be recent by <code>iat</code>, or by the server-supplied nonce if one is required. Then the ordinary token validation and authorization run.</li>
+</ol>
+<figcaption>No single field makes a copied proof useless. Together they confine each proof to one key, one token, one request, one moment and, with tracking, one use.</figcaption>
+</figure>
+
+<p><span class="claim req">Requirement</span> RFC 9449 §4.3 lists what a server MUST check: exactly one <code>DPoP</code> header holding one well-formed JWT; all required claims present; <code>typ</code> is <code>dpop+jwt</code>; <code>alg</code> is an acceptable asymmetric algorithm; the signature verifies with the embedded <code>jwk</code>; the <code>jwk</code> holds no private key; <code>htm</code> and <code>htu</code> match; the nonce matches if one was supplied; the creation time is within an acceptable window; and, with an access token, <code>ath</code> matches and the token’s bound key matches the proof’s key. The checks may run in any order. <span class="claim bp">Best practice</span> Servers SHOULD normalize URLs (RFC 3986 syntax- and scheme-based normalization) before comparing <code>htu</code>, so that a URL starting <code>HTTPS://API.worksphere.example:443</code> compares equal to its canonical form.</p>
+
+<div class="mcq" data-qid="sender-constrained-tokens-q1" data-answer="b">
+<p class="mcq-q">An API checks the proof’s signature, <code>htm</code>, <code>htu</code>, <code>iat</code> and <code>jti</code>, and compares the proof key’s thumbprint with <code>cnf.jkt</code>. It does not check <code>ath</code>. What can an attacker who holds the user’s device key for a few seconds, through a malicious SDK, now do that <code>ath</code> would prevent?</p>
+<ol class="mcq-opts">
+<li data-key="a">Use the token from another device without any proof.<span class="why">The thumbprint check still requires a proof signed by the bound key.</span></li>
+<li data-key="b">Sign proofs in advance for later dates and URLs, then use them with access tokens that are issued after the SDK is removed.<span class="why">Right. Without <code>ath</code>, a proof is not tied to any particular token, so a stash of pre-signed proofs works with every future token bound to that key. With <code>ath</code>, a proof only works with a token that existed when it was signed, which RFC 9449 §11.2 relies on to limit pre-generation to one access token’s lifetime.</span></li>
+<li data-key="c">Change the HTTP method of a captured request.<span class="why"><code>htm</code> is still checked and covered by the signature.</span></li>
+<li data-key="d">Replay the same proof twice in one minute.<span class="why">The <code>jti</code> check still catches that.</span></li>
+</ol>
+</div>
+
+<h2 id="dpop-flow">The token request and the resource request</h2>
+<p>The key pair is created once, when the app first signs in, in the phone’s secure hardware with the private key marked non-exportable. After that, every call to the token endpoint and every call to the API carries a proof. The first scene below includes the identity provider’s nonce challenge, which WorkSphere turned on at the token endpoint; the second shows the API asking for a nonce on a high-risk route; the third shows a refresh, which must be signed by the same key.</p>
+
+<script type="text/x-seq" data-id="fig-dpop-flow" data-title="DPoP at the token endpoint and at the API" data-caption="The same key signs every proof, at the identity provider and at the API. The identity provider binds the tokens to that key once; every later request has to prove possession again, and a server can demand a nonce at any time with a 400 or 401 that the client answers automatically." data-scenes="flow=Token and resource request|rsnonce=API demands a nonce|refresh=Refresh with the bound key">
+actors: Mobile app | id.worksphere.example | api.worksphere.example
+note Mobile app : P-256 key pair in secure hardware || Created at first sign-in. The private key is non-exportable; the app can ask the hardware to sign, but cannot read the key. ## Device key: private, non-exportable; Tokens: none
+[flow] Mobile app -> id.worksphere.example : POST /token (code, verifier) + DPoP proof @ POST /token + proof || The authorization code exchange from Chapter 16, plus a proof with <code>htm=POST</code>, <code>htu</code> set to the token endpoint, and no <code>ath</code> because no token is presented.
+[flow] id.worksphere.example --> Mobile app : 400 use_dpop_nonce + DPoP-Nonce {err} @ 400 use_dpop_nonce || The identity provider requires a server nonce in proofs and the app does not have one yet. The response carries one. ## AS nonce: n-71a0
+[flow] Mobile app -> id.worksphere.example : POST /token + proof with nonce @ retry with nonce || A new proof: new <code>jti</code>, same key, with <code>nonce=n-71a0</code>. The code has not been redeemed yet, so the retry is safe.
+[flow] note id.worksphere.example : check proof, bind tokens to the key’s jkt {ok} || The 12 checks pass. The access token gets <code>cnf.jkt</code>; the refresh token is bound to the same key in the identity provider’s database.
+[flow] id.worksphere.example --> Mobile app : 200 token_type: DPoP {ok} @ 200 token_type: DPoP || <code>token_type</code> MUST be <code>DPoP</code>. If it said <code>Bearer</code>, the binding did not happen, and the app is built to discard such a response. ## Tokens: access (cnf.jkt), refresh (bound); AS nonce: n-71a0
+[flow] Mobile app -> api.worksphere.example : GET /v1/projects, Authorization: DPoP + proof @ DPoP token + proof || The scheme is <code>DPoP</code>, not <code>Bearer</code>. The proof names <code>GET</code> and the URL and carries <code>ath</code>, the hash of the access token.
+[flow] note api.worksphere.example : token valid, proof valid, keys match {ok} || Signature, issuer, audience and expiry of the token as before; then the proof checks; then the thumbprint comparison.
+[flow] api.worksphere.example --> Mobile app : 200 projects {ok} @ 200 || Authorization runs as usual. The binding only proved that the sender holds the key.
+[rsnonce] note Mobile app : already holds DPoP-bound tokens || The app signed in earlier and holds tokens bound to its key. ## Tokens: access (cnf.jkt), refresh (bound)
+[rsnonce] Mobile app -> api.worksphere.example : POST /v1/projects/p_19/export + proof @ POST export + proof || A high-risk route. The proof has no nonce, because the API has not asked for one yet.
+[rsnonce] api.worksphere.example --> Mobile app : 401 use_dpop_nonce + DPoP-Nonce {err} @ 401 use_dpop_nonce || <code>WWW-Authenticate: DPoP error="use_dpop_nonce"</code> and a nonce chosen by the API. API nonces work only at the API. ## API nonce: n-c3e9
+[rsnonce] Mobile app -> api.worksphere.example : retry with a new proof and the nonce @ retry with nonce || The app signs a fresh proof including <code>nonce=n-c3e9</code>. Proofs made before this moment are now useless at this route.
+[rsnonce] api.worksphere.example --> Mobile app : 200 + next DPoP-Nonce {ok} @ 200 + next nonce || The API can hand out the next nonce on a success, which avoids a second round trip. ## API nonce: n-d802
+[refresh] note Mobile app : access token expired after 5 minutes || The refresh token was bound to the device key when it was issued, because <code>ws-mobile</code> is a public client. ## Tokens: refresh (bound to key)
+[refresh] Mobile app -> id.worksphere.example : POST /token (refresh_token) + proof @ refresh + proof || The refresh request carries a proof signed by the same key, with the identity provider’s current nonce.
+[refresh] note id.worksphere.example : proof key = refresh token’s key {ok} || The binding is checked. A copied refresh token presented with any other key fails here, before rotation even runs.
+[refresh] id.worksphere.example --> Mobile app : 200 new tokens, same jkt {ok} @ 200 token_type: DPoP || Rotation from Chapter 23 continues as before: a new refresh token, the old one marked used, both bound to the same key. ## Tokens: new access (cnf.jkt), new refresh (bound)
+</script>
+
+<p>The token exchange and the API call on the wire. All values are fictional and shortened.</p>
+<pre data-lang="http" data-kind="trace" data-title="DPoP token request with a nonce challenge, then a resource request">
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+DPoP: eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2IiwiandrIjp7…EXAMPLE
+
+grant_type=authorization_code&amp;client_id=ws-mobile&amp;code=EXAMPLE-code-3kd9&amp;code_verifier=EXAMPLE-verifier-not-real&amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Foauth%2Fmobile-callback
+
+HTTP/1.1 400 Bad Request
+Content-Type: application/json
+Cache-Control: no-store
+DPoP-Nonce: EXAMPLE-n-71a0
+
+{"error":"use_dpop_nonce","error_description":"Authorization server requires nonce in DPoP proof"}
+
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+DPoP: eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2IiwiandrIjp7…EXAMPLE-with-nonce
+
+grant_type=authorization_code&amp;client_id=ws-mobile&amp;code=EXAMPLE-code-3kd9&amp;code_verifier=EXAMPLE-verifier-not-real&amp;redirect_uri=https%3A%2F%2Fapp.worksphere.example%2Foauth%2Fmobile-callback
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{"access_token":"eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6IndzLTIwMjYtMTAifQ…EXAMPLE","token_type":"DPoP","expires_in":300,"refresh_token":"EXAMPLE-rt-opaque-not-real"}
+
+GET /v1/projects HTTP/1.1
+Host: api.worksphere.example
+Authorization: DPoP eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6IndzLTIwMjYtMTAifQ…EXAMPLE
+DPoP: eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2IiwiandrIjp7…EXAMPLE-ath
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+GET /v1/projects HTTP/1.1
+Host: api.worksphere.example
+Authorization: Bearer eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6IndzLTIwMjYtMTAifQ…EXAMPLE
+
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: DPoP error="invalid_token", error_description="DPoP-bound token sent as Bearer", algs="ES256"
+</pre>
+<p>Details in the trace that implementations get wrong:</p>
+<ul>
+  <li><b>The nonce retry is part of the protocol, not an error path.</b> <span class="claim req">Requirement</span> Once a server has supplied a nonce, it MUST NOT accept proofs without one (§11.3), and a mismatched nonce MUST be rejected (§8). Clients keep the latest nonce per server and retry once on <code>use_dpop_nonce</code>. Nonces are opaque to the client and MUST be unpredictable.</li>
+  <li><b>Every retry needs a new proof.</b> A retry with the same proof would hit the server’s <code>jti</code> check. <span class="claim bp">Best practice</span> RFC 9449 §7.3 recommends a unique proof even when retrying after a transient error, which means DPoP requests are no longer idempotent at the HTTP layer; retry logic in HTTP libraries has to be told how to rebuild the proof.</li>
+  <li><b>The downgrade check.</b> <span class="claim req">Requirement</span> A resource server that accepts both schemes MUST reject a DPoP-bound token received as a bearer token (§7.2). A resource server that knows nothing about DPoP will accept it as a bearer token, because JWT validation ignores unknown claims. So the protection exists only at APIs that have been upgraded; every resource server that receives these tokens must be.</li>
+  <li><b>Refresh-token binding for public clients.</b> <span class="claim req">Requirement</span> When a DPoP-supporting authorization server issues a refresh token to a public client presenting a valid proof, the refresh token MUST be bound to that key, and the binding MUST be checked on use (§5). Confidential clients’ refresh tokens are already bound to the client by its authentication.</li>
+  <li><b>Discovery and registration.</b> The identity provider advertises <code>dpop_signing_alg_values_supported</code> in its metadata. Registering <code>ws-mobile</code> with <code>dpop_bound_access_tokens: true</code> makes the identity provider reject any token request from it that lacks a <code>DPoP</code> header (a MUST in §5.2), which stops an old app build or an attacker from getting unbound tokens for the same client.</li>
+  <li><b>Optional code binding.</b> The authorization request may carry <code>dpop_jkt</code>, the thumbprint of the key, so that the authorization code can only be redeemed with a proof from that key (§10). WorkSphere already has PKCE against code injection; it adds <code>dpop_jkt</code> because it costs one parameter and closes the case of a code and verifier both stolen from the device’s memory.</li>
+</ul>
+
+<h2 id="lab">Build a proof and try to replay it</h2>
+<p>This lab runs entirely in your browser. It generates a P-256 key with the Web Crypto API (the private key is marked non-extractable, as the phone’s hardware key would be), computes its RFC 7638 thumbprint, and signs a DPoP proof for a request to the fictional API. Then it plays the resource server: change the method or URL, or replay the same proof, and see which check fails. The access token is a fictional string. Nothing is sent anywhere and nothing is stored.</p>
+
+<div class="widget" data-widget="dpop-lab">
+<h4>DPoP proof builder and replay checker</h4>
+<p>Generate a key, sign a proof for the request, then send it to the simulated API as is or altered.</p>
+<div class="controls">
+  <label>Method<select name="htm"><option value="GET" selected>GET</option><option value="POST">POST</option><option value="DELETE">DELETE</option></select></label>
+  <label>URL<input type="text" name="htu" value="https://api.worksphere.example/v1/projects"></label>
+  <label>Access token (fictional)<input type="text" name="token" value="eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6IndzLTIwMjYtMTAifQ.EXAMPLE.not-a-real-token"></label>
+</div>
+<div class="controls">
+  <label>Replay with method<select name="rhtm"><option value="same" selected>Same as signed</option><option value="GET">GET</option><option value="POST">POST</option><option value="DELETE">DELETE</option></select></label>
+  <label>Replay to URL<input type="text" name="rhtu" value="https://api.worksphere.example/v1/projects/p_19/export"></label>
+  <label>Proof key<select name="rkey"><option value="device" selected>The device key (bound)</option><option value="eve">A key Eve generated</option></select></label>
+</div>
+<div class="controls">
+  <button type="button" class="btn small" data-act="sign">Generate key and sign proof</button>
+  <button type="button" class="btn small ghost" data-act="send">Send as signed</button>
+  <button type="button" class="btn small ghost" data-act="replay">Send with the replay settings</button>
+</div>
+<dl class="results">
+  <div><dt>Key thumbprint (must equal cnf.jkt)</dt><dd data-out="jkt">computed in your browser</dd></div>
+  <div><dt>Access token hash (ath)</dt><dd data-out="ath">computed in your browser</dd></div>
+</dl>
+<div class="formula" data-out="proof">The decoded proof appears here after signing.</div>
+<div class="formula" data-out="checks">The resource server’s checks appear here after sending.</div>
+<p class="verdict" data-out="verdict">Sign a proof, send it once, then send it again or change the URL. The first send passes; every replay fails on a different check.</p>
+</div>
+
+<p>Try each replay setting in turn: the same proof twice fails on <code>jti</code>, another URL on <code>htu</code>, Eve’s key on the thumbprint, a minute’s wait on <code>iat</code>, and a token changed by one character on <code>ath</code>.</p>
+
+<h2 id="limits">What DPoP stops, and what it does not</h2>
+<p>Sender-constraining is easy to oversell. RFC 9449 itself is careful, and the design is clearer when the limits are written down next to the protections.</p>
+<table>
+<thead><tr><th>Threat</th><th>Bearer token</th><th>DPoP-bound token</th><th>Why</th></tr></thead>
+<tbody>
+<tr><th>Token copied from a log, crash report, proxy or backup</th><td>Usable until expiry</td><td>Useless</td><td>No private key, so no acceptable proof</td></tr>
+<tr><th>Token and one proof copied together</th><td>Usable</td><td>Useless after the window, and at once with <code>jti</code> tracking</td><td>The proof names one request, one moment, one use</td></tr>
+<tr><th>Token presented to a malicious or compromised API, which replays it elsewhere</th><td>Usable where the audience allows</td><td>Useless at other URLs</td><td>The proof names the URL it was made for</td></tr>
+<tr><th>Code running inside the app (malicious SDK, compromised build)</th><td>Usable</td><td>Usable while the code runs</td><td>It can ask the hardware to sign, even if it cannot read the key</td></tr>
+<tr><th>Same code signing proofs in advance and exfiltrating them</th><td>n/a</td><td>Usable for one access token’s life without nonces; stopped with server nonces</td><td><code>ath</code> limits proofs to existing tokens; a nonce limits them to the server’s schedule</td></tr>
+<tr><th>Unlocked stolen phone</th><td>Usable</td><td>Usable</td><td>The thief holds the device that holds the key</td></tr>
+<tr><th>Exported private key (software key, rooted device)</th><td>n/a</td><td>Usable anywhere</td><td>Possession of the key is all DPoP checks</td></tr>
+<tr><th>Tampering with the request body</th><td>Prevented by TLS</td><td>Prevented by TLS</td><td>The proof does not cover the body or headers (§11.7)</td></tr>
+</tbody>
+</table>
+<p><span class="claim trade">Trade-off</span> Three of these deserve a closer look, because they decide how DPoP is deployed.</p>
+<h3 id="device-code">Code execution on the device</h3>
+<p>If an attacker can run code in the client’s context, “the security of DPoP is no longer guaranteed” (RFC 9449 §11.4). A non-extractable key in secure hardware still helps: the attacker cannot take the key away, so the damage stops when their code stops running or the device goes offline. RFC 9700 §4.10.1 says the same of sender-constrained tokens generally: with key material in a security module, they at least protect against use while the client is offline. That is a narrower guarantee than “stolen tokens are useless”, and it is the honest one.</p>
+<h3 id="windows">Replay windows and the state they need</h3>
+<p><span class="claim req">Requirement</span> Servers MUST accept proofs only for a limited time after creation (§11.1), “preferably only for a relatively brief period on the order of seconds or minutes”. Within that window, a copied proof can be replayed to the same method and URL unless the server tracks <code>jti</code>. Tracking is optional, and it is where DPoP stops being stateless: every API instance must see every other instance’s recent identifiers, or a replay that lands on a different instance succeeds. At WorkSphere’s peak of about 2,000 API requests a second, a shared store for this means about 2,000 writes a second with a 60-second TTL, roughly 120,000 live keys, which is the Redis the team has avoided so far.</p>
+<h3 id="skew">Clock skew</h3>
+<p>Phones have wrong clocks. A window of 60 seconds checked against <code>iat</code> rejects every proof from a phone that is two minutes slow. RFC 9449 offers the way out: a server may judge freshness by a nonce that encodes the server’s own time, instead of by the client’s <code>iat</code>, which works “even in the face of arbitrarily large clock skews”. So a proof whose <code>iat</code> is out of range does not have to be the end of the conversation: the API can answer <code>use_dpop_nonce</code>, and the retry is judged by the server’s clock.</p>
+
+<div class="mcq" data-qid="sender-constrained-tokens-q2" data-answer="d">
+<p class="mcq-q">WorkSphere runs four API instances with no shared state and checks <code>jti</code> in each instance’s memory, with a 60-second window. Eve captures a token and proof from a log 20 seconds after they were used. What is her chance of a successful replay to the same URL?</p>
+<ol class="mcq-opts">
+<li data-key="a">Zero, because <code>jti</code> is checked.<span class="why">Only on the instance that saw it.</span></li>
+<li data-key="b">Zero, because the proof was already used.<span class="why">“Already used” is only known where it was recorded.</span></li>
+<li data-key="c">100 percent, because <code>jti</code> checks do not work behind a load balancer.<span class="why">They catch replays that land on the same instance.</span></li>
+<li data-key="d">About three in four, for the remaining 40 seconds, if the load balancer spreads requests evenly.<span class="why">Right. Each replay has roughly a three-in-four chance of reaching an instance that never saw the proof, and she can try repeatedly within the window. The exposure is real but bounded: one request type, one URL, 40 seconds. Whether that is acceptable depends on the route, which is why WorkSphere adds a nonce on high-risk routes instead of a shared store everywhere.</span></li>
+</ol>
+</div>
+
+<h2 id="verify">Verifying DPoP in the API</h2>
+<p>A first draft from the review, typical of what goes wrong:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="middleware/dpop.ts: first draft">
+import { decodeJwt, decodeProtectedHeader, importJWK, jwtVerify } from 'jose';
+
+export async function checkDpop(req: Req, accessToken: AccessTokenClaims) {
+  const proof = req.headers['dpop'] as string;
+  const header = decodeProtectedHeader(proof);
+  const key = await importJWK(header.jwk!, header.alg);        // ✗ the proof chooses its own algorithm, even HS256
+  await jwtVerify(proof, key);                                  // ✗ no typ check: any JWT signed by this key passes
+  const claims = decodeJwt(proof);
+  if (claims.htu !== req.url) throw new Error('htu');           // ✗ req.url is a path, not the full URI; no normalization
+  // ✗ no ath check, no iat window, no jti, and the key is never compared with cnf.jkt
+}
+</pre>
+<p>It verifies that the proof was signed by the key it carries, which anyone can do with a key of their own. Without the comparison with <code>cnf.jkt</code> it binds nothing. The corrected version uses <code>jose</code> for every cryptographic step and keeps the policy in configuration:</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="middleware/dpop.ts: proof validation for a DPoP-bound token">
+import { jwtVerify, EmbeddedJWK, calculateJwkThumbprint, base64url } from 'jose';
+import { createHash } from 'node:crypto';
+
+const MAX_AGE_S = 60;                       // acceptance window for iat
+const FUTURE_S = 5;                         // tolerated client clock lead
+const PUBLIC_ORIGIN = 'https://api.worksphere.example';
+
+export async function checkDpop(req: Req, rawToken: string, token: AccessTokenClaims) {
+  if (token.cnf?.jkt === undefined) throw unauthorized('invalid_token', 'token is not DPoP-bound');
+  const values = req.headersDistinct['dpop'] ?? [];
+  if (values.length !== 1) throw unauthorized('invalid_dpop_proof', 'exactly one DPoP header'); // ✓ §4.3 step 1
+
+  const { payload, protectedHeader } = await jwtVerify(values[0], EmbeddedJWK, {
+    typ: 'dpop+jwt',                        // ✓ explicit type
+    algorithms: ['ES256'],                  // ✓ configuration picks the algorithm
+  });                                        // EmbeddedJWK also rejects a jwk that contains a private key
+
+  const jkt = await calculateJwkThumbprint(protectedHeader.jwk!, 'sha256');
+  if (jkt !== token.cnf.jkt) throw unauthorized('invalid_token', 'DPoP key binding');          // ✓ the binding
+
+  const htu = new URL(req.originalUrl, PUBLIC_ORIGIN);  // the URI the client used, rebuilt from config, not from Host
+  htu.search = ''; htu.hash = '';
+  if (payload.htm !== req.method || normalize(String(payload.htu)) !== normalize(htu.href))
+    throw unauthorized('invalid_dpop_proof', 'htm/htu');                                       // ✓ one request
+
+  const ath = base64url.encode(createHash('sha256').update(rawToken, 'ascii').digest());
+  if (payload.ath !== ath) throw unauthorized('invalid_dpop_proof', 'ath');                    // ✓ one token
+
+  const now = Math.floor(Date.now() / 1000), iat = Number(payload.iat);
+  if (!(iat > now - MAX_AGE_S &amp;&amp; iat &lt; now + FUTURE_S)) throw nonceChallenge(req);          // ✓ skew-tolerant retry
+  if (typeof payload.jti !== 'string' || payload.jti.length > 64) throw unauthorized('invalid_dpop_proof', 'jti');
+  if (!jtiCache.addIfAbsent(`${htu.href} ${payload.jti}`, MAX_AGE_S + FUTURE_S))
+    throw unauthorized('invalid_dpop_proof', 'replayed');                                      // ✓ one use, per instance
+  if (requiresNonce(req) &amp;&amp; !nonces.isCurrent(payload.nonce)) throw nonceChallenge(req);
+}
+</pre>
+<p><b>Assumptions.</b> The access token has already been validated as in <x-ref to="jwt-jws-jwe"></x-ref>, and the request arrived with <code>Authorization: DPoP</code> (a DPoP-bound token with the <code>Bearer</code> scheme is rejected before this function runs). <b>Configuration.</b> The public origin is configuration, because behind a load balancer the <code>Host</code> header and scheme the app sees may not be the ones the client signed. <code>nonceChallenge</code> answers 401 with <code>WWW-Authenticate: DPoP error="use_dpop_nonce"</code> and a fresh <code>DPoP-Nonce</code>; <code>nonces</code> issues unpredictable values that encode the server’s time, so a proof carrying a recent one is fresh whatever the phone’s clock says. <b>Left out:</b> <code>normalize</code> (RFC 3986 syntax and scheme normalization), the <code>algs</code> parameter on challenges, metrics per failure reason, and the jti cache’s memory bound. <b>How to test:</b> the replay matrix from the lab, as unit tests: same proof twice, other URL, other method, other key, other token, no <code>ath</code>, <code>typ: JWT</code>, <code>alg: HS256</code>, a <code>jwk</code> with a <code>d</code> member, two <code>DPoP</code> headers, a proof dated 10 minutes ahead, and a bound token sent as <code>Bearer</code>. Each must fail with the expected error.</p>
+<div class="note production"><p><span class="label">In production.</span> Expose <code>DPoP-Nonce</code> and <code>WWW-Authenticate</code> to clients that run in browsers with <code>Access-Control-Expose-Headers</code>, mark responses carrying a nonce <code>Cache-Control: no-store</code>, and count rejections by reason. A sudden rise in <code>htu</code> failures after a deploy is usually a proxy rewriting paths, not an attack.</p></div>
+
+<h2 id="mtls">Certificate-bound tokens for services</h2>
+<p>DPoP binds a token to a key at the application layer. RFC 8705 (February 2020) binds it to the client certificate of a mutual TLS connection. In mutual TLS, the client presents an X.509 certificate during the handshake and proves it holds the private key; RFC 8705 uses that in two separate ways, which may be deployed together or apart:</p>
+<ul>
+  <li><b>Client authentication.</b> The client authenticates to the token endpoint with its certificate instead of a client secret, either through a PKI (<code>tls_client_auth</code>, matching one expected subject name) or with a registered self-signed certificate (<code>self_signed_tls_client_auth</code>). This is one of the methods in <x-ref to="machine-identity"></x-ref>.</li>
+  <li><b>Certificate-bound access tokens.</b> A <dfn>certificate-bound token</dfn> is an access token that the authorization server tied to the client certificate used on the token request, by putting the certificate’s SHA-256 thumbprint in <code>cnf</code> as <code>x5t#S256</code>. The resource server accepts it only over a mutual TLS connection that uses the same certificate.</li>
+</ul>
+<p><span class="claim req">Requirement</span> RFC 8705 §3: requests to the protected resource MUST be made over mutual TLS with the same certificate used at the token endpoint; the resource server MUST obtain the client certificate from its TLS layer and MUST verify that it matches the token, rejecting a mismatch with 401 and <code>invalid_token</code>. For JWT access tokens the thumbprint SHOULD be in <code>cnf.x5t#S256</code>; with introspection the same <code>cnf</code> comes back in the response. The resource server does not need to validate the certificate chain: the TLS handshake proves possession of the key, and the thumbprint comparison does the binding.</p>
+<p>WorkSphere has no services to bind yet. When the monolith splits in Stage 10, the gateway will call billing with tokens obtained through token exchange (<x-ref to="identity-propagation"></x-ref>), and the team decided now that those calls would be certificate-bound. Step through the check, a copied token, and the trap that TLS termination sets.</p>
+
+<script type="text/x-seq" data-id="fig-mtls" data-title="A certificate-bound token between the gateway and billing" data-caption="The token is only accepted on a TLS connection made with the certificate whose hash it carries. The binding is as strong as the place the certificate is read: if TLS ends at a proxy, billing must trust only that proxy’s word about the certificate." data-scenes="ok=Certificate matches|copy=Token copied by another service|lb=TLS ends at a proxy">
+actors: Gateway | id.worksphere.example | Search service | Billing service
+Gateway -> id.worksphere.example : mTLS handshake, POST /token @ mTLS: POST /token || The gateway presents its workload certificate in the TLS handshake and requests a token for billing. ## Gateway certificate: thumbprint bwcK…dg2; Token: none
+note id.worksphere.example : cnf.x5t#S256 = SHA-256 of the cert || The identity provider reads the certificate from its own TLS layer, hashes its DER encoding and puts the hash in the token. ## Gateway certificate: thumbprint bwcK…dg2; Token: bound to bwcK…dg2
+id.worksphere.example --> Gateway : 200 certificate-bound token @ 200 access_token || The token response looks like any other. The binding is inside the token.
+[ok lb] Gateway -> Billing service : mTLS (same cert) + Bearer token @ mTLS + Bearer token || Over mutual TLS with the same certificate. The scheme stays <code>Bearer</code>: the proof of possession is the TLS handshake, not a header.
+[ok] note Billing service : hash of peer cert = cnf.x5t#S256 {ok} || Billing reads the peer certificate from its own TLS stack, hashes it and compares. No chain validation is needed for the binding.
+[ok] Billing service --> Gateway : 200 invoice {ok} @ 200 || Then billing’s own authorization runs: audience, scopes, the user’s role in the workspace.
+[copy] note Search service : finds the token in a debug log {err} || A compromised search service obtains the gateway’s token, but not the gateway’s private key.
+[copy] Search service -> Billing service : mTLS (search’s cert) + token {err} @ own cert + token || It connects with its own valid workload certificate, which the service mesh accepts as a legitimate peer.
+[copy] note Billing service : peer cert hash ≠ cnf.x5t#S256 {ok} || The connection is genuine. The token belongs to a different certificate.
+[copy] Billing service --> Search service : 401 invalid_token {ok} @ 401 invalid_token || Rejected, as RFC 8705 requires. Without the binding, a valid peer with someone else’s token would have been served.
+[lb] note Billing service : TLS ends at a proxy in front {err} || The proxy forwards the client certificate to billing in a header, which RFC 8705 leaves out of scope.
+[lb] Search service -> Billing service : plain HTTP + forged cert header + token {err} @ forged cert header || The search service skips the proxy and sends the gateway’s certificate, which is public, in the forwarding header.
+[lb] note Billing service : accepts the header only from the proxy {ok} || The fix: strip the header at the proxy, and accept it only on a connection authenticated as the proxy. Otherwise the binding is a header anyone can write.
+</script>
+
+<p>The last scene is the one that breaks real deployments. <span class="claim impl">Implementation-specific</span> RFC 8705 §6.5 allows TLS to terminate at a load balancer or reverse proxy and states that how the certificate reaches the application “is out of scope”. In practice proxies forward it in a header whose name differs by product. The binding is then exactly as strong as the guarantee that only the proxy can set that header: the proxy must remove any incoming copy, and the application must accept the header only on a connection it has authenticated as the proxy. The same applies to DPoP’s <code>htu</code>, which is why the verifier above rebuilds the URI from configuration.</p>
+<p>Two more consequences of binding to a certificate. First, a renewed certificate invalidates every token bound to the old one (RFC 8705 §6.3); the client refreshes and retries, so short certificate lifetimes and short token lifetimes must be designed together. Second, mutual TLS has to be requested during the handshake, before any token is visible, so a server that needs it for some clients and not others typically serves it on separate hostnames, which RFC 8705 supports with <code>mtls_endpoint_aliases</code> in the authorization server metadata.</p>
+
+<h2 id="compare">TLS protection versus application-level token protection</h2>
+<p>These are often discussed as if they competed. They protect different things at different layers, and a sender-constrained design uses both.</p>
+<table>
+<thead><tr><th></th><th>TLS (server authenticated)</th><th>Bearer token, short-lived, audience-restricted</th><th>DPoP-bound token</th><th>Certificate-bound token (RFC 8705)</th></tr></thead>
+<tbody>
+<tr><th>Problem it solves</th><td>Eavesdropping and tampering on one connection; talking to the right server</td><td>Carrying authorization in a request; limiting damage by time and audience</td><td>A copied token being usable by someone else</td><td>The same, for clients that can do mutual TLS</td></tr>
+<tr><th>Layer</th><td>Transport</td><td>Application</td><td>Application (signed HTTP header)</td><td>Transport binding, checked by the application</td></tr>
+<tr><th>Protects the token after it leaves the connection</th><td>No</td><td>No; only shortens its use</td><td>Yes</td><td>Yes</td></tr>
+<tr><th>Covers request body and headers</th><td>Yes, per connection</td><td>No</td><td>No (method and URL only)</td><td>Yes, through the TLS session</td></tr>
+<tr><th>Key held by the client</th><td>None</td><td>None</td><td>Key pair generated on the device, no registration</td><td>Certificate and private key, usually issued and rotated by a platform</td></tr>
+<tr><th>Survives TLS-terminating proxies</th><td>Ends at each one</td><td>Yes</td><td>Yes, if <code>htu</code> is rebuilt correctly</td><td>Only if the proxy forwards the certificate in a trusted way</td></tr>
+<tr><th>Server state</th><td>None</td><td>None for JWTs</td><td>Optional <code>jti</code> store; optional nonces</td><td>None</td></tr>
+<tr><th>Per-request cost</th><td>Handshake amortized over the connection</td><td>One signature check</td><td>One more signature check, a hash, a thumbprint</td><td>A hash of the peer certificate</td></tr>
+<tr><th>Fits</th><td>Everything; never optional</td><td>Low-risk APIs, internal tools, anywhere binding cannot be deployed</td><td>Mobile apps, single-page apps, public clients in general</td><td>Services with workload certificates; regulated APIs with known clients</td></tr>
+<tr><th>Does not fit</th><td>Protection at rest, in logs, or at proxies</td><td>Tokens that leak to places the attacker can read during their lifetime</td><td>Clients whose code is under attacker control</td><td>Browsers (certificate prompts) and consumer phones (certificate provisioning)</td></tr>
+</tbody>
+</table>
+<p>The consequential differences:</p>
+<ul>
+  <li><b>TLS is necessary for all of them.</b> Neither binding replaces TLS, and DPoP depends on it for message integrity. The question is never “TLS or DPoP”, it is whether TLS alone is enough for the places tokens end up.</li>
+  <li><b>DPoP and certificate binding differ mostly in where the key comes from.</b> DPoP needs nothing provisioned: the app makes a key and the server learns it from the first proof. Certificate binding needs a certificate on the client, which a service platform issues routinely and a consumer phone does not. RFC 8705 §4 does allow a public client to bind tokens to a self-signed certificate, but every TLS-terminating hop on the way, including the CDN in front of WorkSphere’s API, would have to pass client certificates through.</li>
+  <li><b>Certificate binding gives more integrity for less code.</b> The TLS session covers the whole message and the application only compares a hash. DPoP signs only the method and URL and needs replay handling. Where mutual TLS already exists, certificate binding is the cheaper of the two.</li>
+  <li><b>Misconception: “DPoP makes tokens safe to put anywhere.”</b> A DPoP-bound token in a log is harmless only to the extent that the key is safe. Redaction stays mandatory, and a bound token is still a valuable artifact on a compromised device.</li>
+</ul>
+
+<div class="mcq" data-qid="sender-constrained-tokens-q3" data-answer="a">
+<p class="mcq-q">Billing sits behind a TLS-terminating load balancer that forwards the client certificate in an <code>X-Client-Cert</code> header. Which configuration keeps certificate-bound tokens meaningful?</p>
+<ol class="mcq-opts">
+<li data-key="a">The balancer strips any incoming <code>X-Client-Cert</code>, sets its own, and billing accepts the header only on connections authenticated as the balancer.<span class="why">Right. The binding moves from billing’s TLS stack to the balancer’s, so the path from the balancer to billing has to be one nobody else can use.</span></li>
+<li data-key="b">Billing validates the certificate chain in the header.<span class="why">The gateway’s certificate is public and chains correctly. Anyone who can write the header can present it.</span></li>
+<li data-key="c">Billing checks that the header’s certificate hash matches <code>cnf.x5t#S256</code>.<span class="why">That is the binding check, and it is necessary, but a forged header passes it.</span></li>
+<li data-key="d">Switch billing to DPoP so the balancer does not matter.<span class="why">DPoP has a similar dependency: <code>htu</code> must be compared with the URL the client used, which the balancer may rewrite. Changing mechanism does not remove the need to trust the hop.</span></li>
+</ol>
+</div>
+
+<h2 id="costs">Costs and limits in practice</h2>
+<p><b>Key storage on the device.</b> The protection is only as good as the key’s custody. <span class="claim impl">Implementation-specific</span> On iOS, keys created in the Secure Enclave are P-256 and cannot be exported; on Android, the Keystore can create non-exportable EC P-256 keys, in StrongBox hardware where the device has it (checked October 2026). ES256 is the algorithm both platforms support in hardware, which is why WorkSphere uses it for proofs. Devices without secure hardware fall back to software keys in the platform keystore; the app records which kind it has, and the API can treat the two differently for high-risk routes. A key that is lost (app reinstalled, device reset) means new sign-in, because the refresh token is bound to it.</p>
+<p><b>Per-request signing.</b> One ECDSA signature per request on the phone and one extra verification on the server. In WorkSphere’s load tests the server cost was small next to the token verification it already does; on the phone, hardware-backed signing adds a few milliseconds. Measure on your own devices before deciding.</p>
+<p><b>Clock skew.</b> Handled with the nonce retry above, at the cost of an extra round trip for phones with bad clocks.</p>
+<p><b>Proxies and URL rewriting.</b> Any hop that changes the path or host breaks <code>htu</code> matching. The API compares against its public URL from configuration and normalizes both sides.</p>
+<p><b>Every resource server must be upgraded.</b> A DPoP-unaware API accepts bound tokens as bearer tokens, so the protection is only as wide as the set of upgraded APIs. Audience restriction keeps the set small: mobile tokens are for <code>https://api.worksphere.example</code> only.</p>
+
+
+<h2 id="decision">WorkSphere’s decision</h2>
+<p>Daniel asked for the options side by side, including keeping what exists.</p>
+<ol>
+  <li><b>Keep bearer tokens</b> with 5-minute lifetimes, rotation, the revoked-subjects list and log redaction. Cheapest. Leaves every leaked access token usable for its lifetime, and the log incident shows leaks happen.</li>
+  <li><b>DPoP for the mobile app.</b> Works with the existing CDN and load balancer, needs no certificate provisioning, and the identity provider supports it. Costs client work, a nonce flow, replay handling and an upgraded API.</li>
+  <li><b>Certificate-bound tokens for the mobile app.</b> Strong binding, but needs client certificates on consumer phones and mutual TLS through the CDN. Rejected for mobile.</li>
+  <li><b>Certificate-bound tokens everywhere, including the web app’s backend.</b> The web app keeps tokens server-side (<x-ref to="spa-bff-server-rendered"></x-ref>), so its tokens never reach a phone or a browser. The gain is small until there are services with workload certificates.</li>
+</ol>
+<div class="note brief"><p><span class="label">ADR-TOKENS-DPOP: DPoP for the mobile app’s tokens.</span> <b>Context:</b> mobile access tokens are bearer tokens; a debug build leaked request headers to a log aggregator; RFC 9700 recommends sender-constraining. <b>Decision:</b> <code>ws-mobile</code> is registered with <code>dpop_bound_access_tokens: true</code>; the app creates a non-exportable P-256 key in secure hardware at first sign-in and signs ES256 proofs for every token and API request; the authorization request carries <code>dpop_jkt</code>; the identity provider requires a nonce at the token endpoint; the API rejects bound tokens sent as <code>Bearer</code>, accepts proofs for 60 seconds by <code>iat</code> (5 seconds of future skew), tracks <code>jti</code> per instance, answers out-of-range <code>iat</code> with a nonce challenge, and always requires a nonce on high-risk routes (exports, billing changes, admin grants). <b>Consequences:</b> a token copied from a log, backup or proxy is useless; cross-instance proof replay remains possible for up to 60 seconds on ordinary routes; an attacker running code inside the app is not stopped; DPoP failures become a new support category. <b>Revisit when:</b> proof replay is observed in logs (move <code>jti</code> to a shared store), mobile traffic grows enough that the per-instance cache misses most replays, a platform loses hardware-backed P-256, or a web client starts holding tokens in the browser.</p></div>
+<div class="note brief"><p><span class="label">ADR-TOKENS-MTLS: Mutual TLS and certificate-bound tokens reserved for service-to-service calls.</span> <b>Context:</b> the services planned for Stage 10 will have platform-issued workload certificates; consumer phones will not. <b>Decision:</b> service clients authenticate to the identity provider with mutual TLS and receive tokens bound with <code>cnf.x5t#S256</code>; each service reads the peer certificate from its own TLS stack or from a proxy header accepted only on connections authenticated as that proxy. <b>Consequences:</b> a token copied between services is useless; certificate renewal forces token refresh, so certificate and token lifetimes are planned together; services behind TLS-terminating proxies depend on correct header handling. <b>Revisit when:</b> a service cannot get workload certificates (use DPoP there), or a service mesh makes the peer certificate available in another trusted way.</p></div>
+<p><b>When the choice would differ.</b> An API with only internal, server-side clients and no logging risk might reasonably stay on bearer tokens. A browser-based client that must hold tokens itself is the strongest case for DPoP, with a non-extractable Web Crypto key, although XSS still lets an attacker use the key in the page. A bank-grade API whose clients are known companies would more likely choose mutual TLS for both client authentication and token binding.</p>
+
+<div class="exercise" data-best="c">
+<h4>Bind Orbit Calendar’s webhooks?</h4>
+<p>Leo’s next feature: Orbit Calendar (Stage 6) will call a WorkSphere endpoint with an access token WorkSphere issues to Orbit, to push event changes. Orbit is a company with its own servers, about 50 requests a second, through WorkSphere’s CDN. Nina wants a copied token to be useless. Orbit’s team says it can do whatever standards require but has no workload certificates issued by WorkSphere. Choose.</p>
+<ol class="ex-options">
+<li data-key="a">Bearer tokens, 5-minute lifetime, audience restricted to the webhook endpoint.<div class="ex-note">Simple and standard. A token copied from Orbit’s logs works for 5 minutes against the one endpoint. Acceptable if the endpoint can do little harm.</div></li>
+<li data-key="b">Certificate-bound tokens with Orbit using a self-signed certificate registered at the identity provider.<div class="ex-note">Strong, and RFC 8705 supports self-signed certificates. But mutual TLS must pass through the CDN to the endpoint, which means a separate hostname that bypasses the CDN or a CDN that forwards certificates, plus certificate rotation coordinated across two companies.</div></li>
+<li data-key="c">DPoP: Orbit’s servers hold a key pair and sign proofs; the endpoint verifies them and tracks <code>jti</code> in a small shared table, since the volume is low.<div class="ex-note">Works through the CDN, needs no certificate exchange, and the low volume makes a shared replay store cheap. Orbit must implement proof signing and nonce retries, which mature OAuth libraries support.</div></li>
+<li data-key="d">A shared HMAC secret on every webhook body instead of tokens.<div class="ex-note">Covers the body, which DPoP does not, but it is a second credential system with its own rotation and no standard token semantics. Many webhook providers do this; here WorkSphere is the receiver of an OAuth-authorized call, not a webhook sender.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>The requirement is that a copied token be useless, the path goes through a CDN, and the client cannot get certificates easily. DPoP meets all three. Low volume turns the usual weakness, per-instance replay tracking, into a non-issue: a shared table with a 60-second TTL handles 50 inserts a second easily.</p>
+<h5>When this changes</h5>
+<p>If the endpoint only accepts “something changed, please sync” notifications and WorkSphere then fetches the data itself, option A is enough, because a stolen token can do almost nothing. If Orbit and WorkSphere already exchange certificates for other reasons, B becomes cheap and covers the body as well.</p>
+<h5>Common interview mistakes</h5>
+<p>Claiming that TLS already prevents token theft; choosing mutual TLS without asking what terminates TLS on the way; forgetting that replay protection needs shared state across instances; treating a valid proof as authorization.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I’d sender-constrain with DPoP: the client keeps a private key and signs a short proof per request that names the method, URL and a hash of the token, and the token carries the key’s thumbprint in <code>cnf.jkt</code>. A copied token is then useless without the key. At this volume I’d track proof IDs in a shared store with a one-minute TTL. Mutual TLS would be stronger on integrity, but the CDN terminates TLS and we’d have to exchange certificates with another company. None of this replaces TLS, redaction or authorization on the endpoint.”</p></div>
+</div>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="what-a-token-is"></x-ref>: the bearer property this chapter constrains, and introspection, which carries <code>cnf</code> for opaque tokens.</li>
+<li><x-ref to="jwt-jws-jwe"></x-ref>: the token validation that runs before the proof checks, and why <code>typ</code> matters.</li>
+<li><x-ref to="keys-and-jwks"></x-ref>: JWKs and thumbprints, and where private keys live.</li>
+<li><x-ref to="refresh-and-revocation"></x-ref>: rotation and revocation, which handle the stolen device that sender-constraining cannot.</li>
+<li><x-ref to="mobile-and-public-clients"></x-ref>: secure storage on the device and the public client that generates the key.</li>
+<li><x-ref to="machine-identity"></x-ref> and <x-ref to="identity-propagation"></x-ref>: mutual TLS for services, used from Stage 7 and Stage 10.</li>
+<li><x-ref to="key-rotation"></x-ref>: the issuer’s signing keys, a different key from the client’s DPoP key, and how they rotate.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A bearer token is a complete credential: whoever copies it from a log, proxy or backup can use it until it expires. TLS protects it only on the wire.</li>
+<li>A sender-constrained token is accepted only with proof of a key bound at issuance. RFC 9700 says servers SHOULD sender-constrain access tokens; public clients’ refresh tokens MUST be bound or rotated.</li>
+<li>DPoP binds tokens to a client-generated key: the token carries <code>cnf.jkt</code>, and each request carries a fresh proof JWT naming the method, URL, time, a unique ID, the token’s hash and, when asked, a server nonce.</li>
+<li>Every field closes one gap: <code>typ</code> against reuse of other JWTs, <code>htm</code>/<code>htu</code> against use on other requests, <code>iat</code> and <code>jti</code> against replay, <code>ath</code> against use with other tokens, <code>nonce</code> against proofs made in advance.</li>
+<li>DPoP does not stop an attacker who runs code in the client or holds the unlocked device. Hardware keys limit that to the time the attacker’s code runs.</li>
+<li>Replay protection within the window needs shared state across API instances; server nonces also solve phone clock skew.</li>
+<li>Certificate-bound tokens (RFC 8705, <code>cnf.x5t#S256</code>) suit services with workload certificates. Their binding is only as strong as the path from where TLS terminates to the application.</li>
+<li>WorkSphere: DPoP for the mobile app, mutual TLS reserved for services, bearer tokens with short lifetimes where neither applies.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why is a DPoP proof’s signature, verified with the key embedded in its own header, worth nothing until it is compared with the token’s <code>cnf.jkt</code>?</summary><p>Anyone can generate a key pair, embed the public half and sign. A self-verifying signature only shows that the sender holds <em>some</em> key. The comparison with the thumbprint the identity provider put in the token is what shows it is <em>the</em> key the token was issued to.</p></details>
+<details><summary>A colleague proposes putting the HTTP request body hash into the proof to protect against body tampering. Does DPoP need this for WorkSphere?</summary><p>Not for tampering in transit: TLS already provides integrity on the connection, and DPoP relies on it. RFC 9449 allows extra claims if a deployment needs body binding, for example when TLS terminates at an intermediary that is not trusted. For WorkSphere’s path it adds cost without closing a gap.</p></details>
+<details><summary>The identity provider returns <code>token_type: Bearer</code> to the mobile app one day after an upgrade. What should the app do, and why?</summary><p>Discard the response and fail the sign-in or refresh. <code>Bearer</code> means the token was not bound, so the protection the app depends on is missing. RFC 9449 says the client MUST discard such a response when the protection is deemed important, and registering the client with <code>dpop_bound_access_tokens: true</code> should have made the identity provider refuse to issue it in the first place.</p></details>
+<details><summary>Why does DPoP bind refresh tokens for public clients but not for confidential clients?</summary><p>A confidential client’s refresh token is already sender-constrained: RFC 6749 requires that it be used only by the client it was issued to, and the client must authenticate when using it. A public client has no credential, so without the key binding a stolen refresh token would work for anyone.</p></details>
+<details><summary>Billing’s certificate-bound tokens start failing every 24 hours at the same minute, then recover after a retry. What is the likely cause?</summary><p>The gateway’s workload certificate is renewed daily. Tokens issued for the old certificate no longer match the new one, so the first calls after renewal get <code>invalid_token</code> until the gateway gets a new token over the new certificate. The fix is to fetch a new token when the certificate changes, or to align token lifetime with the certificate’s remaining validity.</p></details>
+<details><summary>An attacker installs a malicious keyboard SDK into a cloned build of the app and convinces some users to install it. Does DPoP limit the damage, and how?</summary><p>Partly. The SDK runs inside the app, so it can have the hardware sign proofs and use tokens while the app runs. If the key is non-exportable it cannot take the key away, and with server nonces and <code>ath</code> it cannot stockpile proofs for later, so access ends when the app stops running or the account is revoked. Detection and revocation, not DPoP, end the incident.</p></details>
+<details><summary>Why are DPoP API requests no longer idempotent from an HTTP library’s point of view?</summary><p>Each proof is single-use and time-limited. Replaying the exact same request, as automatic retry logic does, sends a used <code>jti</code> or a stale proof and is rejected. Retry logic has to build a new proof for every attempt.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>Daniel Fett, Brian Campbell, John Bradley, Torsten Lodderstedt, Michael Jones and David Waite, <a href="https://www.rfc-editor.org/rfc/rfc9449">RFC 9449: OAuth 2.0 Demonstrating Proof of Possession (DPoP)</a>, September 2023. Proof syntax and checks (§4), token request and refresh binding (§5), <code>cnf.jkt</code> (§6), the DPoP scheme and downgrade rule (§7), nonces (§8, §9), <code>dpop_jkt</code> (§10), security considerations (§11).</li>
+<li>Brian Campbell, John Bradley, Nat Sakimura and Torsten Lodderstedt, <a href="https://www.rfc-editor.org/rfc/rfc8705">RFC 8705: OAuth 2.0 Mutual-TLS Client Authentication and Certificate-Bound Access Tokens</a>, February 2020.</li>
+<li>Michael Jones and Nat Sakimura, <a href="https://www.rfc-editor.org/rfc/rfc7638">RFC 7638: JSON Web Key (JWK) Thumbprint</a>, September 2015.</li>
+<li>Michael Jones, <a href="https://www.rfc-editor.org/rfc/rfc7517">RFC 7517: JSON Web Key (JWK)</a>, May 2015.</li>
+<li>Torsten Lodderstedt, John Bradley, Andrey Labunets and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025. Token replay prevention (§2.2) and sender-constrained access tokens (§4.10.1).</li>
+<li>Apple, <a href="https://developer.apple.com/documentation/security/protecting-keys-with-the-secure-enclave">Protecting keys with the Secure Enclave</a>, and Android Developers, <a href="https://developer.android.com/privacy-and-security/keystore">Android Keystore system</a>. Checked October 2026.</li>
+<li>Filip Skokan, <a href="https://github.com/panva/jose">jose</a>: <code>EmbeddedJWK</code>, <code>calculateJwkThumbprint</code> and <code>jwtVerify</code>. Checked October 2026.</li>
+</ol></section>

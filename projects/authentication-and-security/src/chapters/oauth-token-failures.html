@@ -1,0 +1,317 @@
+<!--meta
+{ "description": "A catalog of OAuth and token implementation failures: redirect URI manipulation, missing state or nonce, PKCE downgrade, authorization code injection, mix-up, JWT algorithm and claim failures, token leakage, excessive scopes and refresh theft, each with the assumption it rests on, its impact, a test, and the controls from RFC 9700 and RFC 8725.",
+  "lede": "The mechanisms were built in Part III and Part V. This chapter is about the gaps between a correct protocol and a correct implementation: the single missing check, the pattern-matched redirect, the token validated by trusting its own header. Each failure comes with the test that would have caught it, and a secure-configuration checklist to run against any client.",
+  "stage": "stage 11",
+  "updated": "2026-10-27" }
+-->
+
+<h2 id="why">A refresh token in a log aggregator</h2>
+<p>Stage 11 opened with a page from the on-call engineer: a refresh token belonging to an Acme admin had turned up in a third-party log search tool. A debug build of the mobile app had logged the full body of its token requests, and the pipeline shipped those lines to a vendor. The containment is <x-ref to="credential-compromise"></x-ref>. What it prompted is this chapter. Nina’s point in the review was that the leak was not a protocol flaw; the protocol was fine. It was an implementation that wrote a credential where it did not belong, and it sat next to a dozen other implementation choices that are each one review comment away from an incident.</p>
+<div class="dialogue">
+<p data-who="Nina">The spec told us what to do in every one of these cases. The question is whether our code does it, and whether a test fails when it stops.</p>
+<p data-who="Daniel">So this is not “how does OAuth work”. We know that. It is a list of the ways a correct protocol gets implemented wrong, each with the test that holds the line.</p>
+</div>
+<p>The flows themselves are owned elsewhere and not repeated here: the Authorization Code flow with PKCE in <x-ref to="authorization-code-pkce"></x-ref>, callback handling and the <code>state</code>, <code>nonce</code> and redirect-URI mechanisms in <x-ref to="callback-security"></x-ref>, JWT structure and validation in <x-ref to="jwt-jws-jwe"></x-ref>, and refresh rotation and revocation in <x-ref to="refresh-and-revocation"></x-ref>. This chapter is the failure side: each entry names the vulnerable assumption, the preconditions, a non-destructive demonstration, the impact, the test that detects it, the preventive controls with their requirement level from a cited spec, the detection and response, and the residual risk. The attacker model is the one in RFC 9700 Section 3, where an adversary can read an authorization request or response (through a leaky redirect, the <code>Referer</code> header, or browser history) and can lure a victim’s browser to a URL of their choosing, without being able to read traffic sent to the honest servers.</p>
+
+<h2 id="redirect">Redirect URI manipulation</h2>
+<p>The authorization server sends the code to a <code>redirect_uri</code>. If it accepts a URI it did not register exactly, the code can be delivered somewhere the real client does not control.</p>
+<ol>
+<li><b>Vulnerable assumption.</b> “As long as the redirect starts with our registered URL, or matches our pattern, it is ours.” Prefix and pattern matching admit a URI the client never meant to register.</li>
+<li><b>Preconditions and attacker capability.</b> An authorization server that matches redirect URIs by anything other than exact string comparison, or a client that hosts an open redirector on a registered origin. The attacker starts a flow with a crafted <code>redirect_uri</code> and lures the victim to authorize it.</li>
+<li><b>Demonstration.</b> The prefix-match case and the open-redirector chain are traced in <x-ref to="callback-security#redirect"><x-ch to="callback-security"></x-ch></x-ref>. The shape: the authorization response, carrying the code, lands on a path the attacker can observe, and the attacker then uses the code.</li>
+<li><b>Impact.</b> Leak of the authorization code, which (without other binding) is exchanged for tokens, or feeds an injection (below).</li>
+<li><b>How to test.</b> For each registered client, present redirect URIs that differ from the registered value by a trailing slash, an added query, a different scheme or case, and an added path segment, and assert each is refused. Separately, scan every registered redirect origin for an open redirector, because an exact-matched URI on a host that will bounce the browser onward is still a leak path.</li>
+<li><b>Preventive controls.</b> <span class="claim req">Requirement</span> RFC 9700 Section 2.1: the authorization server MUST compare redirect URIs by exact string match, the one exception being variable localhost ports for native apps. Clients MUST NOT expose open redirectors on registered origins. WorkSphere’s identity provider registers the web client’s callback, <code>/auth/callback</code> on <code>app.worksphere.example</code>, as one exact string, and one distinct redirect URI per calendar provider for the mix-up reason below.</li>
+<li><b>Detection and response.</b> Log rejected redirect URIs and alert on repeated near-misses against a client. On a confirmed leak, invalidate affected codes (they are single-use and short-lived already) and review the token endpoint for exchanges of those codes.</li>
+<li><b>Residual risk.</b> Exact matching does not help if the registered page itself forwards the browser onward, which is why the open-redirector scan is separate. Codes can still leak by other routes (Referer, history), which is why they are also bound to the client by PKCE.</li>
+</ol>
+<pre data-lang="ts" data-kind="runnable" data-title="redirect-uri.test.ts: exact string comparison only">
+// RFC 9700 4.1.3: the authorization server MUST use exact string matching (localhost ports aside).
+const REGISTERED: Record&lt;string, string[]&gt; = { 'ws-web': ['https://app.worksphere.example/auth/callback'] };
+const redirectAllowed = (clientId: string, uri: string) =&gt; (REGISTERED[clientId] ?? []).includes(uri);
+
+test('only the exact registered string is accepted', () =&gt; {
+  assert.equal(redirectAllowed('ws-web', 'https://app.worksphere.example/auth/callback'), true); // ✓
+  for (const uri of [
+    'https://app.worksphere.example/auth/callback/',        // ✗ trailing slash
+    'https://app.worksphere.example/auth/callback?x=1',     // ✗ added query
+    'http://app.worksphere.example/auth/callback',          // ✗ scheme
+    'https://APP.worksphere.example/auth/callback',         // ✗ case
+    'https://app.worksphere.example/auth/other',            // ✗ path
+  ]) assert.equal(redirectAllowed('ws-web', uri), false, uri);
+});
+</pre>
+
+<h2 id="state-nonce">Missing state and missing nonce</h2>
+<p>These protect different things and are not interchangeable, a point made in full in <x-ref to="callback-security#three"><x-ch to="callback-security"></x-ch></x-ref>. The failures are the mirror image of each other.</p>
+<ul>
+<li><b>Missing or unbound <code>state</code>.</b> Assumption: “a response arriving at our callback belongs to a flow our user started.” Without a <code>state</code> value bound to the browser session and checked on return, the client accepts a callback the user never initiated, which is CSRF against the redirect endpoint and the root of code injection. RFC 9700 Section 2.1 requires CSRF protection; a client that has confirmed the server supports PKCE may rely on PKCE for it, and OIDC clients may rely on <code>nonce</code>, otherwise a one-time <code>state</code> bound to the user agent MUST be used.</li>
+<li><b>Missing or unchecked <code>nonce</code>.</b> Assumption: “a validly signed ID token is a token we asked for.” Without a <code>nonce</code> generated per request and verified in the returned ID token, a client can be made to accept an ID token minted for a different transaction. This is the OIDC defense against ID-token replay and a countermeasure to code injection.</li>
+</ul>
+<p><b>How to test.</b> Replay a captured callback in a fresh session and assert it is rejected for a missing or stale <code>state</code>. Feed the client an ID token whose <code>nonce</code> does not match the one stored for the transaction and assert it is refused before any session is created. WorkSphere stores <code>state</code>, <code>nonce</code> and the PKCE verifier in the <code>__Host-ws_txn</code> transaction cookie, deleted on first use, so a replay finds nothing to match.</p>
+
+<h2 id="pkce-downgrade">PKCE downgrade</h2>
+<ol>
+<li><b>Vulnerable assumption.</b> “We support PKCE, so our flows are PKCE-protected.” Support is not enforcement: if the server still accepts a token request for a code issued without a challenge, an attacker can run the flow without PKCE and the protection never applied.</li>
+<li><b>Preconditions and attacker capability.</b> An authorization server that accepts a <code>code_verifier</code> at the token endpoint even when no <code>code_challenge</code> was present at the authorization endpoint, or that does not mandate PKCE for the client.</li>
+<li><b>Demonstration.</b> Traced in <x-ref to="authorization-code-pkce#downgrade"><x-ch to="authorization-code-pkce"></x-ch></x-ref>: the attacker strips the challenge from the authorization request so the issued code is not bound to a verifier.</li>
+<li><b>Impact.</b> A stolen or injected code is usable, because the binding PKCE would have enforced is absent.</li>
+<li><b>How to test.</b> Send a token request with a <code>code_verifier</code> for a code that was issued with no <code>code_challenge</code>, and assert the server rejects it. Send a flow with no challenge at all for a client that should require PKCE, and assert the authorization request is refused.</li>
+<li><b>Preventive controls.</b> <span class="claim req">Requirement</span> RFC 9700 Section 2.1.1 and Section 4.8.2: if a challenge was present the server MUST enforce the verifier, and to stop downgrade the server MUST reject a token request carrying a verifier when no challenge was present in the authorization request. Mandating PKCE per client implements this implicitly, which is WorkSphere’s choice (PKCE required for every client, S256 only).</li>
+<li><b>Detection and response.</b> Alert on token requests whose code had no stored challenge. Treat a spike as probing.</li>
+<li><b>Residual risk.</b> None for this specific downgrade once the server enforces the rule. Code theft by other means is covered by injection defenses below.</li>
+</ol>
+
+<h2 id="code-injection">Authorization code injection</h2>
+<p>This is the attack the <code>state</code>, <code>nonce</code> and PKCE machinery exists to stop, so it is the one this chapter defines. <dfn>Authorization code injection</dfn> is an attacker placing a stolen authorization code into their own session with the client, so that the client associates the attacker’s session with the victim’s identity or resources. It is the reason a leaked code matters even when the attacker cannot complete the client’s own authentication.</p>
+
+<script type="text/x-seq" data-id="fig-code-injection" data-title="Authorization code injection, unbound and bound" data-caption="A stolen code alone is not enough when the flow is bound to the client instance: the token endpoint checks a PKCE verifier (or an ID-token nonce) that the attacker’s session cannot satisfy, so the injected code is refused." data-scenes="open=No binding|bound=Bound by PKCE">
+actors: Eve | Client | Authorization server
+note Eve : Eve has a victim’s authorization code {err} || By the RFC 9700 attacker model, the code leaked to Eve through a response she could read. She now wants the client to treat her session as the victim.
+Eve -> Client : start a flow, then submit the code @ inject code {err} || Eve begins her own session at the client and presents the victim’s code at the client’s callback, as if it were hers.
+Client -> Authorization server : exchange code at token endpoint @ token request || The client sends the code to the token endpoint to complete what it thinks is Eve’s login.
+[open] Authorization server --> Client : tokens for the victim {err} @ victim’s tokens || With nothing binding the code to the session that created it, the exchange succeeds and Eve’s client session now carries the victim’s identity.
+[open] note Client : Eve is acting as the victim {err} || Eve reaches the victim’s resources through her own authenticated session at the client.
+[bound] Authorization server --> Client : verifier does not match, reject {ok} @ invalid_grant || The code was issued against the victim’s code challenge. Eve’s session has a different verifier, so the token endpoint refuses the exchange.
+[bound] note Client : injected code is useless {ok} || The binding ties the code to the browser instance that started the flow. Eve’s session cannot produce the matching verifier, so the login fails.
+</script>
+
+<ol>
+<li><b>Vulnerable assumption.</b> “Possession of a valid code is proof that this session earned it.” A code proves an authorization happened, not that the presenter is the one it happened for.</li>
+<li><b>Preconditions and attacker capability.</b> The attacker has obtained a victim’s code (per the attacker model), and the client exchanges codes without binding them to the session that began the flow, meaning no enforced PKCE and, for OIDC, no <code>nonce</code> check.</li>
+<li><b>Demonstration.</b> The scene above.</li>
+<li><b>Impact.</b> The attacker’s session at the client is associated with the victim’s identity or resources: account takeover at the client, or access to the victim’s data.</li>
+<li><b>How to test.</b> In an integration test, capture a code from one browser context and submit it in a second context whose PKCE verifier (or stored nonce) differs, and assert the token exchange fails with <code>invalid_grant</code>. Assert codes are single-use and short-lived.</li>
+<li><b>Preventive controls.</b> <span class="claim req">Requirement</span> RFC 9700 Section 2.1.1: clients MUST prevent code injection, public clients with PKCE and confidential clients with PKCE (recommended) or a <code>nonce</code> bound to the client and user agent. The challenge or nonce MUST be transaction-specific. WorkSphere enforces S256 PKCE for every client and binds the verifier and nonce to <code>__Host-ws_txn</code>.</li>
+<li><b>Detection and response.</b> Alert on token exchanges that fail the verifier check and on reuse of a code. RFC 6749 and RFC 9700 recommend revoking tokens previously issued for a code that is presented twice.</li>
+<li><b>Residual risk.</b> RFC 9700 Section 4.5.4 notes a narrow case: an attacker who can set the <code>code_challenge</code> or <code>nonce</code> in the victim’s own request (starting their session first) can still inject. This needs close interaction and does not remove the requirement to stop the code leaking in the first place (exact redirect matching, Referer suppression, no open redirectors).</li>
+</ol>
+
+<div class="mcq predict" data-qid="oauth-token-failures-p1" data-answer="b">
+<p class="mcq-q">A confidential OIDC client exchanges codes but never checks the ID-token <code>nonce</code> and does not use PKCE. An attacker injects a victim’s stolen code into their own session. What happens?</p>
+<ol class="mcq-opts">
+<li data-key="a">The client secret stops the attack, because only the real client can exchange the code.<span class="why">The injection runs through the real client. The client secret authenticates the client, not the session, so it does not bind the code to the browser that started the flow.</span></li>
+<li data-key="b">The injection succeeds: nothing binds the code to the session that created it.<span class="why">Right. Without an enforced PKCE verifier or a checked nonce, the token exchange completes and the attacker’s client session carries the victim’s identity. One of the two bindings is required.</span></li>
+<li data-key="c">Exact redirect URI matching alone prevents it.<span class="why">Exact matching reduces how codes leak; it does not bind an already-stolen code to a session, so it does not stop injection on its own.</span></li>
+<li data-key="d">The short code lifetime prevents it.<span class="why">A short lifetime narrows the window but the attack is fast. It is not the binding the attack needs defeated.</span></li>
+</ol>
+</div>
+
+<h2 id="mixup">Mix-up</h2>
+<p>When a client talks to more than one authorization server, a mix-up makes the client send a code or credentials issued by the honest server to an attacker’s server, or attribute an attacker’s response to the honest server. WorkSphere is exposed because workspace admins may add a calendar provider by metadata URL, so the client speaks to several servers, including a fictional rogue “Mallory Cal” at <code>cal.mallory.example</code>.</p>
+<ul>
+<li><b>Assumption.</b> “A response at our callback came from the server we sent the user to.” With several servers, the response must say which one it is from.</li>
+<li><b>Impact.</b> The client sends the authorization code to the wrong token endpoint, handing it to the attacker.</li>
+<li><b>How to test.</b> Simulate two configured providers and a response that omits or forges the issuer, and assert the client refuses to proceed unless the <code>iss</code> value matches the provider it started the flow with.</li>
+<li><b>Preventive controls and residual risk.</b> <span class="claim req">Requirement</span> RFC 9700 Section 2.1 requires a mix-up defense when a client uses more than one authorization server: the <code>iss</code> response parameter (RFC 9207), or an equivalent issuer value such as the ID token’s <code>iss</code>, processed as in RFC 9207; where neither is available, distinct redirect URIs per server. WorkSphere’s identity provider advertises the <code>iss</code> response parameter in its metadata, and because Orbit Calendar does not send <code>iss</code>, the client registers one distinct redirect URI per provider. The mechanism is traced in <x-ref to="callback-security#mixup"><x-ch to="callback-security"></x-ch></x-ref>.</li>
+</ul>
+
+<h2 id="jwt">JWT algorithm and claim failures</h2>
+<p>The classic verifier failures are shown in <x-ref to="jwt-jws-jwe#attacks"><x-ch to="jwt-jws-jwe"></x-ch></x-ref>. The implementation rule that prevents all of them is one sentence: the resource server decides the algorithm, key, issuer and audience from its own configuration, never from the token. Maya’s never-deployed prototype did the opposite, returning unsigned Base64URL claims that a guest forged into <code>role: owner</code>; it is the cautionary tale behind this section.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Failure</th><th>Vulnerable assumption</th><th>What the token lets through</th><th>The check (RFC 8725)</th></tr></thead>
+<tbody>
+<tr><th><code>alg: none</code></th><td>“A token with claims is a verified token.”</td><td>An unsigned token accepted as authentic</td><td>Reject unsecured JWTs; require a signature (Section 3.1, 3.2)</td></tr>
+<tr><th>Algorithm confusion</th><td>“Trust the <code>alg</code> in the header.”</td><td>A token the server verifies with the wrong key type (for example an RS256 public key used as an HMAC secret)</td><td>Fix the acceptable algorithms in config; do not read <code>alg</code> to choose the key (Section 3.1)</td></tr>
+<tr><th><code>kid</code> injection</th><td>“The <code>kid</code> header names where to find the key.”</td><td>Key lookup steered to an attacker-controlled key or a path or query injection</td><td>Treat <code>kid</code> as an opaque index into a trusted JWKS; never a file path or SQL input (Section 3.10)</td></tr>
+<tr><th>Missing <code>aud</code></th><td>“A token from our issuer is for us.”</td><td>A token minted for another service replayed here</td><td>Validate <code>aud</code> against this server’s identifier (Section 3.9); also <code>iss</code> (Section 3.8)</td></tr>
+<tr><th>Missing <code>exp</code> / skew</th><td>“Signature valid means usable now.”</td><td>An expired token, or a boundary flake from clock drift</td><td>Validate <code>exp</code> with a small fixed tolerance (WorkSphere: 30 s)</td></tr>
+<tr><th>Cross-JWT confusion</th><td>“A JWT is a JWT.”</td><td>An ID token used as an access token, or vice versa</td><td>Use explicit typing: require <code>typ: at+jwt</code> for access tokens (Section 3.11)</td></tr>
+</tbody>
+</table></div>
+<p>Written as a battery of tests against a maintained library, these are short and worth keeping in CI. The validator fixes every security parameter; the library (<code>jose</code>) does the cryptography. These tests run green once the test helpers (a local ES256 key set, <code>mintFor</code> and <code>signEs256</code>, and <code>node:test</code> with <code>assert</code>) are added:</p>
+<pre data-lang="ts" data-kind="runnable" data-title="access-token.test.ts: the validator trusts config, not the token">
+import { SignJWT, UnsecuredJWT, generateKeyPair, exportJWK, createLocalJWKSet, jwtVerify } from 'jose';
+
+const ISS = 'https://id.worksphere.example';
+const AUD = 'https://api.worksphere.example';
+
+// Algorithm, issuer, audience, type and expiry are fixed here, never read from the token header.
+async function validateAccessToken(jwt: string, jwks: ReturnType&lt;typeof createLocalJWKSet&gt;) {
+  const { payload } = await jwtVerify(jwt, jwks, {
+    issuer: ISS, audience: AUD, algorithms: ['ES256'],   // ✓ fixed set: defeats alg:none and alg confusion
+    typ: 'at+jwt', clockTolerance: 30,                    // ✓ explicit typing; ✓ small skew tolerance
+    requiredClaims: ['sub', 'exp'],
+  });
+  return payload;
+}
+
+test('rejects a token for another audience', async () =&gt; {
+  await assert.rejects(validateAccessToken(await mintFor('https://billing.worksphere.example'), jwks),
+    { code: 'ERR_JWT_CLAIM_VALIDATION_FAILED' });        // ✓ aud check
+});
+test('rejects an unsecured token (alg none)', async () =&gt; {
+  const t = new UnsecuredJWT({ sub: 'u_42' }).setIssuer(ISS).setAudience(AUD).setExpirationTime('5m').encode();
+  await assert.rejects(validateAccessToken(t, jwks));     // ✓ alg:none refused
+});
+test('rejects an ID token presented as an access token', async () =&gt; {
+  const t = await signEs256({ typ: 'JWT' });              // an ID token: typ JWT, not at+jwt
+  await assert.rejects(validateAccessToken(t, jwks), { code: 'ERR_JWT_CLAIM_VALIDATION_FAILED' }); // ✓ typ check
+});
+</pre>
+<p><b>Omitted:</b> key fetching and JWKS caching (use the library’s remote JWKS with its cache; <x-ref to="key-rotation"></x-ref>), and the full eight-case suite, which also covers issuer, expiry, an HMAC-signed token whose header claims HS256, and an unknown <code>kid</code>. All eight pass against <code>jose</code> as written.</p>
+
+<h2 id="leakage">Token leakage: URL, Referer, logs, bundles, error messages</h2>
+<p>A credential is compromised the moment it is written somewhere readable, no signature broken. The Stage 11 incident is one instance; the family is wider.</p>
+
+<script type="text/x-seq" data-id="fig-referer-leak" data-title="A code leaking through the Referer header, and the fixes" data-caption="A page that carries the code in its URL and then loads third-party content hands the code to that third party in the Referer header; a referrer policy, single-use codes and PKCE each cut a different part of this." data-scenes="open=Code in URL, third-party content|fixed=Suppressed and bound">
+actors: Victim browser | Client callback | tracker.ad.example
+Victim browser -> Client callback : GET /auth/callback?code=… @ callback with code || The authorization response lands at the client with the code in the query string, which becomes the page’s URL.
+[open] Client callback --> Victim browser : page that loads a third-party pixel {err} @ page + tracker || The callback page renders content that references an external host (an analytics pixel or an ad).
+[open] Victim browser -> tracker.ad.example : GET pixel, Referer: the code URL {err} @ Referer leaks code || The browser attaches the full callback URL, code and all, in the <code>Referer</code> header of the request to the third party.
+[open] note tracker.ad.example : the third party now has the code {err} || Anyone who can read that host’s logs has the authorization code and can try the attacks that a leaked code enables.
+[fixed] Client callback --> Victim browser : no third-party content; Referrer-Policy set {ok} @ no-referrer || The callback page loads no external resources and sends <code>Referrer-Policy: no-referrer</code>, so no Referer carries the URL out.
+[fixed] note Client callback : code single-use and PKCE-bound {ok} || Even a leaked code is spent once and is bound to this client’s verifier, so a third party cannot exchange it. The <code>state</code> is also invalidated on first use.
+</script>
+
+<ul>
+<li><b>Referer and browser history.</b> RFC 9700 Sections 4.2 and 4.3: a response URL containing a code or <code>state</code> leaks through <code>Referer</code> if the page loads third-party content or links out, and stays in history. Controls: the authorization response page SHOULD load no third-party resources and SHOULD set a referrer policy such as <code>Referrer-Policy: no-referrer</code>; use the code flow, not token-in-fragment; bind the code (PKCE) so a leaked one cannot be exchanged; invalidate <code>state</code> and the code on first use. WorkSphere’s callback uses PKCE-bound single-use codes and sets a strict referrer policy.</li>
+<li><b>Logs.</b> The incident: a token in a request body logged and shipped. Control: redact token-bearing fields at the logging layer, so no call site can leak them. The <code>/s/</code> share paths and <code>Cookie</code>, <code>Authorization</code>, <code>code</code>, <code>refresh_token</code> and client-secret fields are all redacted. <x-ref to="testing-and-observability"></x-ref> owns safe logging in full.</li>
+<li><b>Browser bundles.</b> A build that inlines a secret into client JavaScript ships it to every visitor. Assumption: “an environment variable is server-side.” In a framework like Next.js, only the server-side variables stay server-side; a value exposed to the browser (for example one prefixed <code>NEXT_PUBLIC_</code>) is inlined into the bundle at build time. A client secret, signing key or API key must never be in that set. Public clients hold no secret at all (<x-ref to="mobile-and-public-clients"></x-ref>), which is why the mobile app uses PKCE rather than a secret.</li>
+<li><b>Error messages.</b> A verbose error that echoes a token, a code or a stack with secrets hands them to whoever triggered the error. Return a generic failure; log the detail server-side behind redaction. WorkSphere’s API answers every token failure with a generic <code>401</code> and <code>WWW-Authenticate: Bearer error="invalid_token"</code>.</li>
+</ul>
+<p><b>How to test.</b> Assert logs and error trackers never contain the redacted field names after a real request. Grep the built browser bundle for secret patterns in CI. Confirm the callback page sets a referrer policy and loads no third-party origins.</p>
+
+<h2 id="scopes-refresh">Excessive scopes and refresh-token theft</h2>
+<ul>
+<li><b>Excessive scopes and over-privileged identities.</b> Assumption: “request broad scopes once so we do not have to ask again.” RFC 9700 Section 2.3: an access token’s privileges SHOULD be the minimum for the use case and SHOULD be audience-restricted to a specific resource server. A broad token turns any leak into a bigger one. WorkSphere’s clients request only <code>projects:read</code>, <code>projects:write</code> and the identity scopes they need, and workers get narrow scopes such as <code>exports:run</code>, never a wildcard (<x-ref to="machine-identity"></x-ref>). Test: assert a token issued to each client carries only its registered scopes and the correct single <code>aud</code>, and that a resource server refuses a token whose <code>aud</code> is another service.</li>
+<li><b>Refresh-token theft and reuse.</b> The Stage 11 credential was a refresh token, so this is the live one. Assumption: “a refresh token is a long-lived bearer secret, and that is acceptable.” RFC 9700 Section 2.2.2: refresh tokens for public clients MUST be sender-constrained or rotated with reuse detection. WorkSphere rotates with family revocation and, for the mobile app, binds refresh tokens to a device key with DPoP, so a copied token presented from another device fails. The mechanism and the reuse-detection trace are in <x-ref to="refresh-and-revocation"></x-ref> and <x-ref to="sender-constrained-tokens"></x-ref>. Test: present a rotated (already-used) refresh token and assert the whole family is revoked; present a DPoP-bound token without the matching key and assert it is refused. Residual risk: between theft and the next use, a rotated token still works once; sender-constraining closes that, which is why the mobile tokens are bound, not merely rotated. The Stage 11 token shows the gap: it came from app version 5.4, which predates DPoP, so it was an unbound bearer token (<x-ref to="credential-compromise"></x-ref>).</li>
+</ul>
+
+<h2 id="mobile-forwarding">Secrets in mobile apps and unsafe token forwarding</h2>
+<ul>
+<li><b>Secrets in mobile apps.</b> A native app is a public client: anything shipped in it can be extracted, so it holds no client secret. The protection is PKCE plus platform-protected token storage (Keychain, Keystore), covered in <x-ref to="mobile-and-public-clients"></x-ref>. The failure is treating a mobile app as confidential and embedding a secret; the test is to confirm the client is registered public and that no secret is present in the app package.</li>
+<li><b>Unsafe token forwarding.</b> A service that receives a user’s token and forwards that same token to a downstream service is a confused deputy waiting to happen: the downstream cannot tell a legitimate call from a replay, and the token’s audience is wrong for it. The fix is token exchange (RFC 8693) to obtain an audience-restricted token carrying the user as subject and the calling service as actor, never a copy of the user’s token, and audience validation at every service. This is owned by <x-ref to="identity-propagation"></x-ref>. Test: assert each service rejects a token whose <code>aud</code> is not its own, and that internal calls present an exchanged token, not the inbound one.</li>
+</ul>
+
+<h2 id="checklist">Secure-configuration checklist</h2>
+<p>Run this against any client and authorization server. Each row is one failure above, its requirement level, and the test that holds it.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Setting</th><th>Secure value</th><th>Level and source</th><th>Test</th></tr></thead>
+<tbody>
+<tr><th>Redirect URI matching</th><td>Exact string (localhost ports aside)</td><td>MUST, RFC 9700 2.1</td><td>Reject trailing slash, added query, scheme, case, path</td></tr>
+<tr><th>Open redirectors</th><td>None on any registered origin</td><td>MUST NOT, RFC 9700 2.1</td><td>Scan registered origins for redirectors</td></tr>
+<tr><th>PKCE</th><td>Required, S256 only</td><td>MUST (public), RFC 9700 2.1.1</td><td>Flow without challenge refused</td></tr>
+<tr><th>PKCE downgrade</th><td>Verifier refused if no challenge was sent</td><td>MUST, RFC 9700 4.8.2</td><td>Verifier for a no-challenge code rejected</td></tr>
+<tr><th>CSRF / state</th><td>state (or PKCE/nonce) session-bound, single use</td><td>MUST, RFC 9700 2.1</td><td>Replayed callback rejected</td></tr>
+<tr><th>Nonce</th><td>Per-request, verified in the ID token</td><td>MUST for the nonce option, RFC 9700 2.1.1</td><td>Mismatched nonce refused</td></tr>
+<tr><th>Mix-up</th><td><code>iss</code> checked, or distinct redirect URIs</td><td>REQUIRED with multiple servers, RFC 9700 2.1</td><td>Response with wrong or missing iss refused</td></tr>
+<tr><th>JWT algorithm</th><td>Fixed in config, not read from the token</td><td>RFC 8725 3.1</td><td>alg:none and HMAC-as-RSA refused</td></tr>
+<tr><th>JWT claims</th><td><code>iss</code>, <code>aud</code>, <code>exp</code>, <code>typ</code> checked</td><td>RFC 8725 3.8, 3.9, 3.11</td><td>Wrong aud, wrong typ, expired refused</td></tr>
+<tr><th>Scopes and audience</th><td>Minimal, audience-restricted</td><td>SHOULD, RFC 9700 2.3</td><td>Token carries only registered scopes and one aud</td></tr>
+<tr><th>Refresh tokens</th><td>Sender-constrained or rotated with reuse detection</td><td>MUST (public), RFC 9700 2.2.2</td><td>Reused token revokes the family</td></tr>
+<tr><th>Secrets</th><td>None in public clients or browser bundles</td><td>Best practice, RFC 9700</td><td>No secret in app package or bundle</td></tr>
+<tr><th>Leakage</th><td>Redacted logs, strict referrer policy, generic errors</td><td>RFC 9700 4.2, 4.3</td><td>Redacted fields absent from logs</td></tr>
+<tr><th>Token forwarding</th><td>Token exchange, audience per service</td><td>RFC 8693, RFC 9700 2.3</td><td>Wrong-audience token refused downstream</td></tr>
+</tbody>
+</table></div>
+
+<div class="widget" data-widget="oauth-review">
+<h4>Configuration reviewer: which catalog failures are open?</h4>
+<p>Set each choice to match a client or authorization server you want to review. The lab maps each setting to one failure above and its requirement in RFC 9700 or RFC 8725. It reviews choices only; it sends and stores nothing. The defaults are WorkSphere’s configuration.</p>
+<div class="controls">
+<label>Redirect URI matching<select name="redirect"><option value="exact">Exact string</option><option value="prefix">Prefix or pattern</option></select></label>
+<label>PKCE<select name="pkce"><option value="required">Required, S256, downgrade blocked</option><option value="supported">Supported but not enforced</option></select></label>
+<label>CSRF binding<select name="csrf"><option value="bound">state/PKCE/nonce bound, single use</option><option value="none">Not bound or not checked</option></select></label>
+<label>Mix-up defense<select name="iss"><option value="checked">iss checked or distinct URIs</option><option value="none">None</option></select></label>
+<label>JWT validation<select name="jwt"><option value="strict">Fixed alg, iss, aud, typ, exp</option><option value="loose">Trusts the token header</option></select></label>
+<label>Refresh tokens<select name="refresh"><option value="bound">Sender-constrained or rotated</option><option value="plain">Plain long-lived bearer</option></select></label>
+<label>Scopes<select name="scopes"><option value="minimal">Minimal, audience-restricted</option><option value="broad">Broad</option></select></label>
+<label>Leakage controls<select name="logs"><option value="redacted">Redacted logs, strict referrer, generic errors</option><option value="verbose">Tokens in logs, URLs or errors</option></select></label>
+</div>
+<dl class="results">
+<div><dt>Requirements met</dt><dd data-out="met">8 of 8</dd></div>
+<div><dt>Catalog failures open</dt><dd data-out="gaps">none</dd></div>
+</dl>
+<ul class="verdict" data-out="list">
+<li>Met: Redirect URIs compared by exact string match (MUST (RFC 9700 2.1)).</li>
+<li>Met: PKCE required, S256 only, verifier rejected without a challenge (MUST for public clients and for downgrade protection (RFC 9700 2.1.1)).</li>
+<li>Met: state (or PKCE or nonce) bound to the browser session and single use (MUST prevent CSRF (RFC 9700 2.1)).</li>
+<li>Met: iss response parameter checked when more than one authorization server is used (REQUIRED mix-up defense (RFC 9700 2.1)).</li>
+<li>Met: Access tokens validated with a fixed algorithm, issuer, audience and expiry (RFC 8725 3.1, 3.8, 3.9).</li>
+<li>Met: Public-client refresh tokens sender-constrained (DPoP) or rotated with reuse detection (MUST (RFC 9700 2.2.2)).</li>
+<li>Met: Scopes and audience limited to what the client needs (SHOULD (RFC 9700 2.3)).</li>
+<li>Met: Tokens, codes and secrets redacted from logs, URLs and error messages (Best practice (RFC 9700 4.2, 4.3)).</li>
+</ul>
+<p class="verdict" data-out="verdict">Every item matches RFC 9700 and RFC 8725 as this lab models them. Each one still needs a test in CI, because configuration drifts.</p>
+</div>
+
+<div class="exercise" data-best="c">
+<h4>Respond to the refresh token found in the log tool</h4>
+<p>An Acme admin’s refresh token is confirmed in a third-party log search tool, logged by a mobile debug build. Refresh tokens rotate with reuse detection. Current mobile versions bind tokens to a device key with DPoP, but this tablet runs app 5.4, which predates DPoP, so its token is an unbound bearer token. Access tokens live 5 minutes; the API checks a 60-second revoked-subjects list on high-risk endpoints. What is the first containment move?</p>
+<ol class="ex-options">
+<li data-key="a">Rotate the signing keys immediately.<div class="ex-note">The signing key was not exposed; a refresh token is not a key. Rotating keys forces every client to re-validate and does nothing to the leaked token. It is incident theater here.</div></li>
+<li data-key="b">Do nothing: the account uses DPoP, so a copied token is useless without the device key.<div class="ex-note">Wrong twice. This token came from a version that predates DPoP, so it is a plain bearer token. And even a bound token would still call for revoking the family, blocking the subject, purging logs and telling the customer. Relying on one control and skipping response is the mistake.</div></li>
+<li data-key="c">Revoke the refresh-token family and the user’s sessions, add the subject to the revoked list, purge the logs, fix the redaction, and notify Acme.<div class="ex-note">Revocation stops the refresh path; the revoked-subjects list kills access tokens within at most 5 minutes, sooner on high-risk endpoints; purging and fixing redaction stops recurrence; notification meets the obligation. This is the Stage 11 playbook.</div></li>
+<li data-key="d">Shorten all access-token lifetimes to 1 minute globally.<div class="ex-note">A blanket change adds refresh load for every user to address one compromised credential, and still does not revoke the leaked refresh token. Tune lifetimes as a follow-up, not as containment.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>Containment matches the credential: a leaked refresh token is revoked at the family level, the subject is blocked so outstanding access tokens die within their short lifetime, and the leak source is closed. DPoP binding (B’s kernel of truth) means the immediate replay risk was already low, which is a reason to act calmly, not a reason to skip response. Honest timing: access already granted survives up to 5 minutes unless the endpoint is high-risk, which the architecture states plainly rather than promising instant revocation.</p>
+<h5>When this changes</h5>
+<p>If the signing key were implicated, or if introspection showed tokens minted after the leak, key rotation (<x-ref to="key-rotation"></x-ref>) joins the list. Because the token was bearer rather than DPoP-bound, the replay window is real, which is why revoking the family comes first.</p>
+<h5>Common interview mistakes</h5>
+<p>Reaching for key rotation reflexively; promising instant revocation the architecture cannot deliver; treating one control (DPoP) as the whole response; forgetting to fix the redaction that caused the leak.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “I would revoke the refresh-token family and the user’s sessions, add the subject to the revoked list so access tokens die within their short lifetime, purge the logs and fix the redaction at the logging layer, then notify the customer. I would not rotate signing keys unless the key was implicated, and I would be honest that already-issued access tokens last up to their five-minute expiry on normal endpoints.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="oauth-token-failures-q1" data-answer="d">
+<p class="mcq-q">A resource server reads the <code>alg</code> field from each incoming JWT’s header and selects its verification method accordingly. Which failure does this enable?</p>
+<ol class="mcq-opts">
+<li data-key="a">Mix-up.<span class="why">Mix-up is about which authorization server a response came from, not about how a token is verified.</span></li>
+<li data-key="b">PKCE downgrade.<span class="why">PKCE downgrade is at the authorization and token endpoints of the flow, not in JWT verification.</span></li>
+<li data-key="c">Excessive scopes.<span class="why">Scope breadth is a privilege question, independent of how the signature is checked.</span></li>
+<li data-key="d">Algorithm confusion, including <code>alg: none</code>.<span class="why">Right. Trusting the header’s <code>alg</code> lets an attacker pick <code>none</code>, or make the server verify an RS256 token as HMAC using the public key as the secret. RFC 8725 says fix the algorithm in configuration.</span></li>
+</ol>
+</div>
+
+<div class="mcq" data-qid="oauth-token-failures-q2" data-answer="b">
+<p class="mcq-q">Why does WorkSphere register a distinct redirect URI per calendar provider rather than relying on the <code>iss</code> response parameter for all of them?</p>
+<ol class="mcq-opts">
+<li data-key="a">Distinct URIs are required by the OAuth core spec for every client.<span class="why">They are not required in general; they are one of the accepted mix-up defenses when issuer identification is unavailable.</span></li>
+<li data-key="b">Orbit Calendar does not send <code>iss</code>, so an issuer-based defense is unavailable for it, and distinct redirect URIs are the accepted fallback.<span class="why">Right. RFC 9700 allows distinct redirect URIs as the mix-up defense when the <code>iss</code> parameter or an equivalent issuer value is not provided, which is Orbit’s case.</span></li>
+<li data-key="c">Distinct URIs make PKCE unnecessary.<span class="why">They are unrelated to PKCE, which stays required for every client.</span></li>
+<li data-key="d">It prevents redirect URI manipulation.<span class="why">Exact matching prevents that. Distinct per-provider URIs address mix-up, a different attack.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="authorization-code-pkce"></x-ref>: the flow and PKCE mechanism whose downgrade and injection failures this chapter tests.</li>
+<li><x-ref to="callback-security"></x-ref>: state, nonce, redirect-URI matching and mix-up, owned there and failure-tested here.</li>
+<li><x-ref to="jwt-jws-jwe"></x-ref>: JWT structure and the verifier whose algorithm and claim failures this chapter turns into a test battery.</li>
+<li><x-ref to="refresh-and-revocation"></x-ref>: refresh rotation, reuse detection and revocation behind the refresh-theft entry.</li>
+<li><x-ref to="browser-attacks"></x-ref>: clickjacking on the authorization endpoint and the browser side of token leakage.</li>
+<li><x-ref to="credential-compromise"></x-ref>: the Stage 11 incident this chapter’s catalog was written to prevent next time.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>These are implementation failures, not protocol flaws. The defense is a check in the code and a test that fails when the check is removed.</li>
+<li>Redirect URIs must be compared by exact string match; supporting PKCE is not enforcing it, and the server must reject a verifier for a code issued without a challenge.</li>
+<li>Authorization code injection is why a leaked code matters: binding the code to the session with PKCE (or a checked nonce) makes a stolen code useless.</li>
+<li>Validate JWTs from configuration, never from the token: fixed algorithm set, and checked <code>iss</code>, <code>aud</code>, <code>exp</code> and <code>typ</code>. Trusting the header’s <code>alg</code> enables confusion and <code>none</code>.</li>
+<li>Tokens leak through URLs, Referer, browser history, logs, bundles and error messages. Redact at the logging layer, suppress referrers, keep secrets out of browser bundles, and return generic errors.</li>
+<li>Minimal audience-restricted scopes, and sender-constrained or rotated refresh tokens with reuse detection, limit what a leak is worth.</li>
+<li>Run the secure-configuration checklist against every client; each row names the requirement level and the test.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>A client supports PKCE but the authorization server still issues tokens for codes created without a challenge. Is the client protected, and what is the exact rule that closes the gap?</summary><p>No. Supporting PKCE is not enforcing it. The closing rule (RFC 9700 4.8.2) is that the server must reject a token request carrying a <code>code_verifier</code> when the authorization request for that code had no <code>code_challenge</code>, and should mandate PKCE per client so the case cannot arise. The test is to send a verifier for a no-challenge code and assert refusal.</p></details>
+<details><summary>Exact redirect URI matching is in place and codes are short-lived. Why is authorization code injection still possible without PKCE or a nonce?</summary><p>Exact matching and short lifetimes reduce how and how long a code can leak; they do not bind a code to the session that started the flow. A code obtained through any residual leak can be injected into the attacker’s own client session, which the client then associates with the victim. Binding the code to the browser instance via an enforced PKCE verifier or a checked ID-token nonce is what refuses the injected code.</p></details>
+<details><summary>Why is validating <code>aud</code> on an access token not optional, even when the signature and issuer are correct?</summary><p>A correct signature from the right issuer proves the token is authentic and from the expected authorization server; it does not prove the token was minted for this resource server. Without an <code>aud</code> check, a token issued for another service (say billing) is replayable here. RFC 8725 requires an <code>aud</code> claim when one issuer serves several relying parties, RFC 9068 requires the resource server to validate it, and RFC 9700 recommends audience restriction, so each resource server accepts only tokens meant for it.</p></details>
+<details><summary>A debug build logs the token request body, which includes the refresh token, and the logs ship to a vendor. Name the failure class and the control that prevents a recurrence regardless of call site.</summary><p>This is secret leakage through logs. The control that works regardless of call site is redaction at the logging layer: token-bearing field names (<code>refresh_token</code>, <code>code</code>, <code>Authorization</code>, <code>Cookie</code>, client secrets) are stripped centrally before a line is written, rather than relying on every call site to remember. Short lifetimes and sender-constraining limit the value of any that still escape.</p></details>
+<details><summary>Why can a mobile app not be fixed by giving it a client secret to authenticate the token request?</summary><p>A native app is a public client: anything shipped in the binary can be extracted, so an embedded secret is not a secret. The replacement is PKCE, which binds the code to a per-transaction verifier the app generates and never ships, plus platform-protected storage for the tokens. Treating the app as confidential and embedding a secret is itself a failure to test for.</p></details>
+<details><summary>A service receives a user’s access token and forwards the same token to a downstream service. What is the risk, and what replaces the forward?</summary><p>The forwarded token has the wrong audience for the downstream service and makes the receiver a confused deputy: it cannot distinguish a legitimate call from a replay. The replacement is token exchange (RFC 8693) to obtain an audience-restricted token that names the user as subject and the calling service as actor, with every service validating its own audience. Forwarding a copy of the user’s token is the anti-pattern.</p></details>
+<details><summary>When would signing-key rotation belong in the response to a leaked credential, and when is it theater?</summary><p>Rotate signing keys when the signing key itself is or may be exposed, or when evidence shows tokens were minted that should not have been. For a leaked session, refresh or access token, rotation does nothing to the leaked credential and forces every client to re-validate, so it is theater: the right moves are family revocation, blocking the subject, and letting short-lived access tokens expire. Match the containment to the credential.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>IETF, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025. Attacker model (Section 3), redirect URI matching (2.1, 4.1), code injection (4.5), PKCE downgrade (4.8), mix-up (4.4), Referer and history leakage (4.2, 4.3), refresh protection (2.2.2, 4.14), clickjacking (4.16).</li>
+<li>IETF, <a href="https://www.rfc-editor.org/rfc/rfc8725">RFC 8725: JSON Web Token Best Current Practices</a>, February 2020. Algorithm verification (3.1), issuer and subject (3.8), audience (3.9), explicit typing (3.11), cross-JWT confusion.</li>
+<li>IETF, <a href="https://www.rfc-editor.org/rfc/rfc7636">RFC 7636: Proof Key for Code Exchange</a>; <a href="https://www.rfc-editor.org/rfc/rfc9207">RFC 9207: OAuth 2.0 Authorization Server Issuer Identification</a> (the <code>iss</code> response parameter and its processing).</li>
+<li>IETF, <a href="https://www.rfc-editor.org/rfc/rfc9449">RFC 9449: OAuth 2.0 Demonstrating Proof of Possession (DPoP)</a> (sender-constrained refresh tokens for public clients); <a href="https://www.rfc-editor.org/rfc/rfc8693">RFC 8693: OAuth 2.0 Token Exchange</a> (the <code>act</code> claim and audience-restricted downstream tokens).</li>
+<li>IETF, <a href="https://www.rfc-editor.org/rfc/rfc9068">RFC 9068: JSON Web Token Profile for OAuth 2.0 Access Tokens</a> (the <code>at+jwt</code> type and required claims).</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/OAuth2_Cheat_Sheet.html">OAuth 2.0 Protocol Cheat Sheet</a> and <a href="https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html">JSON Web Token Cheat Sheet</a>. Checked October 2026.</li>
+<li>PortSwigger Web Security Academy, <a href="https://portswigger.net/web-security/oauth">OAuth 2.0 authentication vulnerabilities</a> and <a href="https://portswigger.net/web-security/jwt">JWT attacks</a>, for the mechanics of each failure. Checked October 2026.</li>
+<li>Panva, <a href="https://github.com/panva/jose">jose</a>, the maintained JavaScript library used for the validation tests in this chapter.</li>
+</ol></section>

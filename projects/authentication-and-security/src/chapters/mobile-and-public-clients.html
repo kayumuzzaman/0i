@@ -1,0 +1,472 @@
+<!--meta
+{ "description": "Native mobile apps as OAuth public clients: why they cannot keep a secret, RFC 8252 system browsers versus embedded webviews, claimed HTTPS links versus custom URL schemes, Keychain and Keystore token storage, calling the API with bearer tokens, 401 handling and app attestation.",
+  "lede": "Chapter 16 traced the protocol the WorkSphere app speaks. This chapter is about the app itself: a program installed on a device the user controls, next to apps we did not write. We decide where the sign-in page runs, how the code comes back, where tokens live on the phone, how the app calls the API and recovers from a 401, and what app attestation can and cannot tell the server.",
+  "stage": "stage 3",
+  "updated": "2026-10-23" }
+-->
+
+<h2 id="why">An app that cannot keep a secret</h2>
+<p>By the end of <x-ref to="authorization-code-pkce"></x-ref>, <code>ws-mobile</code> signs Dana in through the system browser and receives an access token, an ID token and a refresh token. That chapter treated the app as one box on a sequence diagram. In the release review, the box turned out to contain most of the open questions.</p>
+<div class="dialogue">
+<p data-who="Maya">The web app authenticates to the identity provider with a client secret. Can we put one in the mobile build too? Obfuscated, so nobody finds it.</p>
+<p data-who="Nina">Every copy of the app on every phone would carry the same secret. One person with a decompiler extracts it once, and it stops proving anything about who is calling.</p>
+<p data-who="Daniel">So the honest model is that the app has no secret. Then the questions are: where does Dana type her password, how does the code get back to our app and not someone else’s, and where do the tokens sit afterwards?</p>
+</div>
+<p>OAuth 2.0 sorts clients by exactly the property Maya hoped to fake. A <dfn>confidential client</dfn> is a client that can hold a credential and prove possession of it to the authorization server, because it runs somewhere its operator controls: <code>ws-web</code>, on WorkSphere’s servers, authenticates at the token endpoint with its secret (later with a private key). A <dfn>public client</dfn> is one that cannot keep a credential confidential, because its code and storage are in the hands of whoever runs it: a native app, a desktop app, or JavaScript running in a browser. The distinction comes from RFC 6749 §2.1, and RFC 8252 §8.4 requires native apps to be registered as public clients unless something like dynamic registration gives each installation its own secret.</p>
+<p><span class="claim req">Requirement</span> RFC 8252 §8.5 says a secret statically included in an app distributed to many users should not be treated as confidential, and an authorization server that still requires one MUST treat the client as public and not accept the secret as proof of identity. A bundled secret is worse than none: it gives the team a false sense of client authentication while giving attackers a value to replay.</p>
+
+<table>
+<thead><tr><th></th><th>Confidential client (<code>ws-web</code>)</th><th>Public client (<code>ws-mobile</code>)</th></tr></thead>
+<tbody>
+<tr><th>Where its code runs</th><td>WorkSphere’s servers</td><td>Dana’s phone, alongside other apps</td></tr>
+<tr><th>Authenticates at the token endpoint</th><td>Yes: client secret now, <code>private_key_jwt</code> possible later</td><td>No. It sends <code>client_id</code>, which identifies but does not prove</td></tr>
+<tr><th>What stops a stolen authorization code</th><td>PKCE and client authentication</td><td>PKCE alone</td></tr>
+<tr><th>What stops another program posing as it</th><td>Only WorkSphere’s servers hold the credential</td><td>The operating system’s routing of the redirect URI (this chapter), and consent the server does not skip</td></tr>
+<tr><th>Refresh tokens</th><td>Usable only with client authentication (RFC 6749)</td><td>RFC 9700 §2.2.2: MUST be sender-constrained or rotated. Stage 3 does neither yet; Part V closes the gap</td></tr>
+<tr><th>Where tokens are kept</th><td>Server-side, tied to the web session</td><td>On the device, in platform-protected storage</td></tr>
+<tr><th>What “client identity” means</th><td>Cryptographic proof</td><td>A registration plus OS-verified redirect plus, optionally, attestation signals</td></tr>
+</tbody>
+</table>
+<p>Being public is not a security failure to be hidden. It is a fact about where the code runs, and every later section of this chapter is a consequence of it. A browser single-page app is a public client for the same reason, which is why <x-ref to="spa-bff-server-rendered"></x-ref> asks whether WorkSphere’s web front end should ever become one.</p>
+
+<div class="mcq" data-qid="mobile-and-public-clients-q1" data-answer="b">
+<p class="mcq-q">An identity provider requires a <code>client_secret</code> from the mobile app at the token endpoint, and the app ships one inside its binary. What does that secret prove when a token request arrives?</p>
+<ol class="mcq-opts">
+<li data-key="a">That the request came from an unmodified copy of the WorkSphere app.<span class="why">Anyone who extracts the string from one copy can send it from a script. It proves nothing about the binary.</span></li>
+<li data-key="b">Little beyond what <code>client_id</code> already says, so the server must still treat the client as public.<span class="why">Right. RFC 8252 §8.5 says exactly this: a statically included secret is not confidential, and the server must not accept it as proof of the client’s identity.</span></li>
+<li data-key="c">That the user consented, because only the app knows the secret.<span class="why">Consent is recorded at the authorization server during the user’s interaction. A client secret has nothing to do with it.</span></li>
+<li data-key="d">That the request is not a replay, because the secret is checked every time.<span class="why">A static secret is the same in every request. Checking it cannot detect a replay.</span></li>
+</ol>
+</div>
+
+<h2 id="browser">Where Dana types her password: system browser, not a webview</h2>
+<p>The first internal build opened the sign-in page in a webview inside the app: an in-process browser component (<code>WKWebView</code> on iOS, <code>WebView</code> on Android) that the app draws and controls. It looked tidy. It is also forbidden for this purpose.</p>
+<p><span class="claim req">Requirement</span> RFC 8252 §5 says native apps MUST use an external user-agent for OAuth authorization requests, and §8.12 says they MUST NOT use embedded user-agents; authorization endpoints MAY detect and block them. The reason is who controls the page. A webview is part of the host app. The app can inject script into the page, read every keystroke in the form, read the cookies the identity provider sets, and submit forms on the user’s behalf. With an external user-agent, the page runs in the browser’s process and the app only sees the redirect at the end.</p>
+<p>The platforms offer a middle ground that keeps the browser’s isolation without leaving the app: in-app browser tabs, which RFC 8252 §6 recommends where available. On iOS that is <code>ASWebAuthenticationSession</code>; on Android it is Custom Tabs, and since Chrome 137 the Auth Tab, a stripped-down Custom Tab built for sign-in that returns the result to the app through an HTTPS or custom-scheme callback (checked October 2026). These run in the browser’s process with the browser’s cookie jar, address bar and password manager.</p>
+<p>Before you step through the figure, commit to an answer.</p>
+
+<div class="mcq predict" data-qid="mobile-and-public-clients-p1" data-answer="d">
+<p class="mcq-q">A third-party “Free Kanban” app offers “Sign in with WorkSphere” and opens <code>id.worksphere.example</code> in its own webview. Which of these can the Free Kanban app obtain?</p>
+<ol class="mcq-opts">
+<li data-key="a">Only the authorization code at the end, the same as with the system browser.<span class="why">That is what an external user-agent gives the app. A webview gives it the whole page.</span></li>
+<li data-key="b">The tokens, but not the password, because the password field is masked.<span class="why">Masking is a display property. Script injected into the page reads the field’s value.</span></li>
+<li data-key="c">Nothing, because TLS protects the page.<span class="why">TLS protects the connection between the webview and the server. The webview, and therefore the app, sees everything after decryption.</span></li>
+<li data-key="d">Dana’s password and second-factor code as she types them, the identity provider’s session cookies, and the ability to approve consent screens for her.<span class="why">Right. RFC 8252 §8.12 lists these: keystroke capture, automatic form submission to bypass consent, and copying session cookies.</span></li>
+</ol>
+</div>
+
+<script type="text/x-seq" data-id="fig-webview" data-title="Signing in through an embedded webview, and through the system browser" data-caption="In the webview scene the host app sits inside the trust boundary of the login page. In the system browser scene it only ever receives the redirect, which carries a code that is useless without the verifier the legitimate client holds." data-scenes="webview=Embedded webview|browser=System browser tab">
+actors: Free Kanban app | Sign-in page | id.worksphere.example
+boundary: Free Kanban app
+[webview] Free Kanban app -> Sign-in page : load /authorize in WKWebView @ load in webview || The app creates a webview it owns and loads the authorization URL. The page renders inside the app’s own process. ## Free Kanban holds: nothing yet; Dana’s password: only in her head
+[browser] Free Kanban app -> Sign-in page : open /authorize in auth session @ open auth session || The app asks the operating system for an authentication session. The page runs in the browser’s process, with its address bar visible. ## Free Kanban holds: nothing yet; Dana’s password: only in her head
+Sign-in page -> id.worksphere.example : GET /authorize @ GET /authorize || The authorization request is identical in both scenes. The identity provider cannot reliably tell which kind of user-agent sent it.
+id.worksphere.example --> Sign-in page : sign-in form @ sign-in form || Dana sees WorkSphere’s sign-in page and types her email, password and one-time code.
+[webview] note Free Kanban app : inject script, read form {err} || The host evaluates JavaScript in the page and listens to input events. Masked fields still have readable values. ## Free Kanban holds: Dana’s password and TOTP code
+[webview] note Free Kanban app : copy cookies, click Allow {err} || The app reads the webview’s cookie store and can submit the consent form itself. It now holds more than any OAuth grant would give it. ## Free Kanban holds: password, TOTP code, IdP session cookie
+[browser] note Sign-in page : form is out of the app’s reach {ok} || The app has no handle on the browser’s page, cookies or keystrokes. The password manager and passkeys work because the origin is visible.
+Sign-in page -> id.worksphere.example : POST credentials @ POST /login || The identity provider verifies the password and second factor and records consent.
+id.worksphere.example --> Sign-in page : 302 to redirect_uri?code=C @ 302 ?code=C || The authorization response carries the code to the registered redirect URI.
+[webview] Sign-in page -> Free Kanban app : intercepted navigation @ code + everything else {err} || The webview reports every navigation to the app, so it also has the code. The code is the least valuable thing it captured.
+[browser] Sign-in page -> Free Kanban app : redirect delivered to the app @ code only {ok} || The app receives only the redirect. Without the PKCE verifier from its own request, the code cannot be redeemed by anyone else. ## Free Kanban holds: code C, redeemable only with its own verifier
+</script>
+
+<p>The figure uses a third-party app because that is where the damage is easiest to see, but the rule applies to WorkSphere’s own app too. RFC 8252 points out that a first-party webview still holds more powerful credentials than it needs, trains users to type passwords where they cannot check the address, and shares no sign-in state with the browser, so single sign-on and passkeys stored in the browser’s password manager stop working. <span class="claim bp">Best practice</span> WorkSphere’s identity provider is configured to reject authorization requests that carry the platform webview user-agent markers it can recognize. That detection is best effort: a hostile app can change its user-agent string, so the real protection is that users learn to sign in where the address bar is visible.</p>
+
+<aside class="sn"><b>“Non-browser external user-agents”</b><p>RFC 8252 §8.11 allows external user-agents other than the browser, such as an operating system’s or vendor’s authentication broker, provided they keep the same separation: the app cannot read the user’s credentials. On managed enterprise devices, brokers are common. WorkSphere does not use one in Stage 3.</p></aside>
+
+<h2 id="redirects">Getting the code back to the right app</h2>
+<p>The authorization response is a redirect. In a browser, the browser follows it. On a phone, the operating system must decide which installed app receives it. RFC 8252 §7 lists three ways for a native app to receive it, and each puts that decision in different hands.</p>
+<ul>
+<li><b>Private-use URI scheme</b> (§7.1). The app registers a scheme with the operating system, such as <code>com.example.app:/oauth2redirect</code>. The scheme MUST be based on a domain the publisher controls, written in reverse order, and authorization servers SHOULD reject schemes without a period. Nothing verifies that registration: any app can register the same scheme, and when two do, which one opens is up to the platform.</li>
+<li><b>Claimed <code>https</code> URI</b> (§7.2). The app claims URLs on a domain its publisher controls. The operating system checks the claim against a file served from that domain, so only the verified app receives those URLs. RFC 8252 says native apps SHOULD prefer this “where possible”, because the identity of the destination app is guaranteed by the operating system. iOS calls these universal links; Android calls them App Links.</li>
+<li><b>Loopback interface</b> (§7.3). A desktop app listens on <code>http://127.0.0.1:{port}</code> or <code>http://[::1]:{port}</code> for the duration of the sign-in. The authorization server MUST accept any port at request time. The scheme is <code>http</code> because the request never leaves the device; <code>localhost</code> is NOT RECOMMENDED because name resolution can send it elsewhere.</li>
+</ul>
+<p>The first internal build used <code>worksphere://callback</code>, a scheme that also fails §7.1’s naming rule. The figure shows why the team replaced it. The three scenes are three versions of the same afternoon: Eve has published “WS Quick Notes”, an app that registers <code>worksphere://</code> as well.</p>
+
+<script type="text/x-seq" data-id="fig-redirect-hijack" data-title="A malicious app and the redirect URI" data-caption="PKCE stops a thief who intercepts someone else’s code. It does not stop an app that starts its own flow under WorkSphere’s client_id. Only a redirect the operating system routes to the verified app does that, together with an identity provider that does not skip consent for a client it cannot authenticate." data-scenes="steal=Custom scheme, no PKCE|own=Custom scheme, Eve starts the flow|claimed=Claimed https link + PKCE">
+actors: WorkSphere app | Eve’s app | System browser | id.worksphere.example
+boundary: Eve’s app
+[steal] WorkSphere app -> System browser : /authorize, redirect worksphere:// @ /authorize || Dana taps Sign in. The request has no code challenge, so the code will be redeemable by anyone who holds it. ## Eve’s app holds: nothing; Dana’s tokens: none issued
+[steal] System browser -> id.worksphere.example : GET /authorize @ GET /authorize || Dana signs in normally. Nothing on screen differs.
+[steal] id.worksphere.example --> System browser : 302 worksphere://callback?code=C @ 302 ?code=C || The code goes to the custom scheme. Two installed apps have registered it.
+[steal] System browser -> Eve’s app : OS opens Eve’s app {err} @ code C {err} || Which app opens is up to the platform. Here Eve’s app wins. ## Eve’s app holds: code C
+[steal] Eve’s app -> id.worksphere.example : POST /token code=C, ws-mobile {err} @ redeem C {err} || A public client has no secret, so client_id and the code are all the server checks.
+[steal] id.worksphere.example --> Eve’s app : 200 Dana’s tokens {err} @ 200 tokens {err} || Eve has Dana’s refresh token: weeks of API access. PKCE alone would have stopped this scene. ## Eve’s app holds: Dana’s access and refresh tokens
+[own] note Eve’s app : make her own verifier V′ {err} || Eve does not wait for Dana’s flow. She builds an authorization request with <code>client_id=ws-mobile</code> and a code challenge of her own. ## Eve’s app holds: verifier V′
+[own] Eve’s app -> System browser : /authorize client_id=ws-mobile @ /authorize as ws-mobile {err} || Eve’s app opens the browser. Dana already has a session at the identity provider from earlier today.
+[own] System browser -> id.worksphere.example : GET /authorize @ GET /authorize || If the server skips sign-in and consent because it recognizes ws-mobile, Dana may not even notice a flash on screen.
+[own] id.worksphere.example --> System browser : 302 worksphere://callback?code=C′ @ 302 ?code=C′ || A valid code, bound to the challenge Eve chose.
+[own] System browser -> Eve’s app : OS opens Eve’s app {err} @ code C′ {err} || The custom scheme routes the code to Eve, who started this flow and holds the verifier.
+[own] Eve’s app -> id.worksphere.example : POST /token C′ + V′ {err} @ C′ + V′ {err} || The verifier matches the challenge. PKCE works as designed: it proves the redeemer started the flow, and Eve did. ## Eve’s app holds: Dana’s tokens, minted for Eve
+[claimed] note Eve’s app : make her own verifier V′ || Eve tries the same trick against the released app, whose only registered redirect is <code>https://app.worksphere.example/oauth/mobile-callback</code>. ## Eve’s app holds: verifier V′
+[claimed] Eve’s app -> System browser : /authorize client_id=ws-mobile @ /authorize as ws-mobile || The request is valid. The identity provider shows consent for a public client rather than approving silently.
+[claimed] id.worksphere.example --> System browser : 302 https://app…/mobile-callback @ 302 claimed link || The redirect goes to the claimed HTTPS link, the only redirect URI registered for ws-mobile.
+[claimed] System browser -> WorkSphere app : OS opens the verified app {ok} @ to WorkSphere app {ok} || The operating system checked the domain’s association file when the app was installed. Eve’s app cannot claim WorkSphere’s domain.
+[claimed] note WorkSphere app : unknown state, discard C′ {ok} || The real app did not start this attempt, so the state does not match and the code is dropped. Eve never sees it. ## Eve’s app holds: verifier V′ only (worthless)
+</script>
+
+<ol>
+<li><b>Vulnerable assumption.</b> “Only our app handles <code>worksphere://</code>.” Private-use schemes are first come, first served, or worse, decided by the platform without telling anyone.</li>
+<li><b>Preconditions and attacker capability.</b> Eve can get an app installed on Dana’s phone (a store app, an enterprise-signed build, a sideloaded package). She needs no special permissions. In the second scene she also benefits from an identity provider that skips interaction for a client it cannot authenticate.</li>
+<li><b>Demonstration.</b> The three scenes above, with fictional apps. A safe test in a lab: install two test apps that register the same scheme, run sign-in, and record which one receives the redirect on each OS version.</li>
+<li><b>Impact.</b> Full API access as Dana for the lifetime of the refresh token (30 days in Stage 3). Nothing alerts Dana.</li>
+<li><b>How to test.</b> Check the client registration: the only redirect URI for <code>ws-mobile</code> must be the claimed HTTPS link. Check that the identity provider rejects requests from <code>ws-mobile</code> without <code>code_challenge</code> (ADR-004) and never skips consent or sign-in solely because of a prior approval. Verify both association files with the platforms’ validators on every release.</li>
+<li><b>Prevention.</b> <span class="claim bp">Best practice</span> Claimed HTTPS redirect, exact redirect URI matching, PKCE with S256 enforced at the server, state checked in the app. <span class="claim req">Requirement</span> RFC 8252 §8.6, via RFC 6749 §10.2: the authorization server SHOULD NOT process authorization requests automatically without user interaction unless the client’s identity can be assured; claimed HTTPS redirects are one measure it MAY accept as that assurance.</li>
+<li><b>Detection and response.</b> Spikes in consent screens or token grants for <code>ws-mobile</code> from one device or IP range, and refresh tokens used from devices that never completed the app’s own sign-in screen. Response: revoke the affected refresh tokens and report the app to the store; RFC 8252 notes that a domain-based scheme at least lets the domain owner prove which app is counterfeit.</li>
+<li><b>Residual risk.</b> If an association file is misconfigured or fails to load, iOS and Android fall back to opening the URL in the browser, which then shows the callback page with a code that is useless without the verifier. A compromised device (below) is out of scope for any redirect mechanism.</li>
+</ol>
+
+<p>Claimed links need a file on the domain and an entitlement in the app. Both are public and both are part of the security design, so they are reviewed like code:</p>
+<pre data-lang="js" data-kind="config" data-title="https://app.worksphere.example/.well-known/apple-app-site-association">
+{
+  "applinks": {
+    "details": [{
+      "appIDs": ["EXAMPLE1234.example.worksphere.mobile"],
+      "components": [{ "/": "/oauth/mobile-callback", "comment": "OAuth redirect only" }]
+    }]
+  },
+  "webcredentials": { "apps": ["EXAMPLE1234.example.worksphere.mobile"] }
+}
+</pre>
+<pre data-lang="js" data-kind="config" data-title="https://app.worksphere.example/.well-known/assetlinks.json">
+[{
+  "relation": ["delegate_permission/common.handle_all_urls"],
+  "target": {
+    "namespace": "android_app",
+    "package_name": "example.worksphere.mobile",
+    "sha256_cert_fingerprints": ["EX:AM:PL:E0:00:NOT:A:REAL:FINGERPRINT"]
+  }
+}]
+</pre>
+<p>On iOS the app also declares <code>applinks:app.worksphere.example</code> in its Associated Domains entitlement, and Apple’s infrastructure fetches the file when the app is installed or updated. On Android the intent filter for the callback path carries <code>android:autoVerify="true"</code>; the system fetches <code>/.well-known/assetlinks.json</code> for each host and, on Android 12 and later, opens unverified web links in the browser instead of offering the app. <span class="claim impl">Implementation-specific</span> <code>ASWebAuthenticationSession</code> can match an HTTPS callback directly since iOS 17.4 and macOS 14.4 (<code>Callback.https(host:path:)</code>); before that it matched only custom schemes, which is why older apps often kept one. WorkSphere’s minimum OS version made the HTTPS callback available everywhere (checked October 2026).</p>
+<p><b>When the app is not installed</b>, the claimed URL opens in the browser like any web page. WorkSphere serves a minimal page at <code>/oauth/mobile-callback</code>: no third-party scripts, <code>Referrer-Policy: no-referrer</code>, <code>Cache-Control: no-store</code>, and a message with a link to the app store. The code in its URL is useless without the verifier, which exists only in the app that started the flow.</p>
+
+<table>
+<thead><tr><th></th><th>Private-use scheme</th><th>Claimed HTTPS link</th><th>Loopback redirect</th></tr></thead>
+<tbody>
+<tr><th>Who decides which program receives the code</th><td>The OS, among every app that registered the scheme</td><td>The OS, after verifying the domain’s association file</td><td>Whichever process listens on that port at that moment</td></tr>
+<tr><th>Ownership proof</th><td>None at the OS level; reverse-domain naming helps only in disputes</td><td>Domain control, checked by the platform</td><td>None; relies on the port being open only briefly</td></tr>
+<tr><th>Typical platform</th><td>Older mobile apps, some desktop apps</td><td>iOS, Android, macOS with associated domains</td><td>Desktop (Windows, macOS, Linux)</td></tr>
+<tr><th>Defends against an app starting its own flow</th><td>No</td><td>Yes, if it is the only registered redirect URI</td><td>Partly: another local process can race for the port</td></tr>
+<tr><th>Operational cost</th><td>Low</td><td>Hosting and versioning two association files; platform caching delays</td><td>Port handling, firewalls, cleanup</td></tr>
+<tr><th>RFC 8252 position</th><td>Allowed, with naming rules</td><td>SHOULD be preferred where possible</td><td>Allowed for apps that can open a loopback port; any port MUST be accepted</td></tr>
+</tbody>
+</table>
+
+<h2 id="storage">Where tokens live on the device</h2>
+<p>After sign-in the app holds several values of unequal worth. Sorting them is the first step, because storage decisions follow from what a thief could do with each.</p>
+<ul>
+<li><b>Refresh token</b>: the prize. In Stage 3 it lasts 30 days, does not rotate and is a bearer credential. Whoever copies it can mint access tokens from anywhere until it expires or is revoked.</li>
+<li><b>Access token</b>: 15 minutes of API access. Keep it in memory; persist it only if cold-start latency matters, and then with the same protection as the refresh token.</li>
+<li><b>ID token</b>: needed once, to establish who signed in. Keep the claims the UI needs (name, picture) and drop the token. It is not an API credential (<x-ref to="openid-connect"></x-ref>).</li>
+<li><b>PKCE verifier, state and nonce</b>: memory only, for one attempt.</li>
+</ul>
+<p>Mobile operating systems give every app a private sandbox, so another ordinary app cannot read WorkSphere’s files. That stops the most common attacker. It does not cover backups, a device whose sandbox has been broken, or the app’s own leaks. The platforms add storage designed for secrets on top of the sandbox:</p>
+<ul>
+<li><b>iOS Keychain.</b> An encrypted store managed by the system, with per-item accessibility classes. <code>kSecAttrAccessible<wbr>WhenUnlocked<wbr>ThisDeviceOnly</code> makes an item readable only while the device is unlocked; <code>kSecAttrAccessible<wbr>AfterFirstUnlock<wbr>ThisDeviceOnly</code> keeps it readable after the first unlock following a restart, which background refresh needs. Apple documents that items with a <code>ThisDeviceOnly</code> class do not migrate to a new device, so a backup restored elsewhere does not carry them. Keys created in the Secure Enclave cannot be exported at all.</li>
+<li><b>Android Keystore.</b> A system service that holds keys outside the app’s process. Android documents that key material never enters the app process, and when bound to secure hardware (a Trusted Execution Environment or StrongBox secure element) never leaves it; an attacker who compromises the OS can <em>use</em> the keys on the device but cannot extract them. Tokens themselves are stored as ciphertext, encrypted with a Keystore-held AES key, in the app’s private storage. <span class="claim impl">Implementation-specific</span> Jetpack Security’s <code>EncryptedSharedPreferences</code> was deprecated in version 1.1.0 with no further releases planned; OWASP’s testing guide now points to DataStore with an encryption layer such as the Tink-based serializer (checked October 2026).</li>
+</ul>
+<p>OWASP’s Mobile Application Security Verification Standard puts both concerns in one category: MASVS-STORAGE-1, “The app securely stores sensitive data”, and MASVS-STORAGE-2, “The app prevents leakage of sensitive data”. The second one matters as much as the first, as the last step of the figure shows. Play both scenes.</p>
+
+<figure class="fig wide swap" id="fig-device-storage">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="fig-device-storage-t fig-device-storage-d">
+<title id="fig-device-storage-t">What four attackers can reach, depending on where the refresh token is stored</title>
+<desc id="fig-device-storage-d">Four attackers are listed on the left: another app on the same phone, a backup restored to a different device, malware with root or jailbreak access on the running phone, and anyone reading the app’s debug logs. On the right is the WorkSphere app’s sandbox holding the refresh token. In the first scene the token is in a plaintext preferences file: the other app is stopped by the sandbox, but the backup restores the token, root malware reads it, and the log contains it. In the second scene the token is protected by the Keychain or by a Keystore key: the other app is stopped, the restored backup has no usable token, root malware can still use the token on the device, and the log still contains it because logging bypasses storage entirely.</desc>
+<rect class="n" x="10" y="20" width="200" height="50" rx="6"/><text class="tb mid" x="110" y="41">1. Another app</text><text class="ts mid" x="110" y="58">same phone, no privileges</text>
+<rect class="n" x="10" y="88" width="200" height="50" rx="6"/><text class="tb mid" x="110" y="109">2. Restored backup</text><text class="ts mid" x="110" y="126">on Eve’s device</text>
+<rect class="n" x="10" y="156" width="200" height="50" rx="6"/><text class="tb mid" x="110" y="177">3. Root malware</text><text class="ts mid" x="110" y="194">jailbroken or rooted phone</text>
+<rect class="n" x="10" y="224" width="200" height="50" rx="6"/><text class="tb mid" x="110" y="245">4. Debug log reader</text><text class="ts mid" x="110" y="262">crash or log aggregator</text>
+<rect class="grp" x="470" y="20" width="240" height="254" rx="10"/>
+<text class="tb mid" x="590" y="40">WorkSphere app sandbox</text>
+<g data-scene="plain">
+<rect class="n fault" x="500" y="120" width="180" height="52" rx="6"/><text class="tb mid" x="590" y="141">prefs.json</text><text class="ts mid" x="590" y="158">refresh_token in plaintext</text>
+<g data-s="1"><path class="e store" d="M210 45H470"/><text class="ts mid" x="340" y="38">blocked by the sandbox</text></g>
+<g data-s="2"><path class="e fault" d="M210 113H500L520 120"/><text class="ts mid" x="340" y="106">file restored: token works</text></g>
+<g data-s="3"><path class="e fault" d="M210 181H500L520 172"/><text class="ts mid" x="340" y="200">reads the file</text></g>
+<g data-s="4"><path class="e fault" d="M210 249H560V172"/><text class="ts mid" x="370" y="242">token printed in a log line</text></g>
+</g>
+<g data-scene="keystore" class="alt">
+<rect class="n store" x="500" y="120" width="180" height="52" rx="6"/><text class="tb mid" x="590" y="141">Keychain / Keystore</text><text class="ts mid" x="590" y="158">ThisDeviceOnly, hardware key</text>
+<g data-s="1"><path class="e store" d="M210 45H470"/><text class="ts mid" x="340" y="38">blocked by the sandbox</text></g>
+<g data-s="2"><path class="e store" d="M210 113H470"/><text class="ts mid" x="340" y="106">no item, or no key to decrypt</text></g>
+<g data-s="3"><path class="e fault" d="M210 181H500L520 172"/><text class="ts mid" x="340" y="200">uses it on this device</text></g>
+<g data-s="4"><path class="e fault" d="M210 249H560V172"/><text class="ts mid" x="370" y="242">token printed in a log line</text></g>
+</g>
+</svg>
+</div>
+<ol class="steps" data-scene="plain" data-label="Plaintext file">
+  <li data-msg="read prefs.json" data-state="Refresh token: plaintext file; Exposed to: nobody yet">Another app asks for WorkSphere’s files. The operating system’s sandbox refuses, as it would for any file in the app’s private container.</li>
+  <li data-msg="restore backup" data-state="Exposed to: whoever restores the backup">A device backup that includes app data is restored to another phone. The plaintext file comes with it, and the refresh token works there.</li>
+  <li data-msg="root reads file" data-state="Exposed to: backup, root malware">On a jailbroken or rooted phone, malware with root reads the file directly and sends the token to its server.</li>
+  <li data-msg="log line" data-state="Exposed to: backup, root malware, log readers">A debug build logged the token response. The line went to a third-party log service, where everyone with access to the logs can read it.</li>
+</ol>
+<ol class="steps" data-scene="keystore" data-label="Keychain or Keystore">
+  <li data-msg="read storage" data-state="Refresh token: platform-protected; Exposed to: nobody yet">Another app is refused by the sandbox, exactly as before. Protected storage adds nothing against this attacker, and nothing was needed.</li>
+  <li data-msg="restore backup" data-state="Exposed to: nobody">The restored backup has no ThisDeviceOnly Keychain item, and on Android the ciphertext arrives without the Keystore key that decrypts it.</li>
+  <li data-msg="use key on device" data-state="Exposed to: root malware, while on the device">Root malware cannot extract a hardware-bound key, but it can ask the Keychain or Keystore for the token on the live device, like the app itself would.</li>
+  <li data-msg="log line" data-state="Exposed to: root malware, log readers">The debug log still contains the token. Secure storage protects data at rest, not the copies the app makes of it elsewhere.</li>
+</ol>
+<figcaption>Platform storage closes the backup path and makes theft from a compromised device harder, but it does not survive root on a live device or the app’s own logging. Step 4 is how Stage 11’s incident begins.</figcaption>
+</figure>
+
+<p>The flawed and fixed versions, in the React Native code that WorkSphere’s app uses (the same principles hold for Swift and Kotlin):</p>
+<pre data-lang="ts" data-kind="flawed" data-title="mobile/auth/session.ts: first draft">
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+export async function onTokens(res: TokenResponse) {
+  console.log('token response', res);                       // ✗ tokens end up in device and crash logs
+  await AsyncStorage.setItem('refresh_token', res.refresh_token); // ✗ plaintext file, included in backups
+  await AsyncStorage.setItem('id_token', res.id_token);     // ✗ kept for no reason
+}
+</pre>
+<pre data-lang="ts" data-kind="illustrative" data-title="mobile/auth/session.ts: what ships">
+import * as SecureStore from 'expo-secure-store';           // Keychain on iOS, Keystore-backed on Android
+
+let accessToken: { value: string; exp: number } | null = null; // memory only
+
+export async function onTokens(res: TokenResponse, idClaims: IdClaims) {
+  log.info('tokens received', { expiresIn: res.expires_in, scope: res.scope }); // ✓ metadata, never values
+  accessToken = { value: res.access_token, exp: Date.now() + res.expires_in * 1000 };
+  await SecureStore.setItemAsync('ws_refresh', res.refresh_token, {
+    keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY, // ✓ no migration; background refresh works
+  });
+  profile.set({ name: idClaims.name, sub: idClaims.sub });   // ✓ keep claims the UI needs, drop the ID token
+}
+
+export async function signOutLocally() {
+  accessToken = null;
+  await SecureStore.deleteItemAsync('ws_refresh');           // the server-side revocation call comes first (Part V)
+}
+</pre>
+<p><b>Assumptions and configuration.</b> The library and constant names are those of a maintained React Native library at the time of writing; check its current documentation, because platform behavior changes underneath such wrappers. On Android, also exclude the app’s token files from Auto Backup and device transfer with <code>dataExtractionRules</code>. Lint for <code>console.log</code> of objects in auth code, and add a redaction filter to the HTTP client’s logging (Part IX shows the incident that missing it caused). <b>How to test:</b> extract an unencrypted device backup in the test lab and search it for the token prefix; inspect the app’s files on a rooted test device; grep crash and log exports for <code>eyJ</code> and the refresh token prefix.</p>
+
+<div class="note pitfall"><p><span class="label">Common mistake.</span> “We detect jailbreak and root, so stored tokens are safe.” Detection runs inside the app, on a device the attacker controls, and the attacker can patch it out. It is a speed bump and a useful signal. It is not a storage control, and an app that refuses to run on every flagged device also locks out legitimate users with custom builds of Android.</p></div>
+
+<p><b>What protects a token on a compromised device?</b> Nothing stored on that device, fully. What helps is making a stolen token less useful elsewhere: short access-token lifetimes, refresh tokens that rotate so that reuse is detected, and binding tokens to a key that never leaves secure hardware so that a copied token fails on another machine. Those are Part V’s subjects: <x-ref to="refresh-and-revocation"></x-ref> and <x-ref to="sender-constrained-tokens"></x-ref>.</p>
+
+<div class="mcq" data-qid="mobile-and-public-clients-q2" data-answer="c">
+<p class="mcq-q">Why does the shipped code use an accessibility class ending in <code>ThisDeviceOnly</code> for the refresh token?</p>
+<ol class="mcq-opts">
+<li data-key="a">It encrypts the item with the user’s passcode, so malware cannot read it.<span class="why">Keychain items are encrypted either way. The suffix is about migration, and malware on the live device can still ask for the item.</span></li>
+<li data-key="b">It deletes the item when the app is uninstalled.<span class="why">That is not what the class controls. Do not rely on Keychain items being removed, or kept, on uninstall.</span></li>
+<li data-key="c">The item does not migrate to another device through a backup, so a restored backup does not carry a working refresh token.<span class="why">Right. Apple documents that ThisDeviceOnly items do not migrate to a new device. The user signs in again on the new phone, which is the desired behavior for a credential.</span></li>
+<li data-key="d">It makes the item readable only while the app is in the foreground.<span class="why">“WhenUnlocked” versus “AfterFirstUnlock” controls lock-state access. The shipped code chose AfterFirstUnlock so that background refresh works.</span></li>
+</ol>
+</div>
+
+<h2 id="api">Calling the API, and what to do with a 401</h2>
+<p>The app calls <code>https://api.worksphere.example</code> with the access token in the <code>Authorization</code> header, as RFC 6750 defines. There is no cookie jar involved and no CSRF exposure, because nothing attaches the credential automatically: the app’s own code does. The API validates the JWT locally (<x-ref to="jwt-jws-jwe"></x-ref>), then the authorization layer from Part II decides what Dana may see.</p>
+<p>The interesting part is failure. An access token can be expired, revoked, or minted for a user who has since been disabled. The API cannot tell the app which; it answers <code>401</code> with a <code>WWW-Authenticate</code> challenge, and the app has to decide whether to refresh, retry or send Dana to sign in. Step through the three scenes.</p>
+
+<script type="text/x-seq" data-id="fig-api-401" data-title="Calling the API from the app: expiry, failed refresh and a 403" data-caption="Refresh only on 401, at most once per request, through one shared refresh in flight. A 403 is an authorization answer and a new token would not change it." data-scenes="expired=Expired access token|dead=Refresh token rejected|forbidden=403 Forbidden">
+actors: Mobile app | id.worksphere.example | api.worksphere.example
+boundary: Mobile app
+Mobile app -> api.worksphere.example : GET /v1/projects/p_19 + Bearer @ Bearer AT1 || The app attaches the access token it holds in memory. It may already be expired: phones sleep, and clocks drift. ## Mobile app holds: AT1 (memory), RT (Keychain)
+[expired dead] api.worksphere.example --> Mobile app : 401 invalid_token {err} || The JWT’s <code>exp</code> has passed. The API says the token is invalid, not why, and the app must not guess from the message text.
+[expired dead] note Mobile app : single refresh in flight || Three screens fired requests at once. All three wait on the same refresh promise instead of each starting its own.
+[expired dead] Mobile app -> id.worksphere.example : POST /token grant_type=refresh_token @ refresh RT || A direct request with the refresh token and <code>client_id=ws-mobile</code>. No client secret: this is a public client.
+[expired] id.worksphere.example --> Mobile app : 200 new access token {ok} @ 200 AT2 || A new 15-minute access token. In Stage 3 the refresh token stays the same; rotation arrives in Part V. ## Mobile app holds: AT2 (memory), RT (Keychain)
+[expired] Mobile app -> api.worksphere.example : retry once with AT2 @ retry with AT2 || The original request is repeated once. A second 401 is treated as a real failure, not a reason to loop.
+[expired] api.worksphere.example --> Mobile app : 200 project p_19 {ok} @ 200 || Dana saw a short delay and nothing else.
+[dead] id.worksphere.example --> Mobile app : 400 invalid_grant {err} || The refresh token expired, was revoked, or Dana’s account was disabled. There is nothing to retry.
+[dead] note Mobile app : delete RT, sign in again {err} || The app clears its stored tokens and opens the system browser sign-in again, keeping the screen Dana was on to return to. ## Mobile app holds: nothing
+[forbidden] api.worksphere.example --> Mobile app : 403 Forbidden @ 403 || The token is valid. Dana is not allowed to see this project: authorization said no.
+[forbidden] note Mobile app : no refresh, show message {ok} || Refreshing would return a token for the same user with the same rights. The app shows “You do not have access to this project”.
+</script>
+
+<p>The same scenes on the wire, with fictional values:</p>
+<pre data-lang="http" data-kind="trace" data-title="An expired access token, a refresh, and the retry">
+GET /v1/projects/p_19 HTTP/1.1
+Host: api.worksphere.example
+Authorization: Bearer eyJhbGciOiJFUzI1NiIsImtpZCI6IndzLTIwMjYtMTAifQ.EXAMPLE.EXAMPLE
+Accept: application/json
+
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer realm="api.worksphere.example", error="invalid_token"
+Cache-Control: no-store
+
+POST /token HTTP/1.1
+Host: id.worksphere.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=refresh_token&amp;refresh_token=EXAMPLE-rt-opaque-not-real&amp;client_id=ws-mobile
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{"access_token":"eyJhbGciOiJFUzI1NiIsImtpZCI6IndzLTIwMjYtMTAifQ.EXAMPLE2.EXAMPLE","token_type":"Bearer","expires_in":900,"scope":"openid offline_access projects:read projects:write"}
+
+GET /v1/projects/p_19 HTTP/1.1
+Host: api.worksphere.example
+Authorization: Bearer eyJhbGciOiJFUzI1NiIsImtpZCI6IndzLTIwMjYtMTAifQ.EXAMPLE2.EXAMPLE
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+</pre>
+
+<p>The flawed client is the one most teams write first: every request that sees a 401 starts its own refresh.</p>
+<pre data-lang="ts" data-kind="flawed" data-title="mobile/api/client.ts: first draft">
+export async function api(path: string, init: RequestInit = {}) {
+  let res = await fetch(API + path, withBearer(init, accessToken));
+  if (res.status === 401 || res.status === 403) {       // ✗ refreshing cannot fix a 403
+    accessToken = await refresh();                       // ✗ N parallel requests start N refreshes
+    res = await api(path, init);                         // ✗ unbounded recursion if the token stays invalid
+  }
+  return res;
+}
+</pre>
+<pre data-lang="ts" data-kind="illustrative" data-title="mobile/api/client.ts: one refresh in flight, one retry">
+let inFlight: Promise&lt;string&gt; | null = null;
+
+function freshAccessToken(): Promise&lt;string&gt; {
+  // Every caller that needs a new token waits on the same promise.
+  inFlight ??= refreshWithStoredToken().finally(() => { inFlight = null; }); // ✓ single flight
+  return inFlight;
+}
+
+async function currentToken(): Promise&lt;string&gt; {
+  // Refresh a little early, so requests do not race the expiry or a skewed clock.
+  if (!accessToken || Date.now() > accessToken.exp - 30_000) return freshAccessToken();
+  return accessToken.value;
+}
+
+export async function api(path: string, init: RequestInit = {}): Promise&lt;Response&gt; {
+  const res = await fetch(API + path, withBearer(init, await currentToken()));
+  if (res.status !== 401) return res;                    // ✓ 403 and everything else go to the caller
+  const retry = await fetch(API + path, withBearer(init, await freshAccessToken()));
+  if (retry.status === 401) await requireSignIn();       // ✓ one retry, then stop
+  return retry;
+}
+
+async function refreshWithStoredToken(): Promise&lt;string&gt; {
+  const rt = await SecureStore.getItemAsync('ws_refresh');
+  if (!rt) throw await requireSignIn();
+  const r = await tokenRequest({ grant_type: 'refresh_token', refresh_token: rt, client_id: 'ws-mobile' });
+  if (r.error === 'invalid_grant') { await signOutLocally(); throw await requireSignIn(); }
+  accessToken = { value: r.access_token, exp: Date.now() + r.expires_in * 1000 };
+  return r.access_token;
+}
+</pre>
+<p><b>Why single flight matters now and later.</b> In Stage 3 parallel refreshes only waste requests. In Part V, refresh tokens rotate and the identity provider treats a second use of an old refresh token as theft, revoking the whole family. Parallel refreshes from one honest app then look exactly like an attack and log Dana out. Building the single-flight path now is cheap insurance. <b>Left out on purpose:</b> network errors versus server errors during refresh (retry with backoff, do not sign out), requests that must not be replayed automatically (non-idempotent POSTs carry an idempotency key), and the RFC 9470 step-up challenge, which arrives with Stage 9.</p>
+
+<div class="note interview"><p><span class="label">In an interview.</span> “The app treats 401 as ‘this token is no good’ and 403 as ‘this user may not’. On 401 it refreshes once through a shared in-flight promise and retries once; if refresh returns <code>invalid_grant</code> it clears local tokens and runs the browser sign-in again. It never refreshes on 403. That keeps the client correct when refresh tokens start rotating.”</p></div>
+
+<h2 id="attestation">App attestation: a signal, not an identity</h2>
+<p>Leo asked the obvious follow-up: if the app cannot hold a secret, can the platform vouch for it instead? Partly. Apple’s App Attest and Google’s Play Integrity API let a server ask the platform for a signed statement about the calling app and device. App Attest creates a hardware-backed key that Apple certifies as belonging to a valid instance of the app, and the app signs server requests with it. Play Integrity returns verdicts about whether the binary is the one Google Play recognizes, whether the device is genuine and certified, and whether the app was installed from Play.</p>
+<p>What these prove is narrower than it sounds:</p>
+<ul>
+<li><b>They speak about software and hardware, not about Dana.</b> A valid attestation from a stolen phone is still valid. User authentication remains the identity provider’s job, and authorization remains the API’s.</li>
+<li><b>They are probabilistic.</b> Apple’s own documentation says a compromised app on a genuine device cannot create valid assertions, but an attacker who modifies the operating system might bypass the restrictions, and suggests watching for one device serving assertions to many users. Verdicts can be wrong in both directions: older devices, custom ROMs and regions without the vendor’s services produce failures for honest users.</li>
+<li><b>They are a dependency.</b> The platform services have quotas and can be unavailable. An API that fails closed on attestation errors has made a vendor’s outage its own.</li>
+</ul>
+<p><span class="claim ctx">Context-dependent</span> Attestation is worth its cost when the threat is automated abuse by modified or scripted clients: fake signups, scraping with harvested tokens, bots driving a paid feature. Then it belongs in risk scoring next to rate limits: a failed verdict raises friction (a fresh sign-in, a challenge, a lower rate limit) rather than denying outright. WorkSphere has no such problem in Stage 3 and does not adopt it.</p>
+
+<div class="note brief"><p><span class="label">ADR-MOBILE-1: Mobile client hardening.</span> Context: <code>ws-mobile</code> is a public client on devices WorkSphere does not control; a prototype used a webview and a <code>worksphere://</code> scheme. Decision: sign-in only through <code>ASWebAuthenticationSession</code> or Auth Tab/Custom Tabs; the claimed HTTPS link is the only registered redirect URI; the identity provider never skips interaction for <code>ws-mobile</code> on the basis of prior consent alone; the refresh token is stored in the Keychain (<code>AfterFirstUnlockThisDeviceOnly</code>) or encrypted with a Keystore key and excluded from backups; access tokens in memory; ID tokens discarded after sign-in; tokens never logged; single-flight refresh. No attestation, no root-detection gate. Consequences: one more pair of files to operate on the web domain; users sign in again after moving to a new phone. Revisit when: automated abuse from modified clients appears (attestation as a risk signal), refresh tokens rotate (Part V, already compatible), or a desktop client is added (loopback redirect).</p></div>
+
+<h2 id="compare">Browser login, API authentication, and machines</h2>
+<p>WorkSphere now authenticates the same person two ways, and the team kept mixing up which properties belong to which. The comparison below is the one Daniel put on the whiteboard. These are not competing choices: the first two coexist in WorkSphere from Stage 3 onward, and the third is a different problem that arrives in Stage 7.</p>
+<table>
+<thead><tr><th></th><th>Browser login (web app)</th><th>API authentication (mobile app)</th><th>Machine to machine (preview)</th></tr></thead>
+<tbody>
+<tr><th>Who is authenticated</th><td>A person, at the identity provider; then the browser by its session cookie</td><td>A person, at the identity provider; then the app by its access token</td><td>A workload, with no person present</td></tr>
+<tr><th>Credential on each request</th><td><code>__Host-ws_sid</code> cookie, attached by the browser</td><td><code>Authorization: Bearer</code>, attached by app code</td><td>A token from Client Credentials or workload identity</td></tr>
+<tr><th>Validated by</th><td>Session lookup in PostgreSQL</td><td>Local JWT validation at the API</td><td>Local JWT validation at the API</td></tr>
+<tr><th>Ends when</th><td>Server-side session revoked or expired, effective on the next request</td><td>Access token expires (up to 15 minutes in Stage 3); refresh token revoked</td><td>Token expires; client credential or workload binding revoked</td></tr>
+<tr><th>Main risks</th><td>CSRF, XSS acting through the page, session hijacking</td><td>Token theft from the device or logs, redirect hijack, replay of bearer tokens</td><td>Leaked long-lived secrets, overprivileged scopes</td></tr>
+<tr><th>Interactive steps</th><td>Redirect to the identity provider, back to the app</td><td>System browser, claimed link back to the app</td><td>None</td></tr>
+<tr><th>Owner chapter</th><td><x-ref to="sessions"></x-ref>, <x-ref to="openid-connect"></x-ref></td><td>This chapter</td><td><x-ref to="machine-identity"></x-ref></td></tr>
+</tbody>
+</table>
+<p>The consequential difference is where revocation happens. Disabling Dana ends her web session on her next click, because the web app looks up the session every request. Her phone keeps working until its access token expires, and in Stage 3 it can also refresh, because nothing tells the identity provider’s refresh-token store about the disablement yet. That gap is the Stage 5 incident with Omar’s stolen phone, and <x-ref to="refresh-and-revocation"></x-ref> closes it.</p>
+<p><b>Interactive versus machine authentication.</b> An interactive flow can show a page, ask for a password, a passkey or consent, and get a human’s decision. A machine flow cannot, so it must be configured in advance with a credential and fixed, minimal privileges. Never solve a machine problem by running a person’s login non-interactively (the password grant, a stored user refresh token in a worker): the result has the user’s whole authority and none of the user’s judgment. <x-ref to="machine-identity"></x-ref> covers workers.</p>
+<p><b>A public API for external clients</b> (decision guide 5). If WorkSphere ever opens its API to customers’ own scripts and partners’ apps, each kind of caller gets its own grant: partners’ apps that act for a user use Authorization Code with PKCE and consent, as delegated access; customers’ backend jobs use Client Credentials with keys rather than shared secrets; personal access tokens, if offered, are scoped, expiring and revocable. Rate limits, scope design and per-client audit come with it. That is the subject of <x-ref to="third-party-delegated-access"></x-ref> and <x-ref to="machine-identity"></x-ref>, and the full guide is in <x-ref to="decision-matrix"></x-ref>.</p>
+
+<h2 id="decide">Deciding for a native app</h2>
+<p>Decision guide 4, for a native mobile or desktop app that calls its own API. Answer the questions for your app.</p>
+<div class="dtree">
+<h4>A native app calling its own API</h4>
+<script type="application/json">{"start":"a","nodes":{
+"a":{"q":"Does the app need to call an API as a specific user?","opts":[["Yes, users sign in","b"],["No, it shows public content only","r0"]]},
+"b":{"q":"Does the app run on a platform that supports claimed HTTPS links (iOS, Android, recent macOS)?","opts":[["Yes, mobile or macOS","c"],["Desktop where it can open a loopback port","r3"],["Neither","r4"]]},
+"c":{"q":"Do you also run a server that could hold tokens for the app (a mobile backend)?","opts":[["No, the app talks to the API directly","r1"],["Yes, and every API call already goes through it","r2"]]},
+"r0":{"r":"No user tokens","body":"<p>Serve public content without credentials, with rate limits. If you later need to stop scripted abuse, consider attestation as a risk signal. <b>Changes if:</b> any personal data appears.</p>"},
+"r1":{"r":"Public client: Authorization Code + PKCE, system browser, claimed HTTPS redirect, tokens in platform storage","body":"<p>WorkSphere’s choice. <b>Assumptions:</b> users have reasonably current OS versions; you can host association files. <b>Alternatives:</b> a private-use scheme (weaker: no ownership proof), a webview (forbidden by RFC 8252). <b>Disadvantages:</b> bearer tokens on a device you do not control; refresh tokens need rotation or sender-constraining (RFC 9700). <b>Changes if:</b> abuse by modified clients (add attestation signals), high-value data (add DPoP with a hardware key, Part V).</p>"},
+"r2":{"r":"Consider making the backend the confidential client","body":"<p>If a backend already mediates every call, it can hold the tokens and give the app its own short session, like a BFF for mobile. <b>Disadvantages:</b> the app’s session credential is now the bearer secret on the device, and the backend is in every request path. <b>Changes if:</b> the app must call several APIs directly; then keep the public-client design.</p>"},
+"r3":{"r":"Loopback redirect with the system browser","body":"<p>Listen on 127.0.0.1 or [::1] on a random port only during sign-in, register the loopback redirect without a fixed port, use PKCE. Not localhost. <b>Changes if:</b> the platform supports claimed HTTPS for desktop apps, which then gives stronger routing.</p>"},
+"r4":{"r":"Device authorization grant or a broker","body":"<p>For devices without a usable browser (TVs, CLIs on headless hosts), use the device authorization grant (Chapter 27). On managed enterprise devices, an OS authentication broker may be the external user-agent. <b>Changes if:</b> a browser becomes available.</p>"}
+}}</script>
+<p class="dt-static">In short: a native app that signs users in is a public client using Authorization Code with PKCE in the system browser; on mobile, redirect through a claimed HTTPS link; on desktop, through a loopback port; without a browser, use the device grant. Store refresh tokens in platform-protected storage and plan for rotation or sender-constraining.</p>
+</div>
+
+<div class="exercise" data-best="c">
+<h4>WorkSphere for desktop</h4>
+<p>Leo wants a desktop app for Windows, macOS and Linux, built on a web-technology shell, by next quarter. It must sign users in through <code>id.worksphere.example</code>, support Acme’s enterprise SSO (which will redirect through Acme’s identity provider), and call the API. The team is two engineers. Which sign-in design should it use?</p>
+<ol class="ex-options">
+<li data-key="a">Render the sign-in page in the shell’s built-in browser window, which is already there.<div class="ex-note">An embedded user-agent: the app can read passwords and cookies, which RFC 8252 forbids for authorization requests. Enterprise IdPs often block embedded browsers, and SSO state in the user’s real browser is not shared, so Acme users sign in every time.</div></li>
+<li data-key="b">Register <code>worksphere://</code> with each OS and redirect there.<div class="ex-note">Works across all three, but any other program can register the scheme, and the name fails RFC 8252’s reverse-domain rule. It brings back the second scene of the hijack figure.</div></li>
+<li data-key="c">Open the system browser, redirect to a loopback port (<code>http://127.0.0.1:{port}/callback</code>) with PKCE; register the loopback redirect without a fixed port; store the refresh token with the OS credential store.<div class="ex-note">Works on all three systems, keeps credentials in the browser, and supports Acme’s SSO through the browser’s session. Costs: port handling, a local firewall prompt on some systems, and a race for the port by other local processes, which PKCE and state mitigate.</div></li>
+<li data-key="d">Ship the confidential client secret of <code>ws-web</code> in the desktop app so it can use the web client’s registration.<div class="ex-note">Extractable by anyone, and it lets every copy impersonate the web app’s backend. RFC 8252 §8.5 says such a secret must not be treated as proof of identity.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>The loopback redirect is RFC 8252’s design for desktop apps that can open a port, and it uses the user’s real browser, so password managers, passkeys and enterprise SSO behave as on the web. Register a separate public client (<code>ws-desktop</code>) so its refresh-token policy and revocation are independent of mobile.</p>
+<h5>When this changes</h5>
+<p>On macOS, a claimed HTTPS callback through <code>ASWebAuthenticationSession</code> is available and routes more strongly than a loopback port. On locked-down corporate desktops where loopback ports are blocked, use an OS broker or the device grant.</p>
+<h5>Common interview mistakes</h5>
+<p>Choosing the embedded window “because it looks native”; listening on <code>0.0.0.0</code> instead of loopback; keeping the port open after sign-in; forgetting that the desktop app is a public client too.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “The desktop app is a public client. It opens the system browser with Authorization Code and PKCE, receives the code on a loopback port it opens only for the sign-in, and keeps the refresh token in the OS credential store. Using the real browser is what makes enterprise SSO and passkeys work.”</p></div>
+</div>
+</div>
+
+<div class="mcq" data-qid="mobile-and-public-clients-q3" data-answer="a">
+<p class="mcq-q">Play Integrity returns a failing device verdict for a request from Dana’s phone. What should WorkSphere’s API do?</p>
+<ol class="mcq-opts">
+<li data-key="a">Treat it as a risk signal: allow ordinary reads, add friction such as a fresh sign-in or lower limits for sensitive operations, and log it.<span class="why">Right. A verdict says something about the device and binary, not about Dana’s rights, and it can be wrong for honest users.</span></li>
+<li data-key="b">Reject every request from that device with 403.<span class="why">That turns a probabilistic signal and an external dependency into an authorization rule, and locks out honest users on unusual devices.</span></li>
+<li data-key="c">Ignore it, because only user authentication matters.<span class="why">Then there was no reason to collect it. It is useful evidence about automated abuse.</span></li>
+<li data-key="d">Revoke all of Dana’s sessions and tokens immediately.<span class="why">A device verdict is not evidence that Dana’s credentials were stolen. Revocation is an incident response step.</span></li>
+</ol>
+</div>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="authorization-code-pkce"></x-ref>: the full protocol trace and the code interception that PKCE stops.</li>
+<li><x-ref to="callback-security"></x-ref>: exact redirect URI matching, state and the <code>iss</code> parameter the app checks.</li>
+<li><x-ref to="spa-bff-server-rendered"></x-ref>: the other public client, JavaScript in a browser, and why WorkSphere’s web app is not one.</li>
+<li><x-ref to="refresh-and-revocation"></x-ref>: rotation and reuse detection, which make the single-flight refresh essential.</li>
+<li><x-ref to="sender-constrained-tokens"></x-ref>: DPoP with a hardware-held key, the answer to tokens copied off a device.</li>
+<li><x-ref to="credential-compromise"></x-ref>: the incident that starts with a token in a debug log.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>A native app is a public client: it cannot keep a secret, and a secret bundled in the binary must not be treated as one.</li>
+<li>Sign-in happens in an external user-agent (the system browser or an in-app browser tab), never in a webview the app controls.</li>
+<li>PKCE stops a thief with someone else’s code. Only a redirect the OS routes to the verified app stops an app that starts its own flow; prefer claimed HTTPS links, and loopback on desktop.</li>
+<li>Store the refresh token in the Keychain or with a Keystore key, ThisDeviceOnly and out of backups; keep access tokens in memory; discard ID tokens; never log token values.</li>
+<li>Platform storage does not survive root on a live device. Short lifetimes, rotation and sender-constraining limit what a stolen token is worth.</li>
+<li>Refresh on 401 once, through one shared refresh, and retry once; never refresh on 403.</li>
+<li>Attestation describes the app and device, probabilistically. Use it as a risk signal, never as user identity or a sole authorization rule.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>PKCE is enforced for <code>ws-mobile</code>. Why does the redirect URI still need to be a claimed HTTPS link rather than a private-use scheme?</summary><p>PKCE binds the code to whoever made the authorization request. A malicious app can make its own request with WorkSphere’s public <code>client_id</code> and its own verifier; if the redirect goes to a scheme it also registered, it receives a code it can legitimately redeem. A claimed HTTPS link is delivered only to the app verified for the domain, so a flow Eve starts ends in WorkSphere’s app, which discards it.</p></details>
+<details><summary>Why is a webview forbidden even for WorkSphere’s own app, which would never steal Dana’s password?</summary><p>Because the property that matters is what the page’s host can do, not what it intends. The app would hold the user’s full credential and the identity provider’s cookies, more than it needs; users would be trained to type passwords without an address bar; and the browser’s sign-in state, password manager and passkeys would be unavailable. RFC 8252 says MUST NOT for all native apps.</p></details>
+<details><summary>A tester restores Dana’s encrypted iPhone backup to a new phone and opens WorkSphere. What should happen, and why?</summary><p>The app should ask her to sign in. The refresh token was stored with a ThisDeviceOnly accessibility class, which does not migrate to a new device. A credential that silently follows backups would also follow a stolen backup.</p></details>
+<details><summary>Malware with root access runs on Dana’s phone. Which of the shipped controls still help, and how?</summary><p>Platform storage does not stop malware from using the token on the live device. What still helps: the access token expires in 15 minutes, revoking the refresh token at the identity provider stops refresh, and in Part V rotation detects a second user of the refresh token, and DPoP with a non-exportable key makes a copied token useless on another machine. Detection of the compromised device is a signal, not a guarantee.</p></details>
+<details><summary>Why does the app refresh on 401 but not on 403?</summary><p>A 401 means the API did not accept the credential, which a new access token may fix. A 403 means the credential was accepted and authorization denied the action; a refreshed token describes the same user with the same rights, so the answer would not change. Refreshing on 403 also hides authorization bugs and adds load.</p></details>
+<details><summary>Three screens of the app get a 401 at the same moment. What goes wrong without single-flight refresh, today and after Part V?</summary><p>Today, three refresh requests run where one would do. After refresh tokens start rotating, the second and third requests present a refresh token that the first one already used; the identity provider treats that as reuse, revokes the whole token family, and Dana is signed out by her own app.</p></details>
+<details><summary>Leo suggests using Play Integrity to replace sign-in for “trusted devices”. What is wrong with that?</summary><p>Integrity verdicts say the binary and device look genuine. They say nothing about which person is using them, they can be bypassed on a modified OS, and they depend on an external service. Identity still comes from the user’s authentication at the identity provider.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>William Denniss and John Bradley, <a href="https://www.rfc-editor.org/rfc/rfc8252">RFC 8252: OAuth 2.0 for Native Apps</a> (BCP 212), October 2017. External user-agents (§4, §8.12), redirect options (§7), registration and client authentication (§8.4, §8.5), client impersonation (§8.6).</li>
+<li>Torsten Lodderstedt, John Bradley, Andrey Labunets and Daniel Fett, <a href="https://www.rfc-editor.org/rfc/rfc9700">RFC 9700: Best Current Practice for OAuth 2.0 Security</a>, January 2025. PKCE for public clients and refresh token protection (§2.1.1, §2.2.2, §4.14).</li>
+<li>Michael Jones and Dick Hardt, <a href="https://www.rfc-editor.org/rfc/rfc6750">RFC 6750: The OAuth 2.0 Authorization Framework: Bearer Token Usage</a>, October 2012. The <code>Authorization: Bearer</code> header and <code>invalid_token</code>.</li>
+<li>OWASP, <a href="https://mas.owasp.org/MASVS/05-MASVS-STORAGE/">MASVS-STORAGE</a> and <a href="https://mas.owasp.org/MASTG/best-practices/MASTG-BEST-0050/">MASTG-BEST-0050: Store Data Encrypted in App Sandbox Directory</a>. Checked October 2026, including the deprecation of EncryptedSharedPreferences.</li>
+<li>Apple, <a href="https://developer.apple.com/documentation/authenticationservices/aswebauthenticationsession/callback">ASWebAuthenticationSession.Callback</a> (HTTPS callbacks from iOS 17.4) and <a href="https://developer.apple.com/documentation/security/ksecattraccessiblewhenunlockedthisdeviceonly">Keychain item accessibility</a>. Checked October 2026.</li>
+<li>Android Developers, <a href="https://developer.android.com/privacy-and-security/keystore">Android Keystore system</a> and <a href="https://developer.android.com/training/app-links/verify-android-applinks">Verify Android App Links</a>. Checked October 2026.</li>
+<li>Chrome for Developers, <a href="https://developer.chrome.com/docs/android/custom-tabs/guide-auth-tab">Auth Tab</a>. Available from Chrome 137; checked October 2026.</li>
+<li>Apple, <a href="https://developer.apple.com/documentation/devicecheck/establishing-your-app-s-integrity">Establishing your app’s integrity</a> and <a href="https://developer.apple.com/documentation/devicecheck/assessing-fraud-risk">Assessing fraud risk</a>; Google, <a href="https://developer.android.com/google/play/integrity/overview">Play Integrity API overview</a>. Checked October 2026.</li>
+</ol></section>

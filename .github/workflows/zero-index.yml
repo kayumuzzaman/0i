@@ -1,0 +1,208 @@
+name: Zero Index
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a production Pages deploy part-way through an upload.
+  cancel-in-progress: false
+
+env:
+  UV_LOCKED: "1"
+
+jobs:
+  changes:
+    name: Detect AI Engineering changes
+    runs-on: ubuntu-latest
+    outputs:
+      ai: ${{ steps.filter.outputs.ai }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            ai:
+              - 'projects/ai-engineering/**'
+
+  books:
+    name: Build the three books
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Build System Design
+        working-directory: projects/system-design
+        run: node build.mjs --strict
+      - name: Build SQL and NoSQL
+        working-directory: projects/sql-and-nosql
+        run: node build.mjs --strict
+      - name: Build Behind the Login
+        working-directory: projects/authentication-and-security
+        run: node build.mjs --strict
+
+  ai-tools:
+    name: AI Engineering tools, sync and book checks
+    needs: changes
+    if: needs.changes.outputs.ai == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: projects/ai-engineering
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.7"
+          python-version: "3.13"
+      - run: make test-tools
+      - run: make sync-check
+      - run: make check
+
+  ai-ts:
+    name: AI Engineering TypeScript labs
+    needs: changes
+    if: needs.changes.outputs.ai == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: projects/ai-engineering/code/ts
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.18.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test
+      # every exercise, lab, project and capstone version v0-v7 against its reference solution
+      - run: make -C ../.. test-solutions-ts
+
+  ai-py:
+    name: AI Engineering Python labs
+    needs: changes
+    if: needs.changes.outputs.ai == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: projects/ai-engineering/code/py
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.7"
+          python-version: "3.13"
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run pyright
+      - run: uv run pytest -q
+      # every exercise, lab, project and capstone version v0-v7 against its reference solution
+      - run: make -C ../.. test-solutions-py
+      # Kestrel starter data is intact and current; needs no Docker, database or model
+      - run: uv sync --locked --project ../../tools
+      - run: make -C ../.. seed-check
+
+  ai-site:
+    name: AI Engineering browser tests (Chromium, Firefox, WebKit)
+    needs: changes
+    if: needs.changes.outputs.ai == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        # playwright.config.ts serves projects/ and loads pages from /ai-engineering/
+        working-directory: projects/ai-engineering/tools/site-tests
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.7"
+          python-version: "3.13"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.18.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium firefox webkit
+      - run: uv run --project ../../tools python ../../tools/book.py sync --check
+      - run: pnpm test
+
+  site:
+    name: Build and check the site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.18.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - run: node scripts/build-site.mjs && node scripts/check-site.mjs
+      - run: node scripts/contrast.mjs
+      # offline.mjs uses the Playwright install from the AI site tests.
+      - run: pnpm install --frozen-lockfile
+        working-directory: projects/ai-engineering/tools/site-tests
+      - run: pnpm exec playwright install --with-deps chromium
+        working-directory: projects/ai-engineering/tools/site-tests
+      - run: node scripts/offline.mjs
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public/
+
+  deploy:
+    name: Deploy to GitHub Pages
+    # always() so skipped AI Engineering jobs (no changes there) don't block the deploy;
+    # a failed or cancelled job still does.
+    if: >-
+      always() &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.books.result == 'success' && needs.site.result == 'success' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    needs: [books, site, ai-tools, ai-ts, ai-py, ai-site]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+
+  sync-labs:
+    name: Mirror AI Engineering to the labs repository
+    needs: changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.ai == 'true'
+    runs-on: ubuntu-latest
+    env:
+      LABS_PUSH_TOKEN: ${{ secrets.LABS_PUSH_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Split and push the labs subtree
+        run: |
+          if [ -z "$LABS_PUSH_TOKEN" ]; then
+            echo "::notice::LABS_PUSH_TOKEN is empty; skipping the labs mirror sync."
+            exit 0
+          fi
+          git subtree split --prefix=projects/ai-engineering -b labs
+          git push "https://x-access-token:${LABS_PUSH_TOKEN}@github.com/kayumuzzaman/ai-engineering-labs.git" labs:main
