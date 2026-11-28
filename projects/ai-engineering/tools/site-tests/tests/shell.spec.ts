@@ -136,7 +136,8 @@ test("only a real destination is current in the This book list", async ({ page }
     await page.goto(path);
     await expect(current).toHaveCount(0);
   }
-  for (const [path, label] of [["index.html", "Overview"], ["run-the-code.html", "Run the code"],
+  for (const [path, label] of [["index.html", "Overview"], ["about.html", "How to read this book"],
+                                ["run-the-code.html", "Run the code"],
                                 ["map.html", "Map"], ["capstone.html", "Capstone"],
                                 ["appendix/b-glossary.html", "Glossary"]] as const) {
     await page.goto(path);

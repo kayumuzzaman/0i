@@ -1,6 +1,86 @@
 window.SEARCH_DATA = {
  "entries": [
   {
+   "excerpt": "Zero Index / AI Engineering / How to read this book A 43-chapter book with TypeScript and Python code, hands-on labs and a capstone.",
+   "kind": "page",
+   "milestone": "M0",
+   "section": "",
+   "status": "finished",
+   "text": "Zero Index / AI Engineering / How to read this book A 43-chapter book with TypeScript and Python code, hands-on labs and a capstone.",
+   "title": "How to read this book",
+   "url": "about.html"
+  },
+  {
+   "excerpt": "A visual, hands-on path through the roadmap.sh AI Engineer roadmap: how models work, how to call them, retrieval, agents, MCP, evals and shipping. It ends with a real system you build step by step. Every chapter is tagged core, elective...",
+   "kind": "page",
+   "milestone": "M0",
+   "section": "Who this book is for #",
+   "status": "finished",
+   "text": "A visual, hands-on path through the roadmap.sh AI Engineer roadmap: how models work, how to call them, retrieval, agents, MCP, evals and shipping. It ends with a real system you build step by step. Every chapter is tagged core, elective or advanced. Core chapters are the job-ready spine; elective and advanced ones go deep for a specialism you choose, such as app engineer or platform and inference.",
+   "title": "How to read this book",
+   "url": "about.html#who"
+  },
+  {
+   "excerpt": "Start at chapter 1 and follow the parts in order; the Browse by topic cards list every chapter, project and appendix. Part projects. Each project has a brief, requirements, acceptance tests and a reference solution. The prerequisite map...",
+   "kind": "page",
+   "milestone": "M0",
+   "section": "Reading order #",
+   "status": "finished",
+   "text": "Start at chapter 1 and follow the parts in order; the Browse by topic cards list every chapter, project and appendix. Part projects. Each project has a brief, requirements, acceptance tests and a reference solution. The prerequisite map shows how the chapters fit together. The capstone, Lore, a team knowledge copilot, then ties the projects together into one system you can show someone.",
+   "title": "How to read this book",
+   "url": "about.html#order"
+  },
+  {
+   "excerpt": "Every chapter has the same shape. Header. The part, chapter number, title and summary line, with reading time, hours, figures, lab, exercises, the verified date and the chapter's tag. Why it matters. The reason this topic is worth your...",
+   "kind": "page",
+   "milestone": "M0",
+   "section": "Conventions #",
+   "status": "finished",
+   "text": "Every chapter has the same shape. Header. The part, chapter number, title and summary line, with reading time, hours, figures, lab, exercises, the verified date and the chapter's tag. Why it matters. The reason this topic is worth your time, in a few lines. Mental model. One main figure that gives you the shape of the idea before the details. Concepts. Numbered sections with Try it examples, and a LangChain way subsection where an idea is built by hand first. Playground or step-through. An interactive figure, where the chapter has one. Lab. A guided build with checkpoints that opens in Codespaces. Exercises. Warm-up, core and stretch, each with starter code, hints and a reference solution. Failure modes. What you see, the likely cause and the first fix. Check yourself. Three to five quiz questions, each with an explanation. Sources. Every source, with the date it was checked. Previous and next. Links to the chapters on either side. The capstone chapters use a build-log format instead: the goal, the architecture change, the step-by-step changes, the tests, extend-it ideas and sources.",
+   "title": "How to read this book",
+   "url": "about.html#conventions"
+  },
+  {
+   "excerpt": "Choosing a language. TypeScript is the default. The switch in the header changes every code block. Add ?lang=py to a link to set Python. Listening. The Listen button beside a chapter title uses your browser's voice when available; code...",
+   "kind": "page",
+   "milestone": "M0",
+   "section": "Using the site #",
+   "status": "finished",
+   "text": "Choosing a language. TypeScript is the default. The switch in the header changes every code block. Add ?lang=py to a link to set Python. Listening. The Listen button beside a chapter title uses your browser's voice when available; code and interactive controls are not narrated. Working in your own copy. Fork kayumuzzaman/ai-engineering-labs and open your fork in Codespaces (recommended; Chapter 3's Actions lab runs there), or open this book in a Codespace from Zero Index. Codespaces gives you core-hours a month and GB-month of storage free. Save your username in Your workspace so the Open in Codespaces links open your fork. Your progress and the code. The chapters you have opened are saved in this browser; export them from Your workspace. Setup and commands all live in the Run the code guide.",
+   "title": "How to read this book",
+   "url": "about.html#using"
+  },
+  {
+   "excerpt": "Where a chapter's hours chip says “planned, not yet reader-calibrated”, those hours are estimates. Chapters carry a verified date and a “What is verified here?” box that says what was checked and what is teaching data; Inside an LLM has...",
+   "kind": "page",
+   "milestone": "M0",
+   "section": "How far to trust a number #",
+   "status": "finished",
+   "text": "Where a chapter's hours chip says “planned, not yet reader-calibrated”, those hours are estimates. Chapters carry a verified date and a “What is verified here?” box that says what was checked and what is teaching data; Inside an LLM has one. Facts were last checked on 25 Nov 2026. The book's sources are listed in Appendix A. Code is tested by the book's runners: How the tests judge your work explains that the tests import your code and assert what it does.",
+   "title": "How to read this book",
+   "url": "about.html#facts"
+  },
+  {
+   "excerpt": "The roadmap.sh AI Engineer roadmap is the route this book follows. Sources and acknowledgements are listed in Appendix A.",
+   "kind": "page",
+   "milestone": "M0",
+   "section": "Sources and acknowledgements #",
+   "status": "finished",
+   "text": "The roadmap.sh AI Engineer roadmap is the route this book follows. Sources and acknowledgements are listed in Appendix A.",
+   "title": "How to read this book",
+   "url": "about.html#sources"
+  },
+  {
+   "excerpt": "No license has been chosen yet.",
+   "kind": "page",
+   "milestone": "M0",
+   "section": "License #",
+   "status": "finished",
+   "text": "No license has been chosen yet.",
+   "title": "How to read this book",
+   "url": "about.html#license"
+  },
+  {
    "excerpt": "Appendix A · Reference The complete architectural topography of modern AI engineering: how the 43 chapters, 8 part projects, 8 capstone versions, and 8 appendices cross-link to industry standards and official developer roadmaps....",
    "kind": "appendix",
    "milestone": "M14",
@@ -7011,54 +7091,24 @@ window.SEARCH_DATA = {
    "url": "chapters/43-lore-operating-it.html#sources"
   },
   {
-   "excerpt": "Book / November 2026 edition A visual, hands-on path through the roadmap.sh AI Engineer roadmap: how models work, how to call them, retrieval, agents, MCP, evals and shipping. It ends with a real system you build step by step. Start...",
+   "excerpt": "Zero Index / AI Engineering / Book home Index / November 2026Book A book for developers who want to become AI engineers By Kayumuzzaman Robin A visual, hands-on path through the roadmap.sh AI Engineer roadmap: how models work, how to...",
    "kind": "page",
    "milestone": "M0",
    "section": "",
    "status": "finished",
-   "text": "Book / November 2026 edition A visual, hands-on path through the roadmap.sh AI Engineer roadmap: how models work, how to call them, retrieval, agents, MCP, evals and shipping. It ends with a real system you build step by step. Start with Chapter 1",
-   "title": "From zero to AI engineer.",
+   "text": "Zero Index / AI Engineering / Book home Index / November 2026Book A book for developers who want to become AI engineers By Kayumuzzaman Robin A visual, hands-on path through the roadmap.sh AI Engineer roadmap: how models work, how to call them, retrieval, agents, MCP, evals and shipping. It ends with a real system you build step by step. Start at chapter 1How to read this book Browse by topic Full contents → How to use this book has moved to How to read this book. Part IX · The capstone",
+   "title": "From Zero to AI Engineer",
    "url": "index.html"
   },
   {
-   "excerpt": "Choosing a language. TypeScript is the default. The switch in the header changes every code block. Add ?lang=py to a link to set Python. Listening. The Listen button beside a chapter title uses your browser's voice when available; code...",
+   "excerpt": "How to read → The roadmap.sh AI Engineer roadmap, redrawn as the book's route.",
    "kind": "page",
    "milestone": "M0",
-   "section": "How to use this book",
+   "section": "The book as one system",
    "status": "finished",
-   "text": "Choosing a language. TypeScript is the default. The switch in the header changes every code block. Add ?lang=py to a link to set Python. Listening. The Listen button beside a chapter title uses your browser's voice when available; code and interactive controls are not narrated. Working in your own copy. Fork kayumuzzaman/ai-engineering-labs and open your fork in Codespaces (recommended; Chapter 3's Actions lab runs there), or open this book in a Codespace from Zero Index. Codespaces gives you core-hours a month and GB-month of storage free. Save your username in Your workspace so the Open in Codespaces links open your fork. Your progress and the code. The chapters you have opened are saved in this browser; export them from Your workspace. Setup and commands all live in the Run the code guide. No. 00 / How each chapter works",
-   "title": "From zero to AI engineer.",
-   "url": "index.html#how-to-use"
-  },
-  {
-   "excerpt": "Header. The part, chapter number, title and summary line, with reading time, hours, figures, lab, exercises, the verified date and the chapter's tag. Why it matters. The reason this topic is worth your time, in a few lines. Mental...",
-   "kind": "page",
-   "milestone": "M0",
-   "section": "Every chapter has the same shape",
-   "status": "finished",
-   "text": "Header. The part, chapter number, title and summary line, with reading time, hours, figures, lab, exercises, the verified date and the chapter's tag. Why it matters. The reason this topic is worth your time, in a few lines. Mental model. One main figure that gives you the shape of the idea before the details. Concepts. Numbered sections with Try it examples, and a LangChain way subsection where an idea is built by hand first. Playground or step-through. An interactive figure, where the chapter has one. Lab. A guided build with checkpoints that opens in Codespaces. Exercises. Warm-up, core and stretch, each with starter code, hints and a reference solution. Failure modes. What you see, the likely cause and the first fix. Check yourself. Three to five quiz questions, each with an explanation. Sources. Every source, with the date it was checked. Previous and next. Links to the chapters on either side. The capstone chapters use a build-log format instead: the goal, the architecture change, the step-by-step changes, the tests, extend-it ideas and sources. The map",
-   "title": "From zero to AI engineer.",
-   "url": "index.html#anatomy"
-  },
-  {
-   "excerpt": "The roadmap.sh AI Engineer roadmap, redrawn as the book's route. Each card is a part; each chip is a small sample of the topics it teaches. For the full topic-by-topic map, with depth and chapter links, see Appendix A; for the...",
-   "kind": "page",
-   "milestone": "M0",
-   "section": "Where the book teaches each part of the roadmap",
-   "status": "finished",
-   "text": "The roadmap.sh AI Engineer roadmap, redrawn as the book's route. Each card is a part; each chip is a small sample of the topics it teaches. For the full topic-by-topic map, with depth and chapter links, see Appendix A; for the chapter-by-chapter dependencies, see the prerequisite map. Hands-on",
-   "title": "From zero to AI engineer.",
-   "url": "index.html#contents"
-  },
-  {
-   "excerpt": "Each project has a brief, requirements, acceptance tests and a reference solution. Project A · Multi-provider chatbot multi-provider chatbot Project B · Triage pipeline triage pipeline (extraction and classification) Project C · Docs...",
-   "kind": "page",
-   "milestone": "M0",
-   "section": "Part projects",
-   "status": "finished",
-   "text": "Each project has a brief, requirements, acceptance tests and a reference solution. Project A · Multi-provider chatbot multi-provider chatbot Project B · Triage pipeline triage pipeline (extraction and classification) Project C · Docs Q\u0026A with access control docs Q\u0026A with access control, plus a recommender Project D · Deep research agent deep research agent (reasoning, planning, reflection) Project E · Coding agent coding agent (in a sandbox) Project F · Voice assistant voice assistant Project G · Distilling and serving a small model distilling and serving a small model Project H · Taking the chatbot to production taking the chatbot to production Part IX · The capstone",
-   "title": "From zero to AI engineer.",
-   "url": "index.html#projects"
+   "text": "How to read → The roadmap.sh AI Engineer roadmap, redrawn as the book's route.",
+   "title": "From Zero to AI Engineer",
+   "url": "index.html#map-h"
   },
   {
    "excerpt": "Lore is a copilot for the engineering team at Kestrel, a fictional SaaS company. Over eight versions you build it from your own copy: it answers questions with citations, acts through tools, exposes an MCP server, is deployed, and ships...",
@@ -7067,7 +7117,7 @@ window.SEARCH_DATA = {
    "section": "Build a team knowledge copilot",
    "status": "finished",
    "text": "Lore is a copilot for the engineering team at Kestrel, a fictional SaaS company. Over eight versions you build it from your own copy: it answers questions with citations, acts through tools, exposes an MCP server, is deployed, and ships with evals, tracing and guardrails. Lore v0: architecture, sign-in and streaming chat Lore v1: RAG with citations and the first deployment Lore v2: the agent Lore v3: MCP Lore v4: sandbox, screenshots, voice and the ambient job Lore v5: evals and observability Lore v6: guardrails and hardening Lore v7: operating it The last step before you start",
-   "title": "From zero to AI engineer.",
+   "title": "From Zero to AI Engineer",
    "url": "index.html#capstone"
   },
   {
@@ -7077,7 +7127,7 @@ window.SEARCH_DATA = {
    "section": "Your workspace",
    "status": "finished",
    "text": "Three small settings, saved in this browser only: your labs fork, your reading progress and one guide for running every code block.",
-   "title": "From zero to AI engineer.",
+   "title": "From Zero to AI Engineer",
    "url": "index.html#workspace-title"
   },
   {
@@ -7087,7 +7137,7 @@ window.SEARCH_DATA = {
    "section": "Your labs fork",
    "status": "finished",
    "text": "Fork kayumuzzaman/ai-engineering-labs — a mirror of this book's folder — and open your fork in Codespaces (recommended; Chapter 3's Actions lab runs there). Save your GitHub username and every Open in Codespaces link in the book opens your fork instead. See Your labs fork in the guide.",
-   "title": "From zero to AI engineer.",
+   "title": "From Zero to AI Engineer",
    "url": "index.html#fork-title"
   },
   {
@@ -7097,7 +7147,7 @@ window.SEARCH_DATA = {
    "section": "Run the code",
    "status": "finished",
    "text": "Node, Python, Docker, keys, offline fixtures, commands and troubleshooting are all in one place, with no setup repeated in the chapters. Run the code →",
-   "title": "From zero to AI engineer.",
+   "title": "From Zero to AI Engineer",
    "url": "index.html#run-code-title"
   },
   {
@@ -7206,9 +7256,19 @@ window.SEARCH_DATA = {
    "milestone": "M14",
    "section": "Part IX · Capstone",
    "status": "finished",
-   "text": "Each Lore version and the chapters it draws on Version Chapter Builds on Lore v0 Chapter 38 · Lore: chat and RAG Chapter 7 · Calling models: APIs and SDKs, Chapter 13 · Vector databases, Chapter 37 · Agent front ends and channels Lore v1 Chapter 38 · Lore: chat and RAG Chapter 15 · Advanced RAG and document ingestion, Chapter 19 · LangGraph: agents as graphs, Chapter 29 · Evals for LLM apps, Chapter 35 · Deploying and operating AI systems, Lore v0 Lore v2 Chapter 39 · Lore: the agent Chapter 8 · Reasoning models and thinking, Chapter 16 · Tools and function calling, Chapter 17 · Workflows and agent patterns, Chapter 19 · LangGraph: agents as graphs, Chapter 21 · Long-running, background and ambient agents, Chapter 22 · Sandboxes and permissions, Lore v1 Lore v3 Chapter 40 · Lore: MCP and more Chapter 24 · MCP, A2A and agent interoperability, Lore v2 Lore v4 Chapter 40 · Lore: MCP and more Chapter 21 · Long-running, background and ambient agents, Chapter 22 · Sandboxes and permissions, Chapter 25 · Vision, images and video, Chapter 26 · Voice and realtime agents, Lore v3 Lore v5 Chapter 41 · Lore: measured Chapter 29 · Evals for LLM apps, Chapter 30 · Evaluating agents and eval engineering, Chapter 31 · Observability and quality monitoring, Lore v4 Lore v6 Chapter 42 · Lore: safe Chapter 32 · Security for AI systems, Chapter 33 · Privacy, governance and compliance, Chapter 34 · Cost, latency and reliability, Lore v5 Lore v7 Chapter 43 · Lore: operating it Chapter 35 · Deploying and operating AI systems, Chapter 36 · Building AI products, Lore v6",
+   "text": "Each Lore version and the chapters it draws on Version Chapter Builds on Lore v0 Chapter 38 · Lore: chat and RAG Chapter 7 · Calling models: APIs and SDKs, Chapter 13 · Vector databases, Chapter 37 · Agent front ends and channels Lore v1 Chapter 38 · Lore: chat and RAG Chapter 15 · Advanced RAG and document ingestion, Chapter 19 · LangGraph: agents as graphs, Chapter 29 · Evals for LLM apps, Chapter 35 · Deploying and operating AI systems, Lore v0 Lore v2 Chapter 39 · Lore: the agent Chapter 8 · Reasoning models and thinking, Chapter 16 · Tools and function calling, Chapter 17 · Workflows and agent patterns, Chapter 19 · LangGraph: agents as graphs, Chapter 21 · Long-running, background and ambient agents, Chapter 22 · Sandboxes and permissions, Lore v1 Lore v3 Chapter 40 · Lore: MCP and more Chapter 24 · MCP, A2A and agent interoperability, Lore v2 Lore v4 Chapter 40 · Lore: MCP and more Chapter 21 · Long-running, background and ambient agents, Chapter 22 · Sandboxes and permissions, Chapter 25 · Vision, images and video, Chapter 26 · Voice and realtime agents, Lore v3 Lore v5 Chapter 41 · Lore: measured Chapter 29 · Evals for LLM apps, Chapter 30 · Evaluating agents and eval engineering, Chapter 31 · Observability and quality monitoring, Lore v4 Lore v6 Chapter 42 · Lore: safe Chapter 32 · Security for AI systems, Chapter 33 · Privacy, governance and compliance, Chapter 34 · Cost, latency and reliability, Lore v5 Lore v7 Chapter 43 · Lore: operating it Chapter 35 · Deploying and operating AI systems, Chapter 36 · Building AI products, Lore v6 The map",
    "title": "Prerequisite map",
    "url": "map.html#map-cap"
+  },
+  {
+   "excerpt": "Browse by topic → The roadmap.sh AI Engineer roadmap, redrawn as the book's route. Each card is a part; each chip is a small sample of the topics it teaches. For the full topic-by-topic map, with depth and chapter links, see Appendix A;...",
+   "kind": "page",
+   "milestone": "M14",
+   "section": "Where the book teaches each part of the roadmap",
+   "status": "finished",
+   "text": "Browse by topic → The roadmap.sh AI Engineer roadmap, redrawn as the book's route. Each card is a part; each chip is a small sample of the topics it teaches. For the full topic-by-topic map, with depth and chapter links, see Appendix A; for the chapter-by-chapter dependencies, see the prerequisite map.",
+   "title": "Prerequisite map",
+   "url": "map.html#roadmap-h"
   },
   {
    "excerpt": "Part 0 · Orientation You do not need to start by training a model. Start by deciding what a product should do, what evidence would show it works, and which actions must remain under a person's control. This part turns those decisions...",

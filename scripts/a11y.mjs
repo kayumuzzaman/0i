@@ -16,7 +16,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const PUBLIC = path.join(ROOT, 'public');
 const LIST = path.join(ROOT, 'scripts', 'screens.list');
-const SITE_TESTS = path.join(ROOT, 'projects', 'ai-engineering', 'tools', 'site-tests', 'node_modules');
+// Worktrees cut for a single agent may not have the site-tests install. Use
+// the local copy when present, otherwise the NODE_PATH entry CONTRACTS §4 names.
+const LOCAL_SITE_TESTS = path.join(ROOT, 'projects', 'ai-engineering', 'tools', 'site-tests', 'node_modules');
+const NODE_PATH_SITE_TESTS = (process.env.NODE_PATH || '').split(path.delimiter)
+  .map((p) => p.trim()).filter(Boolean)
+  .find((p) => fs.existsSync(path.join(p, '@playwright', 'test', 'index.mjs')));
+const SITE_TESTS = fs.existsSync(path.join(LOCAL_SITE_TESTS, '@playwright', 'test', 'index.mjs'))
+  ? LOCAL_SITE_TESTS : (NODE_PATH_SITE_TESTS || LOCAL_SITE_TESTS);
 const PORT = Number(process.env.ZI_PORT || 8141);
 const PREFIX = '/0i/';
 const THEMES = ['light', 'dark'];

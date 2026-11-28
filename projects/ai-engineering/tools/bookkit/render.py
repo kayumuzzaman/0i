@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 
 from bookkit.facts import Fact, render_fact
@@ -25,7 +25,7 @@ _ROMAN = ("0", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI"
 # The data-ico keys are the ones zi.js recognises for the one-highlight rule.
 _BOOKLINKS = (("overview", "Overview", "index.html"),
               ("contents", "Contents", "index.html#contents"),
-              ("howto", "How to read this book", "index.html#how-to-use"),
+              ("howto", "How to read this book", "about.html"),
               ("run", "Run the code", "run-the-code.html"),
               ("glossary", "Glossary", "appendix/b-glossary.html"),
               ("map", "Map", "map.html"),
@@ -248,9 +248,9 @@ def _header(book: Book, p: str, page_path: str) -> str:
 
 
 def _facts_checked(facts: dict[str, Fact]) -> str:
-    """The latest date on which any registry fact was checked (never invented)."""
+    """Month and year of the latest fact check (the Node books' footer format)."""
     dates = [f.checked for f in facts.values()]
-    return max(dates).strftime("%-d %b %Y") if dates else ""
+    return max(dates).strftime("%B %Y") if dates else ""
 
 
 def _footer(book: Book, p: str, facts: dict[str, Fact]) -> str:
@@ -262,11 +262,113 @@ def _footer(book: Book, p: str, facts: dict[str, Fact]) -> str:
             f'<p class="zi-foot-tagline">Every claim cited, every version stamped.</p></div>\n'
             f'  <p class="zi-foot-facts">{facts_line}'
             f'<a href="{p}appendix/a-roadmap-map.html#sources">Sources and acknowledgements</a>'
-            f' · © 2026 Zero Index</p>\n'
+            f' · © Kayumuzzaman Robin</p>\n'
             f'</footer>')
 
 
-def _home_map(book: Book, roadmap: dict, p: str) -> str:
+def _hours(hours: float) -> str:
+    """Reading time from data/book.json, never an invented figure."""
+    return f"{hours:g} h"
+
+
+def _page_lede(root: Path | None, page_path: str) -> str:
+    """The chapter's authored one-line summary (its `zi-lede`), verbatim."""
+    if root is None:
+        return ""
+    try:
+        html = (Path(root) / page_path).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    match = re.search(r'<p class="zi-lede">(.*?)</p>', html, re.S)
+    if not match:
+        return ""
+    text = unescape(re.sub(r"<[^>]+>", "", match.group(1))).strip()
+    return _e(text)
+
+
+def _book_hours(book: Book) -> tuple[float, float]:
+    """Reading and hands-on hours, separately, straight from data/book.json."""
+    return (sum(c.reading for c in book.chapters),
+            sum(c.hands_on for c in book.chapters))
+
+
+def _home_stats(book: Book) -> str:
+    """Chapter / part counts and reading hours come only from data/book.json."""
+    reading, _ = _book_hours(book)
+    chips = "".join(
+        f'<a class="dchip zi-chip" href="#part-{_e(part.id)}">{_e(part.title)} '
+        f'<span class="n">{sum(1 for c in book.chapters if c.part == part.id)}</span></a>'
+        for part in book.parts)
+    return (f'<p class="statline"><span><b>{len(book.chapters)}</b> chapters</span>'
+            f'<span class="sep">/</span><span><b>{len(book.parts)}</b> parts</span>'
+            f'<span class="sep">/</span><span><b>{reading:g}h</b> of reading</span></p>\n'
+            f'<div class="strip">{chips}</div>')
+
+
+def _home_status(book: Book) -> str:
+    reading, hands_on = _book_hours(book)
+    return (f'<p class="status" id="home-status">All {len(book.chapters)} chapters are published, '
+            f'about {reading:g} hours of reading and {hands_on:g} hours hands-on.</p>')
+
+
+def _home_map(book: Book) -> str:
+    """D2: one compact link per part; every target is a card in Browse by topic."""
+    cards = []
+    for part in book.parts:
+        count = sum(1 for c in book.chapters if c.part == part.id)
+        cards.append(
+            f'<a class="partmap" href="#part-{_e(part.id)}">'
+            f'<span class="part-no zi-chip is-book">Part {_roman(part.number or 0)}</span>'
+            f'<b>{_e(part.title)}</b>'
+            f'<span class="part-count">{count} chapter{"s" if count != 1 else ""}</span></a>')
+    return '<div class="partmap-grid">\n' + "\n".join(cards) + '\n</div>'
+
+
+def _home_toc(book: Book, p: str, root: Path | None) -> str:
+    """The shared home's part cards: chapter rows, part projects, appendices."""
+    sections = []
+    for part in book.parts:
+        rows = []
+        for chapter in (c for c in book.chapters if c.part == part.id):
+            summary = _page_lede(root, chapter.path)
+            summary_html = f'<span class="sum">{summary}</span>' if summary else ""
+            rows.append(
+                f'<li data-slug="{_e(chapter.id)}"><a href="{p}{_e(chapter.path)}">'
+                f'<span class="num">{chapter.number}</span>'
+                f'<span class="what"><span class="title">{_e(chapter.title)}</span>{summary_html}</span>'
+                f'<span class="state" data-minutes="{_e(_hours(chapter.hours))}">{_e(_hours(chapter.hours))}</span>'
+                f'</a></li>')
+        for project in (x for x in book.projects if x.part == part.id):
+            kind = f'<span class="sum">{_e(project.summary)}</span>' if project.summary else ""
+            rows.append(
+                f'<li data-slug="{_e(project.id)}"><a href="{p}{_e(project.path)}">'
+                f'<span class="num">Project {_e(project.letter) if project.letter else ""}</span>'
+                f'<span class="what"><span class="title">{_e(project.title)}</span>{kind}</span>'
+                f'<span class="state">{_e(_hours(project.hours))}</span></a></li>')
+        count = sum(1 for c in book.chapters if c.part == part.id)
+        sections.append(
+            f'<section class="part zi-panel" id="part-{_e(part.id)}">\n'
+            f'<div class="part-head"><h2><span class="part-no zi-chip is-book">Part '
+            f'{_roman(part.number or 0)}</span>{_e(part.title)}</h2>'
+            f'<span class="part-count">{count} of {count} published</span></div>\n'
+            f'<ol class="chapters">\n' + "\n".join(rows) + '\n</ol>\n</section>')
+    # The appendices follow Part IX in the same row style.
+    appendix_rows = "\n".join(
+        f'<li data-slug="{_e(a.id)}"><a href="{p}{_e(a.path)}">'
+        f'<span class="num">Appendix {_e(a.letter) if a.letter else ""}</span>'
+        f'<span class="what"><span class="title">{_e(a.title)}</span></span>'
+        f'<span class="state">Reference</span></a></li>'
+        for a in book.appendices)
+    sections.append(
+        '<section class="part zi-panel" id="part-appendices">\n'
+        '<div class="part-head"><h2><span class="part-no zi-chip is-book">Appendices</span></h2>'
+        f'<span class="part-count">{len(book.appendices)} of {len(book.appendices)} published</span></div>\n'
+        f'<ol class="chapters">\n{appendix_rows}\n</ol>\n</section>')
+    return "\n".join(sections)
+
+
+def _roadmap_grid(book: Book, roadmap: dict, p: str) -> str:
+    """The detailed topic grid, moved from the home to map.html (D2)."""
     cards = []
     for part in book.parts:
         chapters = [c for c in book.chapters if c.part == part.id]
@@ -404,8 +506,16 @@ def render_region(book: Book, roadmap: dict, facts: dict[str, Fact], page_path: 
             return render_robots(book, page_path)
         case "status-banner":
             return render_status_banner(book, page_path)
+        case "home-stats":
+            return _home_stats(book)
+        case "home-status":
+            return _home_status(book)
         case "home-map":
-            return _home_map(book, roadmap, p)
+            return _home_map(book)
+        case "home-toc":
+            return _home_toc(book, p, root)
+        case "roadmap-grid":
+            return _roadmap_grid(book, roadmap, p)
         case "chapter-topics":
             return _chapter_topics(book, roadmap, page_path, root=root)
         case "fact":

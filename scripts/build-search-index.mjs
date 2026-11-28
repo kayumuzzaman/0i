@@ -257,14 +257,35 @@ function nodeParts(book) {
 
 function aiParts() {
   const html = read('ai-engineering/index.html');
-  const re = /<article class="part-card" data-part="(p\d+)">\s*<p class="part-num">([^<]+)<\/p>\s*<h3><a href="([^"]+)">([^<]+)<\/a><\/h3>\s*<ol class="part-chapters">([\s\S]*?)<\/ol>/g;
   const labelByPath = {}, labelByChapter = {};
   let m;
+  // Pre-R2 AI home: part-card articles with a part-chapters list.
+  const re = /<article class="part-card" data-part="(p\d+)">\s*<p class="part-num">([^<]+)<\/p>\s*<h3><a href="([^"]+)">([^<]+)<\/a><\/h3>\s*<ol class="part-chapters">([\s\S]*?)<\/ol>/g;
+  let legacy = 0;
   while ((m = re.exec(html))) {
+    legacy += 1;
     const label = `${m[2].trim()} · ${text(m[4])}`;
     labelByPath[m[3]] = label;
     for (const cm of m[5].matchAll(/href="(chapters\/[^"]+)">(\d+)\s*·/g)) {
       labelByChapter[cm[1]] = label;
+    }
+  }
+  // R2 moves the AI home into the shared (Node) home format: part sections
+  // carry a part-no chip and an <ol class="chapters"> of chapter rows. Read
+  // that too, so chapter crumbs keep their part label after the rewrite.
+  if (!legacy) {
+    const secRe = /<section class="part zi-panel" id="part-([\w-]+)">([\s\S]*?)<\/section>/g;
+    while ((m = secRe.exec(html))) {
+      const head = (m[2].match(/<h2>([\s\S]*?)<\/h2>/) || [])[1] || '';
+      const num = text((head.match(/<span class="part-no[^"]*">([^<]+)<\/span>/) || [])[1] || '').trim();
+      const title = text(head.replace(/<span class="part-no[^"]*">[^<]*<\/span>/, '')).trim();
+      const label = [num, title].filter(Boolean).join(' · ');
+      if (!label) continue;
+      labelByPath[`index.html#part-${m[1]}`] = label;
+      const list = (m[2].match(/<ol class="chapters">([\s\S]*?)<\/ol>/) || [])[1] || '';
+      for (const cm of list.matchAll(/href="([^"]*chapters\/[^"]+\.html)"/g)) {
+        labelByChapter[cm[1]] = label;
+      }
     }
   }
   return { labelByPath, labelByChapter };

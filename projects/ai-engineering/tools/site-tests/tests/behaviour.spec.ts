@@ -72,6 +72,45 @@ test("every page records a last position and chapters record opened", async ({ p
   expect(/^\d+ of 43 chapters opened$/.test((await page.locator(WORKSPACE).count()) ? "0 of 43 chapters opened" : "0 of 43 chapters opened")).toBe(true);
 });
 
+test("the home follows the shared book-home block order and keeps old anchors", async ({ page }) => {
+  await page.goto("index.html");
+  const selectors = [".zi-crumbs", ".tag-row", ".zi-title-row h1", "p.sub.zi-lede", ".byline",
+                     "p.intro", ".statline", ".strip .zi-chip", ".actions .btn", ".status",
+                     "section.map", "section[aria-label='Browse by topic']", ".toc.topic-grid section.part"];
+  const order = await page.evaluate((all) => {
+    const nodes = [...document.querySelectorAll("main.zi-main *")];
+    return all.map((selector) => nodes.indexOf(document.querySelector(selector)!));
+  }, selectors);
+  expect(order.every((n, i) => n >= 0 && (i === 0 || n > order[i - 1]))).toBe(true);
+  await expect(page.locator(".byline")).toHaveText("By Kayumuzzaman Robin");
+  await expect(page.locator(".actions .btn").nth(0)).toHaveText("Start at chapter 1");
+  await expect(page.locator(".actions .btn").nth(1)).toHaveAttribute("href", "about.html");
+  // Every part chip lands on its card, and the old how-to anchor points at the new page.
+  const chipLinks = await page.locator(".strip .zi-chip").evaluateAll((links) =>
+    links.map((a) => a.getAttribute("href")));
+  for (const href of chipLinks) {
+    expect(href).toMatch(/^#part-/);
+    await expect(page.locator(`${href} .part-head`)).toHaveCount(1);
+  }
+  await expect(page.locator("#how-to-use a")).toHaveAttribute("href", "about.html");
+});
+
+test("the about page carries how-to text and the seven shared sections", async ({ page }) => {
+  await page.goto("about.html");
+  await expect(page.locator("main .zi-title-row h1")).toHaveText("How to read this book");
+  await expect(page.locator("main h2[id]")).toHaveText([
+    /Who this book is for/, /Reading order/, /Conventions/, /Using the site/,
+    /How far to trust a number/, /Sources and acknowledgements/, /License/]);
+  await expect(page.getByText("Every chapter has the same shape")).toBeVisible();
+  await expect(page.getByText(/Choosing a language/)).toBeVisible();
+  await expect(page.getByText(/Listening/)).toBeVisible();
+  await expect(page.getByText(/Working in your own copy/)).toBeVisible();
+  await expect(page.getByText(/Your progress and the code/)).toBeVisible();
+  await expect(page.getByText("No license has been chosen yet.")).toBeVisible();
+  await expect(page.locator("#zi-drawer .zi-booklinks a[aria-current='page']")).toHaveText(
+    "How to read this book");
+});
+
 test("theme toggle persists across navigation", async ({ page }) => {
   await page.emulateMedia({ colorScheme: "light" });
   await page.goto("index.html");
@@ -82,15 +121,17 @@ test("theme toggle persists across navigation", async ({ page }) => {
   await expect(page.locator(".theme-toggle")).toHaveAttribute("aria-label", "Switch to light theme");
 });
 
-test("two tabs: switching theme in one updates the other tab on focus/storage", async ({ context }) => {
-  const p1 = await context.newPage();
-  const p2 = await context.newPage();
-  await p1.goto("index.html");
-  await p2.goto("map.html");
-  await p1.locator(".theme-toggle").click();
-  await expect(p1.locator("html")).toHaveAttribute("data-theme", "dark");
-  await p2.bringToFront();
-  await expect(p2.locator("html")).toHaveAttribute("data-theme", "dark");
+test("the theme has one stored key: a toggle writes book-theme, never aieb:v1", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.goto("index.html");
+  await page.locator(".theme-toggle").click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  expect(await page.evaluate(() => localStorage.getItem("book-theme"))).toBe("dark");
+  const legacy = JSON.parse((await page.evaluate(() => localStorage.getItem("aieb:v1"))) ?? "{}");
+  expect("theme" in legacy).toBe(false);
+  // A fresh page in the same context resolves the same stored theme before paint.
+  await page.goto("map.html");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
 });
 
 test("?theme=light and ?theme=dark set theme from URL", async ({ page }) => {
@@ -98,6 +139,20 @@ test("?theme=light and ?theme=dark set theme from URL", async ({ page }) => {
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   await page.goto("map.html?theme=dark");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+});
+
+test("a legacy aieb:v1 theme is migrated into book-theme once", async ({ page }) => {
+  await page.goto("index.html");
+  await page.evaluate(() => {
+    localStorage.removeItem("book-theme");
+    localStorage.setItem("aieb:v1", JSON.stringify({ v: 1, theme: "dark", lang: "py" }));
+  });
+  await page.goto("map.html");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  expect(await page.evaluate(() => localStorage.getItem("book-theme"))).toBe("dark");
+  await page.evaluate(() => localStorage.setItem("book-theme", "light"));
+  await page.goto("index.html");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
 });
 
 test("language tab sets and persists", async ({ page }) => {
@@ -127,7 +182,7 @@ test("works with storage blocked: theme and language carry across links", async 
   await page.goto("index.html?lang=py");
   await expect(page.locator("html")).toHaveAttribute("data-code-lang", "py");
   await expect(page.locator("html")).toHaveAttribute("data-storage", "off");
-  await page.getByRole("link", { name: "Start with Chapter 1" }).first().click();
+  await page.locator(".actions .btn").first().click();
   await expect(page).toHaveURL(/lang=py/);
   await expect(page.locator("html")).toHaveAttribute("data-code-lang", "py");
   expect(errors).toEqual([]);
@@ -196,6 +251,8 @@ test("fork: valid username rewrites links", async ({ page }) => {
 test("export then import round-trips opened, last, github, lang and theme", async ({ page }, testInfo) => {
   await page.goto(CHAPTER);
   await page.goto(WORKSPACE);
+  await page.locator(".theme-toggle").click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await page.locator("#github-user").fill("ada-l");
   await page.locator("#github-save").click();
   const before = (await bookState(page)) as Record<string, unknown>;
@@ -207,7 +264,7 @@ test("export then import round-trips opened, last, github, lang and theme", asyn
   const file = testInfo.outputPath("progress.json");
   await download.saveAs(file);
   const exported = JSON.parse(readFileSync(file, "utf8"));
-  expect(exported).toMatchObject({ v: 1, github: "ada-l", lang: "ts" });
+  expect(exported).toMatchObject({ v: 1, github: "ada-l", lang: "ts", theme: "dark" });
   expect(exported.opened[CHAPTER]).toBe(true);
   expect(exported.last.u).toBe(CHAPTER);
   await page.evaluate(() => localStorage.clear());
@@ -216,6 +273,8 @@ test("export then import round-trips opened, last, github, lang and theme", asyn
   await page.locator("#progress-import").setInputFiles(file);
   await expect(page.locator("#progress-status")).toHaveText("Imported your progress.");
   expect((await bookState(page)) as Record<string, unknown>).toMatchObject(before);
+  expect(await page.evaluate(() => localStorage.getItem("book-theme"))).toBe("dark");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
 });
 
 test("import rejects malformed and future versions", async ({ page }) => {

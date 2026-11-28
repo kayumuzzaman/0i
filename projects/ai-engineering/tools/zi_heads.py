@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""Add the shared Field Notebook layer to the AI Engineering page heads.
+"""Keep the AI Engineering page heads in step with the shared shell.
 
 Page heads are not sync regions (only the marked regions are), so they cannot be
-updated by ``make sync``. Run this once after a layout change; it is safe to run
-again. It edits:
+updated by ``make sync``. Run this after a head change; it is safe to run again.
+It edits:
 
 * ``tools/templates/page.html`` (the source for future pages), and
-* every published page: ``index.html``, ``map.html``, ``capstone.html``,
-  ``run-the-code.html`` and the pages under ``chapters/``, ``parts/``,
-  ``appendix/`` and ``projects/``.
+* every published page: ``index.html``, ``about.html``, ``map.html``,
+  ``capstone.html``, ``run-the-code.html`` and the pages under ``chapters/``,
+  ``parts/``, ``appendix/`` and ``projects/``.
 
 For each file it
 
-* sets ``data-book``, ``data-zi-book`` and ``data-theme-store`` on <html>, plus
-  ``data-zi-root`` (``../`` on book-root pages, ``../../`` on chapters), which
-  the NAV3 shared bar and palette read;
+* sets ``data-book``, ``data-zi-book``, ``data-theme-url`` and
+  ``data-theme-store`` on <html>, plus ``data-zi-root`` (``../`` on book-root
+  pages, ``../../`` on chapters), which the NAV3 shared bar and palette read.
+  ``data-theme-write`` is obsolete and removed;
+* pastes the one shared NAV6 theme snippet (SHELL.md §Theme) immediately after
+  the viewport meta and before every stylesheet, replacing the old local
+  ``aieb:v1`` bootstrap. Nothing writes ``aieb:v1`` any more;
 * links fonts.css, tokens.css, base.css and components.css, preloads the two
   400-weight fonts, and defers zi.js and palette.js (palette.css is injected by
   palette.js on first open), before ``assets/css/book.css``.
-
-The existing ``aieb:v1`` theme bootstrap script is left untouched: it still
-sets the theme before first paint. zi.js takes over the toggle afterwards and
-writes the theme back into ``aieb:v1`` (see ``data-theme-store``).
 """
 
 from __future__ import annotations
@@ -31,8 +31,32 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PUBLISHED = ("index.html", "map.html", "capstone.html", "run-the-code.html")
+PUBLISHED = ("index.html", "about.html", "map.html", "capstone.html", "run-the-code.html")
 FOLDERS = ("chapters", "parts", "appendix", "projects")
+
+# The one start-up snippet from shared/SHELL.md §Theme. Byte-for-byte the same
+# string every page uses; source order: ?theme= (AI), book-theme, legacy
+# aieb:v1 (copied into book-theme once), then the system preference.
+THEME_SNIPPET = (
+    '<script>(function(){var d=document.documentElement,t=null,'
+    'm=/[?&]theme=(light|dark)(?:&|$)/.exec(location.search);'
+    "if(d.getAttribute('data-theme-url')==='1'&&m)t=m[1];"
+    "if(t!=='light'&&t!=='dark'){try{t=localStorage.getItem('book-theme')}catch(e){}}"
+    "if(t!=='light'&&t!=='dark'&&d.getAttribute('data-theme-store')==='aieb')"
+    "{try{var s=JSON.parse(localStorage.getItem('aieb:v1')||'{}');"
+    "if(s&&(s.theme==='light'||s.theme==='dark')){t=s.theme;"
+    "try{localStorage.setItem('book-theme',t)}catch(e){}}}catch(e){}}"
+    "if(t==='light'||t==='dark')d.setAttribute('data-theme',t)})();</script>"
+)
+# string.Template (tools/templates/page.html) needs a doubled dollar sign in
+# the regex; the published pages carry the snippet verbatim.
+TEMPLATE_SNIPPET = THEME_SNIPPET.replace("$", "$$")
+
+OLD_THEME_SCRIPT = re.compile(
+    r'\n?<script>\s*\(function\(\)\{try\{var s=JSON\.parse\(localStorage\.getItem\("aieb:v1"\).*?</script>',
+    re.S,
+)
+VIEWPORT = re.compile(r'(<meta name="viewport"[^>]*>\n)')
 
 FONT_LINK = re.compile(
     r'<link rel="stylesheet" href="(?P<prefix>[^"]*)\.\./shared/fonts\.css">'
@@ -63,8 +87,10 @@ def update(text: str) -> tuple[str, bool]:
         additions = ""
         wanted = (
             ("data-book", "ai-engineering"),
+            # NAV6 R1: ?theme= is a preview on AI pages; the legacy state is a
+            # read-once fallback. Neither is written to any more.
+            ("data-theme-url", "1"),
             ("data-theme-store", "aieb"),
-            ("data-theme-write", "external"),
             # NAV3: the shared bar and palette read these two from <html>.
             ("data-zi-book", "ai-engineering"),
             ("data-zi-root", prefix + "../"),
@@ -72,11 +98,26 @@ def update(text: str) -> tuple[str, bool]:
         for name, value in wanted:
             if f"{name}=" not in attrs:
                 additions += f' {name}="{value}"'
+        obsolete = re.sub(r'\s+data-theme-write="[^"]*"', "", attrs)
+        if obsolete != attrs:
+            changed = True
+            attrs = obsolete
         if additions:
             changed = True
         return f"<html{attrs}{additions}>"
 
     text = HTML_OPEN.sub(html_sub, text, count=1)
+
+    # R1: retire the local bootstrap and paste the one shared snippet before
+    # the first stylesheet, so the theme is settled before CSS paints.
+    old, n_old = OLD_THEME_SCRIPT.subn("", text, count=1)
+    if n_old:
+        changed = True
+        text = old
+    if THEME_SNIPPET not in text and TEMPLATE_SNIPPET not in text:
+        snippet = TEMPLATE_SNIPPET if "$title" in text else THEME_SNIPPET
+        text, n = VIEWPORT.subn(lambda m: m.group(1) + snippet + "\n", text, count=1)
+        changed = changed or bool(n)
 
     if "../shared/tokens.css" not in text:
         def link_sub(match: re.Match[str]) -> str:

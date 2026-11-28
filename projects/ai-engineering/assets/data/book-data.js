@@ -49,6 +49,12 @@ window.BOOK_DATA = {
    "path": "appendix/h-careers-and-next-steps.html",
    "title": "Careers and where to go next"
   },
+  "about": {
+   "hours": 0.0,
+   "kind": "page",
+   "path": "about.html",
+   "title": "How to read this book"
+  },
   "c1": {
    "hours": 2.5,
    "kind": "chapter",
@@ -489,6 +495,7 @@ window.BOOK_DATA = {
   }
  },
  "pages": [
+  "about.html",
   "appendix/a-roadmap-map.html",
   "appendix/b-glossary.html",
   "appendix/c-cheat-sheets.html",

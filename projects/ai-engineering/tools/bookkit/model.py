@@ -51,6 +51,13 @@ class Item:
     tag: str | None
     part: str | None
     number: int | None
+    # Project-only: the letter (A-H) and the one-line kind from the book home.
+    letter: str = ""
+    summary: str = ""
+    # Chapter-only: the two halves of `hours` (reading + hands-on), kept apart
+    # so the home can report both figures from data rather than their sum.
+    reading: float = 0.0
+    hands_on: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -169,12 +176,13 @@ def _build(d: dict) -> Book:
     chapters = tuple(
         Item(c["id"], "chapter", c["title"], c["slug"], f"chapters/{c['slug']}.html", c["milestone"], c["status"],
              tuple(c["requires"]), Hours(c["hours"]["reading"], c["hours"]["handsOn"]).total, c["tag"], c["part"],
-             c["number"])
+             c["number"], reading=float(c["hours"]["reading"]), hands_on=float(c["hours"]["handsOn"]))
         for c in d["chapters"]
     )
     projects = tuple(
         Item(p["id"], "project", p["title"], p["slug"], f"projects/{p['slug']}.html", p["milestone"], p["status"],
-             tuple(p["requires"]), float(p["hours"]), None, p["part"], None)
+             tuple(p["requires"]), float(p["hours"]), None, p["part"], None,
+             p.get("letter", ""), p.get("kind", ""))
         for p in d["projects"]
     )
     chapter_path = {c.id: c.path for c in chapters}
@@ -186,7 +194,7 @@ def _build(d: dict) -> Book:
     )
     appendices = tuple(
         Item(a["id"], "appendix", a["title"], a["slug"], f"appendix/{a['slug']}.html", a["milestone"], a["status"],
-             (), float(a["hours"]), None, None, None)
+             (), float(a["hours"]), None, None, None, letter=a.get("letter", ""))
         for a in d["appendices"]
     )
     pages = tuple(

@@ -12,6 +12,11 @@ Read this before emitting a page. A complete working copy of each piece is in
 (book home, with `#contents` and `#how-to-use`). Both use only `shared/` CSS
 and `shared/zi.js`.
 
+> **NAV6 (R1 / I5):** every generator now pastes the one theme start-up snippet
+> from §"NAV5 — shell v3 → Theme (R1 / I5)" in `<head>`, and `zi.js` writes only
+> `book-theme`. NAV6 also adds the built-site cross-book theme test and the
+> "homes look the same" check (I4) to `check-shell.cjs`.
+
 > **NAV5 supersedes NAV4.** The "NAV5 — shell v3" section below is the contract
 > for every generator. Later NAV4 sections are kept as the record of the shell
 > v2 design (components, chips, letter bar, On this page, sources, pager,
@@ -140,6 +145,86 @@ button switches **to** — a moon in light, a sun in dark — updates the label 
 with no box in every book. The search pill and its label remain owned by
 `shared/search/palette.js`.
 
+### Theme (R1 / I5) — the one start-up snippet
+
+Every page — site home, 404, all five books and every AI page — pastes the
+**same** snippet in `<head>` **before every stylesheet**, so the theme is set
+before CSS paints and there is no flash. There are no other theme start-up
+scripts and no page-local theme storage.
+
+Source order, first match wins:
+
+1. `?theme=light|dark` — **AI pages only**: set `data-theme-url="1"` on `<html>`.
+   A preview override; it is not persisted.
+2. `localStorage['book-theme']` — the one stored setting on every page.
+3. Legacy AI reader state — **AI pages only**: set `data-theme-store="aieb"` on
+   `<html>`. If `book-theme` is empty and `aieb:v1` has a valid `.theme`, copy
+   it into `book-theme` once and use it. This is the only write to the legacy
+   key's value's destination: `book-theme`; `aieb:v1` itself is never written.
+4. No valid value: leave `data-theme` **unset**, so CSS follows
+   `prefers-color-scheme`. Nothing writes a default choice.
+
+`zi.js` never overrides the snippet and never reads or writes `aieb:v1`. Its
+`ZI.setTheme()` writes only `book-theme`, flips `data-theme` and emits
+`zi:themechange`; the theme button shows the icon of the theme it switches to
+(§"One bar and theme icon"). Export/import carries the theme only through
+`book-theme`. A legacy `aieb:v1` value left over from the old AI book is
+harmless once `book-theme` exists.
+
+Paste this exact minified `<script>` immediately after the viewport `<meta>`
+and before the first `<link rel="stylesheet">`:
+
+```html
+<script>(function(){var d=document.documentElement,t=null,m=/[?&]theme=(light|dark)(?:&|$)/.exec(location.search);if(d.getAttribute('data-theme-url')==='1'&&m)t=m[1];if(t!=='light'&&t!=='dark'){try{t=localStorage.getItem('book-theme')}catch(e){}}if(t!=='light'&&t!=='dark'&&d.getAttribute('data-theme-store')==='aieb'){try{var s=JSON.parse(localStorage.getItem('aieb:v1')||'{}');if(s&&(s.theme==='light'||s.theme==='dark')){t=s.theme;try{localStorage.setItem('book-theme',t)}catch(e){}}}catch(e){}}if(t==='light'||t==='dark')d.setAttribute('data-theme',t)})();</script>
+```
+
+Readable form of the same code (for comments and review, never pasted twice):
+
+```html
+<script>
+(function () {
+  var root = document.documentElement;
+  var theme = null;
+  var match = /[?&]theme=(light|dark)(?:&|$)/.exec(location.search);
+
+  // AI pages only: an explicit ?theme= wins, but is only a preview.
+  if (root.getAttribute('data-theme-url') === '1' && match) theme = match[1];
+
+  // The one stored setting, read by every page.
+  if (theme !== 'light' && theme !== 'dark') {
+    try { theme = localStorage.getItem('book-theme'); } catch (e) { /* storage disabled */ }
+  }
+
+  // AI pages only: migrate a legacy aieb:v1 theme exactly once.
+  if (theme !== 'light' && theme !== 'dark' && root.getAttribute('data-theme-store') === 'aieb') {
+    try {
+      var state = JSON.parse(localStorage.getItem('aieb:v1') || '{}');
+      if (state && (state.theme === 'light' || state.theme === 'dark')) {
+        theme = state.theme;
+        try { localStorage.setItem('book-theme', theme); } catch (e) { /* storage disabled */ }
+      }
+    } catch (e) { /* invalid or unavailable legacy state */ }
+  }
+
+  // No choice yet: data-theme stays unset and CSS follows the system.
+  if (theme === 'light' || theme === 'dark') root.setAttribute('data-theme', theme);
+})();
+</script>
+```
+
+Per generator:
+
+| Page | `<html>` attributes | Snippet |
+|---|---|---|
+| Site home, 404, URL to Pixels | none for theme | the minified snippet verbatim |
+| Node book pages | none for theme | the minified snippet verbatim (replaces `THEME_BOOT`) |
+| AI book pages | `data-theme-url="1" data-theme-store="aieb"` | the minified snippet verbatim (replaces the inline `?theme=` / `aieb:v1` script) |
+
+Retire `data-theme-write="external"`: no page owns a theme write any more. In
+`book.js`, drop the theme field from the validated state and remove its
+`zi:themechange` persistence and `applyTheme()` — `zi.js` and the snippet are
+the only theme owners.
+
 ### Codespaces icon (D3)
 
 The AI bar button moves into the menu's "This book" group as the last item. Its
@@ -168,12 +253,23 @@ scroll at 360/390/768/1280/1440/1600, and no console errors. It writes 16
 screenshots to `$ZI_SHELL_OUT` (default: a `zi-check-shell` folder in the system temp directory)
 (closed and menu-open at 1440 and 390, light and dark, for both fixtures).
 
+NAV6 adds two checks over a built `public/` site (§Theme and the I4 home-format
+rule): a cross-book theme matrix — toggle on each of the site home, 404, AI
+home and chapter, the three Node homes and chapters, and URL to Pixels, then
+load every other page and require the same `data-theme`, including the stale
+`aieb:v1.theme=dark` + `book-theme=light` case and `?theme=` on AI — and a
+"book homes look the same" DOM-order check over the SD, SQL, BtL and AI homes.
+They report `FAIL` clearly until generators adopt the snippet and the shared
+home markup in phase B. `ZI_PORT=<8600-8609> node scripts/check-shell.cjs
+--fixtures-only` skips those built-site checks so the fixture suite can pass on
+its own.
+
 ## 1. Files SHELL owns
 
 | File | What it provides |
 |---|---|
 | `shared/components.css` | `.zi-shell`, `.zi-side*`, `.zi-main`, `.zi-chead`, `.zi-title-row`, `.zi-chip` (one design, `.is-book` accent), `.zi-letterbar` (one glossary bar), `.zi-listen`, `.zi-onpage`, `.zi-topic-*`, `.zi-sources`, `.zi-pager*`, `.zi-foot-top/-brand/-tagline/-facts`, floating `button.zi-totop`. The old NAV3 footer-link styling for `.zi-totop` was removed. |
-| `shared/zi.js` | Injects and wires one floating back-to-top on every page that loads it; sets exactly one current item **per `.zi-booklinks` group**; keeps the menu's one scroll row with an opaque position strip; reveals the current chapter when the menu opens; swaps the theme button to the target theme's icon. It does **not** open, close or remember `details.zi-side-part` state. Theme, drawer and search-label ownership are unchanged. |
+| `shared/zi.js` | Injects and wires one floating back-to-top on every page that loads it; sets exactly one current item **per `.zi-booklinks` group**; keeps the menu's one scroll row with an opaque position strip; reveals the current chapter when the menu opens; swaps the theme button to the target theme's icon. It does **not** open, close or remember `details.zi-side-part` state. Theme storage is just `book-theme` (§"Theme"); the drawer and search-label ownership are unchanged. |
 | `shared/SHELL.md` | This contract. |
 | `scripts/fixtures/shell.html`, `shell-home.html`, `check-shell.cjs` | Live fixtures and their Playwright check/screenshot tool. |
 
@@ -480,6 +576,8 @@ One brand line, one tagline, then one facts line. No link chips, no
 | `.zi-pager`, `.zi-pager-card[rel="prev"|"next"]` | end cards | no |
 | `.zi-foot-top`, `.zi-foot-brand`, `.zi-foot-tagline`, `.zi-foot-facts` | footer | no |
 | `button.zi-totop` | injected by zi.js | **yes** — shown after one viewport; click scrolls to top and focuses `#main` |
+| `data-theme-url="1"` | `<html>` on AI pages | **yes** — the shared `<head>` snippet then accepts `?theme=light\|dark` as a preview override (§Theme) |
+| `data-theme-store="aieb"` | `<html>` on AI pages | **yes** — the shared snippet migrates a legacy `aieb:v1.theme` into `book-theme` once, only when `book-theme` is empty (§Theme) |
 
 ### One-highlight rule (zi.js)
 
@@ -533,9 +631,10 @@ one" is per group, not per document, and zero is correct on chapter pages.
 
 ## 9. Check your output
 
-Run `NODE_PATH=<node_modules> node scripts/check-shell.cjs`
-(default port 8300, override with `ZI_PORT`). It writes 16 screenshots to
-`$ZI_SHELL_OUT` and checks the
-highlight, back-to-top (including the click and focus), sideways scroll at
-360/390/768/1280/1600 and console errors. `make site` from the repo root must
-also pass after generators adopt this markup.
+Run `NODE_PATH=<node_modules> ZI_PORT=<8600-8609> node scripts/check-shell.cjs`
+(SHELL's port range only). It writes 16 screenshots to `$ZI_SHELL_OUT` and
+checks the highlight, back-to-top (including the click and focus), sideways
+scroll at 360/390/768/1280/1440/1600 and console errors. Add `--fixtures-only`
+to skip the NAV6 built-site theme and home checks while generators are still
+landing phase B. `make site` from the repo root must also pass after generators
+adopt this markup.

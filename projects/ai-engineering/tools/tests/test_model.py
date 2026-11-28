@@ -30,11 +30,11 @@ def test_missing_file_and_bad_json_are_problems(tmp_path):
 def test_real_book_counts():
     book = load_book(REPO)
     assert (len(book.parts), len(book.chapters), len(book.projects)) == (10, 43, 8)
-    assert (len(book.capstone), len(book.appendices), len(book.pages)) == (8, 8, 4)
+    assert (len(book.capstone), len(book.appendices), len(book.pages)) == (8, 8, 5)
     assert book.item("aA").path == "appendix/a-roadmap-map.html"
     assert book.item("v1").path == book.item("c38").path
     assert book.item("v3").part == "p9"
-    assert len(book.page_paths()) == 73
+    assert len(book.page_paths()) == 74
     assert {i.id for i in book.items_at(book.item("c38").path)} == {"c38", "v0", "v1"}
 
 

@@ -51,6 +51,29 @@ chip and the palette itself (it injects its own stylesheet on first open).
 - `figures.js` handles `x-seq` scenes and `swap` figures for every book; a book
   without those classes is unaffected.
 
+## Home-page markup (the shared reference)
+
+`indexPage()` is the format the other book homes copy. The block order and the
+classes below are stable; changing them changes `scripts/check-shell.cjs`'s
+"homes look the same" check and the AI home that mirrors them:
+
+1. `<header class="hero zi-chead">` — `.zi-crumbs`, `.tag-row`,
+   `.zi-title-row h1`, `.sub.zi-lede`, `.byline` (when there is an author),
+   `.intro`, `.statline`, `.strip` of `.dchip.zi-chip` part chips, `.actions`
+   with `.btn` / `.btn.ghost`, `.status`.
+2. `.resume` cards `#continue-card` and `#again-card` (both hidden until used).
+3. `<section class="section map" id="map" aria-labelledby="map-h">` —
+   `.section-head` with `h2#map-h` and `.link`, then `.map-scroll`.
+4. `<section class="section" aria-label="Browse by topic">` — `.section-head`
+   with a `.link`, then `.toc.topic-grid#contents` holding one
+   `section.part.zi-panel#part-*` per part with `.part-head`, `.blurb` and
+   `ol.chapters`.
+5. The footer from `siteFooter()`.
+
+NAV6 R1 adds only the shared theme snippet in `<head>`; R4 adds `id="map"` to
+the map section and points System Design's Map menu item at `index.html#map`.
+No home class name changed.
+
 ## `kit` options in a book's `book.config.json`
 
 Every option is optional; the default is the SQL-and-NoSQL behaviour unless

@@ -800,7 +800,10 @@ const MARKER_CSS = `<style>
 .dg .e.none{marker-end:none}
 </style>`;
 
-const THEME_BOOT = `<script>(function(){try{var t=localStorage.getItem('book-theme')||localStorage.getItem('theme');if(t!=='light'&&t!=='dark'){t=(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches)?'light':'dark'}document.documentElement.setAttribute('data-theme',t)}catch(e){}})()</script>`;
+// NAV6 R1/I5: the one start-up snippet, byte-for-byte from shared/SHELL.md
+// §Theme. It runs before CSS paints and reads only book-theme; there is no
+// legacy `theme` key writer left to migrate, and no book sets a default choice.
+const THEME_BOOT = `<script>(function(){var d=document.documentElement,t=null,m=/[?&]theme=(light|dark)(?:&|$)/.exec(location.search);if(d.getAttribute('data-theme-url')==='1'&&m)t=m[1];if(t!=='light'&&t!=='dark'){try{t=localStorage.getItem('book-theme')}catch(e){}}if(t!=='light'&&t!=='dark'&&d.getAttribute('data-theme-store')==='aieb'){try{var s=JSON.parse(localStorage.getItem('aieb:v1')||'{}');if(s&&(s.theme==='light'||s.theme==='dark')){t=s.theme;try{localStorage.setItem('book-theme',t)}catch(e){}}}catch(e){}}if(t==='light'||t==='dark')d.setAttribute('data-theme',t)})();</script>`;
 
 const ICON = {
   logo: kit.logo || '<svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="2.4"/><path d="M4 10h16"/><path d="M10 10v9" opacity=".75"/></svg>',
@@ -846,7 +849,9 @@ const BOOK_LINKS = [
   ['howto', 'How to read this book', 'about.html'],
   ['glossary', 'Glossary', 'glossary.html'],
 ];
-if (BOOK_SLUG === 'system-design') BOOK_LINKS.push(['map', 'Map', 'hld-maps.html']);
+// R4: "Map" is the book map on the home page, not the hld-maps chapter.
+// The section that holds #map-h carries id="map" on index.html.
+if (BOOK_SLUG === 'system-design') BOOK_LINKS.push(['map', 'Map', 'index.html#map']);
 if (BOOK_SLUG === 'sql-and-nosql' || BOOK_SLUG === 'authentication-and-security') {
   BOOK_LINKS.push(['practice', 'Practice', 'practice.html']);
 }
@@ -969,6 +974,7 @@ function page({ title, description, url, bodyClass, current, main, extraHead = '
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+${THEME_BOOT}
 <title>${esc(fullTitle)}</title>
 <meta name="description" content="${escAttr(description)}">
 ${author}
@@ -979,7 +985,6 @@ ${sharedHead}
 <link rel="stylesheet" href="assets/book.css">
 ${(kit.styles || []).map((f) => `<link rel="stylesheet" href="assets/${f}">`).join('\n')}
 ${MARKER_CSS}
-${THEME_BOOT}
 <noscript><style>[data-zi-theme-toggle],[data-zi-drawer-open]{display:none!important}.is-chapter .zi-brand{display:flex!important}</style></noscript>
 ${extraHead}
 </head>
@@ -1254,7 +1259,7 @@ function indexPage() {
 </header>
 <a class="resume" id="continue-card" href="index.html" hidden><b></b><span></span></a>
 <a class="resume" id="again-card" href="#contents" hidden><b></b><span></span></a>
-<section class="section map" aria-labelledby="map-h">
+<section class="section map" id="map" aria-labelledby="map-h">
 <div class="section-head"><h2 id="map-h">${esc(config.mapTitle || kit.legacyMapTitle || 'The map')}</h2><a class="link" href="about.html">How to read →</a></div>
   <p>${esc(config.mapBlurb || kit.legacyMapBlurb || '')}</p>
   <div class="map-scroll">${map}</div>

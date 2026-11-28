@@ -1,9 +1,12 @@
-/* From Zero to AI Engineer: theme, language, progress, fork links, export and import.
+/* From Zero to AI Engineer: language, progress, fork links, export and import.
  * One classic script, no modules, no fetch. Every storage access is in try/catch; when storage
  * throws, state lives in memory and html[data-storage="off"] is set. Storage is re-read before every
  * change and on `storage` events, so several open tabs never overwrite each other. Stored state that
  * is only partly valid is salvaged (the original is copied to aieb:v1:backup before the first save);
  * state from a newer version of the book makes the page read-only.
+ *
+ * NAV6 R1: the theme is not part of this state. The <head> snippet and shared/zi.js own it, and the
+ * only stored key is `book-theme`; `aieb:v1` still holds language/progress/choices for compatibility.
  *
  * NAV4 Q1: the progress card is a minimal real tracker. Chapters record themselves in
  * `opened` when their page loads and `last` holds the last page read. The legacy `done`
@@ -13,6 +16,7 @@
 
   var KEY = "aieb:v1";
   var BACKUP_KEY = KEY + ":backup";
+  var THEME_KEY = "book-theme";
   var USER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
   var DONE_KEY_RE = /^[A-Za-z0-9:.#_-]{1,64}$/;
   var PAGE_KEY_RE = /^[A-Za-z0-9:/._#-]{1,120}$/;
@@ -27,7 +31,7 @@
   function defaults() {
     /* `done` is a read-only legacy field: accepted on import so old exports still work,
      * but nothing writes it or displays it. `opened` and `last` are the real tracker. */
-    return { v: 1, lang: "ts", theme: null, github: null, done: {}, last: null, opened: {} };
+    return { v: 1, lang: "ts", github: null, done: {}, last: null, opened: {} };
   }
 
   /* Reads and classifies the stored value: absent, off (storage throws), future (v is not 1),
@@ -115,9 +119,11 @@
       if (obj.lang === "ts" || obj.lang === "py") out.lang = obj.lang;
       else if (bad()) return null;
     }
-    if ("theme" in obj) {
-      if (obj.theme === null || obj.theme === "light" || obj.theme === "dark") out.theme = obj.theme;
-      else if (bad()) return null;
+    /* Legacy exports carried the theme here. It now lives only in book-theme:
+       accept the field so old files still import (importProgress moves it), but
+       never keep it in this state or write it back into aieb:v1. */
+    if ("theme" in obj && obj.theme !== null && obj.theme !== "light" && obj.theme !== "dark") {
+      if (bad()) return null;
     }
     if ("github" in obj) {
       if (obj.github === null || (typeof obj.github === "string" && USER_RE.test(obj.github))) out.github = obj.github;
@@ -196,28 +202,16 @@
     });
   }
 
-  /* ---------- theme ---------- */
+  /* ---------- theme (the <head> snippet and shared/zi.js own it) ---------- */
 
-  function effectiveTheme() {
-    if (state.theme) return state.theme;
-    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-  }
-
-  function applyTheme() {
-    if (state.theme) root.setAttribute("data-theme", state.theme);
-    else root.removeAttribute("data-theme");
-    var dark = effectiveTheme() === "dark";
-    var label = dark ? "Switch to light theme" : "Switch to dark theme";
-    each(".theme-toggle", function (b) {
-      b.setAttribute("aria-label", label);
-      /* O7: keep the shared button's state in step when this script applies a
-         theme after zi.js drew it (e.g. ?theme=dark): icon of the target theme. */
-      b.setAttribute("aria-pressed", String(dark));
-      Array.prototype.forEach.call(b.querySelectorAll("[data-zi-theme-icon]"), function (icon) {
-        if (icon.getAttribute("data-zi-theme-icon") === (dark ? "sun" : "moon")) icon.removeAttribute("hidden");
-        else icon.setAttribute("hidden", "");
-      });
-    });
+  /* Read only the one stored theme key. Never writes: ZI.setTheme owns writes. */
+  function storedTheme() {
+    try {
+      var theme = window.localStorage.getItem(THEME_KEY);
+      return theme === "light" || theme === "dark" ? theme : null;
+    } catch (e) {
+      return null;
+    }
   }
 
   /* ---------- language ---------- */
@@ -229,11 +223,6 @@
 
   function langFromUrl() {
     var m = /[?&]lang=(ts|py)(?:&|$)/.exec(window.location.search + "&");
-    return m ? m[1] : null;
-  }
-
-  function themeFromUrl() {
-    var m = /[?&]theme=(light|dark)(?:&|$)/.exec(window.location.search + "&");
     return m ? m[1] : null;
   }
 
@@ -275,7 +264,17 @@
     var a = event.target && event.target.closest ? event.target.closest("a[href]") : null;
     if (!a) return;
     var href = a.getAttribute("href");
-    if (!href || href.charAt(0) === "#" || href.slice(0, 2) === "//" || /^[a-z][a-z0-9+.-]*:/i.test(href)) return;
+    if (!href || href.charAt(0) === "#" || href.slice(0, 2) === "//") return;
+    /* The progress card writes absolute same-origin URLs; carry on those too. */
+    if (/^[a-z][a-z0-9+.-]*:/i.test(href)) {
+      try {
+        var parsed = new URL(href, window.location.href);
+        if (parsed.origin !== window.location.origin) return;
+        href = parsed.pathname + parsed.search + parsed.hash;
+      } catch (e) {
+        return;
+      }
+    }
     var hash = "";
     var hi = href.indexOf("#");
     if (hi >= 0) {
@@ -291,7 +290,10 @@
     if (!/\.html$/.test(href)) return;
     var params = new URLSearchParams(query);
     params.set("lang", state.lang);
-    if (state.theme) params.set("theme", state.theme);
+    /* With storage blocked the snippet's ?theme= preview lives on <html>; carry
+       it so the next page opens in the same theme. Nothing is persisted. */
+    var theme = root.getAttribute("data-theme");
+    if (theme === "light" || theme === "dark") params.set("theme", theme);
     a.setAttribute("href", href + "?" + params.toString() + hash);
   }
 
@@ -410,7 +412,9 @@
 
   function exportProgress() {
     try {
-      var blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+      /* R1: the export still carries the theme, but from the one shared key. */
+      var out = Object.assign({}, state, { theme: storedTheme() });
+      var blob = new Blob([JSON.stringify(out, null, 2)], { type: "application/json" });
       var url = URL.createObjectURL(blob);
       var a = document.createElement("a");
       a.href = url;
@@ -438,8 +442,10 @@
     reader.onerror = reject;
     reader.onload = function () {
       var next = null;
+      var imported = null;
       try {
-        next = validate(JSON.parse(String(reader.result)));
+        imported = JSON.parse(String(reader.result));
+        next = validate(imported);
       } catch (e) {
         next = null;
       }
@@ -452,6 +458,13 @@
       refresh();
       state = next;
       save();
+      /* R1: a legacy export's theme is applied through ZI.setTheme, the only
+         writer of book-theme. Valid values only; a missing/null theme is left
+         alone so an old export cannot reset the reader's current choice. */
+      if (imported && (imported.theme === "light" || imported.theme === "dark")
+          && window.ZI && typeof window.ZI.setTheme === "function") {
+        window.ZI.setTheme(imported.theme);
+      }
       renderAll();
       setStatus("progress-status", "ok", "Imported your progress.");
       input.value = "";
@@ -549,7 +562,6 @@
   /* ---------- init ---------- */
 
   function renderAll() {
-    applyTheme();
     applyLang();
     renderProgress();
     renderForkLinks();
@@ -564,14 +576,8 @@
         state.lang = fromUrl;
       });
     }
-    var fromUrlTheme = themeFromUrl();
-    if (fromUrlTheme) {
-      change(function () {
-        state.theme = fromUrlTheme;
-      });
-    }
-
-    /* shared/zi.js owns the ☰ drawer; palette.js owns the search pill's name. */
+    /* shared/zi.js owns the ☰ drawer and the theme; palette.js owns the search
+       pill's name. The <head> snippet has already applied ?theme= as a preview. */
 
     /* code-tabs.js owns the per-block tabs and dispatches this event when the reader
      * picks a language. Persist through the existing change()/save() path so
@@ -583,18 +589,6 @@
         state.lang = lang;
       });
       applyLang();
-      renderNotice();
-    });
-    /* The shared zi.js owns the toggle button (data-zi-theme-toggle): it flips
-       data-theme and emits zi:themechange. Persisting here keeps book.js's
-       validation, backup and read-only rules for aieb:v1 intact. */
-    root.addEventListener("zi:themechange", function (event) {
-      var theme = event.detail && event.detail.theme;
-      if (theme !== "light" && theme !== "dark") return;
-      change(function () {
-        state.theme = theme;
-      });
-      applyTheme();
       renderNotice();
     });
     document.addEventListener("click", carryLang);

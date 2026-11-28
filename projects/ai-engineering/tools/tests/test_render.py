@@ -30,7 +30,7 @@ def render(ctx, page, name, **attrs):
 
 def _page_samples(ctx) -> list[str]:
     """One page of every AI page type, as the 0i fix requires."""
-    samples = ["index.html", "run-the-code.html", "map.html", "capstone.html"]
+    samples = ["index.html", "about.html", "run-the-code.html", "map.html", "capstone.html"]
     for folder in ("chapters", "parts", "projects", "appendix"):
         samples.append(next(p for p in ctx[0].page_paths() if p.startswith(folder + "/")))
     return samples
@@ -48,11 +48,11 @@ def test_zero_i_link_resolves_to_site_home_from_every_page_type(ctx):
 
 
 def test_page_heads_carry_the_bar_and_palette_hooks():
-    """zi_heads.py is a one-time head migration; keep its output under test."""
+    """zi_heads.py is the head migration; keep its output under test."""
     import sys
     from conftest import REPO
     sys.path.insert(0, str(REPO / "tools"))
-    from zi_heads import update  # noqa: PLC0415 - a script, not a bookkit module
+    from zi_heads import THEME_SNIPPET, update  # noqa: PLC0415 - a script, not a bookkit module
 
     for rel, expected in (("index.html", "../"),
                           ("chapters/05-sampling-and-the-context-window.html", "../../")):
@@ -60,6 +60,12 @@ def test_page_heads_carry_the_bar_and_palette_hooks():
         after, _ = update(before)
         assert f'data-zi-book="ai-engineering"' in after
         assert f'data-zi-root="{expected}"' in after
+        # R1: one theme snippet, before every stylesheet, no local writer.
+        assert after.count(THEME_SNIPPET) == 1
+        assert 'data-theme-url="1"' in after and 'data-theme-store="aieb"' in after
+        assert 'data-theme-write' not in after
+        assert after.index(THEME_SNIPPET) < after.index('<link rel="stylesheet"')
+        assert "localStorage.getItem('aieb:v1')" in after  # legacy fallback only
         # S4: no render-blocking stylesheet; palette.js injects it on open.
         assert "shared/search/palette.css" not in after
         assert f'src="{expected}shared/search/palette.js"' in after
@@ -161,7 +167,7 @@ def test_header_drawer_has_five_books_and_booklinks(ctx):
         "Overview", "Contents", "How to read this book", "Run the code",
         "Glossary", "Map", "Capstone", "Open in Codespaces"]
     assert [a.attrs["href"] for a in rows] == [
-        "../index.html", "../index.html#contents", "../index.html#how-to-use",
+        "../index.html", "../index.html#contents", "../about.html",
         "../run-the-code.html", "../appendix/b-glossary.html", "../map.html",
         "../capstone.html",
         "https://codespaces.new/kayumuzzaman/0i?devcontainer_path=.devcontainer/ai-engineering/devcontainer.json"]
@@ -248,7 +254,8 @@ def test_footer_brand_and_tagline(ctx):
     assert [p.text() for p in footer.find_all("p", class_="zi-foot-tagline")] == [
         "Every claim cited, every version stamped."]
     facts = footer.find_all("p", class_="zi-foot-facts")[0]
-    assert "Facts last checked" in facts.text() and "© 2026 Zero Index" in facts.text()
+    assert "Facts last checked November 2026" in facts.text()
+    assert "© Kayumuzzaman Robin" in facts.text()
     assert "Sources and acknowledgements" in facts.text()
     assert footer.find_all("nav") == [] and footer.find_all("a", class_="zi-totop") == []
 
@@ -340,13 +347,97 @@ def test_menu_covers_parts_projects_appendices(ctx):
     for it in (*book.chapters, *book.projects, *book.appendices):
         assert it.path in hrefs, it.path
 
-def test_home_map_cards(ctx):
+def test_home_map_is_one_compact_link_per_part(ctx):
+    """D2: every part links to its card in Browse by topic, nothing else."""
     root = parse(render(ctx, "index.html", "home-map"))
-    cards = root.find_all("article")
+    cards = root.find_all("a", class_="partmap")
+    assert len(cards) == len(ctx[0].parts)
+    assert [a.attrs["href"] for a in cards] == [f"#part-{p.id}" for p in ctx[0].parts]
+    assert cards[0].find_all("span", class_="part-count")
+
+
+def test_home_toc_has_every_chapter_project_and_appendix(ctx):
+    from conftest import REPO
+    book, roadmap, facts = ctx
+    root = parse(render_region(book, roadmap, facts, "index.html",
+                               Region("home-toc", {}, 0, 0, ""), root=REPO))
+    sections = root.find_all("section", class_="part")
+    assert len(sections) == len(ctx[0].parts) + 1
+    assert sections[0].attrs["id"] == "part-p0"
+    assert sections[-1].attrs["id"] == "part-appendices"
+    rows = root.find_all("ol", class_="chapters")[0]
+    chapter = rows.find_all("li", data_slug="c1")[0]
+    assert chapter.find_all("a")[0].attrs["href"] == "chapters/01-what-an-ai-engineer-does.html"
+    assert chapter.find_all("span", class_="sum")[0].text() == (
+        "Learn what the job is, where it sits next to the other roles, and the map of terms and layers the rest of the book hangs on.")
+    assert chapter.find_all("span", class_="state")[0].text() == "2.5 h"
+    assert any(li.attrs.get("data-slug") == "pA" for li in root.find_all("li"))
+    assert len(sections[-1].find_all("li")) == len(ctx[0].appendices)
+    # REVIEW-3 flag 7: appendix letters survive into the row labels.
+    letters = [li.find_all("span", class_="num")[0].text()
+               for li in sections[-1].find_all("li")]
+    assert letters == [f"Appendix {a.letter}" for a in ctx[0].appendices]
+    assert letters[0] == "Appendix A" and letters[-1] == "Appendix H"
+
+
+def test_home_stats_and_status_come_from_the_data(ctx):
+    import json
+    from conftest import REPO
+    book = ctx[0]
+    data = json.loads((REPO / "data/book.json").read_text(encoding="utf-8"))
+    reading = sum(c["hours"]["reading"] for c in data["chapters"])
+    hands_on = sum(c["hours"]["handsOn"] for c in data["chapters"])
+    assert reading == 78.5 and hands_on == 213.0
+    stats = parse(render(ctx, "index.html", "home-stats"))
+    assert stats.find_all("p", class_="statline")[0].text() == (
+        f"{len(book.chapters)} chapters/{len(book.parts)} parts/"
+        f"{reading:g}h of reading")
+    assert len(stats.find_all("a", class_="dchip")) == len(ctx[0].parts)
+    status = parse(render(ctx, "index.html", "home-status"))
+    assert status.find_all("p", class_="status")[0].text() == (
+        f"All {len(book.chapters)} chapters are published, about {reading:g} hours "
+        f"of reading and {hands_on:g} hours hands-on.")
+
+
+def test_roadmap_grid_moved_to_map_with_topic_chips(ctx):
+    root = parse(render(ctx, "map.html", "roadmap-grid"))
+    cards = root.find_all("article", class_="part-card")
     assert len(cards) == len(ctx[0].parts)
     p4 = root.find_all("article", data_part="p4")[0]
     chips = [li.text() for u in p4.find_all("ul", class_="chips") for li in u.find_all("li")]
     assert 0 < len(chips) <= 4
+
+
+def test_about_page_registered_with_the_shared_sections(ctx):
+    from conftest import REPO
+    assert "about.html" in ctx[0].page_paths()
+    html = (REPO / "about.html").read_text(encoding="utf-8")
+    ids = re.findall(r'<h2 id="([^"]+)"', html)
+    assert ids == ["who", "order", "conventions", "using", "facts", "sources", "license"]
+    assert '<p id="how-to-use"' in (REPO / "index.html").read_text(encoding="utf-8")
+    assert "<!-- sync:header -->" in html and "<!-- sync:footer -->" in html
+
+
+def test_review1_subtitles_titles_and_number_trust_section():
+    """REVIEW-1 flags 2, 3 and 5: no repeated subtitle, no accent span, real facts."""
+    import json
+    from conftest import REPO
+    project = json.loads((REPO / "project.json").read_text(encoding="utf-8"))
+    home = (REPO / "index.html").read_text(encoding="utf-8")
+    about = (REPO / "about.html").read_text(encoding="utf-8")
+    facts = re.search(r'<h2 id="facts".*?<h2 id="sources"', about, re.S).group(0)
+    css = (REPO / "assets/css/book.css").read_text(encoding="utf-8")
+
+    assert project["subtitle"] in home
+    assert '<div class="zi-title-row"><h1>From Zero to AI Engineer</h1></div>' in home
+    assert 'title-accent' not in home and 'title-accent' not in css
+    assert project["description"] in about
+    for phrase in ('Where a chapter&#x27;s hours chip says', 'planned, not yet reader-calibrated',
+                   'What is verified here?', '25 Nov 2026', 'run-the-code.html#how-tests-judge'):
+        assert phrase in facts, phrase
+    assert 'Chapter hours are planned estimates' not in facts  # REVIEW-2 flag 6
+    for selector in ('.chapter h2', '.chapter p', '.anchor', '.chapter .zi-onpage h2'):
+        assert selector in css
 
 
 def test_fact_and_errors(ctx):

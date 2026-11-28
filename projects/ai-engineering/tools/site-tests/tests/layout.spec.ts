@@ -306,7 +306,7 @@ test.describe("wide screens", () => {
 test.describe("motion", () => {
   test("controls animate by default", async ({ page }) => {
     await page.goto("index.html");
-    const duration = await page.locator(".button").first().evaluate((el) => getComputedStyle(el).transitionDuration);
+    const duration = await page.locator(".actions .btn").first().evaluate((el) => getComputedStyle(el).transitionDuration);
     expect(duration).not.toBe("0s");
   });
 

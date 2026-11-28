@@ -14,6 +14,12 @@
  *
  * Run:
  *   NODE_PATH=<node_modules> ZI_PORT=8600 node scripts/check-shell.cjs
+ *
+ * NAV6 adds two checks over a built public/ site: a cross-book theme matrix
+ * (toggle on each page, then load every other one, including a stale
+ * aieb:v1 theme and ?theme= on AI) and the I4 "book homes look the same" DOM
+ * order check. They report FAIL clearly until phase B lands. --fixtures-only
+ * skips them so the fixture suite can pass on its own.
  */
 'use strict';
 
@@ -39,6 +45,48 @@ const WIDTHS = [360, 390, 768, 1280, 1440, 1600];
 const SHOT_WIDTHS = [390, 1440];
 const THEMES = ['light', 'dark'];
 const CODESPACES = 'https://codespaces.new/kayumuzzaman/0i?devcontainer_path=.devcontainer/ai-engineering/devcontainer.json';
+const FIXTURES_ONLY = process.argv.includes('--fixtures-only');
+const PUBLIC_ROOT = path.join(ROOT, 'public');
+
+// Pages the cross-book theme matrix walks. Reliable built-site paths, one
+// chapter per Node book and one AI chapter; the site home and 404 too.
+const THEME_PAGES = [
+  ['site home', 'index.html'],
+  ['site 404', '404.html'],
+  ['AI home', 'ai-engineering/index.html'],
+  ['AI chapter', 'ai-engineering/chapters/12-embeddings.html'],
+  ['System Design home', 'system-design/index.html'],
+  ['System Design chapter', 'system-design/caching.html'],
+  ['SQL and NoSQL home', 'sql-and-nosql/index.html'],
+  ['SQL and NoSQL chapter', 'sql-and-nosql/changing-data.html'],
+  ['Behind the Login home', 'authentication-and-security/index.html'],
+  ['Behind the Login chapter', 'authentication-and-security/access-id-refresh-tokens.html'],
+  ['URL to Pixels', 'url-to-pixels/index.html']
+];
+
+// I4: the shared block sequence of packages/book-kit/build.mjs indexPage().
+// The first matching selector wins, so generators may keep legacy aliases.
+const HOME_BLOCKS = [
+  ['crumb', ['.zi-crumbs']],
+  ['edition line', ['.tag-row']],
+  ['h1', ['.zi-title-row h1', 'h1']],
+  ['subtitle', ['p.sub.zi-lede', 'p.zi-lede']],
+  ['author line', ['.byline']],
+  ['description', ['p.intro']],
+  ['stats line', ['.statline']],
+  ['part chips', ['.strip .zi-chip', '.strip a.dchip']],
+  ['two buttons', ['.actions .btn']],
+  ['published line', ['.status', '#home-status']],
+  ['map section', ['section.map', 'section[aria-labelledby="map-h"]']],
+  ['browse by topic', ['section[aria-label="Browse by topic"]']],
+  ['part cards', ['.toc.topic-grid section.part', '.toc .part.zi-panel', 'section.part.zi-panel']]
+];
+const HOME_PAGES = [
+  ['System Design', 'system-design/index.html'],
+  ['SQL and NoSQL', 'sql-and-nosql/index.html'],
+  ['Behind the Login', 'authentication-and-security/index.html'],
+  ['AI Engineering', 'ai-engineering/index.html']
+];
 
 function loadPlaywright() {
   const candidates = [
@@ -57,6 +105,12 @@ function urlFor(file, theme, hash) {
 
 function urlForPublic(file, theme) {
   return `http://127.0.0.1:${PORT}${PUBLIC_PREFIX}${file}?theme=${theme}`;
+}
+
+// No ?theme= here: the theme test must exercise the stored setting, not the
+// AI preview override.
+function publicUrl(file, query) {
+  return `http://127.0.0.1:${PORT}${PUBLIC_PREFIX}${file}${query || ''}`;
 }
 
 function waitForServer() {
@@ -496,6 +550,164 @@ async function checkBuiltPage(page, results, note) {
   await checkParts(page, results, 0, note);
 }
 
+/* NAV6 R1: one theme for the whole site. Toggle on every page, then load all
+   the others in the same browser context and require the same data-theme. The
+   stale aieb:v1 case and ?theme= on AI are covered as well. */
+async function checkCrossBookTheme(browser, results) {
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 900 }, colorScheme: 'light', reducedMotion: 'reduce'
+  });
+  try {
+    const page = await context.newPage();
+    const missing = THEME_PAGES.filter(([, file]) => !fs.existsSync(path.join(PUBLIC_ROOT, file)));
+    if (missing.length) {
+      results.push(`FAIL cross-book theme: missing built pages ${missing.map(([label, file]) => `${label} (${file})`).join(', ')}`);
+      return;
+    }
+    const state = () => page.evaluate(() => ({
+      theme: document.documentElement.getAttribute('data-theme'),
+      stored: localStorage.getItem('book-theme'),
+      legacy: localStorage.getItem('aieb:v1')
+    }));
+    const settle = () => page.waitForTimeout(80);
+
+    for (const [label, file] of THEME_PAGES) {
+      await page.goto(publicUrl(file), { waitUntil: 'load' });
+      await settle();
+      const toggle = page.locator('[data-zi-theme-toggle]').first();
+      if (!(await toggle.count())) {
+        results.push(`FAIL cross-book theme: no theme toggle on ${label} (${file})`);
+        continue;
+      }
+      const before = await state();
+      const expected = before.theme === 'dark' ? 'light' : 'dark';
+      await toggle.click();
+      await settle();
+      const after = await state();
+      results.push(after.theme === expected && after.stored === expected
+        ? `PASS cross-book theme: toggled ${label} to ${expected} (book-theme ${after.stored})`
+        : `FAIL cross-book theme: toggled ${label} -> data-theme ${after.theme}, book-theme ${after.stored}; expected ${expected}`);
+      results.push(after.legacy === before.legacy
+        ? `PASS cross-book theme: toggle on ${label} left aieb:v1 untouched`
+        : `FAIL cross-book theme: toggle on ${label} also wrote aieb:v1 (only book-theme may be written)`);
+
+      for (const [otherLabel, otherFile] of THEME_PAGES) {
+        if (otherFile === file) continue;
+        await page.goto(publicUrl(otherFile), { waitUntil: 'load' });
+        await settle();
+        const got = await state();
+        results.push(got.theme === expected && got.stored === expected
+          ? `PASS cross-book theme: ${label}=${expected} -> ${otherLabel}=${got.theme}`
+          : `FAIL cross-book theme: ${label}=${expected} but ${otherLabel}=${got.theme} (book-theme ${got.stored})`);
+      }
+    }
+
+    // A stale legacy AI value must never win over the one stored setting.
+    await page.goto(publicUrl('index.html'), { waitUntil: 'load' });
+    await page.evaluate(() => {
+      localStorage.setItem('aieb:v1', JSON.stringify({ theme: 'dark' }));
+      localStorage.setItem('book-theme', 'light');
+    });
+    for (const [label, file] of THEME_PAGES) {
+      await page.goto(publicUrl(file), { waitUntil: 'load' });
+      await settle();
+      const got = await state();
+      results.push(got.theme === 'light'
+        ? `PASS cross-book theme: stale aieb:v1=dark, book-theme=light -> ${label}=light`
+        : `FAIL cross-book theme: stale aieb:v1=dark, book-theme=light but ${label}=${got.theme} (expected light)`);
+    }
+
+    // ?theme= still previews on AI without being persisted.
+    for (const [label, file] of THEME_PAGES.filter(([name]) => name.startsWith('AI'))) {
+      await page.goto(publicUrl(file, '?theme=dark'), { waitUntil: 'load' });
+      await settle();
+      const got = await state();
+      results.push(got.theme === 'dark' && got.stored === 'light'
+        ? `PASS cross-book theme: ?theme=dark wins on ${label} without writing book-theme`
+        : `FAIL cross-book theme: ?theme=dark on ${label} -> data-theme ${got.theme}, book-theme ${got.stored} (expected dark, light)`);
+    }
+  } finally {
+    await context.close();
+  }
+}
+
+/* NAV6 I4: the four book homes share one sequence of shared blocks, with AI
+   extras only after the part cards. Uses the class names of the Node homes'
+   packages/book-kit/build.mjs indexPage() template. */
+async function checkBookHomes(browser, results) {
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 900 }, colorScheme: 'light', reducedMotion: 'reduce'
+  });
+  try {
+    const page = await context.newPage();
+    const missing = HOME_PAGES.filter(([, file]) => !fs.existsSync(path.join(PUBLIC_ROOT, file)));
+    if (missing.length) {
+      results.push(`FAIL homes look the same: missing built pages ${missing.map(([label, file]) => `${label} (${file})`).join(', ')}`);
+      return;
+    }
+    const sequences = [];
+    for (const [label, file] of HOME_PAGES) {
+      await page.goto(publicUrl(file), { waitUntil: 'load' });
+      const data = await page.evaluate((blocks) => {
+        const main = document.querySelector('main.zi-main') || document.querySelector('main');
+        if (!main) return { error: 'no <main>' };
+        const all = Array.prototype.slice.call(main.querySelectorAll('*'));
+        const orderOf = (el) => all.indexOf(el);
+        const found = blocks.map(([name, selectors]) => {
+          let el = null;
+          for (const selector of selectors) {
+            el = main.querySelector(selector);
+            if (el) break;
+          }
+          return { name, ordinal: el ? orderOf(el) : -1 };
+        });
+        const cards = Array.prototype.filter.call(
+          main.querySelectorAll('.toc.topic-grid section.part, .toc .part.zi-panel, section.part.zi-panel'),
+          (el) => all.indexOf(el) >= 0
+        );
+        const cardEnd = cards.length ? Math.max.apply(null, cards.map(orderOf)) : -1;
+        // Only block-level AI-only sections count: a chapter link named
+        // "Capstone, ..." inside a part card is not an extra block.
+        const extras = all.filter((el) => {
+          if (!/^(SECTION|DIV|ARTICLE)$/.test(el.tagName) || cards.indexOf(el) >= 0) return false;
+          const cls = typeof el.className === 'string' ? el.className : '';
+          const heading = el.querySelector('h1, h2, h3');
+          const text = heading ? (heading.textContent || '').replace(/\s+/g, ' ').trim() : '';
+          return /workspace|capstone/i.test(cls + ' ' + (el.id || '')) ||
+            /^(Your workspace|Capstone)\b/i.test(text);
+        }).map((el) => ({ name: (el.id || el.className || el.tagName).toString().slice(0, 32), ordinal: orderOf(el) }));
+        return { found: found, cardEnd: cardEnd, extras: extras };
+      }, HOME_BLOCKS);
+
+      if (data.error) {
+        results.push(`FAIL homes look the same: ${label} (${file}) has ${data.error}`);
+        continue;
+      }
+      const absent = data.found.filter((block) => block.ordinal < 0).map((block) => block.name);
+      const outOfOrder = [];
+      for (let i = 1; i < data.found.length; i += 1) {
+        const prev = data.found[i - 1], next = data.found[i];
+        if (prev.ordinal >= 0 && next.ordinal >= 0 && next.ordinal <= prev.ordinal) {
+          outOfOrder.push(`${prev.name} > ${next.name}`);
+        }
+      }
+      const early = data.extras.filter((extra) => data.cardEnd < 0 || extra.ordinal <= data.cardEnd);
+      const ok = !absent.length && !outOfOrder.length && !early.length && data.cardEnd >= 0;
+      results.push(ok
+        ? `PASS homes look the same: ${label} has ${data.found.map((block) => block.name).join(' > ')}, AI extras after part cards`
+        : `FAIL homes look the same: ${label} (${file}): missing [${absent.join(', ')}], out of order [${outOfOrder.join(', ')}], extras before part cards [${early.map((extra) => extra.name).join(', ')}]`);
+      if (!absent.length && !outOfOrder.length) sequences.push(data.found.map((block) => block.name).join(' > '));
+    }
+    if (sequences.length === HOME_PAGES.length && sequences.every((seq) => seq === sequences[0])) {
+      results.push(`PASS homes look the same: all four book homes follow ${sequences[0]}`);
+    } else {
+      results.push(`FAIL homes look the same: not all four homes share one block sequence (${sequences.length}/${HOME_PAGES.length} complete)`);
+    }
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   fs.mkdirSync(OUT, { recursive: true });
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'zi-shell-v3-'));
@@ -629,7 +841,8 @@ async function main() {
 
       // Reading-line highlights on book homes.
       const homes = [
-        ['ai-engineering/index.html', 'how-to-use', 'How to read this book'],
+        // R2: the AI home now has the same #contents part cards as the other books.
+        ['ai-engineering/index.html', 'contents', 'Contents'],
         ['system-design/index.html', 'contents', 'Contents'],
         ['sql-and-nosql/index.html', 'contents', 'Contents'],
         ['authentication-and-security/index.html', 'contents', 'Contents']
@@ -652,6 +865,21 @@ async function main() {
           await checkBuiltPage(page, results, home[0]);
         } finally {
           await homeContext.close();
+        }
+      }
+      // R3: "How to read this book" is its own page in every book now; the AI
+      // one highlights that item from its top.
+      for (const about of ['ai-engineering/about.html', 'system-design/about.html']) {
+        const aboutContext = await browser.newContext({
+          viewport: { width: 1280, height: 900 }, colorScheme: 'light', reducedMotion: 'reduce'
+        });
+        try {
+          const page = await aboutContext.newPage();
+          await page.goto(urlForPublic(about, 'light'), { waitUntil: 'load' });
+          await page.waitForTimeout(200);
+          await checkHighlights(page, results, 'How to read this book', `${about} top`);
+        } finally {
+          await aboutContext.close();
         }
       }
 
@@ -686,8 +914,16 @@ async function main() {
           }
         }
       }
+      if (FIXTURES_ONLY) {
+        results.push('SKIP NAV6 built-site checks: --fixtures-only');
+      } else {
+        await checkCrossBookTheme(browser, results);
+        await checkBookHomes(browser, results);
+      }
     } else {
-      results.push('SKIP built-page checks: public/ has not been built yet');
+      results.push(FIXTURES_ONLY
+        ? 'SKIP built-page checks: --fixtures-only'
+        : 'SKIP built-page checks: public/ has not been built yet');
     }
   } finally {
     if (browser) await browser.close();
@@ -697,7 +933,9 @@ async function main() {
 
   fs.writeFileSync(LOG, results.join('\n') + '\n');
   const failures = results.filter((line) => line.startsWith('FAIL'));
-  console.log(results.slice(-40).join('\n'));
+  // NAV6 diagnostics first: a buried FAIL in a long matrix is hard to report.
+  if (failures.length) console.log(`FAILURES (${failures.length}):\n${failures.slice(0, 60).join('\n')}`);
+  console.log(results.slice(-20).join('\n'));
   console.log(`check-shell: ${results.length} results, ${failures.length} failures; log ${LOG}`);
   if (failures.length) process.exitCode = 1;
 }

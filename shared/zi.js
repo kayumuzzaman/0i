@@ -1,12 +1,12 @@
 /*
  * Field Notebook browser behaviour, shared by every project.
  *
- *   - theme toggle: writes `book-theme`; on pages with
- *     <html data-theme-store="aieb"> it also writes the `theme` field inside
- *     the existing `aieb:v1` object, preserving all other reader data. A page
- *     with `data-theme-write="external"` owns that write itself (the AI book
- *     validates and backs up its stored state in book.js) but zi.js still
- *     reads the initial theme from aieb:v1.
+ *   - theme toggle: writes only `book-theme`; the one <head> startup snippet
+ *     (shared/SHELL.md §Theme) owns the initial theme: ?theme= on AI pages,
+ *     then book-theme, then a legacy aieb:v1 theme copied into book-theme
+ *     once, then the system preference (data-theme left unset). This script
+ *     never reads or writes the legacy key, and never overrides the snippet's
+ *     data-theme; ZI.setTheme keeps emitting zi:themechange.
  *   - NAV3 bar: the drawer opened by [data-zi-drawer-open] gets a scrim, a focus
  *     trap, Escape and scrim close, and focus return to its opener. All of this
  *     is inert on pages with no NAV3 bar. The search button's accessible name
@@ -36,7 +36,6 @@
   var root = document.documentElement;
   var ZI = window.ZI || (window.ZI = {});
   var THEME_KEY = 'book-theme';
-  var AI_KEY = 'aieb:v1';
 
   function storageGet(key) {
     try { return window.localStorage.getItem(key); } catch (e) { return null; }
@@ -46,19 +45,6 @@
     try { window.localStorage.setItem(key, value); } catch (e) { /* storage disabled */ }
   }
 
-  function readJSON(key) {
-    var raw = storageGet(key);
-    if (!raw) return null;
-    try {
-      var value = JSON.parse(raw);
-      return value && typeof value === 'object' ? value : null;
-    } catch (e) { return null; }
-  }
-
-  function writeJSON(key, value) {
-    storageSet(key, JSON.stringify(value));
-  }
-
   function systemTheme() {
     try {
       return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -66,22 +52,13 @@
     } catch (e) { return 'light'; }
   }
 
+  /* The one stored theme. The legacy aieb:v1 fallback is handled only by the
+     <head> snippet, which copies it into book-theme once; no JS here reads or
+     writes the legacy key. */
   function storedTheme() {
     var value = storageGet(THEME_KEY);
     if (value === 'light' || value === 'dark') return value;
-    if (root.getAttribute('data-theme-store') === 'aieb') {
-      var data = readJSON(AI_KEY);
-      if (data && (data.theme === 'light' || data.theme === 'dark')) return data.theme;
-    }
     return null;
-  }
-
-  /* Some pages keep reader state in a validating store of their own. They still
-     read their saved theme through data-theme-store, but must write it there
-     themselves so validation and read-only states are respected. */
-  function ownsAIWrite() {
-    return root.getAttribute('data-theme-store') === 'aieb' &&
-      root.getAttribute('data-theme-write') !== 'external';
   }
 
   function currentTheme() {
@@ -125,14 +102,7 @@
   ZI.setTheme = function (theme, persist) {
     var value = theme === 'dark' ? 'dark' : 'light';
     root.setAttribute('data-theme', value);
-    if (persist !== false) {
-      storageSet(THEME_KEY, value);
-      if (ownsAIWrite()) {
-        var data = readJSON(AI_KEY) || {};
-        data.theme = value;
-        writeJSON(AI_KEY, data);
-      }
-    }
+    if (persist !== false) storageSet(THEME_KEY, value);
     updateThemeButtons();
     emit('zi:themechange', { theme: value });
     return value;
@@ -806,9 +776,13 @@
 
   function init() {
     initMotion();
-    var stored = storedTheme();
-    if (stored) root.setAttribute('data-theme', stored);
-    else root.removeAttribute('data-theme');
+    // The <head> snippet has already resolved ?theme= / book-theme / legacy /
+    // system before CSS painted. Never override it; only fill in a stored
+    // choice on a page that did not load the snippet (data-theme still unset).
+    if (!root.hasAttribute('data-theme')) {
+      var stored = storedTheme();
+      if (stored) root.setAttribute('data-theme', stored);
+    }
     updateThemeButtons();
     initDrawer();
     initAccessibleFocus();

@@ -285,6 +285,19 @@ async def main():
                        re.findall(r'<span>([^<]+)</span></a>', blocks[0][1]) ==
                        ['Overview', 'Contents', 'How to read this book', 'Glossary', 'Map']
                        for *_, blocks in chrome))
+            # R4: the five "This book" rows are fixed targets on every page.
+            # Map is the book map on the home page (index.html#map), never the
+            # hld-maps.html chapter that used to catch the click.
+            expected_booklinks = ['index.html', 'index.html#contents', 'about.html',
+                                  'glossary.html', 'index.html#map']
+            expect('reader', 'R4: every "This book" link points at its intended target',
+                   all(re.findall(r'<a href="([^"]+)"', block) == expected_booklinks
+                       for *_, blocks in chrome for _, block in blocks))
+            home_html = open(os.path.join(DIST, 'index.html'), encoding='utf-8').read()
+            expect('reader', 'R4: #map and #contents exist on the home page',
+                   '<section class="section map" id="map" aria-labelledby="map-h">' in home_html and
+                   'id="contents"' in home_html and
+                   re.search(r'id="map-h">The book as one system<', home_html) is not None)
             expect('reader', 'no Paths, Search page, theme or Notes items remain in the lists',
                    all(not re.search(r'Paths|Search all five books|Switch theme|Notes and highlights',
                                      block) for *_, blocks in chrome for _, block in blocks))
@@ -360,6 +373,16 @@ async def main():
             await pg.wait_for_timeout(200)
             expect('reader', 'theme switches and is remembered', dark == 'dark' and await pg.evaluate("document.documentElement.getAttribute('data-theme')") == 'dark')
             await pg.click('[data-zi-theme-toggle]')
+            # R4: clicking Map in the menu lands on the home page's map section.
+            await pg.goto(base + chapter + '.html')
+            await pg.click('[data-zi-drawer-open]')
+            await pg.click('#zi-drawer .zi-booklinks a[href="index.html#map"]')
+            await pg.wait_for_timeout(200)
+            expect('reader', 'R4: the Map menu item opens the book map, not hld-maps.html',
+                   pg.url.endswith('/index.html#map') and
+                   (await pg.locator('section.map#map h2#map-h').inner_text()) == 'The book as one system', pg.url)
+            await pg.goto(base + chapter + '.html')
+            await pg.wait_for_timeout(200)
             # NAV3: the old palette assertions are replaced by the trigger's
             # existence and accessible name; B-SEARCH's search-check.mjs tests
             # the shared palette, its shortcuts and its deep links.
