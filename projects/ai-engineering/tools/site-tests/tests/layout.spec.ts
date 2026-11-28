@@ -166,17 +166,24 @@ for (const viewport of [WIDE, NARROW]) {
       const minimum = viewport.width < 720 ? 44 : 40;
       for (const path of ["index.html", "run-the-code.html", STUB]) {
         await page.goto(path);
-        const targets = page.locator("button, .lang-switch button, summary, .button").filter({ visible: true });
+        // Do not filter the locator by visibility: the floating back-to-top
+        // button toggles `visibility` as the page scripts run, so a filtered
+        // nth(i) can point at a different element after count() and time out
+        // in boundingBox(). Resolve by fixed index, then check each element.
+        const targets = page.locator("button, .lang-switch button, summary, .button");
         const count = await targets.count();
-        expect(count, `${path} has no buttons`).toBeGreaterThan(0);
+        let checked = 0;
         for (let i = 0; i < count; i++) {
           const target = targets.nth(i);
+          if (!(await target.isVisible())) continue;
+          checked++;
           const box = await target.boundingBox();
           const name = `${path}: ${await target.evaluate((el) => el.outerHTML.slice(0, 80))}`;
           // Half a pixel of slack for sub-pixel layout (Firefox reports 43.99999).
           expect(box?.width ?? 0, name).toBeGreaterThanOrEqual(minimum - 0.5);
           expect(box?.height ?? 0, name).toBeGreaterThanOrEqual(minimum - 0.5);
         }
+        expect(checked, `${path} has no visible buttons`).toBeGreaterThan(0);
       }
     });
   });
