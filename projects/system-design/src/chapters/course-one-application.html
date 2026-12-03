@@ -1,0 +1,316 @@
+<!--meta
+{ "description": "The first chapter of the course track: what pressing Place Order hides, then hexagonal architecture, ports and adapters, the modular monolith, and when a module is worth splitting into a service, each met as a problem in one small online shoe shop, with TypeScript tests you can run.",
+  "lede": "Pressing Place Order sets off a stock check, a card hold, a saved order, an email and a packing request. This chapter starts the course track with the shop as one application and one database, and asks the two questions that come first: how to keep the shop’s rules apart from its tools, and how big the application should be.",
+  "updated": "2026-12-04" }
+-->
+<p>This part of the book follows the video course <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI">System Design Architecture Patterns Full Course in 2 Hours</a> by Cloud X Berry, step by step and in the video’s order. Each step meets a pattern the way a growing shop meets it: first the situation, then the obvious fix, then the way that fix breaks, and only then the pattern, what it costs and when to leave it out. The earlier parts of the book explain every pattern in depth, so each step here links to them instead of repeating them.</p>
+<p>Our shop, <code>SHOP_NAME_TBD</code>, sells shoes online. It has 12 shoes in sizes 38 to 46, five customers, and one rule everyone knows: you cannot order what is not in stock. Every step of the track runs against this one shop, in <code>code/103-course-one-application/</code> and the five folders after it. The code simulates the network and the outside companies (a payment company, a warehouse that books couriers, an email sender) in virtual time, so an evening of orders runs in under a second and prints the same numbers on every run. Read a step, then run its tests:</p>
+<pre data-lang="sh" data-title="Run the tests for this chapter">cd projects/system-design/code
+sh check.sh 103</pre>
+
+<h2 id="place-order">What happens after Place Order</h2>
+<p>A customer picks the Trail runner in size 42 and presses Place Order. To the customer that is one action. To the shop it is five jobs: check that a pair is in stock, hold the money on the customer’s card, save the order, send a confirmation email, and ask the warehouse to pack the parcel. Some of these run in the shop’s own code and some at other companies, and every one of them runs on a machine that can be slow or down at the moment the button is pressed.</p>
+<p>The video opens with three ways this goes wrong, and the whole track is about preventing them:</p>
+<ul>
+  <li>A customer is charged twice for one pair of shoes.</li>
+  <li>A customer gets a confirmation email for an order the shop never saved.</li>
+  <li>One slow part, often one nobody thought was important, freezes the whole site.</li>
+</ul>
+<p><x-ref to="what-is-system-design#more-than-code"></x-ref> describes system design as deciding what the parts of a system are, how they talk, and what happens when one of them fails. This track looks at it through patterns. An <dfn>architecture pattern</dfn> is a named, reusable answer to a problem that keeps coming back in how a system’s parts are arranged. Each pattern solves one problem and brings costs of its own, and the video’s habit, kept here, is to name both. It assumes you know roughly what an API and a database are. <x-ch to="journey-of-a-request"></x-ch> follows the request from the browser to the server; this track starts where that chapter’s step 6 does, inside the server.</p>
+<p>At the start the shop is one application with one database. The first module of the video asks two questions about it: how to keep the shop’s rules apart from the technologies around them, and how big the application should be. Steps 1 and 2 answer the first, steps 3 and 4 the second.</p>
+<p>Every step in this part has the same eight parts, in this order: the situation, the simple version, how it breaks, the pattern, what it costs, when not to use it, where it lives in the shop, and the video timestamp with further reading.</p>
+
+<h2 id="step-01-hexagonal">Step 1: Hexagonal architecture</h2>
+<p><strong>The situation.</strong> The shop runs as one application on one database. The video’s shop uses Postgres; ours uses SQLite in memory, which has real transactions and needs no server. The rule the video starts from is “you can’t order something that’s out of stock,” and the shop has a handful more like it. An order needs at least one item. Each line asks for 1 to 10 pairs, in a size the shoe comes in. The total is the price at the moment of ordering. The video adds questions a shop’s rules answer every day: can this customer order, is it available, what is the total, can the order still be canceled. Right now the Court classic in size 42 has three pairs left.</p>
+<p><strong>The simple version.</strong> Write the rules where the request arrives. One function reads the HTTP body, queries the tables, and checks each rule between two queries. This is how most shops start, and it works.</p>
+<pre data-lang="ts" data-title="s01-hexagonal.ts: the rules live between the queries">
+  const customer = db.prepare("SELECT id FROM customers WHERE id = ?").get(String(body.customer));
+  if (!customer) return reply(404, { error: "no such customer" });
+  if (!Array.isArray(body.items) || body.items.length === 0) return reply(422, { error: "an order needs at least one item" });
+  let total = 0;
+  for (const item of body.items) {
+    // ... the quantity, product and size rules, each after its own query ...
+    const stock = db.prepare("SELECT on_hand - reserved AS available FROM stock WHERE product = ? AND size = ?").get(item.product, item.size) as
+      { available: number };
+    if (stock.available < item.quantity) return reply(422, { error: `only ${stock.available} left of ${product.name} in size ${item.size}` });
+    total += item.quantity * product.price_cents;
+  }
+</pre>
+<p><strong>How it breaks.</strong> Nothing is wrong with what the function decides. The trouble is what it takes to run any part of it. Every rule sits between two queries, so no rule can run without a database that has five tables and their rows. The first thing the function does with a well-formed body is look up the customer, so even the simplest rule, the one about empty orders, cannot be reached without a schema. In the test, the function gets an empty order and an empty database, and the line it prints is <code>s01 tangled: rule unreachable without database</code>. SQLite stops at a missing <code>customers</code> table before the empty-order check runs. With the schema and the seed rows in place, the same call returns 422, so the code is correct; it is only unreachable.</p>
+<p>The same knot hurts on the day something changes. Moving from Postgres to another store means editing the function that holds the rules. A second way in, such as the GraphQL endpoint the mobile team asks for in step 2, means a second copy of the function or a growing pile of branches. And because every test of a rule has to build a database first, tests are slow to write and slow to run, so fewer get written.</p>
+<p><strong>The pattern.</strong> Hexagonal architecture, described in <x-ref to="application-architecture#hexagon"></x-ref>. Put the rules in a core that knows nothing about HTTP, SQL or outside companies, and let those technologies plug into the core from outside. The core says what it needs from the world, here three things: a catalog for prices and sizes, an inventory for stock, and somewhere to keep orders. It never says how those are provided.</p>
+<pre data-lang="ts" data-title="order-core.ts: the same rules, with no database and no HTTP">
+    if (req.items.length === 0) return rejected("an order needs at least one item");
+
+    // every line: a real product, in a size it comes in, in a sensible quantity, at today's price
+    const lines: (LineItem & { name: string })[] = [];
+    for (const item of req.items) {
+      if (!Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > MAX_QUANTITY) {
+        return rejected(`the quantity must be 1 to ${MAX_QUANTITY}, not ${item.quantity}`);
+      }
+      const product = await catalog.product(item.product);
+      if (!product) return rejected(`no product ${item.product}`);
+      if (!product.sizes.includes(item.size)) return rejected(`${product.name} does not come in size ${item.size}`);
+      lines.push({ product: product.id, size: item.size, quantity: item.quantity, unitCents: product.priceCents, name: product.name });
+    }
+    // ... then enough stock, asked of inventory.available(product, size), and the save ...
+</pre>
+<p>The core’s dependencies all point inward. The file imports nothing but the shop’s shared contract, the file of types that names orders, lines, products and the interfaces the core uses. The test reads the import lines of both files to check it: <code>order-core.ts</code> imports only <code>./contract.ts</code>, while the tangled version imports <code>node:sqlite</code>. Because nothing in the core touches a database, its rules run against stand-ins kept in memory. In the test, the video’s own rule runs with no database at all, and prints <code>s01 core, no database: 4 pairs of p03 in size 42 rejected: only 3 left of Court classic in size 42</code>.</p>
+<p>The name comes from Alistair Cockburn’s drawing of the idea: a hexagon with the application inside and a technology attached to each side. The number of sides means nothing. The same shape goes by other names, onion and clean architecture among them, which <x-ref to="application-architecture#names"></x-ref> compares.</p>
+<p><strong>What it costs.</strong> More files, and one more layer of names. A reader following an order now moves from the HTTP code to the core and on to whatever provides the catalog, instead of reading one function from top to bottom. The core needs its own types for orders and lines, separate from table rows and from JSON, and code that converts between them at the edges. None of this costs anything at run time; it is paid in code and in reading. Step 2 measures how much code.</p>
+<p><strong>When not to use it.</strong> When there are no rules worth protecting: a form that copies fields into a table, a report that runs one query, a script used once. A core with nothing in it is all cost. It is also reasonable to wait while an application is a prototype whose rules are still being found. A core is easier to carve out once the rules have settled than to guess before they exist.</p>
+<p><strong>Where it lives in the shop.</strong> The core is the class <code>OrderCore</code> and its method <code>placeOrder</code>, in <code>code/103-course-one-application/order-core.ts</code>. The simple version is <code>tangledPlaceOrder</code> in <code>s01-hexagonal.ts</code>. The tests are the <code>s01</code> section of <code>test103.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=322s">Step 1 in the video, at 5:22</a>. <x-ref to="application-architecture#why"></x-ref> starts from the same kind of tangled function and takes it apart in more detail. <x-ref to="domain-modeling#why"></x-ref> is about shaping the rules once they live in a core of their own.</p>
+
+<h2 id="step-02-ports-adapters">Step 2: Ports and adapters</h2>
+<p><strong>The situation.</strong> The core from step 1 needs three things from the world and offers one thing to it. The web shop sends orders as JSON over REST. Next month, as in the video, the mobile team wants GraphQL. And whoever changes the out-of-stock rule next wants a test that runs in milliseconds, with no database to set up.</p>
+<p><strong>The simple version.</strong> Keep the core, but let it fetch what it needs itself: open the SQLite database and run the stock query from step 1 inside the core. For GraphQL, add a branch to the controller that already parses REST, so that both formats arrive at the same place. Each change is a few lines and both work on the first day.</p>
+<p><strong>How it breaks.</strong> One query inside the core undoes step 1. The core imports <code>node:sqlite</code> again, and every rule test needs a database again, because the rule and the query are back in one function. The controller with two branches parses two formats and turns two kinds of error into responses, so a change to one, such as a new field on the order, has to be made twice and is easy to miss once. The trouble is not any line of code; it is that nothing marks where the core ends, so every convenient shortcut moves the edge a little further in.</p>
+<p><strong>The pattern.</strong> Ports and adapters, the working parts of the hexagon, described in <x-ref to="application-architecture#hexagon"></x-ref>. A port is an interface that belongs to the core. An output port says what the core needs from the world; an input port says what the core offers to it. Our core has three output ports and one input port, all in the shop’s contract file:</p>
+<pre data-lang="ts" data-title="contract.ts: the ports, owned by the core">
+export interface PlaceOrder { placeOrder(req: OrderRequest, ctx: RequestContext): Promise<PlaceOrderResult> }
+export interface OrderRepository {
+  save(order: OrderRow, lines: OrderLineRow[]): Promise<void>;
+  get(id: OrderId): Promise<{ order: OrderRow; lines: OrderLineRow[] } | null>;
+}
+export interface CatalogPort { product(id: ProductId): Promise<ProductRow | null> }
+export interface InventoryPort {
+  available(product: ProductId, size: number): Promise<number>;
+  reserve(order: OrderId, items: LineItem[]): Promise<boolean>;
+  release(order: OrderId): Promise<void>;
+}
+</pre>
+<p>An adapter connects one port to one technology. On the output side, <code>SqliteOrders</code> keeps orders in two tables and <code>InMemoryOrders</code> keeps them in a map; both implement <code>OrderRepository</code>. On the input side, the video’s controller becomes an adapter that takes JSON: <code>restAdapter</code> checks the body’s shape, calls <code>placeOrder</code>, and picks the status code. The GraphQL endpoint is a second adapter on the same port, so it adds a parser and nothing else:</p>
+<pre data-lang="ts" data-title="s02-ports-adapters.ts: the REST adapter’s last lines">
+    const request = toOrderRequest(parsed);
+    if (typeof request === "string") return reply(400, { error: request });
+    // ... the correlation id and idempotency key come from the headers ...
+    const result = await app.placeOrder(request, ctx);
+    return result.status === "received" ? reply(201, result) : reply(422, { error: result.reason });
+</pre>
+
+<figure class="fig wide" id="fig-two-doors">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="f1031t f1031d">
+<title id="f1031t">One order core with two input adapters and three output ports</title>
+<desc id="f1031d">On the left, a REST adapter for the web shop and a GraphQL adapter for the phone app both call the input port PlaceOrder on the order core. The core holds four rules and imports only the contract file. On the right, three output ports lead to adapters: SeedCatalog for prices and sizes, SeedInventory for stock, and SqliteOrders for saving orders. In a test, an in-memory adapter replaces SqliteOrders.</desc>
+<text class="ts mid" x="85" y="40">web shop: JSON</text>
+<rect class="n sig" x="10" y="50" width="150" height="50" rx="6"/>
+<text class="tb mid" x="85" y="72">REST adapter</text>
+<text class="ts mid" x="85" y="89">POST /orders</text>
+<rect class="n sig" x="10" y="190" width="150" height="50" rx="6"/>
+<text class="tb mid" x="85" y="212">GraphQL adapter</text>
+<text class="ts mid" x="85" y="229">mutation PlaceOrder</text>
+<text class="ts mid" x="85" y="258">phone app</text>
+<rect class="n" x="270" y="50" width="180" height="190" rx="6"/>
+<text class="tb mid" x="360" y="72">OrderCore</text>
+<text class="ts mid" x="360" y="89">input port: PlaceOrder</text>
+<text class="ts mid" x="360" y="120">at least one item</text>
+<text class="ts mid" x="360" y="137">1 to 10 of each</text>
+<text class="ts mid" x="360" y="154">a size the shoe comes in</text>
+<text class="ts mid" x="360" y="171">enough pairs in stock</text>
+<text class="ts mid" x="360" y="225">imports only contract.ts</text>
+<rect class="n store" x="540" y="30" width="170" height="50" rx="6"/>
+<text class="tb mid" x="625" y="52">SeedCatalog</text>
+<text class="ts mid" x="625" y="69">CatalogPort</text>
+<rect class="n store" x="540" y="120" width="170" height="50" rx="6"/>
+<text class="tb mid" x="625" y="142">SeedInventory</text>
+<text class="ts mid" x="625" y="159">InventoryPort</text>
+<rect class="n store" x="540" y="210" width="170" height="50" rx="6"/>
+<text class="tb mid" x="625" y="232">SqliteOrders</text>
+<text class="ts mid" x="625" y="249">OrderRepository</text>
+<g data-s="1">
+<path class="e sig" d="M160 65H270"/>
+<text class="ts mid" x="215" y="59">placeOrder</text>
+</g>
+<g data-s="2">
+<path class="e store" d="M450 70L540 55"/>
+<text class="ts mid" x="495" y="52">price, sizes</text>
+</g>
+<g data-s="3">
+<path class="e store" d="M450 145H540"/>
+<text class="ts mid" x="495" y="139">pairs free?</text>
+</g>
+<g data-s="4">
+<path class="e store" d="M450 220L540 235"/>
+<text class="ts mid" x="495" y="214">save, pending</text>
+</g>
+<g data-s="5">
+<path class="e uses" d="M270 90H160"/>
+<text class="ts mid" x="215" y="104">201 received</text>
+</g>
+<g data-s="6">
+<path class="e sig" d="M160 215H270"/>
+<text class="ts mid" x="215" y="209">same placeOrder</text>
+</g>
+<g data-s="7">
+<rect class="n ghost" x="540" y="268" width="170" height="26" rx="6"/>
+<text class="ts mid" x="625" y="285">in a test: InMemoryOrders</text>
+</g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="POST /orders">The web shop posts JSON to the REST adapter, which checks the shape of the body and calls the input port, placeOrder, with plain data.</li>
+  <li data-msg="price, sizes">The core asks its catalog port for the product and checks the size against the sizes the shoe comes in.</li>
+  <li data-msg="pairs free?">The core asks its inventory port how many pairs are free. Four pairs of a shoe with three left stop here.</li>
+  <li data-msg="save">The core saves the order as pending through the repository port. Only the SQLite adapter knows that this means two tables.</li>
+  <li data-msg="201">The answer goes back as plain data, and the REST adapter picks the status code: 201 when the order is received, 422 when a rule says no.</li>
+  <li data-msg="mutation PlaceOrder">The phone app sends a GraphQL mutation. A second adapter parses it and calls the same port, so no rule exists twice.</li>
+  <li data-msg="InMemoryOrders">In a test, an adapter that keeps orders in memory replaces SQLite, and the rules run in milliseconds with no database.</li>
+</ol>
+<figcaption>Everything left of the core speaks HTTP or GraphQL and everything right of it speaks SQL. The core speaks only the contract, so either side can be replaced without touching the rules.</figcaption>
+</figure>
+
+<p>In the test, the same order of one Trail runner and two Walking shoes goes in through both doors and prints <code>s02 one order, two doors: REST 201 with total $230.00, GraphQL received with total $230.00</code>. Each adapter speaks its own protocol’s errors: a body that is not JSON gets a 400 from the REST adapter, an empty order gets a 422 with the core’s reason, and a GraphQL query the adapter does not support gets a GraphQL error.</p>
+<p>Two adapters on one port must behave the same, or a test that passes against the in-memory one proves nothing about SQLite. The test therefore runs one function, a <x-ref to="application-architecture#hexagon">contract test</x-ref>, against both: save an order, read it back unchanged, save it again with a new status and see the change, and get nothing for an unknown id.</p>
+<pre data-lang="ts" data-title="test103.ts: one contract, every adapter">
+await repositoryContract(new InMemoryOrders());
+await repositoryContract(new SqliteOrders(new DatabaseSync(":memory:")));
+</pre>
+<p><strong>What it costs.</strong> Code, and the video says so plainly. The test counts the lines that are neither blank nor comments and prints <code>s02 lines: core 51, adapters 146</code>: the adapters are almost three times the size of the rules they serve. Every port is an interface to keep in step with its adapters, every adapter converts between the core’s types and its technology’s, and every port with more than one adapter needs its contract test. The video’s advice is where the cost decides: put ports only at the boundaries you expect to change, which means the database, outside services such as payments, and anything you already expect to replace.</p>
+<p><strong>When not to use it.</strong> At a boundary that will never change. An interface in front of every class, each with one implementation, doubles the names and protects nothing. A port earns its place when it has, or will soon have, a second adapter, and the in-memory adapter that makes a rule testable counts as the second. Logging, configuration and the clock rarely need more than a function passed in.</p>
+<p><strong>Where it lives in the shop.</strong> The ports are in <code>contract.ts</code>. The adapters are in <code>s02-ports-adapters.ts</code>: <code>InMemoryOrders</code>, <code>SqliteOrders</code>, <code>SeedCatalog</code>, <code>SeedInventory</code>, <code>restAdapter</code>, <code>graphqlAdapter</code>, and <code>toOrderRequest</code>, which both input adapters use to check a request’s shape. The tests are the <code>s02</code> section of <code>test103.ts</code>, with the contract test in <code>repositoryContract</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=541s">Step 2 in the video, at 9:01</a>. <x-ref to="application-architecture#wiring"></x-ref> covers where the adapters are chosen and connected. <x-ref to="oop-in-typescript#abstraction"></x-ref> covers the interfaces that ports are made of.</p>
+
+<h2 id="step-03-modular-monolith">Step 3: The modular monolith</h2>
+<p><strong>The situation.</strong> The shop has grown inside its one application. The video’s shop has modules for customers, products, inventory, orders, payments and notifications; ours has catalog, inventory, orders, payments, shipping and notifications. They share one database and ship together. Placing an order now touches most of them: the catalog for the price, inventory for the pairs, orders to save it, payments to hold money on the card, shipping to ask for packing, and notifications for the email.</p>
+<p><strong>The simple version.</strong> Everything runs in one process against one database, so let the order code read and write whatever tables it needs. Reserving a pair is one <code>UPDATE</code> away.</p>
+<pre data-lang="ts" data-title="s03-modular-monolith.ts: the order code’s SQL in the simple version">
+const MUD_ORDERS = {
+  product: "SELECT name, price_cents, sizes FROM catalog_products WHERE id = ?",
+  stock: "SELECT on_hand - reserved AS n FROM inventory_stock WHERE product = ? AND size = ?",
+  reserve: "UPDATE inventory_stock SET reserved = reserved + ? WHERE product = ? AND size = ?",
+  insert: "INSERT INTO orders VALUES (?, ?, 'pending', ?, 0)",
+  addLine: ORDERS.addLine,
+};
+</pre>
+<p><strong>How it breaks.</strong> Every shortcut like this ties one part to the inside of another, and after enough of them the application becomes a <dfn>big ball of mud</dfn>: a system where any part may touch any other part’s data, so no part can change without checking all the rest. The test reads each module’s SQL and reports every table it touches that belongs to another module: <code>s03 ball of mud: orders → catalog_products, orders → inventory_stock</code>. Those two arrows are the problem. When the inventory team renames the <code>reserved</code> column, or starts keeping a list of which order holds which pairs, the order code breaks, and the inventory team had no way to know it existed. Stock now changes from two places, so nobody can answer who reserved what. And once inventory needs to leave the application, as in step 4, there is no single place to cut.</p>
+<p><strong>The pattern.</strong> The modular monolith, described in <x-ref to="monoliths-and-microservices#modular-monolith"></x-ref>. Keep one application and one deploy, but draw borders inside it. Each module owns its tables, named with its own prefix (<code>inventory_stock</code>, <code>inventory_holds</code>), and every other module reaches that data only by calling the module’s functions. In the shop, each module keeps all its SQL in one object, so the list the border check reads is the SQL that runs, and for the modular version the check finds nothing.</p>
+<p>The modules still call each other as plain functions, and the whole order runs in one database transaction:</p>
+<pre data-lang="ts" data-title="s03-modular-monolith.ts: one order, every module, one transaction">
+    db.exec("BEGIN");
+    try {
+      const placed = await core.placeOrder(req, { correlationId: correlationId(`mono-${ids + 1}`) });
+      // ... fail(reason) rolls back and returns the reason ...
+      if (placed.status === "rejected") return fail(placed.reason);
+      const { lines } = (await orders.get(placed.order))!;
+      if (!(await inventory.reserve(placed.order, lines))) return fail("out of stock");
+      const held = await paymentsModule.hold(placed.order, req.customer, placed.totalCents);
+      if (held.status === "declined") return fail(held.reason);
+      orders.setStatus(placed.order, "confirmed");
+      shipping.requestPacking(placed.order);
+      notifications.queueEmail(req.customer, "order-confirmed", placed.order);
+      db.exec("COMMIT");
+      return placed;
+</pre>
+<p>That transaction is what the monolith gives that a split cannot. Customer <code>c05</code>’s card is always declined. After an earlier order has reserved two pairs, the test places an order for <code>c05</code> and prints <code>s03 declined card (c05): card declined; reserved pairs 2 before, 2 after; order rows added 0</code>. The reservation and the order row were both written before the payment company said no, and the rollback removed both. No code had to undo anything by hand.</p>
+<p>Two things leave the process even here, as the video points out. The card hold is a call to the payment company, which the monolith cannot roll back; a hold placed before a later step failed would need voiding. The email is not sent inside the transaction either: the notifications module only queues it in <code>notifications_emails</code>, and a mailer sends it after the commit, so no email goes out for an order that was rolled back.</p>
+<p><strong>What it costs.</strong> One deploy for everyone, so a change to the catalog waits for the release that carries a change to payments. Scaling one module means scaling all of them, since they run in the same process. The database is shared, so one module’s heavy queries slow everyone’s. The borders hold only while something checks them; here it is <code>checkBorders</code>, and a real project uses import rules in its build or a tool that reads its code. And the transaction stays open while the payment company answers, so one database connection places one order at a time. The shop’s code queues orders for that reason, and the test places two at once to check that both go through.</p>
+<p>The video names three reasons that eventually push a module out: orders need more servers than the rest, teams want to release on their own schedules, and payments need tighter security than the rest of the shop. None of them is about code quality. A modular monolith that is well kept can last a long time.</p>
+<p><strong>When not to use it.</strong> As a starting shape it is rarely wrong. Skip the borders in a small application that one person keeps in their head, where naming modules costs more than it saves. And skip ahead to step 4 when one of the three reasons has already arrived: separate teams that must ship separately are fighting a monolith every day, borders or not.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s03-modular-monolith.ts</code> holds <code>createBallOfMud</code>, <code>createModularMonolith</code> and <code>checkBorders</code>. The tests are the <code>s03</code> section of <code>test103.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=784s">Step 3 in the video, at 13:04</a>. <x-ref to="monoliths-and-microservices#boundaries"></x-ref> covers where to draw module borders, and <x-ref to="domain-modeling#contexts"></x-ref> covers the bounded contexts behind them.</p>
+
+<h2 id="step-04-microservices">Step 4: Microservices, and when they are worth it</h2>
+<p><strong>The situation.</strong> One of the three reasons arrives, and inventory moves out of the application into a service of its own, with its own database and its own deploys. The order code used to call <code>inventory.reserve</code> as a function. Now that call is a request over the network to another machine.</p>
+<p><strong>The simple version.</strong> Replace the function call with a network call and change nothing else: ask inventory to reserve the pair, wait for the answer, then save the order. In the test, the same 1,000 orders run twice, once with inventory as a function and once with inventory behind a simulated network link. Each order asks for one pair, and the stockroom has plenty of every shoe, so every rejection comes from the network and none from an empty shelf.</p>
+<pre data-lang="ts" data-title="s04-split-a-module.ts: the same steps, now across a network">
+      const place = async () => {
+        try {
+          await reserve(sim, () => { reserved.add(o.id); return true; });
+          saved.add(o.id); // the order is saved once the reservation has answered
+        } catch {
+          rejected += 1; // the customer sees an error and nothing is saved
+        }
+      };
+
+// Inventory as a service: the same reservation, over a link that can be down or lose the reply.
+export function runSplit(opts: { seed: number; orders: number; link: Link }): Promise<SplitResult> {
+  return simulate(opts.seed, opts.orders, (sim, reserveHere) => call(sim, opts.link, reserveHere));
+}
+</pre>
+<p><strong>How it breaks.</strong> The video lists what a network call can do that a function call cannot: the other side can be down, the answer can take ten seconds instead of milliseconds, and the same request can arrive twice. On top of those comes <x-ref to="distributed-fundamentals#different">partial failure</x-ref>, the video’s example being a payment that goes through followed by a stock update that does not, so the shop has charged for shoes it never reserved. In the test, the function-call run prints <code>s04 monolith: saved 1000, rejected 0, stuck 0, reserved without an order 0</code>. The split run, on a link that loses a few replies and is sometimes down, prints <code>s04 split, 2% of replies lost and 1% of calls refused: stuck 18, reserved without an order 18, rejected 10</code>.</p>
+
+<figure class="fig wide" id="fig-lost-reply">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-labelledby="f1032t f1032d">
+<title id="f1032t">A lost reply leaves a reservation with no order</title>
+<desc id="f1032d">A sequence across three participants: the customer, the order service and the inventory service, with the network between the last two. The customer presses Place Order. The order service asks inventory to reserve one pair. Inventory holds the pair and saves that. Its reply is lost on the way back. The order service has no timeout, so it waits forever and the customer sees a spinner. Inventory holds a pair for an order that was never saved.</desc>
+<text class="tb mid" x="70" y="20">Customer</text>
+<line class="axis" x1="70" y1="28" x2="70" y2="240"/>
+<text class="tb mid" x="270" y="20">Order service</text>
+<line class="axis" x1="270" y1="28" x2="270" y2="240"/>
+<text class="tb mid" x="620" y="20">Inventory service</text>
+<line class="axis" x1="620" y1="28" x2="620" y2="240"/>
+<text class="ts mid" x="445" y="20">network</text>
+<g data-s="1">
+<path class="e sig" d="M71 56H269"/>
+<text class="ts mid" x="170" y="50">Place Order</text>
+</g>
+<g data-s="2">
+<path class="e sig" d="M271 92H619"/>
+<text class="ts mid" x="445" y="86">reserve one pair</text>
+</g>
+<g data-s="3">
+<text class="ts end" x="612" y="122">pair held and saved</text>
+</g>
+<g data-s="4">
+<path class="e fault" d="M619 146H452"/>
+<text class="tb mid" x="442" y="151">×</text>
+<text class="ts mid" x="535" y="140">reply lost</text>
+</g>
+<g data-s="5">
+<text class="ts" x="280" y="186">waits forever: no timeout</text>
+<text class="ts" x="80" y="206">sees a spinner</text>
+</g>
+<g data-s="6">
+<text class="ts end" x="612" y="226">holds a pair for no order</text>
+</g>
+<text class="ts" x="10" y="276">In the test, 18 of 1,000 orders ended this way (s04-split-a-module.ts).</text>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="Place Order">A customer presses Place Order. Inventory now lives in its own service, so the order service has to ask it over the network to hold a pair.</li>
+  <li data-msg="reserve">The order service sends the reservation. Before the split this was a function call, which cannot get lost on the way.</li>
+  <li data-msg="pair held">The inventory service holds the pair, saves that in its own database, and sends its answer back. Its part is done.</li>
+  <li data-msg="reply lost">The answer is lost on the way back. Inventory cannot know, and the order service cannot tell a slow answer from one that will never come.</li>
+  <li data-msg="waiting">With no timeout, the order service waits forever and the customer watches a spinner. The order is never saved.</li>
+  <li data-msg="held, no order">The shop now holds a pair of shoes for an order that does not exist, and nothing in the code will ever release it.</li>
+</ol>
+<figcaption>Inside one process the reservation and the save either both happen or neither does. Across a network there is a third outcome, and the code above has no answer for it.</figcaption>
+</figure>
+
+<p>Each of the three numbers is a different failure. The 18 stuck orders are customers waiting for a page that will never load, because a call with no time limit waits forever. The 18 pairs reserved without an order are stock the shop can no longer sell, held for orders that only exist on the inventory side: the reservation worked, the reply was lost, and the save never happened. They match the stuck orders one for one, because each lost reply caused both. The 10 rejected orders are customers who saw an error when the inventory service was down; they are the only failures here that the customer can see and retry. None of the three can happen in the monolith, where all four counts stay at zero.</p>
+<p><strong>The pattern.</strong> <x-ref to="monoliths-and-microservices#microservices">Microservices</x-ref>: split a system into services that each own their data and can be deployed, scaled and secured on their own. They answer the three reasons from step 3 and nothing else. The video’s rule is the one to keep: start with a modular monolith, and split one module out only when one of those reasons is real. Step 3 makes the split cheaper when it comes. The inventory module already owned its tables and was reached only through its functions, so those functions become the service’s API, and nothing else has to move.</p>
+<p><strong>What it costs.</strong> Everything the network brings. Calls can be refused, slow, lost or doubled. There is no transaction across services any more, so the rollback that cleaned up the declined card in step 3 has to be rebuilt by hand. Each service needs its own deploys, its own monitoring and its own on-call rota. And data that used to be one join away now lives in several services. The rest of this track is that price list, paid one item at a time: timeouts and retries in <x-ch to="course-when-services-fail"></x-ch>, messages that are neither lost nor doubled in <x-ch to="course-messages-arrive"></x-ch>, and undoing half-finished orders across services in <x-ch to="course-data-across-services"></x-ch>.</p>
+<p><strong>When not to use it.</strong> When none of the three reasons is real. A team that splits a system it does not need to split pays every cost above for nothing, and often ends with a <x-ref to="monoliths-and-microservices#distributed-monolith">distributed monolith</x-ref>, services that must still change and ship together, with network calls where function calls used to be. One team, one release schedule, and a load the monolith carries are all reasons to stay as you are.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s04-split-a-module.ts</code> holds <code>runMonolith</code> and <code>runSplit</code>, which run the same orders with inventory as a function and as a service. The network is the simulated link in <code>sim.ts</code>. The tests are the <code>s04</code> section of <code>test103.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=994s">Step 4 in the video, at 16:34</a>. <x-ref to="distributed-fundamentals#messages"></x-ref> lists everything that can happen to a message, and <x-ref to="monoliths-and-microservices#choosing"></x-ref> covers the decision in more depth.</p>
+
+<h2 id="costs">What this module cost us</h2>
+<p>The video closes its first module with a <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=1188s">recap at 19:48</a>. In the shop, the bill so far reads:</p>
+<ul>
+  <li>A core and its ports: 146 lines of adapters around 51 lines of rules, in exchange for rules that run without a database and a second way in that copies nothing.</li>
+  <li>Borders inside the monolith, which hold only while something checks them.</li>
+  <li>One transaction per order, held open while the payment company answers, so one connection places one order at a time.</li>
+  <li>The card hold and the email still leave the process. A monolith does not make the outside world reliable.</li>
+  <li>One module split out: on a link that loses 2% of replies and refuses 1% of calls, 18 of 1,000 orders stuck, 18 pairs held for orders that do not exist, and 10 customers turned away.</li>
+</ul>
+<p>The next chapter, <x-ch to="course-reaching-services"></x-ch>, starts from the split: now that the shop is several services, how do requests reach them, and how should they talk to each other? To run this chapter’s tests again:</p>
+<pre data-lang="sh" data-title="Run the tests for this chapter">cd projects/system-design/code
+sh check.sh 103</pre>
+
+<h2 id="check">Check yourself</h2>
+<details><summary>The tangled function in step 1 makes the right decisions: given a database with the right tables, it accepts and rejects the right orders. What is wrong with it, then?</summary><p>Every rule sits between queries, so no rule can run, or be tested, without a database that has the right schema and rows. Changing the database or adding a second way in, such as GraphQL, means editing or copying the function that holds the rules. The decisions are right; the problem is that they cannot be reached, reused or changed on their own.</p></details>
+<details><summary>In step 2 the adapters are almost three times the size of the core. When is that worth paying, and where would you leave a port out?</summary><p>It is worth it at boundaries that will change or already have two implementations: the database, outside services such as payments, a second input like GraphQL, and any dependency a fast test needs to replace. Leave ports out where there is one implementation and no plan for another; an interface there doubles the names and protects nothing.</p></details>
+<details><summary>A customer’s card is declined in the modular monolith. Why are the reserved pairs and the order row gone afterwards, and why does that stop working once inventory is its own service?</summary><p>The reservation, the order row and the payment step all run in one database transaction, and the decline triggers a rollback that removes everything written so far. Once inventory has its own database, no transaction spans both services. The order side has to ask inventory to release the pairs, and that request can itself be lost, so the undo has to be designed: it is what the saga in step 25 is for.</p></details>
+<details><summary>After the split, 18 of 1,000 orders were stuck and 18 pairs were held for orders that do not exist. Name a change for each problem, and the step of this track that covers it.</summary><p>The stuck orders need a time limit on the call, so the order service stops waiting and can answer the customer (step 17, timeouts). The held pairs need a way for the order service to find out what happened, and to retry safely: a reservation keyed by the order id, so a retry cannot hold a second pair (step 15, idempotency), or a release when the order fails, coordinated across services (step 25, sagas).</p></details>
+<details><summary>What three reasons does the video give for splitting a module out of a monolith?</summary><p>One module needs far more servers than the rest, as orders might at peak. Teams want to release on their own schedules. A module needs tighter security than the rest, as payments do. Without one of these, the modular monolith is the better choice.</p></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ol>
+  <li>Cloud X Berry, <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI">System Design Architecture Patterns Full Course in 2 Hours</a>, 2026. This chapter follows its introduction and first module, 0:00 to 21:26.</li>
+  <li>Alistair Cockburn, <a href="https://alistair.cockburn.us/hexagonal-architecture/">Hexagonal Architecture</a>, 2005. The original description of ports and adapters.</li>
+  <li>Brian Foote and Joseph Yoder, <a href="http://www.laputan.org/mud/">Big Ball of Mud</a>, 1997. The paper that named the shape most systems drift into.</li>
+  <li>Node.js documentation, <a href="https://nodejs.org/api/sqlite.html">SQLite</a>. The built-in database the shop’s code uses for its tables and transactions.</li>
+</ol>

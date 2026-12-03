@@ -302,7 +302,9 @@ const shoe = (product: string, size: number, quantity: number) => ({ product: pr
   assert.match(await reject([shoe("p07", 42, 11)]), /quantity/);
   assert.match(await reject([shoe("p07", 38, 1)]), /size 38/); // p07 starts at 39
   assert.match(await reject([shoe("p99", 42, 1)]), /no product p99/);
-  assert.match(await reject([shoe("p03", 42, 4)]), /only 3 left/); // the video's out-of-stock rule
+  const outOfStock = await reject([shoe("p03", 42, 4)]);
+  assert.match(outOfStock, /only 3 left/); // the video's out-of-stock rule
+  console.log(`s01 core, no database: 4 pairs of p03 in size 42 rejected: ${outOfStock}`);
   assert.match(await reject([shoe("p03", 42, 2), shoe("p03", 42, 2)]), /only 3 left/); // two lines for the same pair add up
   const ok = await core.placeOrder({ customer: customerId("c01"), items: [shoe("p07", 42, 2), shoe("p03", 42, 3)] }, ctx);
   assert.deepEqual(ok, { status: "received", order: "o-0001", totalCents: 2 * 9000 + 3 * 7500 });
@@ -341,6 +343,7 @@ const shoe = (product: string, size: number, quantity: number) => ({ product: pr
   const placed = viaGraphql.data as { placeOrder: { status: string; totalCents: number } };
   assert.equal(placed.placeOrder.status, "received");
   assert.equal(JSON.parse(viaRest.body).totalCents, placed.placeOrder.totalCents);
+  console.log(`s02 one order, two doors: REST ${viaRest.status} with total ${dollars(JSON.parse(viaRest.body).totalCents)}, GraphQL ${placed.placeOrder.status} with total ${dollars(placed.placeOrder.totalCents)}`);
 
   // each adapter speaks its own protocol's errors; the rule's reason is the same
   const restRejected = await rest({ method: "POST", path: "/orders", headers: {}, body: JSON.stringify({ customer: "c01", items: [] }) });
@@ -377,22 +380,24 @@ const shoe = (product: string, size: number, quantity: number) => ({ product: pr
   const reserved = () => count("SELECT COALESCE(SUM(reserved), 0) AS n FROM inventory_stock");
   const orderRows = () => count("SELECT COUNT(*) AS n FROM orders");
 
+  // a good order goes through every module, in the same transaction
+  assert.equal(reserved(), 0);
+  const placed = await play(sim, () => shop.placeOrder({ customer: customerId("c01"), items: [shoe("p07", 42, 2)] }));
+  assert.equal(placed.status, "received");
+  assert.equal(reserved(), 2);
+  assert.equal(count("SELECT COUNT(*) AS n FROM orders WHERE status = 'confirmed'"), 1);
+  assert.equal(count("SELECT COUNT(*) AS n FROM payments_charges"), 1);
+  assert.equal(count("SELECT COUNT(*) AS n FROM shipping_requests"), 1);
+  assert.equal(count("SELECT COUNT(*) AS n FROM notifications_emails"), 1);
+  if (placed.status === "received") assert.equal(pay.charges(placed.order), 1);
+
   // one transaction: the declined card undoes the reservation and the order row
   const [reservedBefore, ordersBefore] = [reserved(), orderRows()];
   const declined = await play(sim, () => shop.placeOrder({ customer: customerId("c05"), items: [shoe("p07", 42, 1)] }));
   assert.deepEqual(declined, { status: "rejected", reason: "card declined" });
   assert.equal(reserved(), reservedBefore);
   assert.equal(orderRows(), ordersBefore);
-
-  // a good order goes through every module, in the same transaction
-  const placed = await play(sim, () => shop.placeOrder({ customer: customerId("c01"), items: [shoe("p07", 42, 2)] }));
-  assert.equal(placed.status, "received");
-  assert.equal(reserved(), reservedBefore + 2);
-  assert.equal(count("SELECT COUNT(*) AS n FROM orders WHERE status = 'confirmed'"), 1);
-  assert.equal(count("SELECT COUNT(*) AS n FROM payments_charges"), 1);
-  assert.equal(count("SELECT COUNT(*) AS n FROM shipping_requests"), 1);
-  assert.equal(count("SELECT COUNT(*) AS n FROM notifications_emails"), 1);
-  if (placed.status === "received") assert.equal(pay.charges(placed.order), 1);
+  console.log(`s03 declined card (c05): ${declined.status === "rejected" ? declined.reason : ""}; reserved pairs ${reservedBefore} before, ${reserved()} after; order rows added ${orderRows() - ordersBefore}`);
 
   // two orders at the same moment: one connection runs one transaction at a time, so both go through
   const both = await play(sim, () => Promise.all([
@@ -415,7 +420,7 @@ const shoe = (product: string, size: number, quantity: number) => ({ product: pr
   assert.equal(local.reservedWithoutOrder, 0);
 
   const split = await runSplit({ seed: 4, orders: 1000, link: { latencyMs: 20, lostReply: 0.02, unavailable: 0.01 } });
-  console.log(`s04 split: stuck ${split.stuck}, reserved without an order ${split.reservedWithoutOrder}, rejected ${split.rejected}`);
+  console.log(`s04 split, 2% of replies lost and 1% of calls refused: stuck ${split.stuck}, reserved without an order ${split.reservedWithoutOrder}, rejected ${split.rejected}`);
   assert.ok(split.stuck > 0);
   assert.ok(split.reservedWithoutOrder > 0);
   assert.ok(split.rejected > 0);
