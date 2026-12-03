@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { correlationId, customerId, eventId, HttpError, idempotencyKey, orderId, productId } from "./contract.ts";
-import type { ShopEvent } from "./contract.ts";
+import type { OrderRepository, ShopEvent } from "./contract.ts";
+import { OrderCore } from "./order-core.ts";
+import { importsOf, tangledPlaceOrder, tangledSchema } from "./s01-hexagonal.ts";
+import { codeLines, graphqlAdapter, InMemoryOrders, restAdapter, SeedCatalog, SeedInventory, SqliteOrders } from "./s02-ports-adapters.ts";
 import { CURRENCY, CUSTOMERS, dollars, PRODUCTS, SHOP_NAME, STOCK, VIDEO_NUMBERS } from "./shop.ts";
 import { call, Pool, Sim, SimRunaway } from "./sim.ts";
 import { Broker, EmailSender, PaymentCompany, RecommendationService, Warehouse } from "./world.ts";
@@ -251,6 +255,103 @@ async function play<T>(sim: Sim, fn: () => Promise<T>): Promise<T> {
   assert.deepEqual(seen, ["email", "warehouse"]);
   assert.equal(br.published, 1);
   assert.equal(br.handlerErrors, 2);
+}
+
+// a core wired to in-memory adapters, with order ids o-0001, o-0002, ...
+function memoryCore(orders: OrderRepository = new InMemoryOrders()) {
+  let n = 0;
+  const inventory = new SeedInventory();
+  const core = new OrderCore({
+    orders,
+    catalog: new SeedCatalog(),
+    inventory,
+    clock: () => 0,
+    newOrderId: () => orderId(`o-${String(++n).padStart(4, "0")}`),
+  });
+  return { core, orders, inventory };
+}
+const ctx = { correlationId: correlationId("req-1") };
+const shoe = (product: string, size: number, quantity: number) => ({ product: productId(product), size, quantity });
+
+// --- s01: hexagonal architecture
+{
+  // break: the rule lives inside SQL and HTTP code, so it cannot run without a database
+  assert.throws(() => tangledPlaceOrder(new DatabaseSync(":memory:"), '{"customer":"c01","items":[]}'), /no such table/);
+  console.log("s01 tangled: rule unreachable without database");
+  const db = new DatabaseSync(":memory:");
+  tangledSchema(db);
+  assert.equal(tangledPlaceOrder(db, '{"customer":"c01","items":[]}').status, 422);
+  const made = tangledPlaceOrder(db, JSON.stringify({ customer: "c01", items: [shoe("p07", 42, 1)] }));
+  assert.equal(made.status, 201);
+  assert.equal(JSON.parse(made.body).totalCents, 9000);
+
+  // fix: the same rule in a core that knows no database and no HTTP
+  const { core, orders } = memoryCore();
+  assert.deepEqual(await core.placeOrder({ customer: customerId("c01"), items: [] }, ctx), { status: "rejected", reason: "an order needs at least one item" });
+  assert.deepEqual(importsOf("order-core.ts"), ["./contract.ts"]);
+  assert.ok(importsOf("s01-hexagonal.ts").includes("node:sqlite"));
+
+  // the rest of the core's rules, all checked without a database
+  const reject = async (items: ReturnType<typeof shoe>[]) => {
+    const r = await core.placeOrder({ customer: customerId("c01"), items }, ctx);
+    return r.status === "rejected" ? r.reason : "received";
+  };
+  assert.match(await reject([shoe("p07", 42, 0)]), /quantity/);
+  assert.match(await reject([shoe("p07", 42, 11)]), /quantity/);
+  assert.match(await reject([shoe("p07", 38, 1)]), /size 38/); // p07 starts at 39
+  assert.match(await reject([shoe("p99", 42, 1)]), /no product p99/);
+  assert.match(await reject([shoe("p03", 42, 4)]), /only 3 left/); // the video's out-of-stock rule
+  assert.match(await reject([shoe("p03", 42, 2), shoe("p03", 42, 2)]), /only 3 left/); // two lines for the same pair add up
+  const ok = await core.placeOrder({ customer: customerId("c01"), items: [shoe("p07", 42, 2), shoe("p03", 42, 3)] }, ctx);
+  assert.deepEqual(ok, { status: "received", order: "o-0001", totalCents: 2 * 9000 + 3 * 7500 });
+  const saved = await orders.get(orderId("o-0001"));
+  assert.equal(saved?.order.status, "pending");
+  assert.deepEqual(saved?.lines.map((l) => [l.product, l.size, l.quantity, l.unitCents]), [["p07", 42, 2, 9000], ["p03", 42, 3, 7500]]);
+}
+
+// --- s02: ports and adapters
+{
+  // one contract, run against every OrderRepository adapter
+  async function repositoryContract(repo: OrderRepository) {
+    const order = { id: orderId("o-1"), customer: customerId("c02"), status: "pending" as const, totalCents: 16500, createdAt: 7 };
+    const lines = [
+      { order: order.id, product: productId("p07"), size: 42, quantity: 1, unitCents: 9000 },
+      { order: order.id, product: productId("p03"), size: 41, quantity: 1, unitCents: 7500 },
+    ];
+    await repo.save(order, lines);
+    assert.deepEqual(await repo.get(order.id), { order, lines });
+    assert.equal(await repo.get(orderId("o-unknown")), null);
+    await repo.save({ ...order, status: "confirmed" }, lines); // saving again updates the order
+    assert.equal((await repo.get(order.id))?.order.status, "confirmed");
+    assert.equal((await repo.get(order.id))?.lines.length, 2);
+  }
+  await repositoryContract(new InMemoryOrders());
+  await repositoryContract(new SqliteOrders(new DatabaseSync(":memory:")));
+
+  // the same request through two input adapters reaches the same core
+  const { core } = memoryCore(new SqliteOrders(new DatabaseSync(":memory:")));
+  const rest = restAdapter(core);
+  const graphql = graphqlAdapter(core);
+  const input = { customer: "c01", items: [shoe("p07", 42, 1), shoe("p11", 40, 2)] };
+  const viaRest = await rest({ method: "POST", path: "/orders", headers: { "content-type": "application/json" }, body: JSON.stringify(input) });
+  const viaGraphql = await graphql("mutation PlaceOrder($input: OrderInput!) { placeOrder(input: $input) { status order totalCents } }", { input });
+  assert.equal(viaRest.status, 201);
+  const placed = viaGraphql.data as { placeOrder: { status: string; totalCents: number } };
+  assert.equal(placed.placeOrder.status, "received");
+  assert.equal(JSON.parse(viaRest.body).totalCents, placed.placeOrder.totalCents);
+
+  // each adapter speaks its own protocol's errors; the rule's reason is the same
+  const restRejected = await rest({ method: "POST", path: "/orders", headers: {}, body: JSON.stringify({ customer: "c01", items: [] }) });
+  assert.equal(restRejected.status, 422);
+  assert.equal(JSON.parse(restRejected.body).error, "an order needs at least one item");
+  assert.equal((await rest({ method: "POST", path: "/orders", headers: {}, body: "{not json" })).status, 400);
+  assert.equal((await rest({ method: "POST", path: "/orders", headers: {}, body: '{"customer":"c01","items":[{"product":"p07"}]}' })).status, 400);
+  assert.equal((await rest({ method: "GET", path: "/orders", headers: {}, body: "" })).status, 405);
+  assert.equal((await rest({ method: "POST", path: "/carts", headers: {}, body: "{}" })).status, 404);
+  assert.deepEqual(await graphql("query { orders { id } }", {}), { errors: ["only the PlaceOrder mutation is supported"] });
+
+  // cost: the extra code that ports and adapters bring
+  console.log(`s02 lines: core ${codeLines("order-core.ts")}, adapters ${codeLines("s02-ports-adapters.ts")}`);
 }
 
 console.log("ok");
