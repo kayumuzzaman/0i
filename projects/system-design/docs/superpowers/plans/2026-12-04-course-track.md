@@ -341,8 +341,9 @@ git add code/103-course-one-application && git commit -m "Course kernel: seeded 
   - `PaymentCaptured {order, payment, amountCents}`
   - `PaymentVoided {order, payment}`
   - `RefundIssued {order, payment, amountCents}`
-  - `OrderShipped {order, shipment}`
-  - `ShippingFailed {order, reason}`
+  - `ShipmentBooked {order, shipment}`
+  - `ShipmentCanceled {order, shipment}`
+  - `OrderShipped {order, shipment}`: the video's "parcel shipped"
   - `OrderConfirmed {order}`
   - `OrderCanceled {order, reason}`
   - `PriceChanged {product, oldCents, newCents}`
@@ -354,7 +355,7 @@ git add code/103-course-one-application && git commit -m "Course kernel: seeded 
   - `PaymentRequest { order; customer; amountCents; idempotencyKey }`
   - `PaymentResult = { status: "authorized"; payment: PaymentId } | { status: "declined"; reason: string }`
   - `PaymentPort { authorize(r: PaymentRequest): Promise<PaymentResult>; capture(p: PaymentId, key: IdempotencyKey): Promise<void>; voidAuthorization(p: PaymentId, key: IdempotencyKey): Promise<void>; refund(p: PaymentId, amountCents: Cents, key: IdempotencyKey): Promise<void> }`
-  - `ShippingPort { ship(order: OrderId, items: LineItem[], key: IdempotencyKey): Promise<ShipmentId> }`
+  - `ShippingPort { bookDelivery(order: OrderId, items: LineItem[], key: IdempotencyKey): Promise<ShipmentId>; cancelDelivery(s: ShipmentId, key: IdempotencyKey): Promise<void> }`
   - `EmailTemplate = "order-received" | "order-confirmed" | "order-shipped" | "order-canceled"`
   - `NotificationPort { send(to: CustomerId, template: EmailTemplate, order: OrderId): Promise<void> }`
   - `RecommendationPort { forCustomer(c: CustomerId): Promise<ProductId[]> }`
@@ -363,7 +364,7 @@ git add code/103-course-one-application && git commit -m "Course kernel: seeded 
 
 `shop.ts`
 - `SHOP_NAME = "SHOP_NAME_TBD"`
-- `CURRENCY = "EUR"`
+- `CURRENCY = "USD"` (the video prices in dollars)
 - `PRODUCTS: readonly ProductRow[]`: 12 shoes, `p01`–`p12`, sizes from 38–46. **`p07` "Trail
   runner" costs 9000** (the 90 → 70 product).
 - `STOCK: readonly StockRow[]`: every product × size; stock 0–25, `reserved: 0`. **`p03` size 42
@@ -372,11 +373,16 @@ git add code/103-course-one-application && git commit -m "Course kernel: seeded 
   `c01`–`c05`, emails at `example.com`. **`c05`'s card is `"card_declines"`.**
 - `VIDEO_NUMBERS`, `as const`:
   ```
-  { hotClientPerMinute: 3000, saleOrders: 10000, saleMinutes: 5, reservationsPerMinute: 1000,
-    slowPaymentMs: 30000, threads: 200, slowRecommendationsMs: 1800, timeoutMs: 2000,
-    oldPriceCents: 9000, newPriceCents: 7000, callsPerClickAllLayersRetry: 27 }
+  { hotClientPerMinute: 3000, limitPerMinute: 100, bucketSize: 20, gatewayCopies: 5,
+    saleOrders: 10000, saleMinutes: 5, reservationsPerMinute: 1000, inventoryWorkers: 5,
+    maxDeliveries: 5, normalPaymentMs: 300, slowPaymentMs: 30000, threads: 200,
+    checkoutsPerSecond: 20, timeoutMs: 2000, paymentBudgetMs: 10000, retryAttempts: 3,
+    breakerWindow: 20, breakerOpenMs: 30000, slowRecommendationsMs: 1800,
+    peakCheckoutsPerSecond: 100, recommendationsPool: 20, oldPriceCents: 9000,
+    newPriceCents: 7000, secondAdminPriceCents: 6500, productTtlMs: 3600000,
+    callsPerClickAllLayersRetry: 27 }
   ```
-  Use Task 2's corrected values if the video differed.
+  These are the values checked against the video in Task 2 (`docs/course/video-map.md` §3).
 
 `world.ts`. Each class takes `(sim: Sim, link: Link = { latencyMs: 20 })`, and every operation
 goes through `call(sim, link, …)`.
@@ -385,8 +391,8 @@ goes through `call(sim, link, …)`.
     the saved result and does nothing new.
   - `card_declines` is declined.
   - Counters: `charges(order): number`, `captures(order)`, `refunds(order)`.
-- `Warehouse implements ShippingPort`: `shipments(order): number`. With the same key, there is
-  one shipment.
+- `Warehouse implements ShippingPort`: `deliveries(order): number` counts deliveries booked and
+  not canceled. With the same key, there is one booking, and canceling twice cancels once.
 - `EmailSender implements NotificationPort`: `readonly sent: { to; template; order; at }[]`
 - `RecommendationService implements RecommendationPort`
 - `Broker`
@@ -690,8 +696,8 @@ cd /Users/kayumuzzaman/Projects/0i && git merge --no-ff course-N && git worktree
 | File | Exports | Break (simple version) | Fix (pattern) |
 |---|---|---|---|
 | `s05-gateway.ts` | `GatewayRequest { path: string; headers: Record<string,string> }`, `GatewayResponse { status: number; headers: Record<string,string>; body: string }`; `createGateway(routes: { prefix: string; service: (req: GatewayRequest) => Promise<GatewayResponse> }[], auth: { authenticate(token?: string): CustomerId \| null; authorize(c: CustomerId, req): boolean })`; `servicesCheckingAuthThemselves()` | recommendations forgot its own check, so a request with no token gets 200 | through the gateway: no token → 401; c01 reading c02's order → 403; c01 reading its own → 200; with 2 gateway copies and one stopped, 100% of requests are still served |
-| `s06-aggregation-bff.ts` | `orderPageSequential(sim, svcs)`; `orderPageAggregated(sim, svcs, limitMs)`; `webBff`, `mobileBff` | latencies orders 120, card 80, recommendations 1800 → the sequential page takes 2000 ms | aggregated with a 300 ms limit → returns at 300 ms with `recommendations: []`; `mobileBff` body bytes < `webBff` body bytes |
-| `s07-token-bucket.ts` | `class FixedWindow(limit, windowMs) { allow(nowMs): boolean }`; `class TokenBucket(capacity, refillPerSec) { take(nowMs): { ok: true } \| { ok: false; retryAfterMs: number } }`; `hotClient(limiter: "none" \| "fixed" \| "bucket" \| "bucket-per-copy" \| "bucket-shared", seed)` | none: the hot client at 3,000/min with 10 normal clients at 60/min against a 1,200/min backend → normal clients' success < 60%; fixed window: 2 × limit admitted across one boundary second | bucket: normal clients 100%; burst ≤ capacity; long-run rate ≈ refill (±2%); rejections carry `retryAfterMs > 0` (429 + `Retry-After`); 2 copies with their own buckets admit ≈ 2× the limit, a shared bucket admits ≈ 1× |
+| `s06-aggregation-bff.ts` | `accountPageFromApp(sim, svcs)` (three calls from the phone over a slow link); `accountPageAggregated(sim, svcs, limitMs)`; `webBff`, `mobileBff` | the account page (recent orders, saved card, "customers also bought"); latencies orders 120, card 80, recommendations 1800, plus a 300 ms phone round trip per call → the app's page takes 2900 ms in sequence | aggregated with a 300 ms limit → returns at 300 ms with `recommendations: []`; `mobileBff` body bytes < `webBff` body bytes |
+| `s07-token-bucket.ts` | `class FixedWindow(limit, windowMs) { allow(nowMs): boolean }`; `class TokenBucket(capacity, refillPerSec) { take(nowMs): { ok: true } \| { ok: false; retryAfterMs: number } }`; `hotClient(limiter: "none" \| "fixed" \| "bucket" \| "bucket-per-copy" \| "bucket-shared", seed)` | the limit is 100/min per user; none: the hot client at 3,000/min with 10 normal clients at 60/min against a 1,200/min product service → normal clients' success < 60%; fixed window: 200 admitted in about 2 s across one boundary | bucket of 20 refilling 100/min: normal clients 100%; burst ≤ 20; long-run rate ≈ 100/min (±2%); the 101st request in a minute gets a rejection with `retryAfterMs > 0` (429 + `Retry-After`); 5 gateway copies with their own buckets admit ≈ 5× the limit, a shared bucket admits ≈ 1× |
 | `s08-sync-chain.ts` | `placeOrderSyncChain(sim, deps)` calling inventory → email → shipping and waiting for each | email `unavailable: 1` → the order fails; latency = the sum of the three | (the fix comes in s09) |
 | `s09-pubsub.ts` | `placeOrderPublish(sim, broker, deps)`; subscribers for email, warehouse, loyalty | — | email down → the order is still `"received"`; adding a 4th subscriber leaves the order code's publish count at 1; right after placing, the warehouse has not reserved yet (state `"received"`, never `"reserved"`), which is the eventual-consistency line the chapter quotes |
 | `s10-call-or-event.ts` | `decide(q: { needAnswerToContinue: boolean; couldWaitAnHour: boolean; failureShouldFailCaller: boolean; manyReactors: boolean }): "call" \| "event"`; `SHOP_DEPENDENCIES` | — | price, stock and card hold → `"call"`; email, packing and loyalty points → `"event"` |
@@ -703,18 +709,18 @@ cd /Users/kayumuzzaman/Projects/0i && git merge --no-ff course-N && git worktree
 | `s11-dual-write.ts` | `placeOrderDualWrite(db, broker, req, order: "db-first" \| "publish-first" \| "memory-retry", crashAt?: "between")` | db-first + crash → order row 1, events 0; publish-first + crash → event 1, order row 0 (an email for an unsaved order); memory-retry + crash → events 0 | (the fix comes in s12) |
 | `s12-outbox.ts` | `placeOrderWithOutbox(db, req, ctx)`; `relay(db, broker, batchSize)`; `oldestUnsentAgeMs(db, nowMs)`; `deletePublishedBefore(db, ms)` | — | crash after commit → after `relay`, events 1; crash inside the transaction → order 0 and outbox 0; crash after publish, before marking sent → the event is published 2 times (the at-least-once cost); relay stopped for 60 s → `oldestUnsentAgeMs` ≥ 60000 |
 | `s13-load-leveling.ts` | `sale(mode: "direct" \| "queue", seed)` → `{ rejected, processed, peakDepth, drainedAtMs }` | direct: 10,000 orders over 5 min against 1,000 reservations/min → `rejected` ≈ 5,000 (print it) | queue: `rejected` 0, `processed` 10,000, `drainedAtMs` ≈ 600000, `peakDepth` printed; a consumer down for 2 min does not change the producer's accepted count |
-| `s14-competing-consumers.ts` | `class WorkQueue { send(m, groupKey?); receive(visibilityMs); ack(id) }`; `drain(workers, opts)` | 1 worker → drain time T1; a worker crashing mid-message without an ack loses nothing; 4 workers on per-order messages → ordering inversions > 0; a slow worker past its visibility timeout → a duplicate is processed | 4 workers → drain time < T1 / 3; grouping by `groupKey` = order → 0 inversions; autoscaling by depth never goes over `maxWorkers` |
+| `s14-competing-consumers.ts` | `class WorkQueue { send(m, groupKey?); receive(visibilityMs); ack(id) }`; `drain(workers, opts)` | 1 worker → drain time T1; a worker crashing mid-message without an ack loses nothing; 5 workers given `OrderPlaced` then `OrderCanceled` for the same order → the release runs before the reserve in some orders (inversions > 0); a slow worker past its visibility timeout → a duplicate is processed | 5 workers → drain time < T1 / 4; grouping by `groupKey` = order → 0 inversions; autoscaling by depth never goes over `maxWorkers` |
 | `s15-idempotency.ts` | `placeOrderIdempotent(db, core, req, key)`; `consumeOnce(db, consumer, event, handler)`; `consumeCheckThenInsert(...)` | a lost reply plus a client retry without a key → 2 orders and `PaymentCompany.charges` 2; check-then-insert with two interleaved deliveries → handled 2 times | with a key → 1 order, 1 charge, and the same response body returned; a retry while in progress → `"still-processing"`; a failed result is not stored, so a retry succeeds; keys older than 24 h are removed; the UNIQUE(consumer, event) row → handled 1 time |
-| `s16-dlq.ts` | `consumeWithDlq(queue, handler, { maxDeliveries: 5 })`; `replay(dlq, queue, opts)`; `DLQ_RETENTION_DAYS`, `PROCESSED_ID_RETENTION_DAYS` | a poison message (unknown product `p99`) with unlimited redelivery → the messages behind it are delayed, with delay printed | after 5 deliveries it is moved to the DLQ with its error and attempt count, and the others are processed; `dlqDepth > 0` raises an alert; after fixing the data, replay processes it; `PROCESSED_ID_RETENTION_DAYS > DLQ_RETENTION_DAYS`; replaying when a newer event for the same order was already processed is flagged, not applied |
+| `s16-dlq.ts` | `consumeWithDlq(queue, handler, { maxDeliveries: 5 })`; `replay(dlq, queue, opts)`; `DLQ_RETENTION_DAYS`, `PROCESSED_ID_RETENTION_DAYS` | a poison message (unknown product `p99`) with unlimited redelivery → the messages behind it are delayed, with delay printed | after 5 deliveries it is moved to the DLQ with its error and attempt count, and the others are processed; an error marked non-retryable (the broken product ID) goes to the DLQ on the first failure, while a timeout is retried; `dlqDepth > 0` raises an alert; after fixing the data, replay processes it; `PROCESSED_ID_RETENTION_DAYS > DLQ_RETENTION_DAYS`; replaying when a newer event for the same order was already processed is flagged, not applied |
 
 **Task 12: 106 `course-when-services-fail`, steps 17–22**
 
 | File | Exports | Break | Fix |
 |---|---|---|---|
-| `s17-timeouts.ts` | `checkout(mode: "no-timeout" \| "timeout" \| "deadline", seed)` → `{ productPagesServed, checkoutsFailed, threadsBusyAt10s, chargedButTimedOut }` | payment at 30,000 ms, 200 threads, 20 checkouts/s plus 50 product pages/s → `threadsBusyAt10s` 200, and product pages fail even though they never call payment | 2,000 ms timeout → threads are freed and product pages are served; a deadline passed downstream makes the callee skip work when the remaining budget is under its cost; `chargedButTimedOut > 0` (a timed-out call may have succeeded) |
-| `s18-retries.ts` | `outage(strategy: "immediate" \| "backoff" \| "backoff-jitter", seed)` → `{ peakCallsPerSec }`; `shouldRetry(e): boolean`; `callsPerClick(layers: number, attemptsPerLayer: number, owner: "every-layer" \| "one-layer"): number` | immediate retries peak > backoff-jitter's peak × 3 | `shouldRetry` is true for 503, 429 and timeouts and false for 400 and declines; 429 waits `retryAfterMs`; `callsPerClick(3, 3, "every-layer") === 27` and `"one-layer" === 3`; retries with the same key → `charges === 1` |
-| `s19-breaker.ts` | `class CircuitBreaker({ failureRate: 0.5, minCalls: 20, openMs: 5000, halfOpenProbes: 3 })`, states `"closed" \| "open" \| "half-open"`; `class BreakerOpen extends Error` | during an outage without a breaker, each call waits the full 2,000 ms | open → fails in 0 ms of virtual time; after recovery: half-open, then closed; declined cards never trip it; 2 failures in 3 calls (< minCalls) do not trip it; open throws `BreakerOpen` (so a fallback is needed) |
-| `s20-bulkheads.ts` | `page(mode: "shared-pool" \| "bulkheads", seed)` → `{ paymentWaitsP99Ms, recsRejected, breakerState }` | recommendations at 1,800 ms (< the 2,000 ms timeout) fill the shared 200-thread pool, so payment and inventory wait; `breakerState` stays `"closed"` | a recommendations pool of 20 with `maxWaitMs: 50` → recommendations rejected > 0, and payment's p99 wait stays near its own latency |
+| `s17-timeouts.ts` | `checkout(mode: "no-timeout" \| "timeout" \| "deadline", seed)` → `{ orderHistoryServed, checkoutsFailed, threadsBusyAt10s, chargedButTimedOut }` | payment normally 300 ms, now 30,000 ms; 200 threads; 20 checkouts/s plus 10 order-history views/s → `threadsBusyAt10s` 200, and order history fails even though it never calls payment | 2,000 ms timeout → threads are freed and order history is served; a deadline passed downstream makes the callee skip work when the remaining budget is under its cost; `chargedButTimedOut > 0` (a timed-out call may have succeeded) |
+| `s18-retries.ts` | `outage(strategy: "immediate" \| "backoff" \| "backoff-jitter", seed)` → `{ peakCallsPerSec }`; `shouldRetry(e): boolean`; `callsPerClick(layers: number, attemptsPerLayer: number, owner: "every-layer" \| "one-layer"): number` | immediate retries peak > backoff-jitter's peak × 3 | `shouldRetry` is true for 503, 429 and timeouts and false for 400 and declines; 429 waits `retryAfterMs`; `callsPerClick(3, 3, "every-layer") === 27` and `"one-layer" === 3`; retries with the same key → `charges === 1`; `PAYMENT_POLICY` (2 s per attempt, 3 attempts, jittered waits up to 1 s then 2 s) has a worst case of 9,000 ms, within the 10,000 ms budget |
+| `s19-breaker.ts` | `class CircuitBreaker({ failureRate: 0.5, window: 20, minCalls: 20, openMs: 30000, halfOpenProbes: 3 })`, states `"closed" \| "open" \| "half-open"`; `class BreakerOpen extends Error` | payment down for 10 minutes without a breaker → each checkout spends the full 9 s retry policy, then fails | more than half of the last 20 calls failed → open; open → fails in 0 ms of virtual time; after 30 s: half-open; a successful trial → closed; one failed trial → open again; declined cards never trip it; 2 failures in 3 calls (< minCalls) do not trip it; open throws `BreakerOpen` (so a fallback is needed) |
+| `s20-bulkheads.ts` | `page(mode: "shared-pool" \| "bulkheads", seed)` → `{ paymentWaitsP99Ms, recsRejected, breakerState }` | at the 100 checkouts/s evening peak, recommendations at 1,800 ms (< the 2,000 ms timeout) hold about 180 of the shared 200 threads, so payment and inventory wait; `breakerState` stays `"closed"` | a recommendations pool of 20 with `maxWaitMs: 50` → recommendations rejected > 0, and payment's p99 wait stays near its own latency |
 | `s21-fallbacks.ts` | `DEPENDENCY_CLASS: Record<"payment" \| "recommendations" \| "stock", "essential" \| "optional" \| "replaceable">`; `productPage(...)`; `fallbackCounts` | — | recommendations down → the page is served with `[]`, `fallbackCounts.recommendations === 1`; stock down → the last good value with `stale: true`; payment down → the order is `"rejected"` and never `"confirmed"` |
 | `s22-observability.ts` | `class Telemetry { count(name, labels); log(level, msg, fields & { correlationId }); span(name, correlationId, fn) }`; `SIGNALS`, exactly `["gateway_429_total", "outbox_oldest_unsent_age_ms", "queue_depth", "queue_oldest_message_age_ms", "dlq_depth", "duplicates_rejected_total", "timeouts_total", "first_attempts_total", "retries_total", "breaker_state", "bulkhead_rejections_total", "fallbacks_total"]` (the brief's step 22 list); `ALERTS`, the subset that pages someone (customer-facing or lost work) | without propagation, one order's logs carry several ids (or none) | one order through gateway → outbox → broker → worker: every log line has the same `correlationId`; the trace has spans from ≥ 4 components; `SIGNALS.length === 12`; `ALERTS` includes `outbox_oldest_unsent_age_ms` and `dlq_depth` |
 
@@ -724,9 +730,9 @@ in the saga has its own `:memory:` database)
 | File | Exports | Break | Fix |
 |---|---|---|---|
 | `s23-cache-aside.ts` | `class CacheAside(db, ttlMs) { getProduct(id) }`, key `product:<id>`; `hitRate()` | no cache: 10,000 page views → 10,000 database reads; caching a per-customer response under a shared key → c02 sees c01's data; cached stock says 3 while the database says 0 | cache-aside → database reads ≤ 12, hit rate printed; the key includes the customer (or the response is not cached) → no leak; checkout reads stock from the database |
-| `s24-invalidation.ts` | `updatePrice(db, cache, id, cents, mode: "update-cache" \| "delete-key")`; `stampede(mode: "none" \| "coalesce", readers: 500)`; `expiryHistogram(ttlMs, jitter: boolean)` | p07 goes 9000 → 7000 and the cache serves 9000 until the TTL; two writers using "update-cache" interleaved → final cache 9000 with the database at 7000; a nightly import bypassing invalidation → stale for the full TTL; stampede without coalescing → 500 database reads | "delete-key" → the next read is 7000 and the interleaved writers end consistent; coalescing → 1 database read; jitter → maximum expiries in one second lower than without; the checkout price reads 7000 from the database |
-| `s25-saga.ts` | `runSaga(scenario: "ok" \| "payment-declined" \| "shipping-fails", opts: { captureEarly?: boolean })` → `{ history: string[]; finalStatus; stockDelta; captures; refunds }`; `stuckSagas(nowMs, olderThanMs)` | with `captureEarly` and shipping fails → `captures 1, refunds 1`, both in the history | shipping fails with capture last → history `[reserve, authorize, ship-failed, void, release, cancel]`, `stockDelta 0`, `captures 0`; a compensation run twice → stock released once; a saga with no progress for 30 min is listed by `stuckSagas`; the order status names the current step |
-| `s26-choreo-orch.ts` | `runChoreography(scenario)`; `runOrchestration(scenario)`; `flowLocations(): { choreography: number; orchestration: number }`; `findCycles(subscriptions): string[][]` | `flowLocations().choreography === 4`; a miswired subscription graph → `findCycles` not empty | both styles reach the same final state for all three scenarios; `flowLocations().orchestration === 1` |
+| `s24-invalidation.ts` | `updatePrice(db, cache, id, cents, mode: "update-cache" \| "delete-key")`; `stampede(mode: "none" \| "coalesce", readers: 500)`; `expiryHistogram(ttlMs, jitter: boolean)` | p07 goes 9000 → 7000 and the cache serves 9000 until the TTL; two admins setting 7000 then 6500 with "update-cache", cache writes landing in the wrong order → cache 7000 with the database at 6500; a nightly import bypassing invalidation → stale for the full TTL; stampede without coalescing → 500 database reads | "delete-key" → the next read is 7000, and the two admins end with the cache refilled at 6500; coalescing → 1 database read; jitter → maximum expiries in one second lower than without; the checkout price reads 7000 from the database |
+| `s25-saga.ts` | `runSaga(scenario: "ok" \| "capture-fails" \| "booking-fails", opts: { captureEarly?: boolean })` → `{ history: string[]; finalStatus; stockDelta; captures; refunds }`; `stuckSagas(nowMs, olderThanMs)`. The card hold happened at checkout (step 10). The saga in the video's order is pending → reserve → book delivery → capture → confirmed. | with `captureEarly` (capture before booking) and the booking fails → `captures 1, refunds 1`, both in the history | capture last, the capture fails → history `[pending, reserve, book-delivery, capture-failed, cancel-delivery, release, cancel]`, `stockDelta 0`, `captures 0`; capture last, the booking fails → `captures 0, refunds 0`; "ok" → status `"confirmed"`; a compensation run twice → stock released once; a saga with no progress for 30 min is listed by `stuckSagas`; the order status names the current step |
+| `s26-choreo-orch.ts` | `runChoreography(scenario)`; `runOrchestration(scenario)`; `flowLocations(): { choreography: number; orchestration: number }`; `findCycles(subscriptions): string[][]` | choreography uses the video's events (`OrderPlaced` → `StockReserved` → `ShipmentBooked` → `PaymentCaptured`, and `PaymentFailed` on failure); `flowLocations().choreography === 4`; a miswired subscription graph → `findCycles` not empty | both styles reach the same final state for "ok" and "capture-fails"; `flowLocations().orchestration === 1` |
 | `s27-cqrs.ts` | `myOrdersFanOut(services, customer)` → `{ rows, calls }`; `project(db, e: ShopEvent)` keeping `order_summary`; `myOrdersReadModel(db, customer)`; `rebuild(db, events)`; `foldOrder(events): OrderStatus` | fan-out for 5 orders → `calls === 15`; right after placing, the read model lacks the new order | read model → 1 query; merging the app's own response shows it (read your own writes); `rebuild` gives rows equal to before; the read model lives in the same database as the write tables (CQRS without a second database); `foldOrder` equals the stored status |
 
 ---
@@ -744,7 +750,7 @@ in the saga has its own `:memory:` database)
   - `figures.ts`
 
 **Interfaces:**
-- `runOneOrder(scenario: "ok" | "shipping-fails", seed: number): Promise<Walkthrough>`, where
+- `runOneOrder(scenario: "ok" | "capture-fails", seed: number): Promise<Walkthrough>`, where
   `Walkthrough = { steps: { at: number; component: string; pattern: string; detail: string }[]; logs: { correlationId: string }[]; final: OrderSummaryRow; signals: Record<string, number> }`.
 - The wiring, in the order of spec §6 step 28:
   1. gateway (auth, token bucket, correlation id)
@@ -758,11 +764,11 @@ in the saga has its own `:memory:` database)
 - `figures.ts` prints `JSON.stringify(walkthrough.steps)` for the playable figure.
 
 - [ ] **Step 1: Write the failing tests**
-  - `"ok"` → `final.status === "shipped"`, `final.payment === "captured"`, and the read model
+  - `"ok"` → `final.status === "confirmed"`, `final.payment === "captured"`, and the read model
     has the order.
   - Every `logs[i].correlationId` is equal.
   - `new Set(steps.map((s) => s.pattern)).size >= 20`.
-  - `"shipping-fails"` → `final.status === "canceled"`, `final.payment !== "captured"`, and the
+  - `"capture-fails"` → `final.status === "canceled"`, `final.payment !== "captured"`, and the
     customer's last email is `"order-canceled"`.
   - **Drift check (Review Focus 4):** for each kernel file, `readFileSync` of
     `../10N-*/<file>` for N in 103–108 gives equal contents. This is a file read, not an import.
