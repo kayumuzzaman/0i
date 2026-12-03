@@ -5,6 +5,8 @@ import type { OrderRepository, ShopEvent } from "./contract.ts";
 import { OrderCore } from "./order-core.ts";
 import { importsOf, tangledPlaceOrder, tangledSchema } from "./s01-hexagonal.ts";
 import { codeLines, graphqlAdapter, InMemoryOrders, restAdapter, SeedCatalog, SeedInventory, SqliteOrders } from "./s02-ports-adapters.ts";
+import { checkBorders, createBallOfMud, createModularMonolith } from "./s03-modular-monolith.ts";
+import { runMonolith, runSplit } from "./s04-split-a-module.ts";
 import { CURRENCY, CUSTOMERS, dollars, PRODUCTS, SHOP_NAME, STOCK, VIDEO_NUMBERS } from "./shop.ts";
 import { call, Pool, Sim, SimRunaway } from "./sim.ts";
 import { Broker, EmailSender, PaymentCompany, RecommendationService, Warehouse } from "./world.ts";
@@ -352,6 +354,73 @@ const shoe = (product: string, size: number, quantity: number) => ({ product: pr
 
   // cost: the extra code that ports and adapters bring
   console.log(`s02 lines: core ${codeLines("order-core.ts")}, adapters ${codeLines("s02-ports-adapters.ts")}`);
+}
+
+// --- s03: modular monolith
+{
+  // break: in a ball of mud, the order code writes the inventory module's table itself
+  const mud = createBallOfMud(new DatabaseSync(":memory:"));
+  assert.ok(checkBorders(mud.modules).includes("orders → inventory_stock"));
+  console.log(`s03 ball of mud: ${checkBorders(mud.modules).join(", ")}`);
+  assert.equal((await mud.placeOrder({ customer: customerId("c01"), items: [shoe("p07", 42, 1)] })).status, "received");
+
+  // fix: modules own their tables and call each other's functions
+  const sim = new Sim(3);
+  const pay = new PaymentCompany(sim);
+  const db = new DatabaseSync(":memory:");
+  const shop = createModularMonolith(db, pay);
+  assert.deepEqual(checkBorders(shop.modules), []);
+  assert.deepEqual(shop.modules.map((m) => m.name), ["catalog", "inventory", "orders", "payments", "shipping", "notifications"]);
+  assert.ok(shop.modules.every((m) => m.tables.every((t) => t.startsWith(m.name))));
+
+  const count = (sql: string) => (db.prepare(sql).get() as { n: number }).n;
+  const reserved = () => count("SELECT COALESCE(SUM(reserved), 0) AS n FROM inventory_stock");
+  const orderRows = () => count("SELECT COUNT(*) AS n FROM orders");
+
+  // one transaction: the declined card undoes the reservation and the order row
+  const [reservedBefore, ordersBefore] = [reserved(), orderRows()];
+  const declined = await play(sim, () => shop.placeOrder({ customer: customerId("c05"), items: [shoe("p07", 42, 1)] }));
+  assert.deepEqual(declined, { status: "rejected", reason: "card declined" });
+  assert.equal(reserved(), reservedBefore);
+  assert.equal(orderRows(), ordersBefore);
+
+  // a good order goes through every module, in the same transaction
+  const placed = await play(sim, () => shop.placeOrder({ customer: customerId("c01"), items: [shoe("p07", 42, 2)] }));
+  assert.equal(placed.status, "received");
+  assert.equal(reserved(), reservedBefore + 2);
+  assert.equal(count("SELECT COUNT(*) AS n FROM orders WHERE status = 'confirmed'"), 1);
+  assert.equal(count("SELECT COUNT(*) AS n FROM payments_charges"), 1);
+  assert.equal(count("SELECT COUNT(*) AS n FROM shipping_requests"), 1);
+  assert.equal(count("SELECT COUNT(*) AS n FROM notifications_emails"), 1);
+  if (placed.status === "received") assert.equal(pay.charges(placed.order), 1);
+
+  // two orders at the same moment: one connection runs one transaction at a time, so both go through
+  const both = await play(sim, () => Promise.all([
+    shop.placeOrder({ customer: customerId("c02"), items: [shoe("p01", 40, 1)] }),
+    shop.placeOrder({ customer: customerId("c03"), items: [shoe("p02", 40, 1)] }),
+  ]));
+  assert.deepEqual(both.map((r) => r.status), ["received", "received"]);
+
+  // the out-of-stock rule still holds inside the monolith
+  const tooMany = await play(sim, () => shop.placeOrder({ customer: customerId("c01"), items: [shoe("p03", 42, 4)] }));
+  assert.deepEqual(tooMany, { status: "rejected", reason: "only 3 left of Court classic in size 42" });
+}
+
+// --- s04: splitting a module out
+{
+  const local = await runMonolith({ seed: 4, orders: 1000 });
+  console.log(`s04 monolith: saved ${local.saved}, rejected ${local.rejected}, stuck ${local.stuck}, reserved without an order ${local.reservedWithoutOrder}`);
+  assert.equal(local.saved, 1000);
+  assert.equal(local.stuck, 0);
+  assert.equal(local.reservedWithoutOrder, 0);
+
+  const split = await runSplit({ seed: 4, orders: 1000, link: { latencyMs: 20, lostReply: 0.02, unavailable: 0.01 } });
+  console.log(`s04 split: stuck ${split.stuck}, reserved without an order ${split.reservedWithoutOrder}, rejected ${split.rejected}`);
+  assert.ok(split.stuck > 0);
+  assert.ok(split.reservedWithoutOrder > 0);
+  assert.ok(split.rejected > 0);
+  assert.equal(split.saved + split.rejected + split.stuck, 1000);
+  assert.equal(split.reservedWithoutOrder, split.stuck); // each lost reply left a reservation and a waiting customer
 }
 
 console.log("ok");
