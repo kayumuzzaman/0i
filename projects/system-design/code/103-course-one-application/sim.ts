@@ -1,3 +1,4 @@
+// Course kernel file: keep identical in code/103-… to code/108-… (checked by test108.ts).
 // A virtual clock for the shop. Nothing here waits for real time: events run in time order, and the
 // same seed gives the same run, so a test can watch a whole evening of traffic in a few milliseconds.
 import { HttpError } from "./contract.ts";

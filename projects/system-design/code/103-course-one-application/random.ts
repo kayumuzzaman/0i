@@ -1,3 +1,4 @@
+// Course kernel file: keep identical in code/103-… to code/108-… (checked by test108.ts).
 // A small seeded random number generator (mulberry32), so every run of the shop makes the same choices.
 export function seeded(seed: number): () => number {
   let a = seed >>> 0;

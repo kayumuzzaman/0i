@@ -1,3 +1,4 @@
+// Course kernel file: keep identical in code/103-… to code/108-… (checked by test108.ts).
 // The world outside our code: a payment company, a warehouse that books couriers, an email sender,
 // a recommendation service and a message broker. Every call goes over a simulated network link, so
 // it takes time and can be lost. `link` is public: a step changes it to stage an outage.

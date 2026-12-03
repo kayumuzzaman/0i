@@ -1,3 +1,4 @@
+// Course kernel file: keep identical in code/103-… to code/108-… (checked by test108.ts).
 // Our shop: a small online shoe store, made up for the course. Every step uses this same data.
 // The name is a placeholder until the owner picks one; docs/course/mapping.md says how to rename it.
 import { customerId, productId } from "./contract.ts";

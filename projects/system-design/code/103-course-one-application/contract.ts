@@ -1,3 +1,4 @@
+// Course kernel file: keep identical in code/103-… to code/108-… (checked by test108.ts).
 // The shop's shared language: ids, rows, requests, events and ports. Every step of the course
 // speaks these names, so a step can swap how something is built without changing what it means.
 
