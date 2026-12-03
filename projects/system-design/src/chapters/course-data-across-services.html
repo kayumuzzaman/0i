@@ -1,0 +1,375 @@
+<!--meta
+{ "description": "The fifth chapter of the course track: cache-aside, invalidation and stampedes, sagas across four databases, choreography against orchestration, and a CQRS read model, each met as a problem in one small online shoe shop, with TypeScript tests you can run.",
+  "lede": "The shop now keeps its data in many services, and every easy answer has a cost. This chapter asks what the product page does with thousands of identical reads, how a price change reaches a cached copy, how an order is finished across four databases, who owns a flow of events, and how My orders is answered without fifteen calls.",
+  "updated": "2026-12-04" }
+-->
+<p>This part of the book follows the video course <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI">System Design Architecture Patterns Full Course in 2 Hours</a> by Cloud X Berry, step by step and in the video’s order. Each step meets a pattern the way a growing shop meets it: first the situation, then the obvious fix, then the way that fix breaks, and only then the pattern, what it costs and when to leave it out. The earlier parts of the book explain every pattern in depth, so each step here links to them instead of repeating them.</p>
+<p>Our shop, <code>SHOP_NAME_TBD</code>, still sells the same 12 shoes in sizes 38 to 46 to the same five customers. The earlier chapters took it from one application to services that call one another over a simulated network, and through the problems of lost messages and failing calls. This chapter starts where those left off: catalog, inventory, orders, payment and shipping each keep their own data. A read that used to be one query now crosses services, and a change that used to be one transaction now spans several databases. The code is in <code>code/107-course-data-across-services/</code>, where every random choice is seeded, time is virtual and every database is SQLite in memory. Read a step, then run its tests:</p>
+<pre data-lang="sh" data-title="Run the tests for this chapter">cd projects/system-design/code
+sh check.sh 107</pre>
+
+<h2 id="step-23-cache-aside">Step 23: Cache-aside</h2>
+<p><strong>The situation.</strong> The Trail runner is on sale. Thousands of customers open its product page, and every one of them asks the catalog the same question: what is <code>p07</code> called, what does it cost, and how many pairs are left? The catalog reads its own table each time. The shop has 12 shoes and 95 product and size rows, so these are small queries, but there are thousands of them and they all arrive at one database. A bigger database would carry them, and it is the costly fix: a larger machine, paid for every hour, to answer the same question again and again. The video’s answer is a cache, usually Redis in a real shop. Ours is a map in memory with a virtual clock, which is enough to show the pattern.</p>
+<p><strong>The simple version.</strong> Keep reading the product table on every page view. The code is short and always shows the current row, so it is hard to argue with on the first day:</p>
+<pre data-lang="ts" data-title="s23-cache-aside.ts: every view reads the database">
+export function noCachePageViews(db: DatabaseSync, views: number): number {
+  let reads = 0;
+  for (let i = 0; i < views; i += 1) {
+    db.prepare("SELECT name, price_cents FROM products WHERE id = ?").get(PRODUCTS[i % PRODUCTS.length]!.id);
+    reads += 1;
+  }
+  return reads;
+}
+</pre>
+<p><strong>How it breaks.</strong> The read count follows the traffic exactly. In the test, <code>s23 no cache: 10000 page views -> 10000 database reads</code>. A bigger database would carry those reads, but it would still be doing the same work, and it would cost money every hour the sale runs. Two more traps appear as soon as someone adds a cache in a hurry. The first is a private answer stored under a shared key. A personalized response cached at <code>picks</code> is handed to the next customer who asks: in the test, <code>s23 shared key: c02 sees 'picks for c01'; customer in key: 'picks for c02'</code>. The second is a cached number used where an exact one is required. The cache says the Court classic in size 42 has three pairs, because that was true when it filled; the stock table now says zero. The test prints <code>s23 stale stock: cache says 3, database says 0; checkout reads 0 from the database</code>. A product name can be a little old. A stock number at checkout cannot.</p>
+<p><strong>The pattern.</strong> Cache-aside, described in <x-ref to="caching#aside"></x-ref>. The cache sits beside the caller, not in front of the database, and the caller does all the work. It checks a key made from the product’s id, <code>product:p07</code>. On a hit it returns the copy. On a miss it reads the database, stores a copy with an expiry, and returns it. The key carries everything the answer depends on, so a per-size answer gets the size in its key as well. The hit rate says how much work the cache is saving, so it is worth printing rather than guessing.</p>
+<pre data-lang="ts" data-title="s23-cache-aside.ts: look aside, fill on a miss">
+  getProduct(id: string, size?: number): ProductView | null {
+    const key = size === undefined ? `${PRODUCT_KEY_PREFIX}${id}` : `${PRODUCT_KEY_PREFIX}${id}:${size}`;
+    const now = this.#now();
+    const hit = this.#entries.get(key);
+    if (hit !== undefined && hit.expiresAt > now) {
+      this.#hits += 1;
+      return structuredClone(hit.value);
+    }
+    this.#misses += 1;
+    this.#reads += 1; // a miss costs one database read
+    // ... read the row, then keep a copy until the TTL ...
+    this.#entries.set(key, { value, expiresAt: now + this.#ttlMs });
+    return structuredClone(value);
+</pre>
+<p>The test sends the same 10,000 views across the 12 products. The first view of each product misses and reads; every view after that hits. In the test, <code>s23 cache-aside: 10000 page views -> 12 database reads; hit rate 0.9988</code>. A personal answer gets the customer in its key, or is not cached at all, and the test checks that c02 then gets its own picks. Checkout calls <code>checkoutStock</code> against the stock table instead of asking the cache, so the number it sells against is exact. <x-fig to="fig-cache-aside-play"></x-fig> steps through one miss, the hits after it, the expiry and the checkout read.</p>
+
+<figure class="fig wide" id="fig-cache-aside-play">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="f1071t f1071d">
+<title id="f1071t">A product page reading through cache-aside, and checkout reading the database</title>
+<desc id="f1071d">Three boxes in a row: the cache on the left, the product page’s code in the middle and the database on the right, with checkout below the page. The page asks the cache for product:p07 and misses, reads the row from the database, and stores a copy with a one hour lifetime. Later views hit the copy. After an hour the copy expires and the next view misses again. Checkout reads the stock table directly.</desc>
+<rect class="n store" x="20" y="70" width="170" height="70" rx="6"/>
+<text class="tb mid" x="105" y="100">Cache</text>
+<text class="ts mid" x="105" y="118">product:p07</text>
+<rect class="n sig" x="275" y="70" width="170" height="70" rx="6"/>
+<text class="tb mid" x="360" y="100">Product page</text>
+<text class="ts mid" x="360" y="118">the caller</text>
+<rect class="n store" x="530" y="70" width="170" height="70" rx="6"/>
+<text class="tb mid" x="615" y="100">Database</text>
+<text class="ts mid" x="615" y="118">products, stock</text>
+<rect class="n sig" x="275" y="205" width="170" height="50" rx="6"/>
+<text class="tb mid" x="360" y="227">Checkout</text>
+<text class="ts mid" x="360" y="244">sells the last pairs</text>
+<g data-s="1">
+<path class="e sig" d="M275 92H190"/>
+<text class="ts mid" x="232" y="86">get p07</text>
+</g>
+<g data-s="2">
+<text class="ts mid" x="105" y="162">miss: no copy yet</text>
+</g>
+<g data-s="3">
+<path class="e store" d="M445 92H530"/>
+<text class="ts mid" x="487" y="86">read row</text>
+</g>
+<g data-s="4">
+<path class="e store" d="M275 122H190"/>
+<text class="ts mid" x="232" y="136">store copy</text>
+</g>
+<g data-s="5">
+<text class="ts mid" x="105" y="180">next views: hits</text>
+</g>
+<g data-s="6">
+<text class="ts mid" x="105" y="198">after 1 h: miss again</text>
+</g>
+<g data-s="7">
+<path class="e store" d="M445 230H615V140"/>
+<text class="ts mid" x="530" y="224">exact stock</text>
+</g>
+<text class="ts mid" x="360" y="286">A hit saves a read; checkout never takes a number from the copy.</text>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="get p07">A customer opens the Trail runner’s page. The page’s code asks the cache for the key product:p07 before it goes anywhere else.</li>
+  <li data-msg="miss">There is no copy under that key yet. The view is a miss, and the page’s code has to go to the database itself.</li>
+  <li data-msg="read row">The page’s code reads the product row once. Without a cache, every one of the 10,000 views would repeat this read.</li>
+  <li data-msg="store copy">It stores a copy under product:p07 with a one hour lifetime. The cache never talks to the database; the caller fills it.</li>
+  <li data-msg="hits">The next views find the copy. They are hits, they cost no database read, and the hit rate records the saving.</li>
+  <li data-msg="expired">An hour later the copy has expired. The next view misses and reads the row again, so a copy cannot stay old forever.</li>
+  <li data-msg="exact stock">Checkout never takes stock from the cache. It reads the stock table at the moment of sale, even when a fresh copy exists.</li>
+</ol>
+<figcaption>Cache-aside puts the cache beside the caller rather than in front of the database. The copy is a convenience; the database stays the source of truth.</figcaption>
+</figure>
+
+<p><strong>What it costs.</strong> A cache is one more system to run and one more thing that can fail. The database must still survive the cache going down, because a cold cache sends every view to it at once. Copies grow old, so the team has to choose a lifetime for each kind of data and watch the hit rate rather than assume the cache helps. The key is part of the contract: a name, a photo and a description can share a product key, but a customer’s own answer cannot, and an answer that depends on the size needs the size in its key. Every cached read now has two code paths, the miss and the hit, and both need tests. None of this shows in the page’s latency on a quiet day. All of it shows on a sale day.</p>
+<p><strong>When not to use it.</strong> Leave it out where the number must be exact: available stock at checkout, the price that is charged, a card hold. The video is plain about this. Leave it out when traffic is low, because a cache adds a system and a failure mode to save a handful of reads. Leave it out when almost every key is unique, since the hit rate will stay near zero and the cache will only add a hop. A personalized answer may be cached, but only under a key that includes the customer, or not at all.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s23-cache-aside.ts</code> holds <code>CacheAside</code> with <code>getProduct</code> and <code>hitRate</code>, the no-cache version <code>noCachePageViews</code>, the shared-key mistake in <code>customerPicks</code>, and the exact read <code>checkoutStock</code>. The tests are the <code>s23</code> section of <code>test107.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=5950s">Step 23 in the video, at 1:39:10</a>. <x-ref to="caching#aside"></x-ref> works through the same read path in detail, and <x-ref to="caching#what-to-cache"></x-ref> lists what is safe to keep and what is not. In <x-ch to="course-reaching-services"></x-ch>, checkout asks for the price and the stock with a direct call; that call stays uncached here.</p>
+
+<h2 id="step-24-invalidation">Step 24: Invalidation, TTL and stampedes</h2>
+<p><strong>The situation.</strong> The Trail runner was $90.00, and the sale drops it to $70.00. The catalog table is updated, but the product page keeps showing the old price from its cached copy, because nothing told the copy. In the test, the price changes with no invalidation at all: <code>s24 no invalidation: database 7000, cache 9000 until the TTL expires, then 7000</code>. For up to an hour the page advertises $90.00 for a shoe that now costs $70.00. The copy has to be told, or it has to expire sooner. There are also more writers than the main app: an admin tool changes prices by hand, and a nightly import writes a file of prices straight into the table.</p>
+<p><strong>The simple version.</strong> When a price changes, write the new value into the cache as well as the database. That looks better than leaving an old copy behind, and with one admin it works:</p>
+<pre data-lang="ts" data-title="s24-invalidation.ts: database first, then a cache write">
+export function cacheStep(cache: PriceCache, id: string, cents: number, mode: InvalidationMode, ttlMs: number): void {
+  if (mode === "update-cache") cache.setPrice(id, cents, ttlMs);
+  else cache.delete(id);
+}
+export function updatePrice(db: DatabaseSync, cache: PriceCache, id: string, cents: number, mode: InvalidationMode,
+  ttlMs: number = VIDEO_NUMBERS.productTtlMs): void {
+  writePrice(db, id, cents);
+  cacheStep(cache, id, cents, mode, ttlMs);
+}
+</pre>
+<p><strong>How it breaks.</strong> The video has two admins set the price, the first to $70.00 and the second to $65.00. Their database writes land in that order, but the first admin stalls between its two steps, so its cache write lands after the second admin’s. The cache now serves 7000 while the database holds 6500, and nothing corrects it before the TTL: in the test, <code>s24 update-cache race: cache 7000, database 6500</code>. Deleting the key before writing the database is no better, because a reader can miss between the delete and the write and put $90.00 back. Some writers skip both steps. The nightly import writes the table directly, so the copy is wrong for its whole lifetime: <code>s24 nightly import: cache 7000, database 6500 for the whole 60 min TTL, then 6500</code>. And when a popular key expires, every reader waiting on it goes to the database at once. The test sends 500 readers at one missing key; the first number below is that stampede, the second is the fix that follows: <code>s24 stampede: none 500 database reads, coalesce 1 database read</code>.</p>
+<p><strong>The pattern.</strong> Write the database first, then delete the key. The next reader misses and fills the copy from the database, so it sees the new price: <code>s24 delete-key: the next read after the price change is 7000</code>. A delete carries no value, so a late one cannot put an old price back. The video’s two admins, with deletes instead of writes, end with <code>s24 delete-key race: cache refilled at 6500, database 6500</code>.</p>
+<pre data-lang="ts" data-title="s24-invalidation.ts: two admins, and the first one’s cache step lands last">
+  writePrice(db, id, a); // admin A writes the database, then stalls
+  updatePrice(db, cache, id, b, mode, ttlMs); // admin B does both steps
+  cacheStep(cache, id, a, mode, ttlMs); // A's cache step lands last: a stale write, or a harmless delete
+  readPrice(db, cache, id, ttlMs); // the next page view
+</pre>
+<p>Even this order leaves a rare race. A reader that read the old row before the write can store it after the delete, as <x-ref to="caching#race"></x-ref> shows, and the delete itself can fail. So every key also gets a TTL, the backstop for every path that forgot to invalidate, the nightly import included. Descriptions can keep a lifetime of hours; fast-changing data gets a short one or no cache at all. The price that is charged never comes from the copy: <code>s24 checkout: reads 7000 from the database while the cache says 9000</code>.</p>
+<p>There are three defenses against a stampede, described in <x-ref to="caching#stampede"></x-ref>. The first is request coalescing: one reader loads the value and the rest wait for its answer, which is how the test’s 500 readers cost one read. Across several servers this takes a short self-expiring lock in the cache, and the waiting readers may be served the old copy for a moment longer. The second is refreshing a hot key shortly before it expires. The third is TTL jitter. The video’s example loads 10,000 products at once with a one hour TTL. Without jitter they all expire in the same second; with a random amount added, 62 or 64 minutes instead of 60, they spread out. The test adds up to two minutes: <code>s24 expiry histogram: 10000 products, 60 min TTL, 10000 expiries in one second without jitter, 103 with jitter across 120 seconds</code>.</p>
+<p><strong>What it costs.</strong> Every write path now has a second step, and a path that forgets it serves stale data until the TTL runs out. A TTL is a compromise: shorter means fresher data and more reads, longer means fewer reads and a longer window of wrong prices. Coalescing lets one request speak for hundreds, so its lock must expire by itself, or a reader that crashed while holding it blocks everyone. Jitter spreads the load but makes no single copy fresher. And the team has to know every writer, including the admin tools and imports nobody thinks of as part of the shop.</p>
+<p><strong>When not to use it.</strong> Do not cache a value that must be exact on every read, such as the price at the moment of payment; read it from the source, as checkout does here. Coalescing and early refresh are for hot keys: on a key read a few times an hour, a plain miss costs less than the machinery. And when traffic is light, a burst of expiries does no harm, so jitter buys nothing.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s24-invalidation.ts</code> holds <code>updatePrice</code> with its two steps, <code>adminRace</code>, <code>nightlyImport</code>, <code>checkoutPrice</code>, <code>stampede</code> with its coalescing, and <code>expiryHistogram</code> with its seeded jitter. The tests are the <code>s24</code> section of <code>test107.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=6159s">Step 24 in the video, at 1:42:39</a>. <x-ref to="caching#invalidation"></x-ref> covers expiry, explicit removal and versioned keys, and <x-ref to="caching#mistakes"></x-ref> lists the usual ways invalidation goes wrong, from missing TTLs to identical ones.</p>
+
+<h2 id="step-25-saga">Step 25: The saga</h2>
+<p><strong>The situation.</strong> An order now spans four services, each with its own <code>new DatabaseSync(":memory:")</code>: orders, inventory, shipping and payment. The card hold was placed at checkout, before this flow began, so no money has moved yet. The shop wants four things to happen: save the order as pending, reserve the pair, book a delivery, and capture the held money. There is no transaction across four databases. A two-phase commit could hold locks in all of them until everyone agrees, but a stuck coordinator blocks the others, and many cloud databases and brokers do not offer it at all. <x-ref to="distributed-transactions#2pc"></x-ref> describes that cost in detail.</p>
+<p><strong>The simple version.</strong> Do the steps in the order that feels natural, and take the money as soon as you can, before asking the warehouse for a courier. The hold is already there, so a capture looks like a formality:</p>
+<pre data-lang="ts" data-title="s25-saga.ts: capturing before the booking">
+  let capturedEarly = false;
+  if (opts.captureEarly === true) {
+    capture(); // the mistake: money is taken before the delivery is booked
+    capturedEarly = true;
+    db.orders.prepare("UPDATE orders SET current_step = ? WHERE id = ?").run("book-delivery", order);
+  }
+</pre>
+<p><strong>How it breaks.</strong> The booking fails: no courier can take the parcel. Money has been captured, so it has to go back, and a refund is slow, costs fees and is visible to the customer. In the test, <code>s25 capture early, booking fails: captures 1, refunds 1; pending -> reserve -> capture -> booking-failed -> refund -> release -> cancel</code>. Both money movements stay in the payment history; the shop cannot pretend the capture never happened. The customer sees a charge and then a refund for shoes that never left the shelf, and the shop pays a fee on each.</p>
+<p><strong>The pattern.</strong> A saga, described in <x-ref to="distributed-transactions#sagas"></x-ref>. Each step is a local transaction in the service that owns the data, and each undo is a new recorded step, not a rollback. The order follows the video: pending, reserve, book delivery, capture, confirmed. The hardest step to reverse goes last, so the capture comes after the reservation and the booking. A failed booking now happens before any money moves: <code>s25 booking fails: captures 0, refunds 0; status canceled</code>. The video’s failure is the capture itself, refused because the hold expired or the card was declined. The saga then runs its compensations in reverse order, newest first: <code>s25 capture fails: pending -> reserve -> book-delivery -> capture-failed -> cancel-delivery -> release -> cancel; stockDelta 0, captures 0</code>. A run where nothing fails ends with <code>s25 ok: status confirmed, stockDelta 1, captures 1</code>. <x-fig to="fig-saga-play"></x-fig> follows the failed capture across the four services.</p>
+<pre data-lang="ts" data-title="s25-saga.ts: undoing in reverse order, as new steps">
+  const undo = (captured: boolean, booked: boolean): SagaResult => {
+    if (captured) refund();
+    if (booked) {
+      db.shipping.prepare("UPDATE deliveries SET canceled = 1 WHERE order_id = ?").run(order);
+      history.push("cancel-delivery");
+    }
+    releaseStockOnce(db.inventory, order);
+    history.push("release");
+    // ... then the order is marked canceled ...
+</pre>
+<p>A compensation is written beside its step and tested beside it. It must be idempotent and retryable, because the message that carries it can be lost or repeated; <x-ref to="idempotency-and-delivery#keys"></x-ref> explains the key that makes a repeat safe. Here a releases table gives the compensation one row per order, and a second run does nothing. In the test, <code>s25 compensation twice: reserved pairs 1 before, 0 after; releases recorded 1</code>. When retries cannot clear a step, a person is the last resort.</p>
+
+<figure class="fig wide" id="fig-saga-play">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="f1072t f1072d">
+<title id="f1072t">An order saga across four services, with compensations after a failed capture</title>
+<desc id="f1072d">Four vertical lifelines for orders, inventory, shipping and payment. The forward steps run left to right: reserve, book delivery and capture. Payment reports that the capture failed, and the compensations run back to the left: shipping cancels the delivery, inventory releases the pair, and the order is canceled. The closing line says the stock change and the capture count are both zero.</desc>
+<text class="tb mid" x="70" y="20">Orders</text>
+<line class="axis" x1="70" y1="28" x2="70" y2="240"/>
+<text class="tb mid" x="250" y="20">Inventory</text>
+<line class="axis" x1="250" y1="28" x2="250" y2="240"/>
+<text class="tb mid" x="430" y="20">Shipping</text>
+<line class="axis" x1="430" y1="28" x2="430" y2="240"/>
+<text class="tb mid" x="610" y="20">Payment</text>
+<line class="axis" x1="610" y1="28" x2="610" y2="240"/>
+<g data-s="1">
+<path class="e sig" d="M71 58H249"/>
+<text class="ts mid" x="160" y="52">reserve</text>
+</g>
+<g data-s="2">
+<path class="e sig" d="M251 90H429"/>
+<text class="ts mid" x="340" y="84">book delivery</text>
+</g>
+<g data-s="3">
+<path class="e sig" d="M431 122H609"/>
+<text class="ts mid" x="520" y="116">capture</text>
+</g>
+<g data-s="4">
+<path class="e fault" d="M609 154H431"/>
+<text class="ts mid" x="520" y="148">capture failed</text>
+</g>
+<g data-s="5">
+<path class="e uses" d="M429 186H251"/>
+<text class="ts mid" x="340" y="180">delivery canceled</text>
+</g>
+<g data-s="6">
+<path class="e uses" d="M249 218H71"/>
+<text class="ts mid" x="160" y="212">pair released</text>
+</g>
+<g data-s="7">
+<text class="ts" x="78" y="256">order canceled</text>
+</g>
+<g data-s="8">
+<text class="ts mid" x="360" y="288">stockDelta 0, captures 0: no money moved, no pair held</text>
+</g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="reserve">The order is saved as pending, and inventory reserves one pair in its own database, recording which order holds it.</li>
+  <li data-msg="book delivery">Shipping books a delivery. It comes before the capture, so a booking that fails never leaves captured money to refund.</li>
+  <li data-msg="capture">Payment is asked to capture the money held at checkout. It is the last forward step because it is the hardest to reverse.</li>
+  <li data-msg="capture failed">The payment company refuses the capture. The saga records the failure and starts the compensations, newest step first.</li>
+  <li data-msg="delivery canceled">Shipping cancels the delivery it booked. The undo is a new step, kept in the history beside the booking.</li>
+  <li data-msg="pair released">Inventory releases the pair. A releases row makes the compensation idempotent, so a repeated message frees one pair only.</li>
+  <li data-msg="order canceled">The order is marked canceled and its current step becomes cancel. The customer sees the final state, not an endless spinner.</li>
+  <li data-msg="stockDelta 0">The net stock change and the capture count are both zero. Nothing is held for an order that did not complete.</li>
+</ol>
+<figcaption>The forward steps and their compensations are both recorded. Half-done work stays visible to other customers for a while, which is the price of holding no lock across the four databases.</figcaption>
+</figure>
+
+<p>The order’s own row names the step it is in, and a ledger records when that step last progressed. Every step gets a timeout, and an alert can then ask for sagas stuck in one state. In the test, <code>s25 stuck: s-stuck after 30 min at step book-delivery; a fresh saga is not listed</code>.</p>
+<p><strong>What it costs.</strong> The compensations are code the monolith never needed. Each one has to be written, retried and tested, and someone has to be on hand when a retry cannot clear the state. Half-done work is visible: another customer sees the last pair reserved and then back again. The order’s status has to name the current step, every step needs a timeout, and the saga needs an alert when it stalls. Money that has moved stays in the payment history even after a refund. The shop pays all of this to avoid holding locks across four databases, and to work with services that offer no two-phase commit.</p>
+<p><strong>When not to use it.</strong> If all the writes are in one database, use its transaction, as the modular monolith did in <x-ref to="course-one-application#step-03-modular-monolith"></x-ref>. A saga is also too much for two quick steps that one call can reverse. And it is the wrong tool for a step that cannot be compensated at all: there is no undo for an email already delivered, so such steps wait until the saga has finished and go out through the outbox of <x-ch to="course-messages-arrive"></x-ch>.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s25-saga.ts</code> holds <code>runSaga</code>, <code>makeSagaDbs</code>, the idempotent <code>releaseStockOnce</code>, and <code>stuckSagas</code> with its ledger. Each service writes to its own in-memory SQLite database. The tests are the <code>s25</code> section of <code>test107.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=6402s">Step 25 in the video, at 1:46:42</a>. <x-ref to="distributed-transactions#choosing"></x-ref> compares locks, sagas and reserve-then-confirm, and <x-ref to="scheduling-and-workflows#state-machines"></x-ref> covers keeping the current step somewhere durable.</p>
+
+<h2 id="step-26-choreography-orchestration">Step 26: Choreography versus orchestration</h2>
+<p><strong>The situation.</strong> The saga has to be driven by something. The shop already publishes events through its outbox, and the four services can subscribe to them. One order produces a chain: <code>OrderPlaced</code> leads to <code>StockReserved</code>, which leads to <code>ShipmentBooked</code>, which leads to <code>PaymentCaptured</code>, and then the order is confirmed. On a failure, <code>PaymentFailed</code> leads to shipping canceling, inventory releasing and the order being canceled. The question of this step is not what the steps are, but who knows their order.</p>
+<p><strong>The simple version.</strong> Let each service react to the event it cares about and publish the next one. No new component is needed, and no service has to know the whole flow. The forward half of the subscription list is the whole definition of the happy path:</p>
+<pre data-lang="ts" data-title="s26-choreo-orch.ts: the flow spread over four services">
+    { on: "OrderPlaced", emit: "StockReserved", service: "inventory" },
+    { on: "StockReserved", emit: "ShipmentBooked", service: "shipping" },
+    { on: "ShipmentBooked", emit: "PaymentCaptured", service: "payment" },
+    { on: "PaymentCaptured", emit: "OrderConfirmed", service: "orders" },
+</pre>
+<p>It works. In the test the happy path prints <code>s26 choreography ok: OrderPlaced -> StockReserved -> ShipmentBooked -> PaymentCaptured -> OrderConfirmed; status confirmed</code>, and the failed capture runs the compensation branch of the same list.</p>
+<p><strong>How it breaks.</strong> The flow is now spread over four services. To answer what happens after an order is placed, a reader opens four subscription lists instead of one file, and <x-ref to="event-driven-architecture#tracing"></x-ref> shows how much work it takes to recover such a flow afterwards. The test counts every component that chose a next step, on the happy path and the failure path together: <code>s26 flow locations: choreography 4, orchestration 1</code>. Adding a step means changing several services. And a mistake in the wiring can make a loop, where a handler’s event leads back to the event it listens for. The test adds one wrong subscription, from <code>PaymentCaptured</code> back to <code>ShipmentBooked</code>, and prints <code>s26 miswired subscriptions: 1 cycle</code>. The correct list has none.</p>
+<p><strong>The pattern.</strong> Choose who owns the sequence, as <x-ref to="distributed-transactions#coordination"></x-ref> sets out. Choreography keeps the loose coupling: each service knows what happened and what to emit next, and no central component is needed. Orchestration puts the sequence in one component that sends commands to the services, and saves its state after each step, so a crash resumes the flow rather than restarting it. The rules stay in the services; the orchestrator only orders the calls.</p>
+<pre data-lang="ts" data-title="s26-choreo-orch.ts: the whole flow in one place">
+  svc.reserve(); reached("StockReserved");
+  svc.book(); reached("ShipmentBooked");
+  if (svc.capture()) {
+    reached("PaymentCaptured");
+    svc.confirm(); reached("OrderConfirmed");
+  } else {
+    reached("PaymentFailed");
+    svc.cancelDelivery(); reached("ShipmentCanceled");
+    svc.release(); reached("StockReleased");
+    svc.cancel(); reached("OrderCanceled");
+  }
+</pre>
+<p>Both styles call the same four services’ steps, produce the same events and end in the same state, stock, deliveries and captures included. In the test, <code>s26 same final state: ok confirmed/confirmed, capture-fails canceled/canceled</code>. The video’s rule is to start with events and add an orchestrator when the flow gets hard to follow: short flows suit choreography, long or tricky ones suit orchestration. Either way the events still go through the outbox and the handlers stay idempotent. The status names the current step, each step has a timeout, and an alert fires for sagas stuck in one state, as step 25 showed.</p>
+<p><strong>What it costs.</strong> Choreography’s cost is legibility: one flow held in four places, a change that touches several services, and the possibility of loops. Orchestration’s cost is one more component to run, monitor and keep available, plus a saved record after every step so a crash resumes rather than repeats. Both need timeouts and idempotent handlers. A command from an orchestrator is still a message that can arrive twice, which is why the shop’s warehouse and payment company remember keys.</p>
+<p><strong>When not to use it.</strong> Do not add an orchestrator to a flow of two events; the new component costs more than the confusion it removes. Do not use choreography for a long flow with many branches and compensations, where nobody can say what the system is doing without reading four services. And if a flow needs one answer before it can go on, a direct call with a timeout may be all it needs, as in <x-ch to="course-reaching-services"></x-ch>.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s26-choreo-orch.ts</code> holds <code>runChoreography</code>, <code>runOrchestration</code>, <code>choreographySubscriptions</code>, <code>flowLocations</code>, which counts the components that chose a next step, and <code>findCycles</code>, which walks the subscription graph. The tests are the <code>s26</code> section of <code>test107.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=6639s">Step 26 in the video, at 1:50:39</a>. <x-ref to="distributed-transactions#workflows"></x-ref> and <x-ref to="scheduling-and-workflows#workflows"></x-ref> cover durable workflows and where an orchestrator keeps its state.</p>
+
+<h2 id="step-27-cqrs">Step 27: CQRS and a read model</h2>
+<p><strong>The situation.</strong> The account page has a screen called My orders. Each row needs the order from the order service, the product name from catalog and the parcel status from shipping. The write model has the wrong shape for it: an order row has an id, a customer, a status and a total, but no product name and no parcel. The gateway can gather the three services at request time, and while traffic is light that works. In the shop’s fixture, customer <code>c01</code> has five orders, and the test counts what the screen costs.</p>
+<p><strong>The simple version.</strong> Ask each service about each order and join the answers in the gateway. It is easy to write, and it always shows the freshest answer each service can give:</p>
+<pre data-lang="ts" data-title="s27-cqrs.ts: three calls for each order">
+  const ask = <T>(call: () => T): T => { calls += 1; return call(); };
+  const rows: FanOutRow[] = [];
+  for (const id of MY_ORDERS[customer] ?? []) {
+    const order = ask(() => services.orders.get(id)); // the order service
+    const name = ask(() => services.products.name(order.product)); // the catalog service
+    const shipment = ask(() => services.shipping.status(id)); // the shipping service
+    rows.push({ order: id, customer: order.customer, product: order.product, name, totalCents: order.totalCents, shipment });
+  }
+</pre>
+<p><strong>How it breaks.</strong> Five orders turn into fifteen calls, and any one of them can be slow or down. In the test, <code>s27 fan-out: 5 orders, 15 calls</code>, counted by the services as they answer. The number grows with every order a customer places, so the most loyal customers get the slowest page. And faster calls do not fix the deeper problem: the write model has no shape for this screen, so the same join is rebuilt on every visit.</p>
+<p><strong>The pattern.</strong> Command query responsibility segregation, covered in <x-ref to="event-driven-architecture#cqrs"></x-ref>, keeps a separate model for reading. It does not need a second database. The shop keeps an <code>order_summary</code> table in the same SQLite database as the <code>orders</code> table, with one row per order shaped for this one screen. A projection folds events into that row: <code>OrderPlaced</code> sets the customer, the total and the product names, <code>PaymentCaptured</code> sets the payment status and <code>OrderShipped</code> sets the parcel status. In the video, <code>OrderPlaced</code> already carries the product names. The shop’s event names each item by its product id, so the projection looks the names up once, when it folds the event, and the screen never calls catalog.</p>
+<pre data-lang="ts" data-title="s27-cqrs.ts: folding one event into one row">
+export function project(db: DatabaseSync, e: ShopEvent): void {
+  const before = "order" in e ? readRow(db, e.order) : undefined;
+  const status: OrderStatus =
+    e.type === "OrderCanceled" || e.type === "RefundIssued" ? "canceled"
+      : e.type === "OrderShipped" ? "shipped"
+        : e.type === "OrderConfirmed" ? "confirmed"
+          : (before?.status ?? "pending");
+  // ... the payment and parcel status are folded the same way ...
+  if (e.type === "OrderPlaced") {
+    // a redelivered OrderPlaced must not reset a row that later events have moved on
+    db.prepare(`INSERT INTO order_summary VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (order_id) DO NOTHING`)
+      .run(e.order, e.customer, "pending", e.totalCents, e.items.length, namesOf(e.items), "none", "none", e.at);
+    return;
+  }
+</pre>
+<p>The screen now runs one query, whatever the number of orders: <code>s27 read model query: 1 query per screen; 6 rows after projection</code>. The test counts the statements the screen prepares. The projection runs behind the writes, though. Right after a customer places an order, the order is in the <code>orders</code> table but its <code>OrderPlaced</code> has not been folded yet, so the screen would leave out the order the customer placed a second ago. The app still holds the response from placing it, so it merges that row in until the projection catches up, which is called reading your own writes: <code>s27 read model: 5 rows before the new order, 6 rows after merging the app's own response</code>. A rebuild throws the projection away and replays the events, and the rows come back unchanged: <code>s27 rebuild: 6 rows before, 6 rows after replay</code>. Both tables sit in one database: <code>s27 same database: order_summary, orders</code>. <x-fig to="fig-my-orders"></x-fig> sets the two ways of answering the screen side by side.</p>
+
+<figure class="fig wide" id="fig-my-orders">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-labelledby="f1073t f1073d">
+<title id="f1073t">Fifteen calls for My orders replaced by one query on a read model</title>
+<desc id="f1073d">On the left, the My orders screen calls three services in the middle column, orders, catalog and shipping, once for each order. On the right, the same services publish events to a projection, which keeps one row per order in an order_summary table in the same database as the orders table. The screen then reads that table with one query.</desc>
+<rect class="n sig" x="20" y="115" width="150" height="65" rx="6"/>
+<text class="tb mid" x="95" y="143">My orders</text>
+<text class="ts mid" x="95" y="161">customer c01</text>
+<rect class="n store" x="285" y="30" width="150" height="44" rx="6"/>
+<text class="tb mid" x="360" y="49">Orders</text>
+<text class="ts mid" x="360" y="66">write model</text>
+<rect class="n store" x="285" y="108" width="150" height="44" rx="6"/>
+<text class="tb mid" x="360" y="127">Catalog</text>
+<text class="ts mid" x="360" y="144">product names</text>
+<rect class="n store" x="285" y="186" width="150" height="44" rx="6"/>
+<text class="tb mid" x="360" y="205">Shipping</text>
+<text class="ts mid" x="360" y="222">parcel status</text>
+<rect class="n" x="550" y="30" width="150" height="50" rx="6"/>
+<text class="tb mid" x="625" y="52">Projection</text>
+<text class="ts mid" x="625" y="69">folds events</text>
+<rect class="n store" x="550" y="140" width="150" height="56" rx="6"/>
+<text class="tb mid" x="625" y="163">order_summary</text>
+<text class="ts mid" x="625" y="181">one row per order</text>
+<text class="ts mid" x="625" y="216">same database as orders</text>
+<g data-s="1">
+<path class="e sig" d="M170 124L285 52"/>
+<path class="e sig" d="M170 138L285 130"/>
+<path class="e sig" d="M170 152L285 208"/>
+<text class="ts mid" x="95" y="202">3 calls per order</text>
+</g>
+<g data-s="2">
+<path class="e uses" d="M435 52H550"/>
+<path class="e uses" d="M435 130L550 62"/>
+<path class="e uses" d="M435 208L550 72"/>
+<text class="ts mid" x="492" y="38">events</text>
+</g>
+<g data-s="3">
+<path class="e store" d="M625 80V140"/>
+<text class="ts" x="633" y="114">upsert</text>
+</g>
+<g data-s="4">
+<path class="e sig" d="M550 170H170"/>
+<text class="ts mid" x="512" y="188">1 query</text>
+</g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="fan-out">The screen asks orders, catalog and shipping about each of the five orders, so one visit costs fifteen calls over the network.</li>
+  <li data-msg="events">The same services publish events as things happen: OrderPlaced with the items, PaymentCaptured, and OrderShipped when the parcel leaves.</li>
+  <li data-msg="upsert">The projection folds each event into one row of order_summary, a table in the same database as the orders table.</li>
+  <li data-msg="1 query">My orders reads the prepared rows with one query, and merges the app’s own response until the projection has caught up.</li>
+</ol>
+<figcaption>The read model is a copy shaped for one screen. It costs a projection and a little lag, and it saves a fan-out of calls on every visit.</figcaption>
+</figure>
+
+<p><strong>What it costs.</strong> The projection is another copy of the data, so it can be behind the writes, and every screen that reads it has to live with that or merge its own writes. A rebuild replays every event, which is cheap for six orders and slow for millions. The event schemas become part of the read model’s contract. The names are copied when the order is placed, so if catalog renames a shoe, the rows already folded keep the old name until the next rebuild. The projection’s handler must be idempotent too: a redelivered <code>OrderPlaced</code> must not reset a confirmed row, and the test checks that it does not. Event sourcing, which stores the changes themselves as events and replays them to get the current state, is optional; <x-ref to="event-driven-architecture#event-sourcing"></x-ref> explains what it would add. The test folds the order’s events without a database and compares the result with the status the write side stored: <code>s27 foldOrder: confirmed equals the stored confirmed</code>.</p>
+<p><strong>When not to use it.</strong> Do not split reads from writes for every screen. The video’s advice is to use it for the one expensive screen, here My orders, and leave the rest reading the tables they already use. Do not use it where a read must see a write at once and the app cannot merge its own response. And if there is no stream of events to project from, a view over the write tables in the same database may give the same shape with less machinery.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s27-cqrs.ts</code> holds <code>myOrdersFanOut</code>, <code>project</code>, <code>myOrdersReadModel</code>, <code>mergeOwnWrite</code>, <code>rebuild</code> and <code>foldOrder</code>. The tests are the <code>s27</code> section of <code>test107.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=6865s">Step 27 in the video, at 1:54:25</a>. <x-ref to="event-driven-architecture#consistency"></x-ref> covers the lag between a write and a projected read, and <x-ref to="caching#aside"></x-ref> is a reminder that a copy kept for speed needs a rule for when it is wrong.</p>
+
+<h2 id="costs">What this module cost us</h2>
+<p>The video closes this module with a <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=7340s">recap at 2:02:20</a>. In the shop, the bill for steps 23 to 27 reads:</p>
+<ul>
+  <li>A cache that took 10,000 page views down to 12 database reads at a hit rate of 0.9988, plus keys that must carry the customer and checkout reads that never trust a cached stock number.</li>
+  <li>A delete instead of a cache write, because two admins left the cache at 7000 with the database at 6500; a TTL that limits the nightly import’s stale price to one hour; jitter that spread 10,000 expiries from one second over 120, at most 103 in any second; and coalescing that cut 500 reads to 1.</li>
+  <li>A saga of local transactions with compensations, where taking the money early meant one capture and one refund; with the capture last, the failed run recorded cancel delivery, release and cancel, with stockDelta 0 and captures 0.</li>
+  <li>A flow spread over four services, or one orchestrator that keeps it in one place; both ended confirmed or canceled in the same state, and one wrong subscription made a cycle.</li>
+  <li>A read model that turned 15 calls for 5 orders into 1 query, at the price of a projection that runs behind, names copied at order time, and a merge of the app’s own response.</li>
+</ul>
+<p>Every pattern here arrived because a real problem showed up, and each has a cost the shop now carries. The next chapter, <x-ch to="course-one-order"></x-ch>, sends one order through all of them and asks which of them a small shop with one team needs at all. To run this chapter’s tests again:</p>
+<pre data-lang="sh" data-title="Run the tests for this chapter">cd projects/system-design/code
+sh check.sh 107</pre>
+
+<h2 id="check">Check yourself</h2>
+<details><summary>The product page now has a hit rate of 0.9988. Why can checkout still not use that copy, and what happens if a personalized answer is stored under a key every customer shares?</summary><p>The cached stock number was true when it was stored, but the shelf can be empty now, and checkout must sell against the exact row. A personalized answer under a shared key is served to the next customer who asks for that key: in the test, c02 saw the answer stored for c01. Either the customer goes into the key, or the response is not cached.</p></details>
+<details><summary>Why delete the cache key after writing the database instead of writing the new value into the cache, and why is a TTL still needed?</summary><p>Two admins write 7000 and then 6500. Their cache writes can land in the opposite order, leaving 7000 in the cache with 6500 in the database. A delete carries no value, so a late one does no harm, and the next read refills from the database. A delete can still fail, a slow reader can still store an old row, and a nightly import can skip invalidation entirely, so a TTL is the backstop that stops a wrong value living forever.</p></details>
+<details><summary>Capturing before the booking meant one capture and one refund. What changes when the capture moves last, and what must every compensation do?</summary><p>A failed booking then happens before any money moves, so there is nothing to refund; a failed capture leaves no captured money either. The compensations cancel the delivery, release the pair and cancel the order, newest step first. Each is a new recorded step, and each must be idempotent and retryable, because its message can be lost or arrive twice.</p></details>
+<details><summary>Name one thing choreography saves and one thing it costs. When would an orchestrator earn its keep?</summary><p>Choreography saves a new component and keeps services loosely coupled. It costs legibility: the flow lives in four subscription lists, a new step touches several services, and a wrong subscription can make a loop. An orchestrator earns its keep on a long or tricky flow, where one place to read the order of steps, plus state saved after each one, is worth running and monitoring another component.</p></details>
+<details><summary>My orders needed 15 calls for 5 orders. Where does the read model live, and how does the screen show an order the projection has not folded yet?</summary><p>The projection keeps an order_summary table in the same SQLite database as the write tables, so no second database is needed. The app merges its own response from placing the order into the rows it read, which gives read your own writes while the projection catches up. Event sourcing is optional: the same rows can be rebuilt by replaying the events, or from the write side.</p></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ol>
+  <li>Cloud X Berry, <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI">System Design Architecture Patterns Full Course in 2 Hours</a>, 2026. This chapter follows its fifth module, 1:38:07 to 1:58:20, and its recap at 2:02:20.</li>
+  <li>Hector Garcia-Molina and Kenneth Salem, <a href="https://doi.org/10.1145/38713.38742">Sagas</a>, ACM SIGMOD 1987. The paper that named long-lived transactions made of local steps and compensations.</li>
+  <li>Martin Fowler, <a href="https://martinfowler.com/bliki/CQRS.html">CQRS</a>. A short account of separating the write and read models, and of when to leave them together.</li>
+  <li>Redis documentation, <a href="https://redis.io/docs/latest/develop/">Develop with Redis</a>. The cache the video names for the cache-aside pattern.</li>
+  <li>Node.js documentation, <a href="https://nodejs.org/api/sqlite.html">SQLite</a>. The built-in database the shop uses for every service’s tables and for its read model.</li>
+</ol>
