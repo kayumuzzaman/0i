@@ -1,0 +1,366 @@
+<!--meta
+{ "description": "The second chapter of the course track: how requests reach a set of services and how the services talk to each other, through an API gateway, aggregation and a backend per client, rate limiting with a token bucket, synchronous chains, publish and subscribe, and choosing between a call and an event, with TypeScript tests you can run.",
+  "lede": "Once the shop is several services, two questions arrive at once: how does a request find the right service, and how should one service ask another to do something? This chapter follows the video’s second module from a single front door to a topic that fans an order out to whoever cares.",
+  "updated": "2026-12-04" }
+-->
+<p>This part of the book follows the video course <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI">System Design Architecture Patterns Full Course in 2 Hours</a> by Cloud X Berry, step by step and in the video’s order. <x-ch to="course-one-application"></x-ch> ended with one module split out of the application. This chapter starts from that split. The video’s second module is about what happens next: requests need one place to enter, pages need answers from several services, one busy client can starve the rest, and an email outage should not cost the shop a sale.</p>
+<p>Our shop, <code>SHOP_NAME_TBD</code>, still sells the same 12 shoes to the same five customers. The catalog, inventory, orders, payment, shipping, notifications and recommendations services now sit behind simulated network links. The outside companies, the virtual clock and the seeded random source are the same as in the previous chapter, so every number below comes from a run you can repeat. Each step has the same eight parts: the situation, the simple version, how it breaks, the pattern, what it costs, when not to use it, where it lives in the shop, and the video moment with further reading.</p>
+<pre data-lang="sh" data-title="Run the tests for this chapter">cd projects/system-design/code
+sh check.sh 104</pre>
+
+<h2 id="step-05-gateway">Step 5: The API gateway</h2>
+<p><strong>The situation.</strong> The video’s order team moves order history into a service of its own. Until that day every app knew one address and called one application. After it, the web app, the phone app and the partner integration each have to know where orders live now, and each has to be released again to learn the new address. Old phone versions keep calling the old address for months, because a customer cannot be made to upgrade. Our shop has the same problem in miniature. A request for <code>/products/p07</code> belongs to catalog, <code>/orders/o-1001</code> belongs to orders, and orders <code>o-1001</code> and <code>o-1002</code> belong to customers <code>c01</code> and <code>c02</code> respectively. A signed token carries the customer’s identity; the question is who checks it.</p>
+<p><strong>The simple version.</strong> Let every service defend itself. Each one reads the token from the request header and refuses anonymous callers. That is a sensible first move, and most of the services get it right. The recommendations service, which only returns product ids for the “customers also bought” shelf, is small enough that nobody thinks about access control there. Its branch has no check at all:</p>
+<pre data-lang="ts" data-title="s05-gateway.ts: the service that forgot its own check">
+    if (req.path.startsWith("/recommendations")) {
+      return reply(200, { picks: [productId("p01"), productId("p02")] });
+    }
+</pre>
+<p><strong>How it breaks.</strong> A request with no token walks straight to the recommendations service and gets a 200. In the test that call prints <code>s05 direct to recommendations, no token: 200</code>. The other services are not the problem; the problem is that the check is scattered across as many places as there are services, so one omission is enough, and no single place can be reviewed. The same scatter makes the address change expensive. Move order history again and every app has to be told, while the old phone releases keep dialing the retired address. Logging and metrics have the same shape: if each service writes its own, nobody has one view of one request.</p>
+<p><strong>The pattern.</strong> Put a <x-ref to="proxies-and-load-balancers#api-gateway">gateway</x-ref> in front of everything. Clients know one address. The gateway checks the signed token with <code>authenticate</code>, finds the route by the path’s prefix, asks <code>authorize</code> whether this customer may see this object, and only then calls the service. It adds a correlation id to every answer and counts what it routed and what it refused. Doing the token check, routing, logging and metrics once at the door is what the video calls gateway offloading. The rule about who may read an order still belongs to the order service, which is the only service that knows who owns each order: <code>orderOwnerRule</code> is its code, and the gateway is handed the rule, not a copy of the data.</p>
+<pre data-lang="ts" data-title="s05-gateway.ts: one check before every route">
+    const c = auth.authenticate(tokenOf(req));
+    if (!c) return deny(401, "sign in first");
+    const route = routes.find((r) =&gt; req.path.startsWith(r.prefix));
+    if (!route) return deny(404, "no such path");
+    if (!auth.authorize(c, req)) return deny(403, "not your order");
+    const answer = await route.service(req);
+</pre>
+<p>The figure plays the requests through the checks: an order request through copy A of the gateway, an anonymous request that goes around the gateway, the same anonymous request at the gateway, and copy B taking over when copy A is stopped.</p>
+<figure class="fig wide" id="fig-gateway-checks">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="f1041t f1041d">
+<title id="f1041t">Requests at the gateway, and one that goes around it</title>
+<desc id="f1041d">A phone app at the left, two gateway copies in the middle, and the orders and recommendations services at the right. A request for order o-1001 with c01’s token goes to gateway copy A, which checks the token and asks the order service’s rule whether c01 may read the order; the order service answers 200. An anonymous request sent straight to recommendations, around the gateway, gets 200. The same anonymous request at the gateway gets 401. When copy A is stopped, copy B serves the order request instead.</desc>
+<rect class="n sig" x="10" y="30" width="130" height="150" rx="6"/>
+<text class="tb mid" x="75" y="98">phone app</text>
+<text class="ts mid" x="75" y="116">one address</text>
+<rect class="n sig" x="250" y="30" width="170" height="56" rx="6"/>
+<text class="tb mid" x="335" y="52">gateway copy A</text>
+<text class="ts mid" x="335" y="70">token, route, rule</text>
+<rect class="n sig" x="250" y="124" width="170" height="56" rx="6"/>
+<text class="tb mid" x="335" y="146">gateway copy B</text>
+<text class="ts mid" x="335" y="164">same checks</text>
+<rect class="n store" x="540" y="30" width="170" height="56" rx="6"/>
+<text class="tb mid" x="625" y="52">orders service</text>
+<text class="ts mid" x="625" y="70">o-1001 belongs to c01</text>
+<rect class="n store" x="540" y="214" width="170" height="56" rx="6"/>
+<text class="tb mid" x="625" y="236">recommendations</text>
+<text class="ts mid" x="625" y="254">no token check</text>
+<g data-s="1">
+<path class="e sig" d="M140 50H250"/>
+<text class="ts mid" x="195" y="44">orders/o-1001</text>
+</g>
+<g data-s="2">
+<path class="e sig" d="M420 50H540"/>
+<text class="ts mid" x="480" y="44">may c01 read it?</text>
+</g>
+<g data-s="3">
+<path class="e uses" d="M540 74H420"/>
+<text class="ts mid" x="480" y="100">200, own order</text>
+</g>
+<g data-s="4">
+<path class="e fault" d="M75 180V242H540"/>
+<text class="ts mid" x="300" y="236">direct, no token</text>
+</g>
+<g data-s="5">
+<text class="ts mid" x="625" y="290">200 with no check</text>
+</g>
+<g data-s="6">
+<path class="e sig" d="M140 74H250"/>
+<text class="ts mid" x="195" y="100">no token: 401</text>
+</g>
+<g data-s="7">
+<text class="ts mid" x="335" y="20">copy A stopped</text>
+<path class="e sig" d="M140 152H250"/>
+<path class="e sig" d="M420 152L600 86"/>
+<text class="ts mid" x="490" y="162">copy B serves it</text>
+</g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="o-1001, token">The phone app sends a request for order o-1001, with c01’s signed token, to the one address it knows. Copy A of the gateway takes it.</li>
+  <li data-msg="authorize c01">Copy A checks the token, finds the orders route, then runs the order service’s rule: may c01 read order o-1001?</li>
+  <li data-msg="200">It may, so the order service answers 200. The same request for c02’s order would stop at the rule with 403.</li>
+  <li data-msg="no token">A request with no token goes around the gateway, straight to recommendations, which never looks for a token.</li>
+  <li data-msg="200">That anonymous request gets 200. One forgotten check is enough when every service has to remember its own.</li>
+  <li data-msg="no token">The same anonymous request sent to the gateway stops at the token check with 401, before any service is called.</li>
+  <li data-msg="o-1001, token">Copy A is stopped. The balancer skips it, and copy B, with the same checks, serves every request in the test.</li>
+</ol>
+<figcaption>The gateway is one door with one lock, not a place for business rules. Its copies run the same checks, so losing one copy neither opens the door nor closes it.</figcaption>
+</figure>
+<p>The test prints <code>s05 through gateway, no token: 401</code>, <code>s05 c01 reading c02’s order: 403</code> and <code>s05 c01 reading own order: 200</code>. Those three lines are the whole decision: identity, object-level authorization, and the owner’s own request. Running several copies is part of the pattern, not an afterthought, because a gateway on every path is also a single point of failure. With one copy and that copy stopped, the test prints <code>s05 one gateway copy, stopped: 0 of 100 requests served</code>. With two copies behind <code>spreadOverCopies</code>, which skips a copy that does not answer as a load balancer’s health check would, it prints <code>s05 two gateway copies, copy A stopped: 100 of 100 requests served, 100 by copy B</code>.</p>
+<p><strong>What it costs.</strong> The gateway is now on every path, so it must be kept available and scaled; the video’s answer is to run several copies behind a <x-ref to="proxies-and-load-balancers#why">load balancer</x-ref>. It also adds one more hop to every request, and the token signature has to be checked locally, without calling another service each time, or the door itself becomes the slow part. It holds work that used to be spread out: token checks, routing, logging and metrics. That concentration is the gain, but it also makes the gateway a tempting place to add rules, and a gateway that knows about discounts must change whenever any team ships. Handing it the order service’s rule works for one rule; with many services the gateway would need every owner’s data, so the owning service usually makes the object-level check itself, after the gateway has checked the token, and returns the 403 on its own. That is where the video keeps the decision. Either way, the services must refuse callers that are not the gateway, or someone can walk around the door.</p>
+<p><strong>When not to use it.</strong> A single application with one client has nothing to route and no second address to hide. A gateway earns its place when there are several services, several clients, or cross-cutting work such as authentication and request logging that would otherwise be repeated. It is the wrong place for business rules: as soon as a rule needs data that only one service owns, keep it there. If the only job is spreading traffic over copies of one service, a <x-ref to="proxies-and-load-balancers#why">load balancer</x-ref> is the smaller tool.</p>
+<p><strong>Where it lives in the shop.</strong> <code>code/104-course-reaching-services/s05-gateway.ts</code> exports <code>servicesCheckingAuthThemselves</code>, the version with the forgotten check; <code>createGateway</code>, the entry point, with <code>GatewayRequest</code> and <code>GatewayResponse</code>; <code>verifyToken</code> and the order service’s <code>orderOwnerRule</code>, joined in <code>shopAuth</code>; and <code>spreadOverCopies</code>, the balancer in front of the copies. Each gateway’s <code>stats</code> counts routed and denied requests. The tests are the <code>s05</code> section of <code>test104.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=1353s">Step 5 in the video, at 22:33</a>. <x-ref to="authentication#tokens"></x-ref> explains the signed token the gateway verifies, and <x-ref to="authorization#levels"></x-ref> is about the object-level check that must not be dropped.</p>
+
+<h2 id="step-06-aggregation-bff">Step 6: Aggregation and a backend for each client</h2>
+<p><strong>The situation.</strong> With one front door, the account page is the next problem. The video’s page has three parts: recent orders from the order service, the saved card from the payment service, and “customers also bought” from the recommendation service. Our page asks the same three. Their normal answers take 120 ms for orders, 80 ms for the card and 1,800 ms for the picks. The phone is on a weak signal, so each call also pays a 300 ms round trip before it reaches the gateway. Three calls can each fail, and the code that joins the answers exists once in the web app and again in the phone app.</p>
+<p><strong>The simple version.</strong> Let the phone do the joining. It calls orders, waits, calls the card, waits, then calls recommendations and waits for that too. Each hop goes over the slow link, so the 300 ms is paid three times. The code is easy to read and each part arrives as its own response.</p>
+<pre data-lang="ts" data-title="s06-aggregation-bff.ts: three calls from the phone in sequence">
+  const overPhone = async &lt;T&gt;(inner: Link, work: () =&gt; T | Promise&lt;T&gt;): Promise&lt;T&gt; =&gt;
+    call(sim, svcs.phone, () =&gt; call(sim, inner, work));
+
+  const orders = await overPhone(svcs.orders, () =&gt; recentOrders);
+  const card = await overPhone(svcs.card, () =&gt; savedCard);
+  const recommendations = await overPhone(svcs.recommendations, () =&gt; picks);
+</pre>
+<p><strong>How it breaks.</strong> The waits add up. In the test the page prints <code>s06 app in sequence: 2900 ms, 3 phone round trips</code>. That is 300 plus 120, then 300 plus 80, then 300 plus 1,800. One slow recommendation service decides how long the customer stares at the page, and it has no way to know that it is holding up an order list that was ready long before. Each call is another chance to fail on a weak signal, so the joining code needs three error paths on the phone and three more in the web app. When the card view changes, both copies have to change.</p>
+<p><strong>The pattern.</strong> Move the joining behind the gateway. The phone makes one request. The gateway calls the three services at the same time and gives each a time limit; when the limit passes, it answers without the late piece. The limit here is 300 ms, so orders and the card arrive and the picks are dropped. Two small backends then shape the same aggregated result for the two clients: the web one keeps names, totals, the whole card and the picks, the mobile one keeps short rows and the last four digits of the card. This is a <x-ref to="proxies-and-load-balancers#api-gateway">backend for frontend</x-ref>, or BFF, and the video’s rule is that a BFF holds no business rules and leaves authentication at the gateway.</p>
+<pre data-lang="ts" data-title="s06-aggregation-bff.ts: each piece races its deadline">
+    const answer = call(sim, inner, work).then((value) =&gt; ({ value, late: false }));
+    const expired = sim.sleep(limitMs).then(() =&gt; ({ value: null, late: true }));
+    const first = await Promise.race([answer, expired]);
+    return first.late ? null : first.value;
+</pre>
+<p>The test prints <code>s06 aggregated: gateway ready after 300 ms, recommendations 0; phone sees page after 600 ms</code>. The gateway has the page after 300 ms because the slow call lost its race, and the phone sees it one 300 ms round trip later. The same run prints <code>s06 mobile body 84 bytes, web body 180 bytes</code>: both clients get an answer from the same services, but the mobile one carries less over the weak link. An alternative to one BFF per client is <x-ref to="api-styles#graphql">GraphQL</x-ref>, where the client asks for the fields it wants. That moves the choice of shape into the query instead of a second backend, at the cost of a more complex server.</p>
+<p><strong>What it costs.</strong> The gateway now waits on several services and needs a deadline for each one. Choosing that deadline is a judgment, and a limit that is too short silently removes data. The page must hide the shelf when the picks are missing, rather than show an empty shelf as if nobody had bought anything else. Aggregation also hides which service was slow unless the gateway records it, so every dropped piece needs a metric. Each BFF is another deploy and another body of joining code, even when the two clients want nearly the same thing. The video’s advice is to add a BFF only when the clients’ needs have clearly split; two screens with different fields are a reason, two skins over the same fields are not.</p>
+<p><strong>When not to use it.</strong> A page served by one service needs no aggregation, and two clients with the same needs should share one answer. If the slow service holds data the page cannot live without, a deadline that drops it gives a wrong answer, not a faster one; that call needs a timeout and a fallback of the kind covered in <x-ch to="course-when-services-fail"></x-ch>. A gateway or BFF that starts holding pricing or order rules has gone past its job; those rules stay in the services.</p>
+<p><strong>Where it lives in the shop.</strong> <code>code/104-course-reaching-services/s06-aggregation-bff.ts</code> exports <code>accountPageFromApp</code>, <code>accountPageAggregated</code>, <code>webBff</code> and <code>mobileBff</code>. The four links in <code>AccountServices</code> carry the latencies quoted above. The tests are the <code>s06</code> section of <code>test104.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=1592s">Step 6 in the video, at 26:32</a>. <x-ref to="proxies-and-load-balancers#api-gateway"></x-ref> describes aggregation and the back end for a front end, and <x-ref to="api-styles#graphql"></x-ref> names the problem that three calls for one page are an example of, under-fetching.</p>
+
+<h2 id="step-07-rate-limiting">Step 7: Rate limiting and the token bucket</h2>
+<p><strong>The situation.</strong> One afternoon a price-copying script, or an old app stuck in a retry loop, sends 3,000 requests a minute from one customer. Ten ordinary customers send 60 a minute each, and the product service can answer 1,200 a minute in total. The shop’s rule, as in the video, is 100 requests a minute per user. There are different kinds of caller to consider too: a visitor with no account, a logged-in customer, a partner using an API key, and costly paths such as search and login.</p>
+<p><strong>The simple version.</strong> Keep a counter for each user and reset it when the minute changes. This is a fixed window, and it is the first thing most people reach for. The test’s <code>FixedWindow</code> counts up to 100 and forgets the count at the next minute boundary. It looks correct if you only look inside one minute.</p>
+<pre data-lang="ts" data-title="s07-token-bucket.ts: a counter that forgets at the boundary">
+    const start = Math.floor(nowMs / this.#windowMs) * this.#windowMs;
+    if (start !== this.#start) {
+      this.#start = start;
+      this.#count = 0;
+    }
+    if (this.#count &gt;= this.#limit) return false;
+    this.#count += 1;
+    return true;
+</pre>
+<p><strong>How it breaks.</strong> Two failures show up. First, with no limit at all, the hot client fills the product service’s 20 slots at the start of every second, and the ten ordinary clients behind it get nothing. In the test that prints <code>s07 no limit: hot client 1200 served, normal clients 0% served</code>. The simulation sends the hot client’s requests first in each second, which is the worst case; in a real mix the ordinary clients would win some slots, but each would compete with a client sending fifty times as much. Second, the fixed window lets the same caller spend one allowance in the last second before a boundary and a fresh one in the first second after it: the test prints <code>s07 fixed window: 200 admitted in 2 s across one boundary</code>. The caller kept to 100 in each calendar minute, yet got 200 in two seconds.</p>
+<p><strong>The pattern.</strong> Use a <x-ref to="lld-rate-limiter#algorithms">token bucket</x-ref> per client. The bucket holds 20 tokens, which is the burst the client may make, and refills at 100 a minute, which is the rate it can keep up. Each request takes a token. When there is none, the bucket says how long until the next one, and the gateway’s <code>admit</code> turns that into 429 Too Many Requests with a Retry-After header, so a well-behaved client knows when to come back instead of retrying at once. HTTP gives Retry-After in whole seconds, so the wait is rounded up.</p>
+<pre data-lang="ts" data-title="s07-token-bucket.ts: take a token, or say when one will exist">
+    if (this.#tokens &gt;= 1) {
+      this.#tokens -= 1;
+      return { ok: true };
+    }
+    return { ok: false, retryAfterMs: Math.ceil(((1 - this.#tokens) / this.#refillPerSec) * 1000) };
+</pre>
+<p>The figure shows the burst draining the bucket, the refill setting the long-run rate, the 429, and the difference between a bucket in each gateway copy and one shared count.</p>
+<figure class="fig wide" id="fig-token-bucket">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="f1042t f1042d">
+<title id="f1042t">A token bucket, its refill, and five gateway copies counting</title>
+<desc id="f1042d">At the top, a hot client sending 3,000 requests a minute, a token bucket holding 20 tokens, and a product service that answers 1,200 a minute. A burst of 20 requests passes and the 21st gets 429. Tokens refill at 100 a minute. After 100 requests the bucket is empty and the 101st gets 429 with Retry-After: 1. Below, five gateway copies that each keep a bucket let the client through 500 times a minute, while five copies that check one shared count let it through 100 times a minute.</desc>
+<rect class="n sig" x="10" y="30" width="140" height="80" rx="6"/>
+<text class="tb mid" x="80" y="64">hot client</text>
+<text class="ts mid" x="80" y="82">3,000 a minute</text>
+<rect class="n store" x="260" y="30" width="170" height="80" rx="6"/>
+<text class="tb mid" x="345" y="64">token bucket</text>
+<text class="ts mid" x="345" y="82">holds 20 tokens</text>
+<rect class="n" x="550" y="30" width="160" height="80" rx="6"/>
+<text class="tb mid" x="630" y="64">product service</text>
+<text class="ts mid" x="630" y="82">1,200 a minute</text>
+<text class="ts" x="10" y="180">five copies, a bucket each</text>
+<rect class="n sig" x="10" y="190" width="44" height="32" rx="6"/>
+<text class="tb mid" x="32" y="211">1</text>
+<rect class="n sig" x="62" y="190" width="44" height="32" rx="6"/>
+<text class="tb mid" x="84" y="211">2</text>
+<rect class="n sig" x="114" y="190" width="44" height="32" rx="6"/>
+<text class="tb mid" x="136" y="211">3</text>
+<rect class="n sig" x="166" y="190" width="44" height="32" rx="6"/>
+<text class="tb mid" x="188" y="211">4</text>
+<rect class="n sig" x="218" y="190" width="44" height="32" rx="6"/>
+<text class="tb mid" x="240" y="211">5</text>
+<text class="ts" x="380" y="180">five copies, one shared count</text>
+<rect class="n sig" x="380" y="190" width="44" height="32" rx="6"/>
+<text class="tb mid" x="402" y="211">1</text>
+<rect class="n sig" x="432" y="190" width="44" height="32" rx="6"/>
+<text class="tb mid" x="454" y="211">2</text>
+<rect class="n sig" x="484" y="190" width="44" height="32" rx="6"/>
+<text class="tb mid" x="506" y="211">3</text>
+<rect class="n sig" x="536" y="190" width="44" height="32" rx="6"/>
+<text class="tb mid" x="558" y="211">4</text>
+<rect class="n sig" x="588" y="190" width="44" height="32" rx="6"/>
+<text class="tb mid" x="610" y="211">5</text>
+<g data-s="1">
+<path class="e sig" d="M150 52H260"/>
+<text class="ts mid" x="205" y="46">20 at once</text>
+<path class="e sig" d="M430 52H550"/>
+<text class="ts mid" x="490" y="46">20 pass</text>
+</g>
+<g data-s="2">
+<path class="e fault" d="M260 80H150"/>
+<text class="ts mid" x="205" y="74">21st: 429</text>
+</g>
+<g data-s="3">
+<path class="e uses" d="M345 146V110"/>
+<text class="ts mid" x="345" y="160">refill 100 a minute</text>
+</g>
+<g data-s="4">
+<path class="e fault" d="M260 104H150"/>
+<text class="ts mid" x="205" y="98">101st: 429</text>
+<text class="ts mid" x="205" y="126">Retry-After: 1</text>
+</g>
+<g data-s="5">
+<rect class="n store" x="10" y="234" width="44" height="22" rx="4"/>
+<rect class="n store" x="62" y="234" width="44" height="22" rx="4"/>
+<rect class="n store" x="114" y="234" width="44" height="22" rx="4"/>
+<rect class="n store" x="166" y="234" width="44" height="22" rx="4"/>
+<rect class="n store" x="218" y="234" width="44" height="22" rx="4"/>
+<text class="ts" x="10" y="290">500 a minute get through</text>
+</g>
+<g data-s="6">
+<rect class="n store" x="380" y="248" width="252" height="26" rx="6"/>
+<text class="ts mid" x="506" y="265">one count</text>
+<path class="e store" d="M402 222V248"/>
+<path class="e store" d="M454 222V248"/>
+<path class="e store" d="M506 222V248"/>
+<path class="e store" d="M558 222V248"/>
+<path class="e store" d="M610 222V248"/>
+<text class="ts" x="380" y="290">100 a minute get through</text>
+</g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="request">The bucket starts full, so the hot client’s first 20 requests pass at once and reach the product service.</li>
+  <li data-msg="429">The 21st request in that burst finds the bucket empty and gets 429 without touching the product service.</li>
+  <li data-msg="token">Tokens come back at 100 a minute, one every 0.6 seconds. The refill, not the burst, sets the rate the client can keep up.</li>
+  <li data-msg="429, retry in 1 s">After 100 requests in 48 seconds the bucket is empty again. The 101st gets 429 with Retry-After: 1, because the next token is 599 ms away.</li>
+  <li data-msg="none">Five gateway copies that each keep a bucket for the same client let it through five times over: 500 a minute instead of 100.</li>
+  <li data-msg="check count">Five copies that check one shared count let the client through 100 a minute between them. The count may be slightly inexact, which the video accepts.</li>
+</ol>
+<figcaption>A burst is allowed and a sustained rate is capped. Once the gateway has more than one copy, what matters is where the count is kept.</figcaption>
+</figure>
+<p>The ten ordinary clients start one second in, after the hot client’s first burst, and from then on they are far below their limit: the test prints <code>s07 token bucket: normal clients 100% served</code>, while the hot client is held to its own rate and cannot take the service’s slots. Sent the same 200 requests that crossed the fixed window’s boundary, the bucket prints <code>s07 token bucket, the same 200 requests across the boundary: 23 admitted</code>, the full bucket of 20 and the three tokens that two seconds of refill add. The test also prints <code>s07 bucket burst: 20 admitted, 21st refused</code> and <code>s07 bucket long run: 100 per minute over 5 minutes</code>. The late request prints <code>s07 101st request in a minute: 429, Retry-After: 1 (next token in 599 ms)</code>. The copies line prints <code>s07 five gateways: own buckets 500 per minute, shared bucket 100 per minute</code>. A <x-ref to="hld-rate-limiter#counters">shared counter store</x-ref> is the fix for the multiplication; the video accepts a slightly inexact count in exchange for a fast check, and <x-ref to="hld-rate-limiter#local-global">local and global limits</x-ref> covers the trade.</p>
+<p><strong>What it costs.</strong> A token bucket keeps two numbers per client, the tokens left and the time of the last refill, no more than a fixed window. The cost is in where those numbers live. In the test the shared bucket is one object that all five copies consult; a real shared store adds a network hop to every check and can let a few extra requests through when copies race. When it is down, a gateway that <x-ref to="hld-rate-limiter#store-down">fails open</x-ref> lets the flood through, and one that fails closed turns away honest customers. The burst of 20 is deliberate, so a client can briefly go above 100 a minute, and the burst has to fit what sits behind the gateway: in the simulation the hot client’s first 20 requests are a whole second of the product service’s capacity, which is why the ordinary clients start one second later. Different callers need different buckets: an anonymous visitor, a logged-in customer, a partner key and an expensive endpoint such as search should not share one number. And Retry-After only helps callers that honor it.</p>
+<p><strong>When not to use it.</strong> If every caller is trusted and the service has room, a per-client limit only adds work. Calls between services behind the gateway often need a different control, such as a <x-ref to="resilience-patterns#bulkheads">bulkhead</x-ref> or a cap on concurrent requests, because the problem there is capacity rather than fairness. A limit is also the wrong tool when the trouble is a slow dependency rather than too many requests: that calls for timeouts and retries, covered in <x-ch to="course-when-services-fail"></x-ch>. And a bucket enforced in each process without a shared count gives a false sense of safety, as the five copies above show.</p>
+<p><strong>Where it lives in the shop.</strong> <code>code/104-course-reaching-services/s07-token-bucket.ts</code> exports <code>FixedWindow</code>, <code>TokenBucket</code>, <code>admit</code>, <code>boundaryBurst</code>, <code>hotClient</code> and the <code>LimiterMode</code> union. The traffic runs on the virtual clock in <code>sim.ts</code>, with the product service limited to 20 requests a second. The tests are the <code>s07</code> section of <code>test104.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=1818s">Step 7 in the video, at 30:18</a>. <x-ref to="lld-rate-limiter#compared"></x-ref> compares five counting algorithms on the same stream, and <x-ref to="hld-rate-limiter#edge"></x-ref> says where each kind of limit belongs.</p>
+
+<h2 id="step-08-sync-vs-events">Step 8: Synchronous calls, and where they couple us</h2>
+<p><strong>The situation.</strong> Placing an order now means asking several services in turn. The video’s chain is inventory first, then notification, then shipping, which books the delivery and tells the warehouse. Our order service does the same: it asks inventory to hold a pair, asks notifications to send the confirmation, then asks shipping to book a courier. Each call waits for an answer before the next one starts, and all of them are needed before the customer sees a finished order.</p>
+<p><strong>The simple version.</strong> Write the chain as three awaits in the order code. Each call goes over a link that can be down or slow, and the result of one decides whether the next runs. The code reads like the story a person would tell, which is why it is so common.</p>
+<pre data-lang="ts" data-title="s08-sync-chain.ts: wait for each service in turn">
+    await call(sim, deps.inventory, () =&gt; { calls.push("inventory"); return true; });
+    await call(sim, deps.email, () =&gt; { calls.push("email"); return true; });
+    await call(sim, deps.shipping, () =&gt; { calls.push("shipping"); return "shp-0001"; });
+</pre>
+<p><strong>How it breaks.</strong> In the healthy run the waits add up. The test prints <code>s08 sync chain: 350 ms = 100 + 200 + 50, 3 calls</code>; the customer waits for every link in the chain, even though the email has nothing to do with whether the shoes can be sent. Now stage the outage from the video: the email company is having trouble, and the notification service is unavailable for ten minutes. The test prints <code>s08 email down: order failed after 300 ms, inventory already called, shipping not called</code>. The customer sees a failed order for shoes that were in stock, and the pair inventory held is now held for an order that does not exist; nothing in the chain gives it back. Next month the loyalty team wants points for each order, which adds another await, and the test prints <code>s08 with loyalty: 4 calls, 400 ms</code>. Every new team that cares about an order has to edit the order code and hope nobody forgets a failure path.</p>
+<p><strong>The pattern.</strong> The fix arrives in step 9, and it is to stop asking for an answer when no answer is needed. A <x-ref to="event-driven-architecture#events">command</x-ref> asks one named service to do something, and that service can refuse. An event is a past-tense fact that the order service records once, such as <code>OrderPlaced</code>; services that care subscribe and act on their own. The order service then does not wait for the email company, does not learn about the loyalty service when it is added, and does not fail because the notification service is down. The calls that do need an answer, such as the price and the card hold, stay calls, each with a time limit; those limits are the subject of <x-ch to="course-when-services-fail"></x-ch>.</p>
+<p><strong>What it costs.</strong> A synchronous chain is easy to follow and easy to debug, and those benefits are real. Its cost is that the slowest or least reliable dependency decides whether the order succeeds. There is no transaction across the services, so a failure halfway through leaves work, like the held pair above, that someone has to undo. The chain also grows: each new consumer adds a line to the order code, a new failure to handle and a new reason to release that code. Calling in sequence pays the sum of the latencies even when the services do not depend on one another. Calling them in parallel cuts the wait to the slowest call, but keeps the coupling: any one failure still fails the order.</p>
+<p><strong>When not to use it.</strong> A call is right when the caller cannot go on without the answer, as with a price or a card hold. A short chain of two services that must agree before anyone proceeds is also reasonable, provided every call has a timeout and a clear error. Avoid the chain when the work is a side effect that could wait, when several teams need the same fact, or when one of the links belongs to another company with its own outages. Those are the cases the next step turns into an event.</p>
+<p><strong>Where it lives in the shop.</strong> <code>code/104-course-reaching-services/s08-sync-chain.ts</code> exports <code>placeOrderSyncChain</code> and the <code>SyncDeps</code> type. The optional <code>loyalty</code> link in <code>SyncDeps</code> is the call added next month. The tests are the <code>s08</code> section of <code>test104.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=2046s">Step 8 in the video, at 34:06</a>. <x-ref to="service-communication#styles"></x-ref> sets a synchronous call beside an asynchronous message, and <x-ref to="distributed-fundamentals#different"></x-ref> describes partial failure, the reason a half-finished chain cannot be cleaned up with a rollback.</p>
+
+<h2 id="step-09-pubsub">Step 9: Publish and subscribe</h2>
+<p><strong>The situation.</strong> The order service has the fact it needs: an order was placed. It knows the order id, the customer, the lines and the total. Three other services care about that fact today. Inventory wants to reserve the pair, notifications wants to send the email, and shipping wants to book the packing. Next month the loyalty service will want to add points. The email company, as in the video, takes five seconds per email.</p>
+<p><strong>The simple version.</strong> Keep the chain from step 8, or turn it into a loop over a list of services that the order code calls one after another. Either way the order service knows every service that cares about an order, and waits for each of them before it answers the customer.</p>
+<p><strong>How it breaks.</strong> Every listener stays on the customer’s path. With the five-second email company inside the chain, the test prints <code>s09 chain with a 5000 ms email company: the customer waits 5150 ms</code>. When the email company is down the order fails, as step 8 showed. And every new listener is another call in the order code, another failure path and another release of the order service, so the team that owns orders becomes the team every other team waits for.</p>
+<p><strong>The pattern.</strong> Publish the fact once and let subscribers react. The order service saves the order and publishes one <code>OrderPlaced</code> event to a <x-ref to="message-queues#models">topic</x-ref> named <code>orders</code>. The event is named in the past tense because it reports something that has already happened; it asks nobody to do anything, which is the difference between an event and a command. The broker gives every current subscriber its own copy. The order service does not wait for any of them and does not know who they are.</p>
+<pre data-lang="ts" data-title="s09-pubsub.ts: one fact, published once">
+  broker.publish("orders", event);
+  return { status: "received", order: deps.order, published: broker.published, at: sim.now() };
+</pre>
+<p>The figure shows one publish reaching three subscribers while the email company is down, and a fourth subscriber joining later.</p>
+<figure class="fig wide" id="fig-event-fanout">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="f1043t f1043d">
+<title id="f1043t">One OrderPlaced event fans out to the subscribers</title>
+<desc id="f1043d">The order service saves order o-9001 and publishes one OrderPlaced event to the orders topic. The broker delivers a copy each to the warehouse, the email service and shipping. The email company is down, so the email subscriber fails, while the order stays received. The warehouse reserves the pair 5 ms after the publish, so the screen may only say the order was received. Later the loyalty service subscribes; the next order still costs one publish, and loyalty gets its copy.</desc>
+<rect class="n sig" x="10" y="40" width="150" height="56" rx="6"/>
+<text class="tb mid" x="85" y="62">order service</text>
+<text class="ts mid" x="85" y="80">saves o-9001</text>
+<rect class="n" x="260" y="40" width="160" height="56" rx="6"/>
+<text class="tb mid" x="340" y="62">topic: orders</text>
+<text class="ts mid" x="340" y="80">OrderPlaced</text>
+<rect class="n store" x="540" y="20" width="170" height="38" rx="6"/>
+<text class="tb mid" x="625" y="44">warehouse</text>
+<rect class="n store" x="540" y="92" width="170" height="38" rx="6"/>
+<text class="tb mid" x="625" y="116">email</text>
+<rect class="n store" x="540" y="164" width="170" height="38" rx="6"/>
+<text class="tb mid" x="625" y="188">shipping</text>
+<rect class="n ghost" x="540" y="236" width="170" height="38" rx="6"/>
+<text class="ts mid" x="625" y="259">loyalty, next month</text>
+<g data-s="1">
+<path class="e sig" d="M160 62H260"/>
+<text class="ts mid" x="210" y="56">publish once</text>
+</g>
+<g data-s="2">
+<path class="e store" d="M420 62L540 39"/>
+<path class="e store" d="M420 68L540 111"/>
+<path class="e store" d="M420 74L540 183"/>
+<text class="ts mid" x="470" y="32">a copy each</text>
+</g>
+<g data-s="3">
+<text class="ts end" x="710" y="148">email company down</text>
+</g>
+<g data-s="4">
+<text class="ts mid" x="85" y="118">screen: order received</text>
+<text class="ts end" x="710" y="76">reserved 5 ms later</text>
+</g>
+<g data-s="5">
+<path class="e store" d="M420 80L540 255"/>
+<text class="ts mid" x="340" y="118">still one publish</text>
+</g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="OrderPlaced">The order service saves order o-9001 and publishes one OrderPlaced event to the orders topic. It calls none of the services that care.</li>
+  <li data-msg="copy">The broker gives each subscriber its own copy: the warehouse, the email service and shipping. None of them is named in the order code.</li>
+  <li data-msg="none">The email company is down, so the email subscriber fails on its copy. The order was already received, and it stays received.</li>
+  <li data-msg="none">In the test the warehouse reserves the pair 5 ms after the publish. Until then the screen may only say the order was received.</li>
+  <li data-msg="copy">Next month the loyalty service subscribes. The next order still costs the order service one publish, and loyalty gets its own copy.</li>
+</ol>
+<figcaption>Fan-out makes the order service independent of the services that react to it. The independence is paid for in time, in duplicate deliveries and in events that are never published.</figcaption>
+</figure>
+<p>The test prints <code>s09 publish returns at 0 ms</code>, against the 5,150 ms of the chain. With the email company down it prints <code>s09 email down: order received, 0 emails sent, 1 handler failed</code>: the email subscriber failed on its own copy and the order did not notice. When the loyalty service arrives it subscribes, <code>placeOrderPublish</code> is not touched, and the test prints <code>s09 fourth subscriber added: 1 publish for the next order, loyalty points 10</code>. The stock, however, is reserved later. The test prints <code>s09 right after placing: state received, not reserved yet</code>, and only once the broker has delivered the warehouse’s copy <code>s09 after 5 ms: state reserved</code>. Under load that gap can be minutes, so the screen must say what the video says it should, “order received”, and never that the shoes are reserved.</p>
+<p><strong>What it costs.</strong> The video names three new problems, and each is a price of the pattern. Timing: the work after the publish happens later, usually within a second and sometimes minutes later, so nothing the customer sees can depend on it, and the publisher cannot report whether the email went out. Duplicates: if a subscriber’s acknowledgement is lost, the broker delivers the event again, and a naive inventory handler reserves one pair too many, so every subscriber has to be idempotent, usually by remembering the ids of the events it has processed. Events that never leave: a crash between saving the order and publishing the event leaves an order that no subscriber hears about. The broker in our kernel has no acknowledgements or retries, so the test shows only the first problem; <x-ch to="course-messages-arrive"></x-ch> adds them, with the outbox that closes the crash gap. The event is also now a contract shared by several teams, so changing its fields needs the same care as changing an API. And there is no single call stack for an order any more: a correlation id has to travel with each copy, and the flow has to be followed through logs.</p>
+<p><strong>When not to use it.</strong> When the caller needs the answer before it can continue, use a call. An event is also a poor fit when exactly one service must react and the reaction must be visible before the response; a topic with one subscriber is a call with extra steps. If the work cannot tolerate being a little late, or if two deliveries would corrupt the result and no idempotent handler is possible, keep it inside the caller’s transaction or design the handler first.</p>
+<p><strong>Where it lives in the shop.</strong> <code>code/104-course-reaching-services/s09-pubsub.ts</code> exports <code>placeOrderPublish</code> and the subscribers <code>warehouseSubscriber</code>, <code>emailSubscriber</code>, <code>packingSubscriber</code> and <code>loyaltySubscriber</code>. The broker and the email sender live in the unchanged kernel file <code>world.ts</code>. The tests are the <code>s09</code> section of <code>test104.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=2273s">Step 9 in the video, at 37:53</a>. <x-ref to="event-driven-architecture#content"></x-ref> covers what to put in an event, and <x-ref to="event-driven-architecture#consistency"></x-ref> covers living with the delay.</p>
+
+<h2 id="step-10-call-or-event">Step 10: Choosing a call or an event</h2>
+<p><strong>The situation.</strong> By now the shop uses both forms. The checkout asks for a price, checks stock and puts a hold on the card. After that it sends an email, asks for packing and adds loyalty points. The question is not which form is better in general but which one fits each dependency. The video asks one question first: does the caller need the answer to go on? Then three more: could the work wait an hour, should its failure fail the caller, and will several services react to the same fact?</p>
+<p><strong>The simple version.</strong> Pick one form for everything. Step 8 made everything a call. Step 9 showed how much an event can take off the checkout’s path, so the tempting next move is to make everything an event, the card hold included. Either choice is easy to build, and each is wrong for some of the shop’s dependencies.</p>
+<p><strong>How it breaks.</strong> All calls is the chain from step 8: an outside company’s outage becomes the shop’s, and the test printed <code>s08 email down: order failed after 300 ms, inventory already called, shipping not called</code>. All events breaks the other way, on the card hold. Customer <code>c05</code>’s card is always declined. With the hold as a call, the checkout waits for the payment company, and the test prints <code>s10 card hold as a call: c05 told declined after 20 ms, nothing to take back</code>. With the hold as an event, the checkout answers at once and a subscriber tries the hold when the event arrives: <code>s10 card hold as an event: c05 told received at 0 ms, order canceled at 25 ms</code>. The customer was promised shoes the shop cannot charge for, and the shop now owes an apology email and has to undo whatever the other subscribers have already done. In the simulation the gap is 25 ms; with a busy broker it can be minutes, long enough for the customer to close the page believing the order went through.</p>
+<p><strong>The pattern.</strong> Ask the questions for each dependency and let the answers decide. A needed answer, or a failure that must fail the caller, gives a call. Work that can wait, or that several services react to, gives an event. The shop’s six dependencies are written down with their answers, so the decision can be reviewed rather than remembered.</p>
+<pre data-lang="ts" data-title="s10-call-or-event.ts: four questions, one decision">
+  if (q.needAnswerToContinue) return "call";
+  if (q.failureShouldFailCaller) return "call";
+  if (q.couldWaitAnHour || q.manyReactors) return "event";
+  return "call";
+</pre>
+<p>The test applies this to the shop’s own list and prints <code>s10 calls: price, stock, card hold</code> and <code>s10 events: email, packing, loyalty points</code>. The card hold is a call because the money must be set aside before the shop promises the shoes; the shop captures it later, in the saga of <x-ch to="course-data-across-services"></x-ch>. Email, packing and loyalty points are events: none has to finish before the customer sees the order, each could wait an hour, and all three react to the same <code>OrderPlaced</code> fact. Some shops would answer the card question differently and accept the order before holding the money, then email about a decline later; the video presents that as a business decision, and in this shop a declined card stops the order. Every call still gets a time limit of its own.</p>
+<p><strong>What it costs.</strong> A mixed design has two ways to fail and two sets of tests. Every call needs a time limit, and a timed-out hold may still have worked, so the caller has to find out before holding the money again. Every event needs an idempotent handler and a schema that other teams can depend on. The split also has to be explained: a new engineer should be able to read the list and see why the card is a call while the email is an event. If the answers change, the dependency’s row changes, and that is a design review, not a one-line edit.</p>
+<p><strong>When not to use it.</strong> Do not turn a call into an event because events are in fashion. If the customer cannot go on without the answer, a call with a deadline is honest. Do not turn a side effect into a call because a call is easier to test; that is the chain from step 8 back again. The four questions also do not settle consistency. The stock check here is a call that reports how many pairs are free, but it does not hold them, so two customers can both see the last pair. That is a data problem, not a messaging problem, and <x-ch to="course-data-across-services"></x-ch> takes it up.</p>
+<p><strong>Where it lives in the shop.</strong> <code>code/104-course-reaching-services/s10-call-or-event.ts</code> exports <code>decide</code>, <code>DecisionQuestions</code>, <code>SHOP_DEPENDENCIES</code> and <code>placeWithCardHold</code>, which places the card hold either way. The six rows are the decisions the checkout follows when it is wired up in <x-ch to="course-one-order"></x-ch>. The tests are the <code>s10</code> section of <code>test104.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=2498s">Step 10 in the video, at 41:38</a>. <x-ref to="event-driven-architecture#when"></x-ref> weighs the two forms, and <x-ref to="event-driven-architecture#events"></x-ref> keeps the event and command distinction clear.</p>
+
+<h2 id="costs">What this module cost us</h2>
+<p>The video closes its second module with a <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=2719s">recap at 45:19</a>. In the shop, the bill for steps 5 to 10 reads:</p>
+<ul>
+  <li>One gateway address instead of many, with the token check and the order service’s rule at one door: 401, 403 and 200 for the three requests. One gateway copy is a single point of failure, serving 0 of 100 requests when it stopped, so it runs as several copies; with copy A stopped, copy B served all 100.</li>
+  <li>An account page that took 2,900 ms on the phone now arrives after 600 ms, without the 1,800 ms recommendations, which were left out. Two backends shape the answer for web and mobile, at 180 and 84 bytes.</li>
+  <li>A bucket of 20 refilling at 100 a minute. With no limit the hot client took all 1,200 of the service’s answers and the normal clients got 0%; a fixed window let 200 requests through in 2 seconds where the bucket let 23; five copies with a bucket each allowed 500 a minute.</li>
+  <li>A synchronous chain that costs the sum of its calls, 350 ms, and fails after 300 ms when the email service is down, with a pair already held and shipping never called. Loyalty made it four calls and 400 ms.</li>
+  <li>One published event with three subscribers, then a fourth with no change to the order code. The customer no longer waits 5,150 ms for an email company; the price is a reservation that lands later, duplicate deliveries and events that may never leave.</li>
+  <li>Three dependencies that stay calls, each needing a time limit, and three that become events. Putting the card hold on the wrong side told a customer “received” and canceled the order 25 ms later.</li>
+</ul>
+<p>The next chapter, <x-ch to="course-messages-arrive"></x-ch>, takes the event that was published here and asks what it takes to keep it from being lost or delivered twice. To run this chapter’s tests again:</p>
+<pre data-lang="sh" data-title="Run the tests for this chapter">cd projects/system-design/code
+sh check.sh 104</pre>
+
+<h2 id="check">Check yourself</h2>
+<details><summary>The recommendations service returned 200 to a request with no token. Why is moving the check into the gateway a fix, and what still belongs to the service that owns the data?</summary><p>When every service checks for itself, one forgotten check is enough, and no single place can be reviewed. The gateway makes the token check one step that every request passes, so a request with no token gets 401 before any service is called. The decision whether a customer may see a particular order still belongs to the order service, because only it knows who owns each order. Here the gateway calls the order service’s rule; in many systems the order service makes that check itself, after the gateway has checked the token.</p></details>
+<details><summary>The phone took 2,900 ms to build the account page, while the aggregated page reached it after 600 ms. Where did the time go, and what did the faster page leave out?</summary><p>The phone paid a 300 ms round trip for each of three calls in sequence: 300 plus 120 for orders, 300 plus 80 for the card, and 300 plus 1,800 for recommendations. Aggregation makes one round trip and asks the three services at once, with a 300 ms deadline each, so the gateway answers after 300 ms and the phone has the page 300 ms later. The recommendations were late and were left out, so the page has to hide that shelf rather than show it empty.</p></details>
+<details><summary>A fixed window and a token bucket both aim for 100 requests a minute. Why did the window admit 200 in about two seconds, and how many of the same requests did the bucket admit?</summary><p>The window forgets its count at the minute boundary, so a client can spend 100 in the last second before it and another 100 in the first second after. The bucket never holds more than 20 tokens and refills them at 100 a minute, so the same 200 requests got 23 through: the full bucket and the three tokens that two seconds of refill add. Once the bucket is empty, a request gets 429 with Retry-After: 1.</p></details>
+<details><summary>In the synchronous chain an unavailable email service failed the order after 300 ms. Why did publishing an event change that, and what did the customer have to be told instead?</summary><p>The chain waited for the email call before shipping, so its failure stopped everything, after inventory had already held a pair. Publishing <code>OrderPlaced</code> let the order be received at once, and the email subscriber failed on its own copy without the order noticing. The warehouse had not reserved the pair yet, so the screen had to say the order was received, never that the shoes were reserved.</p></details>
+<details><summary>Price, stock and the card hold are calls; email, packing and loyalty points are events. Name the questions that decide this, and what went wrong when the card hold was made an event.</summary><p>Ask whether the caller needs the answer to continue, whether the work could wait an hour, whether its failure should fail the caller, and whether several services will react. A needed answer or a failure that must stop the caller gives a call; work that can wait, or has several reactors, gives an event. With the hold as an event, customer c05 was told the order was received at 0 ms and the order was canceled at 25 ms, when the declined card came back. Some shops accept that and email about the decline later; the video calls it a business decision.</p></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ol>
+  <li>Cloud X Berry, <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI">System Design Architecture Patterns Full Course in 2 Hours</a>, 2026. This chapter follows its second module, 21:26 to 47:34.</li>
+  <li>Chris Richardson, <a href="https://microservices.io/patterns/apigateway.html">Pattern: API Gateway / Backends for Frontends</a>. One entry point for every client, and the variation with a separate gateway for each kind of client.</li>
+  <li>Sam Newman, <a href="https://samnewman.io/patterns/architectural/bff/">Pattern: Backends For Frontends</a>, 2015. A server-side backend for each user interface, owned by the team that builds that interface.</li>
+  <li>Internet Engineering Task Force, <a href="https://www.rfc-editor.org/rfc/rfc6585">RFC 6585, Additional HTTP Status Codes</a>, 2012. Defines 429 Too Many Requests, which may carry a Retry-After header.</li>
+  <li>Internet Engineering Task Force, <a href="https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3">RFC 9110, HTTP Semantics</a>, 2022. Section 10.2.3 defines Retry-After as a date or a whole number of seconds.</li>
+  <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-request-throttling.html">Throttle requests to your REST APIs</a>. A production gateway that limits requests with a token bucket: a steady rate and a burst.</li>
+  <li>Martin Fowler, <a href="https://martinfowler.com/articles/201701-event-driven.html">What do you mean by “Event-Driven”?</a>, 2017. Four patterns that share the name, starting with event notification, the form step 9 uses.</li>
+</ol>
