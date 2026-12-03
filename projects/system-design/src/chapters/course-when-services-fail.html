@@ -1,0 +1,555 @@
+<!--meta
+{ "description": "The fourth chapter of the course track: what to do when a service answers slowly or not at all, met as problems in one small online shoe shop, with timeouts, retries with jitter, circuit breakers, bulkheads, fallbacks and observability, each with runnable TypeScript tests.",
+  "lede": "A card hold that normally takes 300 ms one day takes 30 seconds. In this chapter the shop meets the answers to that: limit every call, retry with care, stop calling a broken dependency, keep pools apart, degrade on purpose, and make one correlation ID tell the whole story.",
+  "updated": "2026-12-04" }
+-->
+<p>This part of the book follows the video course <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI">System Design Architecture Patterns Full Course in 2 Hours</a> by Cloud X Berry, step by step and in the video’s order. Earlier chapters built the shop, put services behind a gateway, and made messages survive crashes. This chapter starts where the video’s fourth module does, at the moment a service stops answering. Each step again arrives in the same order: the situation, the obvious fix, the way it breaks, the pattern, what it costs, when to leave it out, where it lives in the shop, and the video timestamp with further reading.</p>
+<p>Our shop, <code>SHOP_NAME_TBD</code>, still sells the same 12 shoes to the same five customers. Payment is now a call to an outside company, recommendations is its own service, and order history is a separate screen. The failure switches live in the simulated world: a link’s latency can change from 300 ms to 30,000 ms, it can refuse every call, or it can drop every request so that no answer ever comes. Time is virtual, so ten minutes of an outage runs in a moment and prints the same numbers every time. The six steps here run in <code>code/106-course-when-services-fail/</code>:</p>
+<pre data-lang="sh" data-title="Run the tests for this chapter">cd projects/system-design/code
+sh check.sh 106</pre>
+<p>The patterns in this chapter are related but not interchangeable. A <x-ref to="distributed-fundamentals#timeouts">timeout</x-ref> stops one call from waiting forever. Retries try again after a transient failure, with a breaker to stop the trying, bulkheads to keep one dependency from taking every thread, and a fallback for the answer the shop still owes the customer. Observability is how the shop sees all of it while it happens. <x-ref to="resilience-patterns#together">Putting the patterns together</x-ref> draws the same map in the fieldbook’s own words.</p>
+
+<h2 id="step-17-timeouts">Step 17: Timeouts</h2>
+<p><strong>The situation.</strong> At checkout the order service asks the payment company to hold the money on the customer’s card. The hold normally takes about 300 ms. One afternoon the link slows to 30,000 ms. Nothing has crashed; the other side is only slow. The order service has 200 threads and 20 checkouts arrive every second, so in about ten seconds all 200 threads are waiting on payment. Order history, a separate screen that reads the shop’s own data and never calls payment, gets 10 views a second, and each view needs a thread for a few milliseconds. This is the <x-ref to="resilience-patterns#cascade">cascade</x-ref> the video opens the module with: one slow part freezes parts that have nothing to do with it.</p>
+<p><strong>The simple version.</strong> Let the call take as long as it takes. The shop has a fixed pool of threads and a payment client, and on a good day the wait is short enough that nobody notices the missing limit.</p>
+<pre data-lang="ts" data-title="s17-timeouts.ts: a pool and a link with no ceiling">
+  const slowLink: Link = { latencyMs: VIDEO_NUMBERS.slowPaymentMs };
+  const threads = new Pool(sim, VIDEO_NUMBERS.threads);
+  // ... a checkout holds a thread until the company answers ...
+</pre>
+<p><strong>How it breaks.</strong> The test runs twenty seconds of that afternoon: 400 checkouts and 200 order-history views. The simple version prints <code>s17 no timeout: 200 of 200 threads busy at 10 s; order history served 100 of 200; checkouts failed 200 of 400; charged but timed out 0</code>. The 100 history views of the first ten seconds find a free thread. The 100 that arrive after the pool fills wait two seconds for one and give up, though none of them calls payment. The 200 checkouts that arrive after the pool fills also give up waiting for a thread. The other 200 do get their card holds, thirty seconds after their customers clicked, long after anyone was watching the page. The video calls this a cascading failure, and <x-ref to="availability-and-reliability#correlated">correlated failures</x-ref> explains how parts that look separate fail together when they share something, here the thread pool.</p>
+
+<figure class="fig wide" id="fig-starved-threads">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="f1061t f1061d">
+<title id="f1061t">A slow payment hold fills all 200 threads and starves order history</title>
+<desc id="f1061d">On the left, checkouts arrive twenty a second and order history ten a second. In the middle, the order service has a pool of 200 threads. On the right, the payment company holds money on a card, usually in 300 milliseconds, now in 30 seconds. Each checkout keeps its thread while it waits, so the pool is full after ten seconds. Order history never calls payment but needs a thread, and after two seconds its page gives up. A two-second timeout on the payment call gives the threads back and order history is served.</desc>
+<rect class="n sig" x="10" y="96" width="170" height="56" rx="6"/>
+<text class="tb mid" x="95" y="119">checkout</text>
+<text class="ts mid" x="95" y="138">20 a second</text>
+<rect class="n sig" x="10" y="196" width="170" height="56" rx="6"/>
+<text class="tb mid" x="95" y="219">order history</text>
+<text class="ts mid" x="95" y="238">10 a second, no payment</text>
+<text class="tb mid" x="360" y="62">order service: 200 threads</text>
+<rect class="n" x="265" y="76" width="190" height="24" rx="6"/>
+<rect class="n" x="265" y="106" width="190" height="24" rx="6"/>
+<rect class="n" x="265" y="136" width="190" height="24" rx="6"/>
+<text class="ts mid" x="360" y="178">each bar: many threads</text>
+<rect class="n store" x="540" y="96" width="170" height="56" rx="6"/>
+<text class="tb mid" x="625" y="119">payment company</text>
+<text class="ts mid" x="625" y="138">usually 300 ms</text>
+<g data-s="1">
+<path class="e sig" d="M180 124H262"/>
+<text class="ts mid" x="221" y="116">a thread</text>
+<path class="e sig" d="M455 124H537"/>
+<text class="ts mid" x="497" y="116">hold</text>
+</g>
+<g data-s="2">
+<text class="ts mid" x="625" y="172">now 30,000 ms</text>
+</g>
+<g data-s="3">
+<rect class="n sig" x="265" y="76" width="190" height="24" rx="6"/>
+<rect class="n sig" x="265" y="106" width="190" height="24" rx="6"/>
+<rect class="n sig" x="265" y="136" width="190" height="24" rx="6"/>
+<text class="ts mid" x="360" y="198">at 10 s: 200 of 200 busy</text>
+</g>
+<g data-s="4">
+<path class="e fault" d="M180 214L264 163"/>
+<text class="tb mid" x="221" y="196">×</text>
+</g>
+<g data-s="5">
+<text class="ts mid" x="95" y="272">gives up after 2,000 ms</text>
+</g>
+<g data-s="6">
+<text class="ts mid" x="497" y="146">stop at 2 s</text>
+<path class="e uses" d="M275 166L182 237"/>
+<text class="ts mid" x="360" y="250">2 s timeout: threads come back,</text>
+<text class="ts mid" x="360" y="268">order history is served</text>
+</g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="a thread">A checkout arrives and takes one of the order service’s 200 threads to call the payment company. At 20 checkouts a second the pool fills in about ten seconds.</li>
+  <li data-msg="30,000 ms">The card hold that usually takes 300 ms now takes 30,000 ms, so each thread stays taken long after its customer has gone.</li>
+  <li data-msg="200 of 200">By ten seconds every thread is busy on the same slow call. There is no thread left for any other work in the order service.</li>
+  <li data-msg="waits for a thread">Order history needs a thread for a few milliseconds and never calls payment. It waits behind work that has nothing to do with it.</li>
+  <li data-msg="gives up">The web page waits two seconds for a thread, then gives up. In the test, 100 of the 200 history views fail this way.</li>
+  <li data-msg="threads come back">A two-second limit on the payment call gives each thread back. Order history gets a thread again and the cascade stops at the first service.</li>
+</ol>
+<figcaption>A timeout does not make payment faster. It stops a slow dependency from owning every thread in the service that called it, which is what keeps the failure from spreading.</figcaption>
+</figure>
+
+<p><strong>The pattern.</strong> Put a limit on the call and give the thread back when it fires. The limit is a <x-ref to="resilience-patterns#timeouts">timeout</x-ref>, short enough that the pool keeps turning over. In the shop’s code the caller stops waiting after the limit, and the work it started carries on at the other end:</p>
+<pre data-lang="ts" data-title="s17-timeouts.ts: the caller stops waiting">
+export function withTimeout<T>(sim: Sim, promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    promise.then(
+      (value) => { if (!settled) { settled = true; resolve(value); } },
+      (error) => { if (!settled) { settled = true; reject(error); } },
+    );
+    sim.after(ms, () => {
+      if (!settled) { settled = true; reject(new HttpError(504, "call timed out")); }
+    });
+  });
+}
+</pre>
+<p>The video separates the kinds of limit. A connect timeout inside a data center can be well under a second. A read timeout often measures the gap between pieces of data rather than the whole answer, so a call also needs a limit on its total time. Set the limit a little above the slowest normal answers: ordinary slow moments pass, and the afternoon when 300 ms becomes 30 s does not.</p>
+<p>With a two-second limit the test prints <code>s17 2 s timeout: 40 of 200 threads busy at 10 s; order history served 200 of 200; checkouts failed 400 of 400; charged but timed out 400</code>. Twenty checkouts a second, each holding a thread for two seconds, keep about 40 threads busy; the other 160 are free, and every history view gets through. Every checkout fails, because payment still takes 30 seconds. The last number is the uncomfortable one: all 400 holds were placed after their callers had given up. A timeout ends the wait, not the work at the other company.</p>
+<p>The video’s other answer is a budget that travels with the request: 10 seconds for the whole payment step, the same budget the retries of step 18 must fit inside. With <x-ref to="resilience-patterns#deadlines">deadline propagation</x-ref> the order service sends the moment it will stop caring, and the callee checks what is left before it starts work that costs more than that:</p>
+<pre data-lang="ts" data-title="s17-timeouts.ts: the callee checks the remaining budget">
+  return call<PaymentResult | "skipped">(sim, link, () => {
+    if (deadlineAt !== undefined && deadlineAt - sim.now() < VIDEO_NUMBERS.normalPaymentMs) { skipped(); return "skipped" as const; }
+    return pay.authorize(req);
+  });
+</pre>
+<p>On the slow link each request reaches the company 30 seconds after it was sent, when the 10-second budget is long spent, so the company skips the hold. The test prints <code>s17 deadline: 40 of 200 threads busy at 10 s; order history served 200 of 200; charged but timed out 0; charges skipped by the payment company 400</code>. Both versions keep the site responsive; the deadline also stops the holds nobody is waiting for. The budget is longer than one two-second attempt on purpose: a hold that lands inside the budget is still useful, because the retry in step 18 carries the same idempotency key and gets that answer back.</p>
+<p><strong>What it costs.</strong> A timeout turns a hang into an error, so the caller must handle that error, with a retry, a breaker or a fallback from the steps that follow. Set the limit too tight and ordinary slow moments become failures; set it too loose and the pool still fills. A timeout also leaves an <x-ref to="hld-payments#failures">unknown outcome</x-ref>: the charge may have happened. That needs the idempotency key from <x-ref to="course-messages-arrive#step-15-idempotency">step 15</x-ref>, a way to ask the company what happened, and an honest answer to the customer, not a guess. Passing a deadline adds a field to every call and a check in every callee, and it helps only where the callee checks it.</p>
+<p><strong>When not to use it.</strong> A call that never leaves the process, such as a lookup in memory, has nothing to time out. Deadline propagation is extra machinery for a single hop with one caller, where a plain timeout is enough. Every call that crosses to another machine should have a timeout, but a timeout alone is not a recovery plan. If the work needs 30 seconds, as a large report might, a two-second limit fails every request; give that work a queue and let the customer come back for the result, instead of shortening the clock until it lies.</p>
+<p><strong>Where it lives in the shop.</strong> <code>code/106-course-when-services-fail/s17-timeouts.ts</code> holds <code>withTimeout</code>, the local <code>acquireFor</code> that lets a waiter give up, the test’s <code>TRAFFIC</code>, and <code>checkout</code>, which runs the three modes. The pool and the link are the kernel files <code>sim.ts</code> and <code>world.ts</code>; the patience belongs in the step because the kernel pool has no wait limit. The tests are the <code>s17</code> section of <code>test106.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=4450s">Step 17 in the video, at 1:14:10</a>. <x-ref to="distributed-fundamentals#timeouts">Timeouts in distributed systems</x-ref> explains why a silent call is the hardest kind, and <x-ref to="resilience-patterns#deadlines">one deadline for the whole request</x-ref> shows the same budget passed down through several layers.</p>
+
+<h2 id="step-18-retries">Step 18: Retries, backoff and jitter</h2>
+<p><strong>The situation.</strong> The two-second limit works: checkouts stop waiting and threads come free. But now payment flickers for a moment, a thousand checkouts fail together, and every one of them tries again at the same instant. The shop sends a thousand new requests to the company that was already struggling. The phone app, the gateway and the order service each have their own client with its own retry rule, so one click can turn into many calls before anybody notices.</p>
+<p><strong>The simple version.</strong> On failure, call again straight away, and let each layer do the same. It is a few lines around the payment call, and it fixes the brief interruption that made the first attempt fail.</p>
+<pre data-lang="ts" data-title="s18-retries.ts: the storm three attempts create">
+        sim.after(waitMs, () => {
+          callsAt.push(sim.now());
+          if (attempt < VIDEO_NUMBERS.retryAttempts) retry(attempt + 1);
+        });
+</pre>
+<p>With no wait at all, <code>waitMs</code> is zero, and in the test the failure comes back at once, so every attempt by every client lands in the same millisecond. A service that was near its limit sees a wall of traffic exactly when it has the least room to recover.</p>
+<p><strong>How it breaks.</strong> In the test, <code>s18 peak retry rate: immediate 3,000,000 per second, backoff 1,000,000, backoff with jitter 6,000</code>. The rate is the busiest millisecond scaled to a second. The immediate version puts all 3,000 attempts, three from each client, in the same millisecond. Waiting a fixed 1, 2 and then 4 seconds only moves the storm: every client waits the same amount and they arrive together again at the far end of the wait, a thousand calls in one millisecond. Random waits spread them; the busiest millisecond then holds 6 calls, about 6,000 a second. This synchronized wave is a <dfn>retry storm</dfn>, and <x-ref to="resilience-patterns#retries">retries and how they multiply</x-ref> shows the same shape in the fieldbook’s own example.</p>
+
+<figure class="fig wide" id="fig-retry-spread">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="f1062t f1062d">
+<title id="f1062t">A thousand failed checkouts retry together, then spread out with jitter</title>
+<desc id="f1062d">Three lanes share a time axis that starts when a thousand checkouts fail together. In the immediate lane all three thousand retries land in the first millisecond. In the fixed backoff lane all thousand land again at one second. In the jitter lane short marks are spread across the first second, about one call a millisecond and six at the busiest. A box below says the attempts are capped at three, share one idempotency key, and only one layer retries.</desc>
+<text class="tb" x="10" y="24">1,000 checkouts fail at once, then retry</text>
+<text class="ts end" x="700" y="24">time after the failure</text>
+<text class="ts end" x="185" y="74">immediate</text>
+<line class="axis" x1="200" y1="70" x2="700" y2="70"/>
+<text class="ts end" x="185" y="144">fixed backoff</text>
+<line class="axis" x1="200" y1="140" x2="700" y2="140"/>
+<text class="ts end" x="185" y="214">backoff with jitter</text>
+<line class="axis" x1="200" y1="210" x2="700" y2="210"/>
+<text class="ts mid" x="200" y="226">0 s</text>
+<text class="ts mid" x="600" y="226">1 s</text>
+<g data-s="1">
+<path class="e fault" d="M202 32V66"/>
+<path class="e fault" d="M207 32V66"/>
+<path class="e fault" d="M212 32V66"/>
+<text class="ts" x="224" y="52">3,000 calls in 1 ms</text>
+</g>
+<g data-s="2">
+<path class="e fault" d="M600 102V136"/>
+<text class="ts end" x="590" y="122">all 1,000 again at 1 s</text>
+</g>
+<g data-s="3">
+<path class="e sig" d="M216 192V206"/>
+<path class="e sig" d="M258 192V206"/>
+<path class="e sig" d="M301 192V206"/>
+<path class="e sig" d="M347 192V206"/>
+<path class="e sig" d="M392 192V206"/>
+<path class="e sig" d="M436 192V206"/>
+<path class="e sig" d="M481 192V206"/>
+<path class="e sig" d="M523 192V206"/>
+<path class="e sig" d="M567 192V206"/>
+</g>
+<g data-s="4">
+<text class="ts mid" x="400" y="180">busiest millisecond: 6 calls</text>
+</g>
+<g data-s="5">
+<rect class="n ghost" x="200" y="238" width="500" height="56" rx="6"/>
+<text class="ts mid" x="450" y="260">at most 3 attempts, one idempotency key</text>
+</g>
+<g data-s="6">
+<text class="ts mid" x="450" y="282">one layer owns the retry</text>
+</g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="3,000 in 1 ms">Immediate retries: each of the thousand clients tries three more times at once, so three thousand calls land in the first millisecond.</li>
+  <li data-msg="all again at 1 s">A fixed backoff waits one second, but every client waits the same second, so all thousand arrive together again.</li>
+  <li data-msg="jitter">With jitter each client draws its wait at random inside the window, so the calls spread across the second instead of stacking up.</li>
+  <li data-msg="busiest 1 ms: 6">In the test the busiest millisecond now holds six calls instead of three thousand, a load the struggling service can absorb.</li>
+  <li data-msg="3 attempts, 1 key">The attempts are capped at three, and every attempt carries the same idempotency key, so a repeat cannot become a second charge.</li>
+  <li data-msg="one layer">Only one layer retries. The others pass the answer through, so one click stays three calls instead of twenty-seven.</li>
+</ol>
+<figcaption>Backoff decides how long to wait; jitter decides where in that window each client lands. Without jitter a backoff is a synchronized pause, not a spread.</figcaption>
+</figure>
+
+<p><strong>The pattern.</strong> Four questions decide a retry: is the call safe to repeat, which errors are transient, is there backoff with jitter, and which layer owns the attempt. The code answers the second question first:</p>
+<pre data-lang="ts" data-title="s18-retries.ts: which errors earn another attempt">
+const TRANSIENT = new Set([429, 502, 503, 504]);
+
+export function shouldRetry(error: unknown): boolean {
+  if (error instanceof CallTimeout) return true; // no answer: lost, or slow
+  if (error instanceof HttpError) return TRANSIENT.has(error.status);
+  return false; // a decline, an open breaker, anything unknown
+}
+</pre>
+<p>A timeout, which is also how a dropped connection shows up, is worth another try, and so are a 429 and the answers that mean the other side or the path to it is struggling: 502, 503 and 504. A 400 is the caller’s mistake and will fail the same way again. A declined card is the customer’s answer, not an error, and asking again is rude and pointless. The test prints <code>s18 retryable: 503 true, 429 true, timeout true; not retryable: 400 false, declined false</code>. A 429 carries an instruction, and the code obeys it before it considers a random wait:</p>
+<pre data-lang="ts" data-title="s18-retries.ts: Retry-After or a jittered wait">
+      const waitMs = error instanceof HttpError && error.status === 429 && error.retryAfterMs !== undefined
+        ? error.retryAfterMs
+        : Math.floor(sim.random() * backoff);
+      await sim.sleep(waitMs);
+</pre>
+<p>The test shows the instruction being followed: <code>s18 429 with Retry-After 500 ms: second attempt 500 ms after the first</code>. For the payment step the whole policy fits in one object:</p>
+<pre data-lang="ts" data-title="s18-retries.ts: the full payment retry policy">
+export const PAYMENT_POLICY = {
+  timeoutMs: VIDEO_NUMBERS.timeoutMs,
+  attempts: VIDEO_NUMBERS.retryAttempts,
+  backoffsMs: [1000, 2000], // jitter is drawn from these windows
+  budgetMs: VIDEO_NUMBERS.paymentBudgetMs,
+} as const;
+</pre>
+<p>Three attempts of 2,000 ms plus waits of up to 1,000 and 2,000 ms give a worst case of 9,000 ms, inside the 10,000 ms budget of step 17. The test prints <code>s18 payment policy: 3 attempts of 2,000 ms plus up to 1,000 + 2,000 ms of jittered waits; worst case 9,000 ms inside 10,000 ms</code>. Every attempt uses the same key, so a lost reply cannot become a second charge: <code>s18 retry after a lost reply with one idempotency key: charges 1</code>, the same guarantee the payment company gave in <x-ref to="course-messages-arrive#step-15-idempotency">step 15</x-ref>.</p>
+<p>Owning the retry matters as much as timing it. The test prints <code>s18 one click: 27 calls when every layer retries, 3 when one layer owns retries</code>, from the small function below. The phone, the gateway and the order service each making three attempts turn one tap into 27 calls. One owner makes three and leaves the others to report what happened.</p>
+<pre data-lang="ts" data-title="s18-retries.ts: one click, three calls or twenty-seven">
+export function callsPerClick(layers: number, attemptsPerLayer: number, owner: RetryOwner): number {
+  return owner === "every-layer" ? attemptsPerLayer ** layers : attemptsPerLayer;
+}
+</pre>
+<p><strong>What it costs.</strong> Retries add load to a service that may already be sick, so they need a cap and a budget that the whole request can afford. Jitter makes exact timing depend on a random source, which is why the test keeps its own seed. Each layer that retries hides failures from the layer above it and multiplies the calls below it; choosing one owner means writing that rule into every client. A retry is safe only for work that is idempotent or carries a key, and the waits make a failing request slower to fail: here up to nine seconds before the customer hears anything.</p>
+<p><strong>When not to use it.</strong> Do not retry non-idempotent work without a key, validation errors, authorization failures, or a decline. Do not retry every error that happens to arrive; <x-ref to="lld-infrastructure#retries">the retry policy</x-ref> names the errors that earn it. When a dependency is failing for minutes, retries are the wrong tool; the breaker in step 19 stops the calls, and a queue is better still for work that can wait.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s18-retries.ts</code> holds <code>outage</code>, <code>shouldRetry</code>, <code>withRetry</code>, <code>PAYMENT_POLICY</code>, <code>worstCaseMs</code> and <code>callsPerClick</code>. <code>withTimeout</code> comes from the previous step’s file, since both steps need the same idea. The tests are the <code>s18</code> section of <code>test106.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=4664s">Step 18 in the video, at 1:17:44</a>. <x-ref to="resilience-patterns#retries">Retries and how they multiply</x-ref> covers the multiplication, and <x-ref to="idempotency-and-delivery#retries">retries with delivery guarantees</x-ref> explains why a repeated request needs a key.</p>
+
+<h2 id="step-19-circuit-breaker">Step 19: Circuit breaker</h2>
+<p><strong>The situation.</strong> The retries are capped at three, and then the payment company goes down for ten minutes. It does not refuse the calls; it stops answering them. Every attempt now waits out its full two seconds. The threads are no longer held by one 30-second call, but they are held by up to nine seconds of determined retrying, twenty new checkouts every second. Asking the company again and again has become a way of keeping the shop busy without serving a customer.</p>
+<p><strong>The simple version.</strong> Keep the retry policy and let every checkout run it in full. That is what the shop did at the end of step 18, and for a two-second flicker it is the right answer: the second or third attempt succeeds and nobody notices.</p>
+<pre data-lang="ts" data-title="s19-breaker.ts: each checkout runs the whole policy">
+      const attempt = () => { callsToPayment += 1; return pay.authorize(req); };
+      // ... the breaker version wraps the same attempt ...
+      void withRetry(sim, mode === "breaker" ? guarded : attempt)
+</pre>
+<p><strong>How it breaks.</strong> When the outage lasts minutes instead of moments, the policy becomes the problem. The test stops the payment company answering for ten minutes of virtual time and prints <code>s19 payment down for 10 minutes, no breaker: 12,000 of 12,000 checkouts failed after 7,500 ms on average (longest 8,980 ms); 36,000 calls to payment; 161 checkouts waiting at once</code>. Each checkout runs three two-second attempts and two random waits, 7.5 seconds on average and up to 8,980 ms of the 9,000 ms worst case, and then fails anyway. Up to 161 checkouts are in that state at once, each holding one of the order service’s 200 threads, so the starved pool of step 17 is nearly back, this time made of retries. The payment company, trying to recover, receives 36,000 calls it cannot answer.</p>
+<p><strong>The pattern.</strong> A <x-ref to="resilience-patterns#circuit-breaker">circuit breaker</x-ref> watches the recent calls to one dependency and stops sending them when too many fail. Ours opens when more than half of the last 20 calls fail, and only once it has seen 20 calls, so that a quiet night does not trip it. Time is the virtual clock, so the 30-second cool-down is free to test. Each attempt goes through the breaker:</p>
+<pre data-lang="ts" data-title="s19-breaker.ts: calls pass through the breaker">
+  async call<T>(sim: Sim, work: () => Promise<T>): Promise<T> {
+    const state = this.state(sim);
+    if (state === "open") throw new BreakerOpen();
+    if (state === "half-open" && this.#probes >= this.#cfg.halfOpenProbes) throw new BreakerOpen("too many trials");
+    const trial = state === "half-open";
+    if (trial) this.#probes += 1;
+</pre>
+<p>The states are <code>closed</code>, <code>open</code> and <code>half-open</code>. Closed calls pass and their outcomes are counted. Open throws <code>BreakerOpen</code> without spending any time on the call, and since <code>shouldRetry</code> does not retry that error, the retries stop too. After the cool-down the breaker is half-open and lets up to three trial calls through; one success closes it, one failure opens it again. The count uses the same rule as the retries, so a timeout or a 503 is a failure and a declined card is not.</p>
+
+<figure class="fig wide" id="fig-breaker-cycle">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="f1063t f1063d">
+<title id="f1063t">The three states of the payment circuit breaker</title>
+<desc id="f1063d">A state diagram with closed on the left, open at the top right and half-open at the bottom right. Calls pass while the breaker is closed. When more than half of the last twenty calls fail, it opens, and calls fail at once with BreakerOpen. After thirty seconds it becomes half-open. A failed trial opens it again; a successful trial closes it.</desc>
+<rect class="n" x="20" y="120" width="170" height="60" rx="6"/>
+<text class="tb mid" x="105" y="145">closed</text>
+<text class="ts mid" x="105" y="165">calls pass and count</text>
+<rect class="n sig" x="480" y="20" width="200" height="60" rx="6"/>
+<text class="tb mid" x="580" y="45">open</text>
+<text class="ts mid" x="580" y="65">every call fails in 0 ms</text>
+<rect class="n store" x="480" y="220" width="200" height="60" rx="6"/>
+<text class="tb mid" x="580" y="245">half-open</text>
+<text class="ts mid" x="580" y="265">up to 3 trial calls pass</text>
+<g data-s="1">
+<path class="e sig" d="M190 135L477 62"/>
+<text class="ts mid" x="300" y="78">11 of 20 calls failed</text>
+</g>
+<g data-s="2">
+<text class="ts end" x="470" y="36">BreakerOpen at once</text>
+</g>
+<g data-s="3">
+<path class="e store" d="M540 80V217"/>
+<text class="ts end" x="532" y="154">after 30,000 ms</text>
+</g>
+<g data-s="4">
+<path class="e fault" d="M620 220V83"/>
+<text class="ts" x="628" y="154">failed trial</text>
+</g>
+<g data-s="5">
+<path class="e uses" d="M478 250L192 168"/>
+<text class="ts mid" x="330" y="240">one good trial</text>
+</g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="11 of 20 failed">While the breaker is closed, calls go to payment and their outcomes are counted. Eleven failures in the last twenty calls cross the threshold.</li>
+  <li data-msg="BreakerOpen">The breaker opens. The next checkout gets BreakerOpen at once, and no retry attempt is made.</li>
+  <li data-msg="30,000 ms">After thirty seconds of virtual time the breaker becomes half-open and allows a small number of trial calls.</li>
+  <li data-msg="failed trial">A trial that fails puts the breaker straight back into open, so the dependency gets another thirty seconds to recover.</li>
+  <li data-msg="good trial">A successful trial closes the breaker. Normal traffic resumes through a dependency known to answer again.</li>
+</ol>
+<figcaption>The breaker buys the dependency rest and the caller speed. It does not make the payment succeed; the customer still needs an answer for the checkout it rejected.</figcaption>
+</figure>
+
+<p>The timeout has to sit inside the breaker. A call that never answers would otherwise never be counted, and the breaker would wait as patiently as the caller used to:</p>
+<pre data-lang="ts" data-title="s19-breaker.ts: the timeout inside the breaker">
+      // The timeout sits inside the breaker, so a call that never answers counts as a failure.
+      const guarded = () => breaker.call(sim, () => withTimeout(sim, attempt(), PAYMENT_POLICY.timeoutMs));
+</pre>
+<p>The same ten-minute outage with the breaker prints <code>s19 same outage with a breaker: 12,000 of 12,000 checkouts failed after 26 ms on average; 124 calls to payment; 60 checkouts waiting at once</code>. Every checkout still fails, because payment is still down, but in 26 ms on average instead of 7.5 seconds. Payment receives 124 calls in ten minutes instead of 36,000: the ones that opened the breaker in the first seconds, when 60 checkouts were still waiting, and then up to three trial calls every 30 seconds. The video sends every retry attempt through the breaker, as here. <x-ref to="resilience-patterns#together">Putting the patterns together</x-ref> puts the breaker outside the retry loop instead, so that one decision covers all the attempts; either order works as long as <code>BreakerOpen</code> is never retried.</p>
+<p>The test also walks the cycle step by step. It prints <code>s19 11 of 20 failures: breaker open, next call fails in 0 ms, and retries stop</code>, then <code>s19 after 30,000 ms: breaker half-open</code>, <code>s19 one failed trial: breaker open again</code> and <code>s19 one successful trial: breaker closed</code>. Exactly 10 failures in 20 leave it closed, since the rule is more than half. The two guards against false alarms also hold: <code>s19 2 failures in 3 calls, fewer than 20 calls: breaker closed</code> and <code>s19 20 declined cards: breaker closed</code>. Two failures at 3 a.m. or a run of bad cards should not cut the shop off from payment.</p>
+<p><strong>What it costs.</strong> The open breaker gives an instant error, and that error still has to become something a customer can understand; step 21 handles it. A breaker belongs to one dependency, so a shop with eight dependencies has eight sets of counters and thresholds to choose and watch. Each copy of the order service keeps its own counters, so each copy learns about an outage on its own; sharing that state is possible but adds a dependency of its own. Set the threshold too eagerly and a short blip takes payment offline for thirty seconds; set it too lazily and customers keep paying the nine-second policy. A breaker that counts only failures, as this one does, lets a call that succeeds in 1.9 seconds slip past; some libraries can also count slow calls, and step 20 deals with the gap another way.</p>
+<p><strong>When not to use it.</strong> Skip it for a fast, reliable call inside the process, whose failure already means the whole request is over. With little traffic the minimum of 20 calls takes a long time to reach, so the breaker adds state without adding much protection. A breaker is most useful for a dependency outside the shop, where outages are common and recovery takes visible time. It is not a substitute for a timeout: a call with no limit is never counted, so the breaker never learns that it failed.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s19-breaker.ts</code> holds <code>CircuitBreaker</code>, <code>BreakerOpen</code>, <code>DEFAULT_BREAKER_CONFIG</code> and <code>paymentDown</code>, the ten-minute outage with and without a breaker. The error classification comes from <code>shouldRetry</code> in the previous step, so a decline and a 503 are treated differently in both places. The tests are the <code>s19</code> section of <code>test106.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=4905s">Step 19 in the video, at 1:21:45</a>. <x-ref to="resilience-patterns#circuit-breaker">Circuit breakers</x-ref> draws the same three states and explains how production breakers choose their window, limit their trials and decide what one breaker covers.</p>
+
+<h2 id="step-20-bulkheads">Step 20: Bulkheads</h2>
+<p><strong>The situation.</strong> Checkout calls inventory, payment and recommendations. The recommendation service suggests socks and other things customers bought with the same shoes, and the order does not need it. Under load it slows to 1,800 ms. The timeout is 2,000 ms, so nothing fails: every call succeeds, only slowly. At the evening peak 100 checkouts arrive each second, and 100 calls a second that each take 1.8 seconds keep about 180 of the 200 threads busy on recommendations alone.</p>
+<p><strong>The simple version.</strong> Let all three dependencies share the one pool of 200 threads. A timeout already limits how long a call can hold a thread, so it seems reasonable to let any call use any thread.</p>
+<pre data-lang="ts" data-title="s20-bulkheads.ts: one pool, or the same 200 divided">
+  const shared = new LimitedPool(sim, VIDEO_NUMBERS.threads, Infinity);
+  const share = (VIDEO_NUMBERS.threads - VIDEO_NUMBERS.recommendationsPool) / 2;
+  const recsPool = mode === "shared-pool" ? shared : new LimitedPool(sim, VIDEO_NUMBERS.recommendationsPool, MAX_WAIT_MS);
+  const stockPool = mode === "shared-pool" ? shared : new LimitedPool(sim, share, MAX_WAIT_MS);
+  const paymentPool = mode === "shared-pool" ? shared : new LimitedPool(sim, share, MAX_WAIT_MS);
+</pre>
+<p><strong>How it breaks.</strong> Slow success is still success, and a breaker that counts failures stays closed. The test runs ten seconds of the peak, 1,000 checkouts, and prints <code>s20 shared pool: recommendations held up to 181 of 200 slots; payment p99 960 ms; recommendations rejected 0; breaker closed; checkouts completed 1,000</code>. Recommendations alone hold up to 181 of the 200 threads, so inventory and payment queue behind suggestions nobody needs. Payment answers in 300 ms, but at the 99th percentile the payment step takes 960 ms from asking for a thread to the answer, and the queue is still growing when the test stops, because the peak asks for more thread time than 200 threads have. No error is reported anywhere. A <x-ref to="latency-and-throughput#percentiles">99th percentile</x-ref> shows the wait that an average would hide.</p>
+
+<figure class="fig wide" id="fig-bulkhead-pools">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="f1064t f1064d">
+<title id="f1064t">A shared thread pool compared with a limited pool for each dependency</title>
+<desc id="f1064d">On the left, one pool of 200 threads, where about 180 are held by slow but successful recommendation calls; payment and inventory wait for the rest, and the breaker stays closed. On the right, the same 200 threads divided: 20 for recommendations, which turn a call away after a 50 millisecond wait, and 90 each for payment and inventory, which answer at their own speed. Every order still completes.</desc>
+<text class="tb mid" x="180" y="24">one shared pool of 200</text>
+<rect class="n" x="20" y="40" width="320" height="220" rx="6"/>
+<rect class="n ghost" x="35" y="55" width="290" height="115" rx="6"/>
+<text class="tb mid" x="180" y="85">about 180: recommendations</text>
+<text class="ts mid" x="180" y="110">1,800 ms each, all successful</text>
+<text class="ts mid" x="180" y="140">the breaker stays closed</text>
+<rect class="n sig" x="35" y="185" width="140" height="56" rx="6"/>
+<text class="tb mid" x="105" y="208">payment waits</text>
+<text class="ts mid" x="105" y="227">p99 960 ms</text>
+<rect class="n sig" x="185" y="185" width="140" height="56" rx="6"/>
+<text class="tb mid" x="255" y="208">inventory waits</text>
+<text class="ts mid" x="255" y="227">for the rest</text>
+<text class="tb mid" x="540" y="24">the same 200, divided</text>
+<rect class="n" x="370" y="40" width="330" height="220" rx="6"/>
+<rect class="n store" x="385" y="55" width="300" height="56" rx="6"/>
+<text class="tb mid" x="535" y="78">recommendations: 20</text>
+<text class="ts mid" x="535" y="98">50 ms wait, then turned away</text>
+<rect class="n sig" x="385" y="125" width="140" height="56" rx="6"/>
+<text class="tb mid" x="455" y="148">payment: 90</text>
+<text class="ts mid" x="455" y="167">p99 300 ms</text>
+<rect class="n sig" x="545" y="125" width="140" height="56" rx="6"/>
+<text class="tb mid" x="615" y="148">inventory: 90</text>
+<text class="ts mid" x="615" y="167">own room</text>
+<text class="ts mid" x="535" y="212">880 suggestions turned away</text>
+<text class="ts mid" x="535" y="236">every order still completes</text>
+</svg>
+</div>
+<figcaption>A timeout limits how long one call waits. A bulkhead limits how many calls of one kind may hold threads at once, so a slow optional dependency cannot take the room an essential one needs.</figcaption>
+</figure>
+
+<p><strong>The pattern.</strong> A <x-ref to="resilience-patterns#bulkheads">bulkhead</x-ref> divides the capacity. The same 200 threads become a pool of 20 for recommendations and 90 each for inventory and payment, each sized to its busy-hour concurrency plus room, and a caller that cannot get a thread within 50 ms is turned away. The 21st suggestion in flight is refused almost at once. A refused suggestion means a page without socks, not a lost order:</p>
+<pre data-lang="ts" data-title="s20-bulkheads.ts: a refused suggestion does not stop the order">
+        // "Customers also bought": optional. A rejected call means no suggestions, not no order.
+        const recsSlot = await recsPool.acquire(sim);
+        if (recsSlot === null) recsRejected += 1;
+        else {
+          // ... the 1,800 ms call, inside the 2,000 ms timeout and the breaker ...
+          recsSlot();
+        }
+        const stockSlot = await stockPool.acquire(sim);
+</pre>
+<p>The test prints <code>s20 bulkheads: recommendations held up to 20 of 200 slots; payment p99 300 ms; recommendations rejected 880; breaker closed; checkouts completed 1,000</code>. Payment’s 99th percentile is its own 300 ms latency, all 1,000 checkouts complete, and 880 suggestion calls are turned away during ten seconds of peak traffic. The breaker around recommendations stays closed in both runs: it is the wrong tool for a dependency that is slow but answering. The kernel’s pool has no wait limit, so <code>LimitedPool</code> lives in this step file rather than in the shared code.</p>
+<p><strong>What it costs.</strong> Divided capacity cannot be lent. Payment’s 90 threads are now a ceiling it did not have before: a burst of payment calls beyond 90 is turned away even while recommendations’ threads sit idle, and on a quiet evening most of every share is unused. Every pool needs a size and a wait limit, both guesses until real busy-hour numbers exist. A refused call means deciding what to show instead, which is the next step’s work. The lighter version, a limit on concurrent calls inside the request’s own thread, avoids a new pool but needs the same number. The idea also applies to workers: report jobs and orders should not share one group of workers.</p>
+<p><strong>When not to use it.</strong> At low traffic a shared pool is simpler and wastes nothing. Do not split every call into its own tiny pool; each one becomes a limit to tune and a rejection to explain. Reach for a bulkhead when a dependency can be slow without failing, since breakers count failures and timeouts only bound each wait. Size each share to the normal busy-hour concurrency plus room, not to the worst day ever seen.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s20-bulkheads.ts</code> holds <code>page</code> and the local <code>LimitedPool</code>; <code>VIDEO_NUMBERS.peakCheckoutsPerSecond</code> and <code>recommendationsPool</code> come from <code>shop.ts</code>. The breaker around recommendations is the one from step 19, and the timeout the one from step 17. The tests are the <code>s20</code> section of <code>test106.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=5113s">Step 20 in the video, at 1:25:13</a>. <x-ref to="resilience-patterns#bulkheads">Bulkheads</x-ref> shows the same division of a shared pool, and <x-ref to="latency-and-throughput#saturation">saturation</x-ref> explains why waiting climbs as a pool fills.</p>
+
+<h2 id="step-21-degradation">Step 21: Graceful degradation</h2>
+<p><strong>The situation.</strong> The shop now limits calls, retries with care, stops calling a broken dependency and keeps pools apart. It still owes the customer an answer when a dependency is down. Without a plan the customer sees an endless spinner or a stack trace, and neither says what happened to the order. The patterns so far keep the system standing; they do not write the page.</p>
+<p><strong>The simple version.</strong> Let the error reach the screen. The product page waits for stock and suggestions together, and when either throws, the request handler shows the failure.</p>
+<pre data-lang="ts" data-title="s21-fallbacks.ts: every dependency on the page is required">
+  const page = await play(sim, () => Promise.all([
+    call(sim, down === "stock" ? broken : fast, () => pairsLeft(product)),
+    recs.forCustomer(customerId("c01")),
+  ]));
+</pre>
+<p><strong>How it breaks.</strong> An optional call takes the whole page down with it. In the test, turning recommendations off gives <code>s21 no fallbacks, recommendations down: the whole page fails with 503</code>: the customer loses the price, the stock and the Buy button because of a list of socks. Worse, a hurried fix can answer “order confirmed” when the card hold never happened, a lie the customer discovers later. <x-ref to="resilience-patterns#degradation">Graceful degradation</x-ref> starts from the opposite question: for each dependency, what is the best honest answer the shop can still give without it?</p>
+<p><strong>The pattern.</strong> Sort the dependencies and write one <dfn>fallback</dfn> for each, then count every time it is used. Payment is <code>essential</code>: there is no honest substitute, so the order is rejected and the cart is kept. Recommendations are <code>optional</code>: the page is served with no suggestions. Stock is <code>replaceable</code>: the page shows the last good value, from a copy saved about a minute earlier, marked as old.</p>
+<pre data-lang="ts" data-title="s21-fallbacks.ts: one class for each dependency">
+export const DEPENDENCY_CLASS: Record<Dependency, DependencyClass> = {
+  payment: "essential",
+  recommendations: "optional",
+  stock: "replaceable",
+};
+</pre>
+<p>The essential one is where a fallback must not lie. When the card hold fails, the order is rejected with a message that says so, and only a real authorization confirms it:</p>
+<pre data-lang="ts" data-title="s21-fallbacks.ts: what a fallback must never claim">
+    if (!held.ok) {
+      fallbackCounts.payment += 1;
+      orderStatus = "rejected";
+      message = "we can't take payments right now; your cart is saved";
+    } else if (held.value.status === "declined") {
+</pre>
+
+<figure class="fig wide" id="fig-fallback-tree">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="f1065t f1065d">
+<title id="f1065t">Three dependencies, three classes and three fallbacks</title>
+<desc id="f1065d">A table with three rows. Payment is essential and its fallback is to reject the order and keep the cart, never to say it is confirmed. Recommendations are optional and their fallback is a page with no suggestions. Stock is replaceable and its fallback is a copy saved a minute earlier, marked stale and worded as usually ships in 2 days. Below the table: count every fallback, test each one by turning its service off, and the real reservation still happens when the order is placed.</desc>
+<text class="tb mid" x="105" y="30">dependency</text>
+<text class="tb mid" x="285" y="30">class</text>
+<text class="tb mid" x="540" y="30">fallback</text>
+<rect class="n sig" x="20" y="45" width="170" height="55" rx="6"/>
+<text class="tb mid" x="105" y="68">payment</text>
+<text class="ts mid" x="105" y="86">outside company</text>
+<rect class="n store" x="210" y="45" width="150" height="55" rx="6"/>
+<text class="tb mid" x="285" y="68">essential</text>
+<text class="ts mid" x="285" y="86">no substitute</text>
+<rect class="n" x="385" y="45" width="310" height="55" rx="6"/>
+<text class="tb mid" x="540" y="68">reject the order, keep the cart</text>
+<text class="ts mid" x="540" y="86">never say confirmed</text>
+<rect class="n sig" x="20" y="115" width="170" height="55" rx="6"/>
+<text class="tb mid" x="105" y="138">recommendations</text>
+<text class="ts mid" x="105" y="156">suggests socks</text>
+<rect class="n store" x="210" y="115" width="150" height="55" rx="6"/>
+<text class="tb mid" x="285" y="138">optional</text>
+<text class="ts mid" x="285" y="156">page works without it</text>
+<rect class="n" x="385" y="115" width="310" height="55" rx="6"/>
+<text class="tb mid" x="540" y="138">serve the page with no picks</text>
+<text class="ts mid" x="540" y="156">nothing to apologize for</text>
+<rect class="n sig" x="20" y="185" width="170" height="55" rx="6"/>
+<text class="tb mid" x="105" y="208">stock</text>
+<text class="ts mid" x="105" y="226">pairs left in a size</text>
+<rect class="n store" x="210" y="185" width="150" height="55" rx="6"/>
+<text class="tb mid" x="285" y="208">replaceable</text>
+<text class="ts mid" x="285" y="226">a saved copy exists</text>
+<rect class="n" x="385" y="185" width="310" height="55" rx="6"/>
+<text class="tb mid" x="540" y="208">minute-old copy, marked stale</text>
+<text class="ts mid" x="540" y="226">shown as “usually ships in 2 days”</text>
+<text class="ts mid" x="360" y="266">Count every fallback, and test each one by turning its service off.</text>
+<text class="ts mid" x="360" y="286">The real stock reservation still happens when the order is placed.</text>
+</svg>
+</div>
+<figcaption>The class decides the honesty rule, not the convenience of the code. Only a replaceable value may be served from an older copy, and only an optional one may quietly disappear.</figcaption>
+</figure>
+
+<p>The test turns each service off in turn. A healthy page prints <code>s21 classes: payment essential, recommendations optional, stock replaceable; healthy: "7 pairs left in size 42", 3 picks, order confirmed</code>. Then come <code>s21 recommendations down: page served with 0 picks, fallback count 1</code>, <code>s21 stock down: page served with "usually ships in 2 days" from a copy 60 s old, stale true, fallback count 1</code> and <code>s21 payment down: order rejected, never confirmed; fallback count 1</code>. The stale copy still holds the same 7 pairs, but the page words it loosely on purpose: a count from a minute ago may no longer be true, while “usually ships in 2 days” stays honest. The real stock reservation still happens when the order is placed; the copy is only what the page shows. Other fallbacks follow the same table: a read replica for a database, a plain page when the rich one cannot load, or deferring emails through a queue.</p>
+<p><strong>What it costs.</strong> Every fallback is a second path that has to be written, counted and tested by turning the service off, and a path that runs only during failures is the one least likely to work when it is needed. A saved stock value grows stale and must carry that fact; served too long, it sells shoes that are gone. Degradation is a business decision, so the shop needs a rule for when each fallback is allowed. Charging the card later is not a fallback, because it changes what the customer agreed to without telling them. The counts themselves are cheap, but they help only if somebody reads them, which is step 22.</p>
+<p><strong>When not to use it.</strong> Never fall back to “it worked”. If payment did not answer, the shop cannot know that the hold succeeded, so confirmation is not an option. Do not substitute a stale value where exactness matters, such as the price charged at checkout. A fallback for a fault that happens once a year may cost more in code and confusion than a clear error page, and a fallback should not hide a fault that needs a person to fix it.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s21-fallbacks.ts</code> holds <code>DEPENDENCY_CLASS</code>, <code>productPageWithoutFallbacks</code>, <code>productPage</code> and the module-level <code>fallbackCounts</code>, reset at the start of each page load. The recommendation and payment clients are the kernel’s, from <code>world.ts</code>, with their links staged to refuse every call. The tests are the <code>s21</code> section of <code>test106.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=5318s">Step 21 in the video, at 1:28:38</a>. <x-ref to="resilience-patterns#degradation">Graceful degradation</x-ref> gives the deeper treatment, and <x-ref to="availability-and-reliability#words">faults, errors and failures</x-ref> names the line a fallback holds: a fault in one dependency should not become a failure the customer sees.</p>
+
+<h2 id="step-22-observability">Step 22: Observability</h2>
+<p><strong>The situation.</strong> The shop now has five failure patterns, each with its own events: a timeout, a retry, an open breaker, a turned-away suggestion, a fallback, and from the previous chapter a message waiting in a queue. None of them helps at 3 a.m. unless somebody can see it. The video’s rule is one signal per pattern, pages for customer pain and lost work, dashboards for the rest, and one identifier that follows an order through every hop.</p>
+<p><strong>The simple version.</strong> Each service logs what it is doing and gives every request a local number. The order service has its own number, the outbox relay has another, and the worker has a third. An operator trying to follow one order has to guess which lines belong together.</p>
+<pre data-lang="ts" data-title="s22-observability.ts: a log line carries its identifier">
+  log(level: string, msg: string, fields: Record<string, unknown> & { correlationId: CorrelationId }): void {
+    this.logs.push({
+      level, msg, correlationId: String(fields.correlationId),
+      component: String(fields.component ?? "unknown"),
+    });
+  }
+</pre>
+<p><strong>How it breaks.</strong> The test walks one order through the gateway, the order service, the outbox relay, the broker and the inventory worker, with each service starting its own number. It prints <code>s22 no propagation: 4 log lines carry 4 correlation ids</code>. The broker writes no log of its own, so four services give four lines and four stories. A customer complains about one order, and the operator has four unrelated threads to pull together, none of which says that it belongs to the others.</p>
+<p><strong>The pattern.</strong> Create the identifier at the gateway and carry it in every call, event and message, writing it on every log line. The fieldbook’s section on <x-ref to="observability#traces">traces</x-ref> calls this context propagation and shows a trace id crossing a queue the same way. A message has no HTTP header, so the id goes inside it: the order service saves it in the outbox row, and the relay publishes it on the event. Each service reads the id from what it was handed instead of starting its own:</p>
+<pre data-lang="ts" data-title="s22-observability.ts: read the id you were handed">
+  const idFor = (component: string, handed: string | undefined): CorrelationId =>
+    opts.propagate && handed !== undefined ? correlationId(handed) : localId(component);
+
+  // the inventory worker, at the far end of the broker
+  broker.subscribe("orders", async (e) => {
+    const id = idFor("worker", e.correlationId);
+</pre>
+<p>With propagation on, the test prints <code>s22 with propagation: 4 log lines, 1 correlation id, spans from 4 components (gateway, orders, relay, worker)</code>. The shop’s tiny tracer records one span in each service for the same order; a real shop would use <x-ref to="observability#opentelemetry">OpenTelemetry</x-ref>, which defines the same context and carries it through queues as well as calls.</p>
+
+<figure class="fig wide" id="fig-one-thread">
+<div class="frame">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-labelledby="f1066t f1066d">
+<title id="f1066t">One correlation ID traveling through an order’s path</title>
+<desc id="f1066d">Five lifelines in order: gateway, order service, outbox relay, broker and worker. The gateway creates the id corr-0001 and sends it in a header. The order service saves it in the outbox row, the relay publishes it on the event, and the broker delivers the event with the id to the worker. Each of the four services records a span and writes the same id on its log line.</desc>
+<text class="tb mid" x="70" y="20">gateway</text>
+<line class="axis" x1="70" y1="28" x2="70" y2="168"/>
+<text class="tb mid" x="220" y="20">order service</text>
+<line class="axis" x1="220" y1="28" x2="220" y2="168"/>
+<text class="tb mid" x="370" y="20">outbox relay</text>
+<line class="axis" x1="370" y1="28" x2="370" y2="168"/>
+<text class="tb mid" x="520" y="20">broker</text>
+<line class="axis" x1="520" y1="28" x2="520" y2="168"/>
+<text class="tb mid" x="665" y="20">worker</text>
+<line class="axis" x1="665" y1="28" x2="665" y2="168"/>
+<g data-s="1">
+<path class="e sig" d="M71 52H217"/>
+<text class="ts mid" x="145" y="44">corr-0001 in a header</text>
+</g>
+<g data-s="2">
+<path class="e store" d="M221 82H367"/>
+<text class="ts mid" x="295" y="74">id in the outbox row</text>
+</g>
+<g data-s="3">
+<path class="e sig" d="M371 112H517"/>
+<text class="ts mid" x="445" y="104">id on the event</text>
+</g>
+<g data-s="4">
+<path class="e sig" d="M521 142H662"/>
+<text class="ts mid" x="593" y="134">same id delivered</text>
+</g>
+<g data-s="5">
+<text class="ts mid" x="365" y="192">one span in each of the four services</text>
+</g>
+<g data-s="6">
+<rect class="n ghost" x="80" y="212" width="570" height="56" rx="6"/>
+<text class="ts mid" x="365" y="235">four log lines, one correlation id</text>
+<text class="ts mid" x="365" y="256">one search shows the whole path</text>
+</g>
+</svg>
+</div>
+<ol class="steps">
+  <li data-msg="corr-0001">The gateway is the first to see the order. It creates the correlation id, writes it on its log line, and sends it to the order service in a header.</li>
+  <li data-msg="id in the outbox row">The order service reads the header instead of starting its own number, and saves the id inside the outbox row with the order.</li>
+  <li data-msg="id on the event">The relay reads the row and publishes the event with the same id inside it, since a message has no HTTP header.</li>
+  <li data-msg="same id delivered">The broker delivers the event, and the inventory worker reads the id from it and writes it on its own log line.</li>
+  <li data-msg="one span each">Each of the four services records a span for its part of the work, under the same id.</li>
+  <li data-msg="one correlation id">All four log lines and all four spans now share one id, so one search shows the whole path of the order.</li>
+</ol>
+<figcaption>Metrics say how much, logs say what happened here, and a trace says where the time went. The correlation ID is what lets all three answer for the same order.</figcaption>
+</figure>
+
+<p>The shop names exactly the 12 signals the module lists, and the test prints <code>s22 12 signals; 3 page someone: outbox_oldest_unsent_age_ms, dlq_depth, breaker_state (payment only)</code>. Gateway 429s per client, the age of the oldest unsent outbox row, queue depth together with the age of its oldest message, dead-letter growth and rejected duplicates all have a place. So do timeouts per dependency, retries against first attempts, breaker state, bulkhead rejections and fallback counts.</p>
+<pre data-lang="ts" data-title="s22-observability.ts: the signals that page someone">
+export const ALERTS: readonly AlertRule[] = [
+  { signal: "outbox_oldest_unsent_age_ms", because: "work is lost" },
+  { signal: "dlq_depth", because: "work is lost" },
+  { signal: "breaker_state", only: { dependency: "payment" }, because: "customers feel it" },
+];
+</pre>
+<p><x-ref to="observability#alerting">Alerts</x-ref> should follow what customers feel and what work is lost. A stuck outbox row is lost work even when the relay process is healthy, so the signal is the age of the oldest unsent row, not a health check. A growing dead-letter queue is work nobody will do unless someone looks. An open payment breaker turns every checkout away, which customers feel at once; an open recommendations breaker costs a few suggestions, so the rule names the payment label only. Failed checkouts and slow pages, measured where customers meet the shop, page for the same reason. The rest goes on a dashboard: a steady trickle of rejected duplicates is healthy.</p>
+<p><strong>What it costs.</strong> Instrumentation has to touch every component, and an id dropped at one hop breaks the whole trace from there on; here that means the header, the outbox row and the event all gained a field. Labels with many values, such as one per customer, cost storage, and too many pages train people to ignore them. The shop’s tracer is tiny because it runs in one process; a real one needs a collector, sampling rules and a place to keep spans, which <x-ref to="observability#cost">what observability costs</x-ref> covers.</p>
+<p><strong>When not to use it.</strong> Do not page on a cause that has not reached a customer: a queue that is deep but draining, a pod that restarted, a breaker on an optional dependency that opened and closed again. Do not alert on the relay being up when the question is whether it is doing its job. Leave dashboards for causes, and keep the small set of pages for symptoms that always matter.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s22-observability.ts</code> holds <code>Telemetry</code>, <code>SIGNALS</code>, <code>ALERTS</code> and <code>traceOrder</code>, which sends one order through the gateway, the order service, the outbox relay, the kernel’s broker and the worker, with the id either passed on or started afresh at each service. The tests are the <code>s22</code> section of <code>test106.ts</code>.</p>
+<p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=5526s">Step 22 in the video, at 1:32:06</a>. <x-ref to="observability#signals">Three kinds of evidence</x-ref> compares metrics, logs and traces, and <x-ref to="observability#traces">traces</x-ref> shows the waterfall of spans and how the context crosses a queue.</p>
+
+<h2 id="costs">What this module cost us</h2>
+<p>The video closes its fourth module with a <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=5753s">recap at 1:35:53</a>. Each of these patterns bought something and charged for it:</p>
+<ul>
+  <li>A two-second timeout kept 200 of 200 order-history views working while payment took 30 seconds; every checkout still failed, and 400 holds were charged after their callers had given up.</li>
+  <li>Retries with jitter brought the peak retry rate from 3,000,000 to 6,000 calls a second, at the cost of a nine-second policy inside a ten-second budget and a rule about which layer owns them.</li>
+  <li>A breaker cut ten minutes of a silent payment company from 36,000 calls to 124, and each failed checkout from 7.5 seconds to 26 ms; every checkout still failed and needed a fallback, and slow successes slipped past it.</li>
+  <li>Bulkheads cut payment’s 99th percentile from 960 ms to 300 ms by turning away 880 optional recommendation calls, and the divided threads can no longer be lent where they are needed.</li>
+  <li>Fallbacks served the page when recommendations or stock were down and refused to confirm an order when payment was down, with a second path and a counter for each.</li>
+  <li>One correlation ID tied four log lines to one order, at the price of a field in every header, row and event, and three of the twelve signals were worth a page.</li>
+</ul>
+<p>None of this arrives for free, and none of it arrives because the video likes patterns. Each one answered a question the shop could no longer ignore: why is an unrelated page slow, why did one click make 27 calls, why is payment still being called when it is down, why is a slow suggestion delaying a charge, what does the customer see, and how would anyone find out. The next chapter, <x-ch to="course-data-across-services"></x-ch>, moves to data spread across services, where prices go stale and one order spans several databases. To run this chapter’s tests again:</p>
+<pre data-lang="sh" data-title="Run the tests for this chapter">cd projects/system-design/code
+sh check.sh 106</pre>
+
+<h2 id="check">Check yourself</h2>
+<details><summary>A payment call sometimes takes 30 seconds. Why does putting a two-second timeout on it help order history, and what problem does the timeout leave behind?</summary><p>The threads are given back after two seconds, so the 200-thread pool has room for pages that never call payment. The work at the payment company is not canceled, so the hold can still happen after the caller gave up. The shop needs the same idempotency key on every attempt, a way to ask the company what happened, and an honest answer to the customer, since the result is unknown.</p></details>
+<details><summary>Why is a fixed backoff of 1, 2 and 4 seconds still a storm, and what changes when jitter is added?</summary><p>Every failed client waits the same amount and arrives together at the end of the wait, so a thousand clients become a thousand calls in one millisecond again. Jitter draws each wait at random inside the window, spreading them; in the test the busiest millisecond held six calls. The attempts still need a cap, and only one layer should retry, because every layer that retries multiplies the click.</p></details>
+<details><summary>A breaker opens after 11 failures in 20 calls. Why is a declined card not counted, and why must the timeout sit inside the breaker rather than outside it?</summary><p>A decline is the customer’s answer, not evidence that payment is broken, so counting it would cut off a healthy dependency. A call that never answers produces no outcome until something stops waiting for it; with the timeout outside, the breaker would never see that call fail, and it would keep letting calls through to a company that has gone silent.</p></details>
+<details><summary>Recommendations take 1.8 seconds under a 2-second timeout, so nothing fails. Why does payment get slow anyway, and what does a bulkhead do about it?</summary><p>Successful calls still hold threads. At 100 checkouts a second the slow suggestion calls hold about 180 of a shared 200-thread pool, so payment and inventory queue behind optional work even though no error is reported, and a breaker that counts failures stays closed. A bulkhead gives recommendations their own pool of 20 with a 50 ms wait, turning the excess away at once and leaving room for payment and inventory.</p></details>
+<details><summary>Why alert on the age of the oldest unsent outbox row and the depth of the dead-letter queue, rather than on the relay and the workers being up?</summary><p>Those measure lost work whether or not any process is healthy. A relay can be running while its rows never leave, and workers can be alive while messages pile up in a dead-letter queue nobody reads. A process being up is a cause; the age and the depth are symptoms, which is what pages should follow, together with what customers feel, such as the payment breaker being open.</p></details>
+
+<h2 id="sources">Sources and further reading</h2>
+<ol>
+  <li>Cloud X Berry, <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI">System Design Architecture Patterns Full Course in 2 Hours</a>, 2026. This chapter follows module 4, 1:13:14 to 1:38:07.</li>
+  <li>Michael T. Nygard, <a href="https://www.goodreads.com/book/show/7103725-release-it">Release It!</a>, 2nd edition, 2018. The source of the circuit breaker and bulkhead patterns in software.</li>
+  <li>Google, <a href="https://sre.google/sre-book/handling-overload/">Site Reliability Engineering, Handling Overload</a>. Why retries amplify overload and how to shed work deliberately.</li>
+  <li>Marc Brooker, <a href="https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/">Timeouts, retries, and backoff with jitter</a>, Amazon Builders’ Library. How Amazon sets timeouts, caps retries and adds jitter.</li>
+  <li>OpenTelemetry, <a href="https://opentelemetry.io/docs/concepts/signals/">Signals, traces and context propagation</a>. The standard the shop’s small in-process tracer imitates.</li>
+  <li>Mozilla, <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Retry-After">Retry-After response header</a>. The instruction the retry policy in step 18 follows.</li>
+</ol>
