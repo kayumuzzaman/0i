@@ -46,8 +46,14 @@ const ok = await runOneOrder("ok", 108);
 assert.equal(ok.final.status, "confirmed");
 assert.equal(ok.final.payment, "captured");
 assert.equal(ok.final.order, ok.order, "My orders reads the order from the read model");
+// A single order or a single charge does not on its own prove a retry happened: both would also be
+// one if the retry never reached the shop. Pin the two retry steps as well as their results.
 assert.equal(ok.facts.orders, 1, "the phone's retry with the same key makes no second order");
+assert.ok(ok.steps.some((s) => s.component === "orders" && s.pattern === "idempotency key" && s.detail.startsWith("The retry carries key")),
+  "the phone's retry reaches the key check");
 assert.equal(ok.facts.charges, 1, "the payment retry with the same key holds the card once");
+assert.ok(ok.steps.some((s) => s.component === "orders" && s.pattern === "retry with backoff and jitter" && s.detail.includes("k-ana-1:authorize")),
+  "the card-hold retry sends the same key");
 assert.equal(ok.facts.captures, 1);
 assert.equal(ok.facts.deliveries, 1);
 assert.ok(ok.logs.length >= 10);
@@ -58,16 +64,20 @@ const components = new Set(ok.steps.map((s) => s.component));
 assert.ok(ok.steps.every((s, i) => i === 0 || ok.steps[i - 1]!.at <= s.at), "steps are in time order");
 assert.ok(ok.signals.gateway_429_total! > 0, "the scraper meets the token bucket");
 assert.equal(ok.signals.dlq_depth, 1, "the broken message waits in the dead-letter queue");
-assert.ok(ok.signals.retries_total! >= 1, "the lost payment reply is retried");
+assert.equal(ok.signals.retries_total, 1, "the lost payment reply is retried once");
 assert.equal(ok.signals.fallbacks_total, 1, "the confirmation page drops recommendations");
 assert.equal(ok.signals.breaker_state, 0, "the payment breaker stays closed");
-assert.ok(ok.signals.duplicates_rejected_total! >= 1, "the phone's retry is answered from the key");
+// The total counts the phone's retry as well as the relay's duplicate at email and at inventory.
+// Asserting only that it is positive would still pass if the phone's retry were never deduped.
+assert.equal(ok.signals.duplicates_rejected_total, 3, "the phone, email and inventory each turn away a duplicate");
 assert.equal(ok.facts.productPageReads, 1, "twenty shoppers at once cost one database read");
 assert.equal(ok.emails.at(-1)?.template, "order-confirmed");
 console.log(`s28 ok: order ${ok.order} ${ok.final.status}, payment ${ok.final.payment}, ${ok.facts.orders} order and ${ok.facts.charges} card hold after ${ok.signals.timeouts_total} timeouts, each retried with the same key`);
 console.log(`s28 ok: ${ok.steps.length} steps, ${patterns.size} patterns, ${components.size} components, done at ${ok.doneAtMs} ms`);
 console.log(`s28 ok: ${ok.logs.length} log lines from ${new Set(ok.logs.map((l) => l.component)).size} components, ${new Set(ok.logs.map((l) => l.correlationId)).size} correlation id`);
 console.log(`s28 ok: product page for ${ok.facts.productPageViews} shoppers, ${ok.facts.productPageReads} database read, cached for ${ok.facts.productTtlSeconds} s`);
+assert.equal(ok.facts.dlqAttempts, 1, "the broken message is dead-lettered after one delivery");
+assert.equal(ok.facts.brokerHandlerErrors, 0, "no subscriber error is swallowed by the broker");
 console.log(`s28 ok: scraper ${ok.signals.gateway_429_total} of ${ok.facts.scraperRequests} requests refused with 429; broken message in the DLQ after ${ok.facts.dlqAttempts} delivery`);
 console.log(`s28 ok: stock of the Trail runner in size 42 from ${ok.facts.stockBefore} to ${ok.facts.stockAfter}; emails ${ok.emails.map((e) => e.template).join(", ")}`);
 const t = (component: string, pattern: string) => firstAt(ok, component, pattern);
@@ -89,9 +99,14 @@ assert.notEqual(failed.final.payment, "captured");
 // hold that was voided. The chapter shows this as the finding the walkthrough makes; keep it pinned.
 assert.equal(failed.final.payment, "authorized");
 assert.equal(failed.emails.at(-1)?.template, "order-canceled", "the customer's last email says canceled");
+assert.equal(failed.facts.brokerHandlerErrors, 0, "no compensation subscriber fails silently");
 assert.equal(failed.facts.captures, 0);
+// Zero deliveries and unchanged stock would also hold if the forward steps never ran. Pin the
+// reserve and book steps, so the compensations are known to undo work that happened.
 assert.equal(failed.facts.deliveries, 0, "the delivery was booked, then canceled");
+assert.ok(failed.steps.some((s) => s.component === "shipping" && s.pattern === "saga"), "a delivery was booked before the capture failed");
 assert.equal(failed.facts.stockAfter, failed.facts.stockBefore, "the reserved pair is back");
+assert.ok(failed.steps.some((s) => s.component === "inventory" && s.pattern === "saga"), "the pair was reserved before it was released");
 assert.equal(new Set(failed.logs.map((l) => l.correlationId)).size, 1);
 const compensations = failed.steps.filter((s) => s.pattern === "compensating step").map((s) => s.component);
 assert.deepEqual(compensations, ["payment", "shipping", "inventory", "orders"]);

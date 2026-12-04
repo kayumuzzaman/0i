@@ -85,6 +85,7 @@ export interface Walkthrough {
     productTtlSeconds: number;
     scraperRequests: number;
     dlqAttempts: number;
+    brokerHandlerErrors: number;
   };
   doneAtMs: number; // when the order reached its final status
 }
@@ -560,18 +561,22 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
   sim.at(TAP_AT_MS + 500, () => queues.inventory.send({ id: "old-app-1", type: "OrderPlaced", product: "p99" }));
 
   // --- the timeline: shoppers open the page, a scraper hits the limit, Ana taps, Ana opens My orders
+  let shopperViews = 0;
+  let scraperAnswers = 0;
   sim.at(0, async () => {
     const views = await Promise.all(Array.from({ length: SHOPPERS }, () => productPage()));
+    shopperViews = views.length; // what the run actually served, not the configured crowd
     const view = views[0]!;
     note("catalog", "cache-aside", `The ${view.name} page: ${dollars(view.priceCents)}, ${view.available} pairs across sizes. A miss reads the database once and leaves a copy in the cache.`);
-    note("catalog", "request coalescing", `${SHOPPERS} shoppers open the page in the same moment and share one load, so the database is read ${cache.databaseReads()} time.`);
+    note("catalog", "request coalescing", `${shopperViews} shoppers open the page in the same moment and share one load, so the database is read ${cache.databaseReads()} time.`);
     note("catalog", "TTL jitter", `The copy lives 1 hour plus a random ${Math.round((ttlMs - VIDEO_NUMBERS.productTtlMs) / 1000)} s, so products loaded together do not all expire in the same second.`);
   });
   sim.at(500, async () => {
     const answers = await Promise.all(Array.from({ length: SCRAPER_REQUESTS }, () =>
       edge({ path: `/products/${TRAIL_RUNNER}`, headers: { authorization: `Bearer ${SCRAPER_TOKEN}` } })));
+    scraperAnswers = answers.length; // what the gateway actually answered
     const refused = answers.filter((a) => a.status === 429);
-    note("gateway", "rate limiting (token bucket)", `A scraper sends ${SCRAPER_REQUESTS} requests at once. The bucket of ${VIDEO_NUMBERS.bucketSize} lets ${answers.length - refused.length} through and answers ${refused.length} with 429 and Retry-After ${refused[0]?.headers["retry-after"]}.`);
+    note("gateway", "rate limiting (token bucket)", `A scraper sends ${scraperAnswers} requests at once. The bucket of ${VIDEO_NUMBERS.bucketSize} lets ${answers.length - refused.length} through and answers ${refused.length} with 429 and Retry-After ${refused[0]?.headers["retry-after"]}.`);
   });
 
   const ANA_ID = correlationId("cid-ana-1");
@@ -644,11 +649,12 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
       deliveries: warehouse.deliveries(order),
       stockBefore,
       stockAfter: stockOf(),
-      productPageViews: SHOPPERS,
+      productPageViews: shopperViews,
       productPageReads: cache.databaseReads(),
       productTtlSeconds: Math.round(ttlMs / 1000),
-      scraperRequests: SCRAPER_REQUESTS,
+      scraperRequests: scraperAnswers,
       dlqAttempts: dlq.entries[0]?.attempts ?? 0,
+      brokerHandlerErrors: broker.handlerErrors,
     },
     doneAtMs: settledAt,
   };
