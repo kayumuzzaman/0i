@@ -4,7 +4,7 @@
   "updated": "2026-12-04" }
 -->
 <p>This part of the book follows the video course <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI">System Design Architecture Patterns Full Course in 2 Hours</a> by Cloud X Berry, step by step and in the video’s order. Each step meets a pattern the way a growing shop meets it: first the situation, then the obvious fix, then the way that fix breaks, and only then the pattern, what it costs and when to leave it out. The earlier parts of the book explain every pattern in depth, so each step here links to them instead of repeating them.</p>
-<p>Module 3 starts at <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=2854s">47:34</a> with a question the shop now has to answer. Saving an order is one thing; telling inventory, shipping and notifications about it is another. The order service from <x-ch to="course-one-application"></x-ch> owns its own database, and the events from <x-ch to="course-reaching-services"></x-ch> travel over a broker. A machine can die between the two. The six steps in this chapter are the video’s answers, in its order, and our shop, A’xoShop, meets each one with real transactions in <code>code/105-course-messages-arrive/</code>. The code simulates the broker, the outside companies and virtual time, so every run prints the same numbers. Read a step, then run its tests:</p>
+<p>Module 3 starts at <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=2854s">47:34</a> with a question the shop now has to answer. Saving an order is one thing; telling inventory, shipping and notifications about it is another. The order service from <x-ch to="course-one-application"></x-ch> owns its own database, and the events from <x-ch to="course-reaching-services"></x-ch> travel over a broker. A machine can die between the two. The six steps in this chapter are the video’s answers, in its order, and our shop, A’xoShop, meets each one in <code>code/105-course-messages-arrive/</code>, with real SQLite transactions in steps 11, 12 and 15. The code simulates the broker, the outside companies and virtual time, so every run prints the same numbers. Read a step, then run its tests:</p>
 <pre data-lang="sh" data-title="Run the tests for this chapter">cd projects/system-design/code
 sh check.sh 105</pre>
 <p>Every step has the same eight parts, in this order: the situation, the simple version, how it breaks, the pattern, what it costs, when not to use it, where it lives in the shop, and the video timestamp with further reading. The first two steps are about one durable write; the next two about spreading work; the last two about making retries and replays safe.</p>
@@ -20,17 +20,14 @@ sh check.sh 105</pre>
     return;
   }
   saveRow(db, event);
-  if (crashAt === "between") {
-    // the process dies: anything held only in memory disappears
-    memory.length = 0;
-    throw new Error("crash between the two writes");
-  }</pre>
-<p><strong>How it breaks.</strong> The two orders of the writes fail in opposite ways. Saving first gives <code>s11 db-first, crash between: order rows 1, events 0, emails 0</code>. The order exists, but nobody hears about it: no pair is held, no email is sent, and the customer sees nothing happen. Publishing first gives <code>s11 publish-first, crash between: order rows 0, events 1, emails 1</code>. Now the shop sends a confirmation email for an order it never saved and reserves stock for an order that is not there. The third fix in the video keeps a retry buffer in memory; the test shows <code>s11 memory-retry, crash between: order rows 1, events 0, retries left in memory 0</code>, because a buffer in the process dies with the process. With no crash the same code works, and prints <code>s11 no crash: order rows 1, events 1, emails 1</code>, which is why this bug survives a sunny-day test. The video’s fourth idea, two-phase commit, is not a fix here: many brokers do not support it, it is slow, and it holds locks in both systems while it waits.</p>
+  if (order === "memory-retry") memory.push(event);
+  if (crashAt === "between") throw new Error("crash between the two writes");</pre>
+<p><strong>How it breaks.</strong> The two orders of the writes fail in opposite ways. Saving first gives <code>s11 db-first, crash between: order rows 1, events 0, emails 0</code>. The order exists, but nobody hears about it: no pair is held, no email is sent, and the customer sees nothing happen. Publishing first gives <code>s11 publish-first, crash between: order rows 0, events 1, emails 1</code>. Now the shop sends a confirmation email for an order it never saved and reserves stock for an order that is not there. The second fix in the video keeps a retry buffer in memory. The test saves the order, puts the event in the buffer and crashes before the broker call: <code>s11 memory-retry, crash between: order rows 1, events 0, retries in memory 1, after the process dies 0</code>. One retry is waiting in the buffer, and when the process dies it goes with the process. With no crash the same code works, and prints <code>s11 no crash: order rows 1, events 1, emails 1</code>, which is why this bug survives a sunny-day test. The video’s third idea, two-phase commit, is not a fix here: many brokers do not support it, it is slow, and it holds locks in both systems while it waits.</p>
 <p>The habit worth keeping from this step is to look for two writes in a row to two systems. Once they are there, the crash point is not a rare accident but a normal outcome, and no ordering of the two statements removes it. A transaction in one database covers that database only; there is no transaction that covers a database and a broker together, which <x-ref to="distributed-transactions#problem"></x-ref> names the dual-write problem and explains in detail, while <x-ref to="change-data-capture#dual-write"></x-ref> defines a dual write.</p>
 <p><strong>The pattern.</strong> The answer is not in this step; it arrives in step 12. What this step gives is the diagnosis: the event must become data in the same database as the order before any broker call, so that the two writes become one commit. That moves the broker call out of the customer’s request and into a relay that can restart after a crash. Until that exists, the shop has three bad choices and the test has printed each one.</p>
 <p><strong>What it costs.</strong> Two writes cost a second round trip even when nothing fails, and a place where the process can die. Swapping the writes only chooses which wrong result the customer sees. A memory retry buffer adds state that vanishes on restart, so it buys nothing at the moment it is needed. Two-phase commit costs coordinator calls, longer locks and broker support the shop does not have. The eventual fix has a bill of its own: another table, another process and duplicate events, which step 12 measures.</p>
 <p><strong>When not to use it.</strong> There is no dual write to fix when both facts live in one database and one transaction saves them. A cache entry that can be built again from the database is also a case where losing the second write is harmless, so a best-effort publish is enough. The mistake to avoid is treating a best-effort write as durable when the shop would notice its absence.</p>
-<p><strong>Where it lives in the shop.</strong> <code>s11-dual-write.ts</code> holds <code>placeOrderDualWrite</code>, with <code>orderTables</code>, <code>orderRows</code> and <code>pendingMemoryRetries</code>. The <code>s11</code> section of <code>test105.ts</code> runs all four cases.</p>
+<p><strong>Where it lives in the shop.</strong> <code>s11-dual-write.ts</code> holds <code>placeOrderDualWrite</code>, with <code>orderTables</code>, <code>orderRows</code> and <code>pendingMemoryRetries</code>, plus <code>simulateProcessDeath</code>, which empties the retry buffer as a crash would. The <code>s11</code> section of <code>test105.ts</code> runs all four cases.</p>
 <p><strong>Video and further reading.</strong> <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=2911s">Step 11 in the video, at 48:31</a>. <x-ref to="distributed-transactions#problem"></x-ref> and <x-ref to="change-data-capture#dual-write"></x-ref> cover the same failure at length.</p>
 
 <h2 id="step-12-outbox">Step 12: The transactional outbox</h2>
@@ -85,17 +82,17 @@ sh check.sh 105</pre>
 <text class="ts mid" x="190" y="54">place order</text>
 </g>
 <g data-s="2">
-<path class="e store" d="M301 90L359 90"/>
-<path class="e store" d="M301 160L359 160"/>
-<text class="ts mid" x="400" y="68">one transaction</text>
+<path class="e store" d="M81 97H239"/>
+<path class="e store" d="M81 167H239"/>
+<text class="ts mid" x="160" y="82">one transaction</text>
 </g>
 <g data-s="3">
 <text class="ts mid" x="190" y="124">commit, then crash</text>
 <text class="ts mid" x="190" y="142">both rows stay</text>
 </g>
 <g data-s="4">
-<path class="e uses" d="M301 170H499"/>
-<text class="ts mid" x="400" y="212">read unsent row</text>
+<path class="e uses" d="M361 170H499"/>
+<text class="ts mid" x="430" y="164">read unsent row</text>
 </g>
 <g data-s="5">
 <path class="e sig" d="M501 105H664"/>
@@ -170,10 +167,7 @@ sh check.sh 105</pre>
 <h2 id="step-14-competing-consumers">Step 14: Competing consumers</h2>
 <p><strong>The situation.</strong> One inventory worker takes an order off the queue and reserves it before taking the next. This step’s test times how long that takes for 100 messages. The rate of one order every 60 ms, about 1,000 a minute, and the roughly 5,000 orders waiting belong to step 13’s model of the sale, not to this timing test. The video puts five inventory workers on the queue. Unlike pub/sub, each message in a consumer group goes to one worker, not to all of them, so the shop can add workers without doubling the work.</p>
 <p><strong>The simple version.</strong> Keep one worker and let the queue drain at its single pace. The test sends 100 messages to a queue and times the drain, first with one worker and then with five. A taken message is hidden until its worker acknowledges it, so another worker cannot see it in the meantime:</p>
-<pre data-lang="ts" data-title="s14-competing-consumers.ts: hide a taken message until it is acknowledged">    const locked = new Set(this.#entries.filter((e) => e.state === "hidden" && e.group !== undefined).map((e) => e.group));
-    const entry = this.#entries.find((e) => e.state === "ready" && (e.group === undefined || !locked.has(e.group)));
-    if (!entry) return null;
-    entry.state = "hidden";
+<pre data-lang="ts" data-title="s14-competing-consumers.ts: hide a taken message until it is acknowledged">    entry.state = "hidden";
     entry.token = ++this.#token;
     entry.deliveries += 1;
     const token = entry.token;
@@ -190,8 +184,7 @@ sh check.sh 105</pre>
     const locked = new Set(this.#entries.filter((e) => e.state === "hidden" && e.group !== undefined).map((e) => e.group));
     const entry = this.#entries.find((e) => e.state === "ready" && (e.group === undefined || !locked.has(e.group)));
     if (!entry) return null;
-    entry.state = "hidden";
-    entry.token = ++this.#token;</pre>
+    // …</pre>
 <p>With the key set to the order, the test prints <code>s14 five workers grouped by order: 0 orders released stock before reserving it</code>. Autoscaling follows queue depth, with a cap: <code>s14 autoscale by depth: peak 3 workers, cap 3, 0 messages lost</code>. The cap matters because fifty workers could overload the inventory database even while the queue depth looks healthy.</p>
 
 <p>The figure shows the two races the group key and the visibility timer answer: a cancel reaching inventory before its place, and a hidden message returning to the queue when a worker does not acknowledge it.</p>
@@ -217,8 +210,8 @@ sh check.sh 105</pre>
 <text class="ts mid" x="620" y="128">reserve, release</text>
 <text class="ts mid" x="620" y="146">one pair per order</text>
 <g data-s="1">
-<path class="e sig" d="M171 110H289"/>
-<text class="ts mid" x="230" y="104">placed o1</text>
+<path class="e sig" d="M171 100L289 58"/>
+<text class="ts mid" x="225" y="62">placed o1</text>
 </g>
 <g data-s="2">
 <path class="e sig" d="M171 132L289 116"/>
@@ -229,12 +222,12 @@ sh check.sh 105</pre>
 <text class="ts mid" x="475" y="112">release first</text>
 </g>
 <g data-s="4">
-<text class="ts end" x="536" y="204">reserve runs after release</text>
+<text class="ts mid" x="475" y="144">reserve comes last</text>
 </g>
 <g data-s="5">
 <rect class="n ghost" x="20" y="208" width="260" height="30" rx="6"/>
 <text class="ts mid" x="150" y="227">group key = order, cancel waits</text>
-<path class="e uses" d="M281 224H539"/>
+<path class="e uses" d="M281 224H620V161"/>
 </g>
 <g data-s="6">
 <rect class="n ghost" x="290" y="252" width="260" height="30" rx="6"/>
@@ -280,14 +273,20 @@ sh check.sh 105</pre>
 
   db.prepare("INSERT INTO idem_keys VALUES (?, 'in-progress', NULL, ?)").run(key, opts.nowMs ?? 0);
   await opts.interleave?.();
-  const result = await core.placeOrder(req, { correlationId: correlationId(`idem-${key}`), idempotencyKey: key });
+  let result: PlaceOrderResult;
+  try {
+    result = await core.placeOrder(req, { correlationId: correlationId(`idem-${key}`), idempotencyKey: key });
+  } catch (e) {
+    db.prepare("DELETE FROM idem_keys WHERE key = ?").run(key); // a thrown error is not cached either
+    throw e;
+  }
   if (result.status === "rejected") {
     db.prepare("DELETE FROM idem_keys WHERE key = ?").run(key); // errors are not cached
   } else {
     db.prepare("UPDATE idem_keys SET status = 'done', response = ? WHERE key = ?")
       .run(JSON.stringify(result), key);
   }</pre>
-<p>In the test the keyed retry prints <code>s15 with key: 1 order, 1 charge, same body {"status":"received","order":"o-0001","totalCents":9000}</code>, so the second call gets the same response body as the first. A retry during the first attempt prints <code>s15 retry while in progress: still-processing, first attempt then received</code>. A failed result is not stored, so <code>s15 failed result not stored: first rejected, retry received, 1 order</code>. Keys are removed on a schedule: <code>s15 keys older than 24 h removed: 1 of 2</code>.</p>
+<p>In the test the phone retries both calls with the same keys and prints <code>s15 with key, both calls retried: 1 order, 1 charge, same body {"status":"received","order":"o-0001","totalCents":9000}</code>, so the second order call gets the same response body as the first and the retried payment call is not charged again. For contrast, the same retry under a fresh payment key prints <code>s15 same retry under a fresh payment key: 2 charges</code>. A retry during the first attempt prints <code>s15 retry while in progress: still-processing, first attempt then received</code>. A failed result is not stored, so <code>s15 failed result not stored: first rejected, retry received, 1 order</code>, and neither is a thrown error: <code>s15 thrown error not stored: first call threw, retry received, 1 order</code>. Keys are removed on a schedule: <code>s15 keys older than 24 h removed: 1 of 2</code>.</p>
 <p>For consumers, write a processed-event-ID row in the same transaction as the work, with a unique constraint on the pair of consumer and event. The claim fails for a second delivery, so its handler never runs:</p>
 <pre data-lang="ts" data-title="s15-idempotency.ts: claim the event ID with the work in one transaction">  db.exec("BEGIN");
   try {
@@ -301,7 +300,7 @@ sh check.sh 105</pre>
     if (e instanceof Error && /UNIQUE|constraint/i.test(e.message)) return false;
     throw e;
   }</pre>
-<p>The test prints <code>s15 unique (consumer, event) row: handled 1 time, second delivery skipped</code>. Some key-value stores offer the same behavior as set if missing. The shape of the work matters too: “set status to shipped” is naturally idempotent, while “take two pairs out of stock” is not, and the shop sends its own key to the payment company as well as reading the reply. <x-ref to="idempotency-and-delivery#keys"></x-ref> and <x-ref to="idempotency-and-delivery#consumers"></x-ref> cover both halves.</p>
+<p>The test prints <code>s15 unique (consumer, event) row: handled 1 time, second delivery skipped</code>. The test delivers the second copy after the first has committed. On a real database each worker has its own connection, so a concurrent second claim waits for the first transaction and then fails on the unique key. The single simulated connection cannot interleave two transactions, so the interleaved race is shown only for the broken version. Some key-value stores offer the same behavior as set if missing. The shape of the work matters too: “set status to shipped” is naturally idempotent, while “take two pairs out of stock” is not, and the shop sends its own key to the payment company as well as reading the reply. <x-ref to="idempotency-and-delivery#keys"></x-ref> and <x-ref to="idempotency-and-delivery#consumers"></x-ref> cover both halves.</p>
 <p><strong>What it costs.</strong> A table of keys and response bodies, a retention job, and the rule that a key means one intended action: reusing a key for a different basket returns the first response. A client that sees “still-processing” has to try again later, so the shop needs a retry policy as well. Storing responses for a day costs space, and dropping them too early lets a late retry make a second order. The unique row adds a write to every consumer transaction. None of this gives exactly-once side effects by itself; it gives a safe answer to a repeated request.</p>
 <p><strong>When not to use it.</strong> When the operation is naturally idempotent, such as setting a status to a fixed value, the key adds a table without changing the result. When the client cannot produce one stable key per action, the server cannot tell a retry from a new order. When the shop does not want to keep response bodies for a day, another deduplication scheme is needed. And do not rely on a broker’s exactly-once feature to cover the database and the email sender.</p>
 <p><strong>Where it lives in the shop.</strong> <code>s15-idempotency.ts</code> holds <code>placeOrderIdempotent</code>, <code>consumeOnce</code>, <code>consumeCheckThenInsert</code>, <code>deleteKeysOlderThan</code> and the <code>idempotencyTables</code> schema. The <code>s15</code> section of <code>test105.ts</code> runs every case above.</p>
@@ -318,11 +317,13 @@ sh check.sh 105</pre>
         else queue.requeue(m); // stay in front of the messages behind it
         if (backoff > 0) await opts.sim.sleep(backoff);
       }</pre>
-<p><strong>How it breaks.</strong> The test prints <code>s16 no cap: 12 retries of p99 delayed the next order by 12000 ms</code>. Twelve attempts at a broken product ID cost the healthy order behind it twelve seconds, and with no cap that wait has no end. Dropping the message quietly is not an answer either: it is a real order with a broken field, and the customer would never hear what happened. The same-order messages from step 14 wait behind it too.</p>
+<p><strong>How it breaks.</strong> The test prints <code>s16 no cap: 12 retries of p99 delayed the next order by 12000 ms</code>. The 12 is where the demonstration stops, not a number from the shop: the test sets <code>maxLoops: 13</code> and defers the message after 12 retries so that it can print the delay. Each retry costs a one-second backoff, so the healthy order behind it waited 12,000 ms, and with no cap that wait has no end. Dropping the message quietly is not an answer either: it is a real order with a broken field, and the customer would never hear what happened. The same-order messages from step 14 wait behind it too.</p>
 <p><strong>The pattern.</strong> Cap deliveries at about five. On the last failure, move the message to a dead-letter queue with its error, attempt count and time, and let the other messages through. A depth that goes from zero to one raises an alert, because the DLQ is an inbox for a person, not a place to forget things:</p>
-<pre data-lang="ts" data-title="s16-dlq.ts: a dead-letter queue with an alert on its depth">export const MAIN_QUEUE_RETENTION_DAYS = 1;
-export const DLQ_RETENTION_DAYS = 7;
-export const PROCESSED_ID_RETENTION_DAYS = 14;</pre>
+<pre data-lang="ts" data-title="s16-dlq.ts: past the cap, move the message to the dead-letter queue and alert">      if (nonRetryable || n >= opts.maxDeliveries) {
+        const before = opts.dlq.depth();
+        opts.dlq.entries.push({ message: m, error: e instanceof Error ? e.message : String(e), attempts: n, at: opts.sim.now() });
+        deadLettered += 1;
+        if (before === 0) opts.onAlert?.(opts.dlq.depth());</pre>
 <p>In the test the capped run prints <code>s16 cap 5: p99 moved to the DLQ after 5 deliveries with its error, next order processed at 4000 ms</code> and <code>s16 alert: dlq depth 0 to 1 raised 1 alert</code>. Not every failure deserves the same number of tries. A broken ID will fail again on the next attempt, so it can go to the DLQ on the first failure, while a timeout deserves retries: <code>s16 non-retryable broken ID: 1 delivery then DLQ; timeout: 1 retry then processed</code>. Put the DLQ depth on the dashboard beside the main queue.</p>
 <p>The inbox needs a person to work it. Fix the data and replay, fix the bug and replay everything it broke, or discard with a written reason. Replay is a person’s action, not an automatic retry, and it flags work when a newer event of the same type for the same order was already handled:</p>
 <pre data-lang="ts" data-title="s16-dlq.ts: replay flags stale work instead of applying it">  for (const entry of [...dlq.entries]) {
@@ -339,7 +340,7 @@ export const PROCESSED_ID_RETENTION_DAYS = 14;</pre>
     applied += 1;
   }</pre>
 <p>The code keys on the order and the event type, so a newer <code>OrderCanceled</code> does not flag an older <code>OrderPlaced</code>. A real shop would key on the order and a version number, so any newer event for that order is caught.</p>
-<p>After the product data is fixed, <code>s16 replay after fixing the data: applied 1, dlq depth 0, product p07</code>. The retention rule is printed as <code>s16 retention: processed IDs 14 d > DLQ 7 d > main queue 1 d</code>: keep processed IDs longer than the DLQ keeps messages, or a replay cannot tell stale work from new work. And when a newer event of the same type has already been handled, <code>s16 replay when a newer event for the order was processed: flagged 1, applied 0</code>, so the replay raises a flag instead of undoing the newer decision. <x-ref to="message-queues#failures"></x-ref> and <x-ref to="idempotency-and-delivery#versions"></x-ref> cover the surrounding failure handling.</p>
+<p>After the product data is fixed, <code>s16 replay after fixing the data: applied 1, dlq depth 0, product p07</code>. The retention rule is printed as <code>s16 retention: processed IDs 14 d > DLQ 7 d > main queue 1 d</code>. These are three constants in the file that the test compares and prints; nothing in the code uses them. Treat the order as a rule of thumb: keep processed IDs longer than the DLQ keeps messages, so that a replay can still tell stale work from new work. And when a newer event of the same type has already been handled, <code>s16 replay when a newer event of the same type for the order was processed: flagged 1, applied 0</code>, so the replay raises a flag instead of undoing the newer decision. <x-ref to="message-queues#failures"></x-ref> and <x-ref to="idempotency-and-delivery#versions"></x-ref> cover the surrounding failure handling.</p>
 <p><strong>What it costs.</strong> A DLQ needs an owner, a dashboard, an alert and a retention policy; a queue nobody reads is a graveyard. Replaying is manual and must check order, or it can undo a later change to the same order. Keeping messages for seven days and processed IDs for fourteen costs storage. A depth alert can fire often during a bad deploy, so the team needs a runbook for what to do when it fires. A bad message still delayed the ones behind it until the cap was reached; the DLQ bounds the delay, it does not remove it.</p>
 <p><strong>When not to use it.</strong> When losing a message is harmless, such as a metric that is sampled again, dropping it is cheaper than operating an inbox. When nobody will read the DLQ, adding one only hides failures. When the error is a short outage that a retry with backoff will fix, use retries first; <x-ch to="course-when-services-fail"></x-ch> covers that. And when the queue has no retention policy, a DLQ that grows forever will cost more than the messages are worth.</p>
 <p><strong>Where it lives in the shop.</strong> <code>s16-dlq.ts</code> holds <code>consumeWithDlq</code>, <code>replay</code>, <code>Dlq</code>, <code>FifoQueue</code>, <code>NonRetryableError</code> and the three retention constants. The <code>s16</code> section of <code>test105.ts</code> covers the uncapped delay, the cap, the alert, error kinds, replay, retention and the stale-event flag.</p>
@@ -349,8 +350,8 @@ export const PROCESSED_ID_RETENTION_DAYS = 14;</pre>
 <p>The video closes its third module with a <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=4260s">recap at 1:11:00</a>. In the shop, the bill so far reads:</p>
 <ul>
   <li>One extra table and a relay, in exchange for an order and its event committing together. The relay publishes at least once, so every consumer must tolerate a duplicate.</li>
-  <li>A queue that accepted all 10,000 sale orders with 0 rejections and a peak depth of 5,001, but needed 600000 ms to drain and a dashboard to watch that depth.</li>
-  <li>Five workers that cut the drain of 100 messages from 1000 ms to 200 ms, with acknowledgments, a visibility timeout, a group key per order and a cap on the worker count.</li>
+  <li>A queue that accepted all 10,000 sale orders with 0 rejections and a peak depth of 5,001, but needed 600,000 ms (ten minutes) to drain and a dashboard to watch that depth.</li>
+  <li>Five workers that cut the drain of 100 messages from 1,000 ms to 200 ms, with acknowledgments, a visibility timeout, a group key per order and a cap on the worker count.</li>
   <li>A key table and a processed-event table, with a “still-processing” answer, a retention job and a unique constraint, so a lost reply does not become a second order or a second charge.</li>
   <li>A dead-letter queue with a seven-day memory and a fourteen-day memory of processed IDs, plus a person who must read it, fix the data and replay with a check for newer events.</li>
 </ul>
@@ -362,8 +363,8 @@ sh check.sh 105</pre>
 <details><summary>In step 11, swapping the writes turns an order with no email into an email with no order. Why does no ordering of two writes to two systems fix this?</summary><p>Because the crash can land between any two statements, and only one of the systems has a transaction that covers both writes. Saving first loses the event; publishing first sends an email for an order that was never saved. A retry buffer in memory dies with the process, and two-phase commit is slow, holds locks and is not supported by many brokers. The event has to become data in the order database before any broker call, which is the outbox in step 12.</p></details>
 <details><summary>The outbox publishes an event twice when the relay crashes after publishing but before marking the row sent. Why accept that instead of trying to make it exactly once?</summary><p>The publish and the mark are two writes to two systems, so the same gap returns. Removing it would need a shared transaction between the database and the broker, which is the two-phase commit the video rules out. At-least-once delivery with a unique processed-event row in the consumer gives the same outward result without holding locks across systems. The duplicate is the price of not losing the event.</p></details>
 <details><summary>Five workers drain the queue more than four times faster than one, yet they can release stock before it is reserved. What two mechanisms cause that, and what stops each?</summary><p>Five workers take different messages at once, so OrderCanceled for an order can overtake OrderPlaced for the same order; a group key set to the order locks the group while one of its messages is in flight. A worker that is slow past its visibility timeout has its hidden message returned and processed again; idempotency keys and a processed-event row with a unique constraint make that duplicate harmless.</p></details>
-<details><summary>A phone loses the reply to Place Order and the app retries. Name the three places where the shop must stop that retry from creating a second effect.</summary><p>The caller sends one Idempotency-Key per intended action, so the order service returns the stored response instead of placing a second order. The shop sends its own key to the payment company, so the card is charged once. The consumer writes a processed-event ID in the same transaction as its work, with a unique constraint, so a redelivered event is handled once.</p></details>
-<details><summary>An old app sends a broken product ID. Why is a dead-letter queue with a person reading it better than either unlimited retries or dropping the message?</summary><p>Unlimited retries keep the poison message at the head and delay the real orders behind it, as the twelve retries and 12000 ms delay show. Dropping it silently loses a real order. A cap of five moves the message with its error and attempt count to a queue that raises an alert, where a person can fix the data and replay it after checking that no newer event of the same type for the order was applied.</p></details>
+<details><summary>A phone loses the reply to Place Order and the app retries. Name the three places where the shop must stop that retry from creating a second effect.</summary><p>The caller sends one Idempotency-Key per intended action, so the order service returns the stored response instead of placing a second order. The shop sends its own key to the payment company, so the card is charged once; the test counts one charge under the same key and two under a fresh one. The consumer writes a processed-event ID in the same transaction as its work, with a unique constraint, so a redelivered event is handled once.</p></details>
+<details><summary>An old app sends a broken product ID. Why is a dead-letter queue with a person reading it better than either unlimited retries or dropping the message?</summary><p>Unlimited retries keep the poison message at the head and delay the real orders behind it, as the demonstration’s twelve retries and 12,000 ms delay show. Dropping it silently loses a real order. A cap of five moves the message with its error and attempt count to a queue that raises an alert, where a person can fix the data and replay it after checking that no newer event of the same type for the order was applied.</p></details>
 
 <h2 id="sources">Sources and further reading</h2>
 <ol>
@@ -371,5 +372,5 @@ sh check.sh 105</pre>
   <li>PostgreSQL documentation, <a href="https://www.postgresql.org/docs/current/wal-intro.html">Write-Ahead Logging</a>. The log a change data capture relay tails instead of polling an outbox table.</li>
   <li>Debezium documentation, <a href="https://debezium.io/documentation/reference/stable/">Debezium</a>. A tool for reading database changes and publishing them as events.</li>
   <li>Node.js documentation, <a href="https://nodejs.org/api/sqlite.html">SQLite</a>. The built-in database the shop uses for its transactions, outbox rows and unique constraints.</li>
-  <li>Amazon Web Services documentation, <a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html">Dead-letter queues</a>. The pattern of moving messages a consumer cannot process to a separate queue for inspection.</li>
+  <li>Amazon Web Services documentation, <a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html">Using dead-letter queues in Amazon SQS</a>. The pattern of moving messages a consumer cannot process to a separate queue for inspection.</li>
 </ol>

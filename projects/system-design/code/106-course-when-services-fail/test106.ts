@@ -29,23 +29,25 @@ const fmt = (n: number) => n.toLocaleString("en-US");
 
   const starved = await checkout("no-timeout", 17);
   assert.equal(starved.threadsBusyAt10s, VIDEO_NUMBERS.threads);
-  assert.ok(starved.orderHistoryServed < views); // order history fails, though it never calls payment
+  assert.equal(starved.orderHistoryServed, 100); // order history fails, though it never calls payment
+  assert.equal(starved.checkoutsFailed, 200);
   assert.equal(starved.chargedButTimedOut, 0);
   console.log(`s17 no timeout: ${starved.threadsBusyAt10s} of ${VIDEO_NUMBERS.threads} threads busy at 10 s; order history served ${starved.orderHistoryServed} of ${views}; checkouts failed ${starved.checkoutsFailed} of ${checkouts}; charged but timed out ${starved.chargedButTimedOut}`);
 
   const quick = await checkout("timeout", 17);
-  assert.ok(quick.threadsBusyAt10s < VIDEO_NUMBERS.threads / 2);
+  assert.equal(quick.threadsBusyAt10s, 40);
   assert.equal(quick.orderHistoryServed, views);
   assert.equal(quick.checkoutsFailed, checkouts); // payment still takes 30 s, so every hold times out
-  assert.ok(quick.chargedButTimedOut > 0); // a timed-out call may still have worked
+  assert.equal(quick.chargedButTimedOut, 400); // a timed-out call may still have worked
   console.log(`s17 2 s timeout: ${quick.threadsBusyAt10s} of ${VIDEO_NUMBERS.threads} threads busy at 10 s; order history served ${quick.orderHistoryServed} of ${views}; checkouts failed ${quick.checkoutsFailed} of ${checkouts}; charged but timed out ${quick.chargedButTimedOut}`);
 
   const budget = await checkout("deadline", 17);
-  assert.ok(budget.threadsBusyAt10s < VIDEO_NUMBERS.threads / 2);
+  assert.equal(budget.threadsBusyAt10s, 40);
   assert.equal(budget.orderHistoryServed, views);
   assert.equal(budget.chargedButTimedOut, 0);
-  assert.equal(budget.chargesSkipped, checkouts); // the callee saw the budget was spent and did no work
-  console.log(`s17 deadline: ${budget.threadsBusyAt10s} of ${VIDEO_NUMBERS.threads} threads busy at 10 s; order history served ${budget.orderHistoryServed} of ${views}; charged but timed out ${budget.chargedButTimedOut}; charges skipped by the payment company ${budget.chargesSkipped}`);
+  assert.equal(budget.chargesSkipped, 400); // the callee saw the budget was spent and did no work
+  assert.equal(budget.chargesSkipped, checkouts);
+  console.log(`s17 deadline: ${budget.threadsBusyAt10s} of ${VIDEO_NUMBERS.threads} threads busy at 10 s; order history served ${budget.orderHistoryServed} of ${views}; charged but timed out ${budget.chargedButTimedOut}; charges skipped by the callee ${budget.chargesSkipped}`);
 }
 
 // --- s18: retries, backoff and jitter
@@ -53,8 +55,9 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   const immediate = await outage("immediate", 18);
   const backoff = await outage("backoff", 18);
   const jitter = await outage("backoff-jitter", 18);
-  assert.ok(immediate.peakCallsPerSec > jitter.peakCallsPerSec * 3);
-  assert.ok(backoff.peakCallsPerSec > jitter.peakCallsPerSec * 3);
+  assert.equal(immediate.peakCallsPerSec, 3_000_000);
+  assert.equal(backoff.peakCallsPerSec, 1_000_000);
+  assert.equal(jitter.peakCallsPerSec, 6000);
   console.log(`s18 peak retry rate: immediate ${fmt(immediate.peakCallsPerSec)} per second, backoff ${fmt(backoff.peakCallsPerSec)}, backoff with jitter ${fmt(jitter.peakCallsPerSec)}`);
 
   assert.equal(shouldRetry(new HttpError(503, "unavailable")), true);
@@ -108,13 +111,19 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   const without = await paymentDown("no-breaker", 19);
   assert.equal(without.failed, without.checkouts);
   assert.equal(without.callsToPayment, without.checkouts * PAYMENT_POLICY.attempts);
-  assert.ok(without.maxWaitMs > 8500 && without.maxWaitMs <= worstCaseMs()); // the whole 9 s policy, then failure
+  assert.equal(without.checkouts, 12_000);
+  assert.equal(without.meanWaitMs, 7500);
+  assert.equal(without.maxWaitMs, 8980); // the whole 9 s policy, then failure
+  assert.ok(without.maxWaitMs <= worstCaseMs());
+  assert.equal(without.peakCheckoutsWaiting, 161);
   console.log(`s19 payment down for 10 minutes, no breaker: ${fmt(without.failed)} of ${fmt(without.checkouts)} checkouts failed after ${fmt(without.meanWaitMs)} ms on average (longest ${fmt(without.maxWaitMs)} ms); ${fmt(without.callsToPayment)} calls to payment; ${without.peakCheckoutsWaiting} checkouts waiting at once`);
 
   const withBreaker = await paymentDown("breaker", 19);
   assert.equal(withBreaker.failed, withBreaker.checkouts); // still failures: a fallback has to answer them
-  assert.ok(withBreaker.callsToPayment * 100 < without.callsToPayment);
-  assert.ok(withBreaker.meanWaitMs * 100 < without.meanWaitMs);
+  assert.equal(without.callsToPayment, 36_000);
+  assert.equal(withBreaker.callsToPayment, 124);
+  assert.equal(withBreaker.meanWaitMs, 26);
+  assert.equal(withBreaker.peakCheckoutsWaiting, 60);
   console.log(`s19 same outage with a breaker: ${fmt(withBreaker.failed)} of ${fmt(withBreaker.checkouts)} checkouts failed after ${fmt(withBreaker.meanWaitMs)} ms on average; ${fmt(withBreaker.callsToPayment)} calls to payment; ${withBreaker.peakCheckoutsWaiting} checkouts waiting at once`);
 
   const half = new CircuitBreaker();
@@ -122,6 +131,7 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   for (let i = 0; i < 10; i += 1) half.observe(halfSim, true);
   for (let i = 0; i < 10; i += 1) half.observe(halfSim, false);
   assert.equal(half.state(halfSim), "closed"); // exactly half is not more than half
+  console.log(`s19 10 of 20 failures: breaker ${half.state(halfSim)}, since the rule is more than half`);
 
   const sim = new Sim(20);
   const breaker = new CircuitBreaker();
@@ -169,18 +179,23 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   assert.equal(VIDEO_NUMBERS.peakCheckoutsPerSecond, 100);
   assert.equal(VIDEO_NUMBERS.slowRecommendationsMs, 1800);
   const shared = await page("shared-pool", 20);
-  assert.ok(shared.recsSlotsPeak >= 170 && shared.recsSlotsPeak <= VIDEO_NUMBERS.threads); // about 180 of 200
-  assert.ok(shared.paymentWaitsP99Ms > 2 * VIDEO_NUMBERS.normalPaymentMs); // payment queues behind suggestions
+  assert.equal(shared.recsSlotsPeak, 181); // about 180 of 200
+  assert.ok(shared.recsSlotsPeak <= VIDEO_NUMBERS.threads);
+  assert.equal(shared.paymentWaitsP99Ms, 960); // payment queues behind suggestions
   assert.equal(shared.recsRejected, 0);
   assert.equal(shared.breakerState, "closed"); // slow successes are not failures
+  assert.equal(shared.waitingAt5s, 74);
+  assert.equal(shared.waitingAt10s, 174);
+  console.log(`s20 shared pool queue: ${shared.waitingAt5s} callers waiting for a thread at 5 s, ${shared.waitingAt10s} at 10 s`);
   console.log(`s20 shared pool: recommendations held up to ${shared.recsSlotsPeak} of ${VIDEO_NUMBERS.threads} slots; payment p99 ${fmt(shared.paymentWaitsP99Ms)} ms; recommendations rejected ${shared.recsRejected}; breaker ${shared.breakerState}; checkouts completed ${fmt(shared.checkoutsCompleted)}`);
 
   const divided = await page("bulkheads", 20);
-  assert.ok(divided.recsRejected > 0);
-  assert.ok(divided.recsSlotsPeak <= VIDEO_NUMBERS.recommendationsPool);
-  assert.ok(divided.paymentWaitsP99Ms <= VIDEO_NUMBERS.normalPaymentMs + 50); // near its own latency
+  assert.equal(divided.recsRejected, 880);
+  assert.equal(divided.recsSlotsPeak, VIDEO_NUMBERS.recommendationsPool);
+  assert.equal(divided.paymentWaitsP99Ms, VIDEO_NUMBERS.normalPaymentMs); // its own latency, no queue
   assert.equal(divided.breakerState, "closed");
   assert.equal(divided.checkoutsCompleted, shared.checkoutsCompleted); // a rejected suggestion does not stop the order
+  assert.equal(divided.checkoutsCompleted, 1000);
   console.log(`s20 bulkheads: recommendations held up to ${divided.recsSlotsPeak} of ${VIDEO_NUMBERS.threads} slots; payment p99 ${fmt(divided.paymentWaitsP99Ms)} ms; recommendations rejected ${divided.recsRejected}; breaker ${divided.breakerState}; checkouts completed ${fmt(divided.checkoutsCompleted)}`);
 }
 
@@ -210,6 +225,7 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   assert.equal(noStock.stale, true);
   assert.equal(noStock.stockPairs, good.stockPairs); // the last good value
   assert.equal(noStock.stockText, "usually ships in 2 days");
+  assert.equal(noStock.staleForMs, 60_000);
   assert.equal(fallbackCounts.stock, 1);
   console.log(`s21 stock down: page ${noStock.status} with "${noStock.stockText}" from a copy ${fmt(noStock.staleForMs / 1000)} s old, stale ${noStock.stale}, fallback count ${fallbackCounts.stock}`);
 

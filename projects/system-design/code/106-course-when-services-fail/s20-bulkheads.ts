@@ -14,6 +14,8 @@ export interface PageResult {
   recsRejected: number;
   breakerState: BreakerState; // the breaker around recommendations
   recsSlotsPeak: number; // the most slots recommendations held at one moment
+  waitingAt5s: number; // callers queued for a slot, all pools together, five seconds into the peak
+  waitingAt10s: number; // and when the ten seconds of traffic have all arrived
   checkoutsCompleted: number;
 }
 
@@ -63,6 +65,10 @@ class LimitedPool {
     return this.#inUse;
   }
 
+  waiting(): number {
+    return this.#waiters.length;
+  }
+
   #releaser(): () => void {
     let released = false;
     return () => {
@@ -91,6 +97,12 @@ export async function page(mode: PageMode, seed: number): Promise<PageResult> {
   const recsPool = mode === "shared-pool" ? shared : new LimitedPool(sim, VIDEO_NUMBERS.recommendationsPool, MAX_WAIT_MS);
   const stockPool = mode === "shared-pool" ? shared : new LimitedPool(sim, share, MAX_WAIT_MS);
   const paymentPool = mode === "shared-pool" ? shared : new LimitedPool(sim, share, MAX_WAIT_MS);
+
+  const pools = [...new Set([recsPool, stockPool, paymentPool])];
+  const waitingNow = () => pools.reduce((n, p) => n + p.waiting(), 0);
+  let waitingAt5s = 0, waitingAt10s = 0;
+  sim.at(5000, () => { waitingAt5s = waitingNow(); });
+  sim.at(10_000, () => { waitingAt10s = waitingNow(); });
 
   const paymentWaits: number[] = [];
   let recsRejected = 0, recsHeld = 0, recsPeak = 0, completed = 0;
@@ -129,6 +141,6 @@ export async function page(mode: PageMode, seed: number): Promise<PageResult> {
   await sim.run();
   return {
     paymentWaitsP99Ms: p99(paymentWaits), recsRejected, breakerState: breaker.state(sim),
-    recsSlotsPeak: recsPeak, checkoutsCompleted: completed,
+    recsSlotsPeak: recsPeak, waitingAt5s, waitingAt10s, checkoutsCompleted: completed,
   };
 }

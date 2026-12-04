@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { correlationId, customerId, eventId, idempotencyKey, orderId, productId } from "./contract.ts";
-import type { OrderId, OrderRequest, ShopEvent } from "./contract.ts";
+import type { OrderId, OrderRequest, PlaceOrder, ShopEvent } from "./contract.ts";
 import { Sim } from "./sim.ts";
 import { Broker, EmailSender, PaymentCompany } from "./world.ts";
 import { VIDEO_NUMBERS } from "./shop.ts";
-import { orderRows, orderTables, placeOrderDualWrite, pendingMemoryRetries } from "./s11-dual-write.ts";
+import { orderRows, orderTables, placeOrderDualWrite, pendingMemoryRetries, simulateProcessDeath } from "./s11-dual-write.ts";
 import {
   deletePublishedBefore, oldestUnsentAgeMs, outboxRows, outboxTables, placeOrderWithOutbox, relay, unsentRows,
 } from "./s12-outbox.ts";
@@ -78,8 +78,11 @@ const inversionCount = (seen: string[]) => {
   await c.sim.run();
   assert.equal(orderRows(c.db), 1);
   assert.equal(c.broker.published, 0);
+  assert.equal(pendingMemoryRetries(), 1); // the retry is waiting in memory, so far
+  const waiting = pendingMemoryRetries();
+  simulateProcessDeath();
   assert.equal(pendingMemoryRetries(), 0);
-  console.log(`s11 memory-retry, crash between: order rows ${orderRows(c.db)}, events ${c.broker.published}, retries left in memory ${pendingMemoryRetries()}`);
+  console.log(`s11 memory-retry, crash between: order rows ${orderRows(c.db)}, events ${c.broker.published}, retries in memory ${waiting}, after the process dies ${pendingMemoryRetries()}`);
 
   const d = fresh();
   placeOrderDualWrite(d.db, d.broker, request(), "db-first");
@@ -197,6 +200,7 @@ const inversionCount = (seen: string[]) => {
   assert.equal(one.processed, 100);
   assert.equal(one.drainedAtMs, 1000);
   assert.equal(five.processed, 100);
+  assert.equal(five.drainedAtMs, 200);
   assert.ok(five.drainedAtMs < one.drainedAtMs / 4);
 
   const crashSim = new Sim(142);
@@ -288,15 +292,19 @@ const inversionCount = (seen: string[]) => {
   const key = idempotencyKey("checkout-1");
   const a = await placeOrderIdempotent(keyedDb, keyed.core, sampleRequest, key);
   if (a.status !== "received") throw new Error("unreachable");
-  await play(sim2, () => pay2.authorize({
-    order: a.order, customer: customerId("c01"), amountCents: 9000, idempotencyKey: key,
-  }));
+  const holdRequest = { order: a.order, customer: customerId("c01"), amountCents: 9000, idempotencyKey: key };
+  await play(sim2, () => pay2.authorize(holdRequest));
+  // the lost reply: the phone retries both calls with the same keys
   const b = await placeOrderIdempotent(keyedDb, keyed.core, sampleRequest, key);
+  await play(sim2, () => pay2.authorize(holdRequest));
   assert.deepEqual(a, b);
   assert.equal(JSON.stringify(a), JSON.stringify(b));
   assert.equal(keyed.orderCount(), 1);
   assert.equal(pay2.charges(a.order), 1);
-  console.log(`s15 with key: ${keyed.orderCount()} order, ${pay2.charges(a.order)} charge, same body ${JSON.stringify(b)}`);
+  console.log(`s15 with key, both calls retried: ${keyed.orderCount()} order, ${pay2.charges(a.order)} charge, same body ${JSON.stringify(b)}`);
+  await play(sim2, () => pay2.authorize({ ...holdRequest, idempotencyKey: idempotencyKey("checkout-1-retry") }));
+  assert.equal(pay2.charges(a.order), 2);
+  console.log(`s15 same retry under a fresh payment key: ${pay2.charges(a.order)} charges`);
 
   const busyDb = new DatabaseSync(":memory:");
   idempotencyTables(busyDb);
@@ -321,6 +329,22 @@ const inversionCount = (seen: string[]) => {
   assert.equal(retried.status, "received");
   assert.equal(flaky.orderCount(), 1);
   console.log(`s15 failed result not stored: first ${failed.status}, retry ${retried.status}, ${flaky.orderCount()} order`);
+
+  const crashDb = new DatabaseSync(":memory:");
+  idempotencyTables(crashDb);
+  const crashy = memoryCore();
+  let crashOnce = true;
+  const crashing: PlaceOrder = {
+    async placeOrder(req, c) {
+      if (crashOnce) { crashOnce = false; throw new Error("checkout crashed"); }
+      return crashy.core.placeOrder(req, c);
+    },
+  };
+  await assert.rejects(placeOrderIdempotent(crashDb, crashing, sampleRequest, idempotencyKey("crash-1")), /checkout crashed/);
+  const afterCrash = await placeOrderIdempotent(crashDb, crashing, sampleRequest, idempotencyKey("crash-1"));
+  assert.equal(afterCrash.status, "received");
+  assert.equal(crashy.orderCount(), 1);
+  console.log(`s15 thrown error not stored: first call threw, retry ${afterCrash.status}, ${crashy.orderCount()} order`);
 
   const event: ShopEvent = {
     id: eventId("e15"), at: 0, correlationId: correlationId("r15"), type: "OrderPlaced",
@@ -451,7 +475,7 @@ const inversionCount = (seen: string[]) => {
   assert.equal(stale.applied, 0);
   assert.equal(stale.flagged, 1);
   assert.equal(staleDlq.depth(), 1);
-  console.log(`s16 replay when a newer event for the order was processed: flagged ${stale.flagged}, applied ${stale.applied}`);
+  console.log(`s16 replay when a newer event of the same type for the order was processed: flagged ${stale.flagged}, applied ${stale.applied}`);
 }
 
 console.log("ok");

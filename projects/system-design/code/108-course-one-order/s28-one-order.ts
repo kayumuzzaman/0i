@@ -42,7 +42,8 @@ import { choreographySubscriptions } from "./s26-choreo-orch.ts";
 import { myOrdersReadModel, project } from "./s27-cqrs.ts";
 import type { MyOrdersRow } from "./s27-cqrs.ts";
 
-// The step files this folder copies, and where each one comes from. test108.ts reads both copies.
+// The files this folder copies (17 step files and order-core.ts), and where each one comes from.
+// test108.ts reads both copies.
 export const COPIED_FROM: Readonly<Record<string, string>> = {
   "order-core.ts": "103-course-one-application",
   "s05-gateway.ts": "104-course-reaching-services",
@@ -86,6 +87,7 @@ export interface Walkthrough {
     scraperRequests: number;
     dlqAttempts: number;
     brokerHandlerErrors: number;
+    workerErrors: number;
   };
   doneAtMs: number; // when the order reached its final status
 }
@@ -107,7 +109,7 @@ const SCRAPER_REQUESTS = 25;
 const PAYMENT_SLOTS = 10;
 const RELAY_EVERY_MS = 100;
 const POLL_EVERY_MS = 50;
-const VISIBILITY_MS = 30_000;
+const VISIBILITY_MS = 5_000; // a handler that has not finished by then loses its lease
 const MAX_DELIVERIES = 5;
 const DB_MS = 5;
 
@@ -131,6 +133,15 @@ function serviceDb(tables: string): DatabaseSync {
 // A service's event goes into its own outbox, inside the same transaction as its own change.
 function writeEvent(db: DatabaseSync, e: ShopEvent, nowMs: number): void {
   db.prepare("INSERT INTO outbox VALUES (?, ?, ?, ?, NULL)").run(e.id, e.type, JSON.stringify(e), nowMs);
+}
+
+// The payment service's record of the card hold that PaymentAuthorized made. The capture reads it
+// when ShipmentBooked arrives; if that event were processed first, there is nothing to read yet.
+export function holdOf(db: DatabaseSync, order: string): { payment_id: string; amount_cents: number } {
+  const row = db.prepare("SELECT payment_id, amount_cents FROM holds WHERE order_id = ?").get(order) as
+    { payment_id: string; amount_cents: number } | undefined;
+  if (row === undefined) throw new Error(`no card hold is recorded for ${order}: ShipmentBooked arrived before PaymentAuthorized was processed`);
+  return row;
 }
 
 const json = (status: number, body: unknown): GatewayResponse =>
@@ -213,17 +224,17 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
       tel.count("gateway_429_total", { customer: who });
       return { status: 429, headers: admitted.headers, body: JSON.stringify({ error: "too many requests" }) };
     }
-    const id = req.headers["x-correlation-id"] ?? `req-${++requestSeq}`; // keep the app's id, or make one
+    const id = req.headers["x-correlation-id"] ?? `req-${++requestSeq}`; // the app's id, or one made here
     if (req.path === "/orders") {
       log("gateway", "POST /orders: token ok, under the limit, routed to orders", correlationId(id));
       if (!gatewayNoted) {
         gatewayNoted = true;
         note("gateway", "API gateway", "One entry point checks Ana's signed token and routes POST /orders to the order service.");
         note("gateway", "rate limiting (token bucket)", `Ana's request takes 1 of her ${VIDEO_NUMBERS.bucketSize} tokens; the limit is ${VIDEO_NUMBERS.limitPerMinute} a minute per customer.`);
-        note("gateway", "correlation ID", `The app sent ${id}; the gateway keeps it and passes it on, and every service logs it.`);
+        note("gateway", "correlation ID", `The app sent ${id} in x-correlation-id. The request reaches the order service with that header, and every service logs it.`);
       }
     }
-    return gateway({ path: req.path, headers: { ...req.headers, "x-correlation-id": id } });
+    return gateway({ ...req, headers: { ...req.headers, "x-correlation-id": id } });
   };
 
   // --- the card hold: its own bulkhead, a breaker, and a 2 s timeout with jittered retries
@@ -233,16 +244,24 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
     const release = await paymentSlots.acquire();
     note("orders", "bulkhead", `The card hold takes 1 of the ${PAYMENT_SLOTS} slots kept for payment calls, so a slow payment company cannot take the threads other pages need.`);
     try {
+      let startedAt = 0;
       let timedOutAt = 0;
-      const answer = await holdBreaker.call(sim, () => withRetry(sim, (attempt) => {
+      // withRetry (s18, copied unchanged) offers no hook. It sleeps only after an attempt has failed, and
+      // the one failure in this run is attempt 1's missing reply, so a clock that reports its sleep
+      // shows when its timeout gave up. Everything else goes straight to the real clock.
+      const retryClock: Sim = Object.create(sim);
+      retryClock.after = (ms, fn) => sim.after(ms, fn);
+      retryClock.sleep = (ms) => {
+        timedOutAt = sim.now();
+        tel.count("timeouts_total", { dependency: "payment" });
+        note("orders", "timeout", `No answer to the card hold after ${timedOutAt - startedAt} ms: the order service stops waiting, though the hold may have been made.`);
+        return sim.sleep(ms);
+      };
+      const answer = await holdBreaker.call(sim, () => withRetry(retryClock, (attempt) => {
         tel.count(attempt === 1 ? "first_attempts_total" : "retries_total", { dependency: "payment" });
         if (attempt === 1) {
+          startedAt = sim.now();
           payments.link = { latencyMs: VIDEO_NUMBERS.normalPaymentMs, lostReply: 1 }; // the hold is made; its reply is lost
-          sim.after(PAYMENT_POLICY.timeoutMs, () => { // the moment withRetry's timeout gives up on attempt 1
-            timedOutAt = sim.now();
-            tel.count("timeouts_total", { dependency: "payment" });
-            note("orders", "timeout", `No answer to the card hold after ${PAYMENT_POLICY.timeoutMs} ms: the order service stops waiting, though the hold may have been made.`);
-          });
         } else {
           payments.link = { latencyMs: VIDEO_NUMBERS.normalPaymentMs };
           note("orders", "retry with backoff and jitter", `Attempt ${attempt} follows a random wait of ${sim.now() - timedOutAt} ms and sends the same key, ${key}:authorize.`);
@@ -381,7 +400,7 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
     project(ordersDb, e); // the My orders read model
     if (e.type === "OrderPlaced" && !pubsubNoted) {
       pubsubNoted = true;
-      note("broker", "publish/subscribe", "OrderPlaced goes to the topic once. Inventory, shipping, payment and orders queue it if they react to it, and email and the My orders projection get copies; the order service knows none of them.");
+      note("broker", "publish/subscribe", "Every OrderPlaced on the orders topic reaches every subscriber: inventory, shipping, payment and orders queue it if they react to it, and email and the My orders projection take copies. The code that saved the order names none of them.");
     }
   });
   const emailFor: Partial<Record<ShopEventType, EmailTemplate>> = {
@@ -478,8 +497,7 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
         return;
       }
       if (e.type !== "ShipmentBooked") return;
-      const hold = paymentsDb.prepare("SELECT payment_id, amount_cents FROM holds WHERE order_id = ?").get(e.order) as
-        { payment_id: string; amount_cents: number };
+      const hold = holdOf(paymentsDb, e.order);
       const payment = paymentId(hold.payment_id);
       try {
         await captureBreaker.call(sim, () => withRetry(sim, () => payments.capture(payment, idempotencyKey(`${e.order}:capture`))));
@@ -524,6 +542,7 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
   const deliveries = new Map<string, number>();
   let peakDepth = 0;
   let oldestMessageAgeMs = 0;
+  let workerErrors = 0; // handler errors that left a message to come back; none in these runs
   const workers: [Service, string][] = [
     ["inventory", "inventory-1"], ["inventory", "inventory-2"], ["shipping", "shipping-1"], ["payment", "payment-1"], ["orders", "orders-1"],
   ];
@@ -540,18 +559,29 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
       oldestMessageAgeMs = Math.max(oldestMessageAgeMs, sim.now() - (enqueuedAt.get(lease.item.id) ?? sim.now()));
       const attempt = (deliveries.get(lease.item.id) ?? 0) + 1;
       deliveries.set(lease.item.id, attempt);
+      const e = events.get(lease.item.id);
+      // moved to the DLQ with its error and attempt count, not deleted
+      const deadLetter = (error: Error, what: string): void => {
+        dlq.entries.push({ message: lease.item, error: error.message, attempts: attempt, at: sim.now() });
+        queue.ack(lease.item.id, lease.token);
+        const pages = ALERTS.some((a) => a.signal === "dlq_depth");
+        note(service, "dead-letter queue", `${what}, so it moves to the DLQ with its error and attempt count${pages ? ", and dlq_depth pages someone" : ""}.`);
+      };
       try {
-        const e = events.get(lease.item.id);
         if (e === undefined) throw new NonRetryableError(`no product ${lease.item.product ?? "?"}`);
         await handlers[service](e, name);
         queue.ack(lease.item.id, lease.token);
       } catch (error) {
-        if (error instanceof NonRetryableError || attempt >= MAX_DELIVERIES) {
-          dlq.entries.push({ message: lease.item, error: String(error instanceof Error ? error.message : error), attempts: attempt, at: sim.now() });
-          queue.ack(lease.item.id, lease.token); // moved to the DLQ, not deleted
-          const pages = ALERTS.some((a) => a.signal === "dlq_depth");
-          note(service, "dead-letter queue", `A message from an old app names product ${lease.item.product}. It fails on delivery ${attempt} with an error no retry can fix, so it moves to the DLQ with its error and attempt count${pages ? ", and dlq_depth pages someone" : ""}.`);
-        } // any other error: the message reappears when its visibility timeout ends
+        const failure = error instanceof Error ? error : new Error(String(error));
+        if (failure instanceof NonRetryableError) {
+          deadLetter(failure, `A message from an old app names product ${lease.item.product}. Delivery ${attempt} fails with ${failure.name} (${failure.message}), an error no retry can fix`);
+        } else if (attempt >= MAX_DELIVERIES) {
+          deadLetter(failure, `${lease.item.type} ${lease.item.id} used up its ${MAX_DELIVERIES} deliveries on errors a retry might have cleared, the last one ${failure.message}`);
+        } else {
+          // any other error: the message reappears when its visibility timeout ends
+          workerErrors += 1;
+          tel.log("error", `${service} handler failed on delivery ${attempt}: ${failure.message}`, { correlationId: e?.correlationId ?? ANA_ID, component: service });
+        }
       }
       sim.after(1, poll);
     };
@@ -583,6 +613,7 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
   const KEY = idempotencyKey("k-ana-1");
   const request: OrderRequest = { customer: ANA, items: [{ product: TRAIL_RUNNER, size: SIZE, quantity: 1 }] };
   const tap: GatewayRequest = {
+    method: "POST",
     path: "/orders",
     headers: { authorization: `Bearer ${ANA_TOKEN}`, "idempotency-key": KEY, "x-correlation-id": ANA_ID, "x-order": JSON.stringify(request) },
   };
@@ -655,6 +686,7 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
       scraperRequests: scraperAnswers,
       dlqAttempts: dlq.entries[0]?.attempts ?? 0,
       brokerHandlerErrors: broker.handlerErrors,
+      workerErrors,
     },
     doneAtMs: settledAt,
   };

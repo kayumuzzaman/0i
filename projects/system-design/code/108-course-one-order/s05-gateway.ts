@@ -5,7 +5,8 @@ import { correlationId, customerId, productId } from "./contract.ts";
 import type { CustomerId } from "./contract.ts";
 import { CUSTOMERS } from "./shop.ts";
 
-export interface GatewayRequest { path: string; headers: Record<string, string> }
+// A request is GET unless it says otherwise; POST is how a customer places an order.
+export interface GatewayRequest { method?: "GET" | "POST"; path: string; headers: Record<string, string> }
 export interface GatewayResponse { status: number; headers: Record<string, string>; body: string }
 
 export type Handler = (req: GatewayRequest) => Promise<GatewayResponse>;
@@ -23,6 +24,14 @@ const reply = (status: number, body: object): GatewayResponse => ({
 const tokenOf = (req: GatewayRequest): string | undefined =>
   req.headers["authorization"]?.replace(/^Bearer /, "");
 
+// A path matches a prefix only as a whole segment: "/orders" and "/orders/o-1001" are under
+// "/orders", "/ordersall" is not. A query string is not part of the path.
+const pathOf = (req: GatewayRequest): string => req.path.split("?")[0]!;
+const under = (req: GatewayRequest, prefix: string): boolean => {
+  const path = pathOf(req);
+  return path === prefix || path.startsWith(`${prefix}/`);
+};
+
 // A signed token: three parts, the last a signature over the first two. A real gateway verifies
 // the signature with a key; here the shape is enough to tell a token from no token at all.
 export function verifyToken(token?: string): CustomerId | null {
@@ -32,11 +41,14 @@ export function verifyToken(token?: string): CustomerId | null {
 }
 
 // The order service knows which customer each order belongs to, so this rule is its code. The
-// gateway is handed the rule and calls it; it keeps no copy of the owners.
+// gateway is handed the rule and calls it; it keeps no copy of the owners. Placing an order,
+// POST /orders, names no order yet, so any signed-in customer may do it. Anything else under /orders
+// is refused unless it names an order the customer owns, so the list of all orders is refused too.
 const ORDER_OWNERS = new Map([["o-1001", "c01"], ["o-1002", "c02"]]);
 export function orderOwnerRule(c: CustomerId, req: GatewayRequest): boolean {
-  if (!req.path.startsWith("/orders/")) return true;
-  return ORDER_OWNERS.get(req.path.slice("/orders/".length)) === c;
+  if (!under(req, "/orders")) return true;
+  if (req.method === "POST" && pathOf(req) === "/orders") return true;
+  return ORDER_OWNERS.get(pathOf(req).slice("/orders/".length)) === c;
 }
 
 export const shopAuth: GatewayAuth = { authenticate: verifyToken, authorize: orderOwnerRule };
@@ -45,17 +57,17 @@ export const shopAuth: GatewayAuth = { authenticate: verifyToken, authorize: ord
 // recommendations service does not, so a request with no token gets a 200 there.
 export function servicesCheckingAuthThemselves(): Handler {
   return async (req) => {
-    if (req.path.startsWith("/products")) {
+    if (under(req, "/products")) {
       if (!verifyToken(tokenOf(req))) return reply(401, { error: "sign in first" });
       return reply(200, { products: [productId("p07")] });
     }
-    if (req.path.startsWith("/orders")) {
+    if (under(req, "/orders")) {
       const c = verifyToken(tokenOf(req));
       if (!c) return reply(401, { error: "sign in first" });
       if (!orderOwnerRule(c, req)) return reply(403, { error: "not your order" });
-      return reply(200, { order: req.path.slice("/orders/".length), status: "received" });
+      return reply(200, { order: pathOf(req).slice("/orders/".length), status: "received" });
     }
-    if (req.path.startsWith("/recommendations")) {
+    if (under(req, "/recommendations")) {
       return reply(200, { picks: [productId("p01"), productId("p02")] });
     }
     return reply(404, { error: "no such path" });
@@ -78,7 +90,7 @@ export function createGateway(
   const handle = async (req: GatewayRequest): Promise<GatewayResponse> => {
     const c = auth.authenticate(tokenOf(req));
     if (!c) return deny(401, "sign in first");
-    const route = routes.find((r) => req.path.startsWith(r.prefix));
+    const route = routes.find((r) => under(req, r.prefix));
     if (!route) return deny(404, "no such path");
     if (!auth.authorize(c, req)) return deny(403, "not your order");
     const answer = await route.service(req);

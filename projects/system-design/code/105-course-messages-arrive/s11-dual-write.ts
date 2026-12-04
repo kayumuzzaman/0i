@@ -48,6 +48,11 @@ export function pendingMemoryRetries(): number {
   return memory.length;
 }
 
+// What a crash does to anything held only in memory: it disappears with the process.
+export function simulateProcessDeath(): void {
+  memory.length = 0;
+}
+
 export function flushMemoryRetries(broker: Broker): number {
   let sent = 0;
   while (memory.length > 0) {
@@ -58,7 +63,8 @@ export function flushMemoryRetries(broker: Broker): number {
 }
 
 // The two writes, in one of three orders. `crashAt: "between"` throws at the named point, as a
-// process dying between the database commit and the broker call would.
+// process dying between the database commit and the broker call would. In the memory-retry order
+// the event is already waiting in the retry buffer when that happens.
 export function placeOrderDualWrite(
   db: DatabaseSync,
   broker: Broker,
@@ -74,15 +80,8 @@ export function placeOrderDualWrite(
     return;
   }
   saveRow(db, event);
-  if (crashAt === "between") {
-    // the process dies: anything held only in memory disappears
-    memory.length = 0;
-    throw new Error("crash between the two writes");
-  }
-  if (order === "memory-retry") {
-    memory.push(event);
-    flushMemoryRetries(broker);
-  } else {
-    broker.publish("orders", event);
-  }
+  if (order === "memory-retry") memory.push(event);
+  if (crashAt === "between") throw new Error("crash between the two writes");
+  if (order === "memory-retry") flushMemoryRetries(broker);
+  else broker.publish("orders", event);
 }

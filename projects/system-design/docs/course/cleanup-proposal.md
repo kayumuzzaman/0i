@@ -18,8 +18,9 @@ or fix it once approved. Items can be approved, refused or postponed one at a ti
 
 - `code/10N-course-*/random.ts`, `sim.ts`, `contract.ts`, `world.ts` and `shop.ts` repeat in six folders.
   This is deliberate: each folder stands alone, and `test108.ts` fails if a copy drifts.
-- The 18 step files that `code/108-course-one-order/` copies from chapters 103 to 107 are deliberate for
-  the same reason, and `test108.ts` checks each copy.
+- The 18 files that `code/108-course-one-order/` copies from chapters 103 to 107 (17 step files and
+  `order-core.ts`) are deliberate for the same reason, and `test108.ts` checks each copy. It also checks
+  that `order-core.ts` is identical in all five folders that hold one.
 - The shop is named A'xoShop in the code, the six chapters, the about page and `mapping.md`. The
   briefs and the plan still say `SHOP_NAME_TBD`, and the spec speaks of a placeholder name: they
   record the work as it was done, so they are left as they are.

@@ -21,7 +21,7 @@ export interface CheckoutResult {
   checkoutsFailed: number;
   threadsBusyAt10s: number;
   chargedButTimedOut: number;
-  chargesSkipped: number; // holds the payment company refused to start because the budget was spent
+  chargesSkipped: number; // holds the callee skipped because the budget was spent (the check is in `hold`)
 }
 
 // The caller stops waiting after `ms` of virtual time. The work it started carries on regardless.

@@ -41,9 +41,10 @@ Notes on particular chapters:
   times in the chapter are from one run on a two-core machine and will differ on yours.
 - `71-lld-rate-limiter/memory.ts` measures bytes per client for each algorithm. Run it with
   `node --expose-gc 71-lld-rate-limiter/memory.ts`.
-- Every folder from chapter 71 on has a `figures.ts` that prints the JSON its figures are drawn from,
-  for example `node 77-hld-url-shortener/figures.ts`. Chapter 95 is the exception: its figures use the
-  output of `test95.ts` and `measure.ts`.
+- Every folder from chapter 71 to 102, and chapter 108, has a `figures.ts` that prints the JSON its
+  figures are drawn from, for example `node 77-hld-url-shortener/figures.ts`. Chapter 95 is an exception:
+  its figures use the output of `test95.ts` and `measure.ts`. Chapters 103 to 107 have no `figures.ts`;
+  their figures use numbers that their tests print.
 - Part XII uses a stand-in model, a small deterministic program, never a network call, so its results
   are the same on every run.
 - Some files are measurements of real software, not tests, and are not run by `npm test`. They need a
@@ -68,7 +69,8 @@ of importing it from a neighboring folder.
   `shop.ts` (the 12 shoes, five customers and the numbers taken from the video). They are byte-identical
   in all six folders, and the first line of each says so. Change one only by changing all six.
 - **The drift check.** `108-course-one-order/test108.ts` reads the five kernel files in every folder
-  from 103 to 108 and fails, naming the folder, if any copy differs. It also checks that the step files
+  from 103 to 108 and fails, naming the folder, if any copy differs. It does the same for `order-core.ts`
+  in every folder that has one (103, 104, 105, 107 and 108; 106 has none), and it checks that the 18 files
   chapter 108 copies from 103 to 107 are unchanged, so `npm test` catches drift on every run.
 - **`node:sqlite`.** Folders 103, 105, 107 and 108 use Node's built-in SQLite, always in memory
   (`new DatabaseSync(":memory:")`), so no test writes a file. Node 22 and 24 print an "experimental"

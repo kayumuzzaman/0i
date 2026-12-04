@@ -45,7 +45,13 @@ export async function placeOrderIdempotent(
 
   db.prepare("INSERT INTO idem_keys VALUES (?, 'in-progress', NULL, ?)").run(key, opts.nowMs ?? 0);
   await opts.interleave?.();
-  const result = await core.placeOrder(req, { correlationId: correlationId(`idem-${key}`), idempotencyKey: key });
+  let result: PlaceOrderResult;
+  try {
+    result = await core.placeOrder(req, { correlationId: correlationId(`idem-${key}`), idempotencyKey: key });
+  } catch (e) {
+    db.prepare("DELETE FROM idem_keys WHERE key = ?").run(key); // a thrown error is not cached either
+    throw e;
+  }
   if (result.status === "rejected") {
     db.prepare("DELETE FROM idem_keys WHERE key = ?").run(key); // errors are not cached
   } else {

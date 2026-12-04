@@ -51,6 +51,21 @@ import type { FanOutServices } from "./s27-cqrs.ts";
   assert.equal(cache.databaseReads(), 12);
   console.log(`s23 cache-aside: ${PAGE_VIEWS} page views -> ${cache.databaseReads()} database reads; hit rate ${cache.hitRate().toFixed(4)}`);
 
+  // the copy lives for the TTL: a view just before it hits, a view at the TTL misses and reloads
+  let clockMs = 0;
+  const ttlCache = new CacheAside(db, 3_600_000, () => clockMs);
+  assert.equal(ttlCache.getProduct("p07")?.name, "Trail runner");
+  assert.equal(ttlCache.databaseReads(), 1);
+  clockMs = 3_600_000 - 1000;
+  ttlCache.getProduct("p07");
+  const readsBeforeTtl = ttlCache.databaseReads();
+  assert.equal(readsBeforeTtl, 1);
+  clockMs = 3_600_000;
+  assert.equal(ttlCache.getProduct("p07")?.name, "Trail runner");
+  const readsAtTtl = ttlCache.databaseReads();
+  assert.equal(readsAtTtl, 2);
+  console.log(`s23 expiry: a view at 59 min 59 s hits (${readsBeforeTtl} database read); a view at 60 min misses and reloads (${readsAtTtl} database reads)`);
+
   // break: a personalized answer under one shared key leaks the first customer's data
   const shared = `picks for c01`;
   assert.equal(customerPicks(cache, customerId("c01"), false), shared);
@@ -158,9 +173,10 @@ import type { FanOutServices } from "./s27-cqrs.ts";
   assert.equal(plain.products, 10_000);
   assert.equal(plain.ttlMinutes, 60);
   assert.equal(plain.maxInOneSecond, 10_000);
-  assert.ok(jitter.maxInOneSecond < plain.maxInOneSecond);
-  assert.ok(jitter.buckets > plain.buckets);
-  console.log(`s24 expiry histogram: ${plain.products} products, ${plain.ttlMinutes} min TTL, ${plain.maxInOneSecond} expiries in one second without jitter, ${jitter.maxInOneSecond} with jitter across ${jitter.buckets} seconds`);
+  assert.equal(plain.buckets, 1);
+  assert.equal(jitter.maxInOneSecond, 103);
+  assert.equal(jitter.buckets, 120);
+  console.log(`s24 expiry histogram: ${plain.products} products, ${plain.ttlMinutes} min TTL, ${plain.maxInOneSecond} expiries in one second without jitter; with jitter at most ${jitter.maxInOneSecond} in any one second, spread across ${jitter.buckets} seconds`);
 }
 
 // --- s25: the saga
@@ -310,7 +326,6 @@ import type { FanOutServices } from "./s27-cqrs.ts";
 
   // fix: once the events are folded, the whole screen is one query, product names included
   for (const e of newEvents) project(db, e);
-  db.prepare("UPDATE orders SET status = 'confirmed' WHERE id = 'o-6'").run(); // the write side
   queries = 0;
   const after = myOrdersReadModel(countingDb, customerId("c01"));
   assert.equal(queries, 1);
@@ -334,12 +349,12 @@ import type { FanOutServices } from "./s27-cqrs.ts";
   assert.deepEqual(tables, ["order_summary", "orders"]);
   console.log(`s27 same database: ${tables.join(", ")}`);
 
-  // the status folded from the order's events equals the status the write side stored
-  const stored = (db.prepare("SELECT status FROM orders WHERE id = 'o-6'").get() as { status: string }).status;
+  // the status folded from the order's events, with no database, equals the status the projection holds
   const folded = foldOrder(events.filter((e) => "order" in e && e.order === "o-6"));
-  assert.equal(folded, stored);
-  assert.equal(after.find((r) => r.order === "o-6")?.status, stored);
-  console.log(`s27 foldOrder: ${folded} equals the stored ${stored}`);
+  const held = myOrdersReadModel(db, customerId("c01")).find((r) => r.order === "o-6")?.status;
+  assert.equal(folded, "confirmed");
+  assert.equal(held, "confirmed");
+  console.log(`s27 foldOrder: ${folded}, the same status the projection holds`);
 }
 
 console.log("ok");

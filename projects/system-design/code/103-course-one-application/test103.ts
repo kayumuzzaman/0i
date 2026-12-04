@@ -343,6 +343,7 @@ const shoe = (product: string, size: number, quantity: number) => ({ product: pr
   const placed = viaGraphql.data as { placeOrder: { status: string; totalCents: number } };
   assert.equal(placed.placeOrder.status, "received");
   assert.equal(JSON.parse(viaRest.body).totalCents, placed.placeOrder.totalCents);
+  assert.equal(JSON.parse(viaRest.body).totalCents, 23000);
   console.log(`s02 one order, two doors: REST ${viaRest.status} with total ${dollars(JSON.parse(viaRest.body).totalCents)}, GraphQL ${placed.placeOrder.status} with total ${dollars(placed.placeOrder.totalCents)}`);
 
   // each adapter speaks its own protocol's errors; the rule's reason is the same
@@ -356,6 +357,8 @@ const shoe = (product: string, size: number, quantity: number) => ({ product: pr
   assert.deepEqual(await graphql("query { orders { id } }", {}), { errors: ["only the PlaceOrder mutation is supported"] });
 
   // cost: the extra code that ports and adapters bring
+  assert.equal(codeLines("order-core.ts"), 51);
+  assert.equal(codeLines("s02-ports-adapters.ts"), 146);
   console.log(`s02 lines: core ${codeLines("order-core.ts")}, adapters ${codeLines("s02-ports-adapters.ts")}`);
 }
 
@@ -416,14 +419,15 @@ const shoe = (product: string, size: number, quantity: number) => ({ product: pr
   const local = await runMonolith({ seed: 4, orders: 1000 });
   console.log(`s04 monolith: saved ${local.saved}, rejected ${local.rejected}, stuck ${local.stuck}, reserved without an order ${local.reservedWithoutOrder}`);
   assert.equal(local.saved, 1000);
+  assert.equal(local.rejected, 0);
   assert.equal(local.stuck, 0);
   assert.equal(local.reservedWithoutOrder, 0);
 
   const split = await runSplit({ seed: 4, orders: 1000, link: { latencyMs: 20, lostReply: 0.02, unavailable: 0.01 } });
   console.log(`s04 split, 2% of replies lost and 1% of calls refused: stuck ${split.stuck}, reserved without an order ${split.reservedWithoutOrder}, rejected ${split.rejected}`);
-  assert.ok(split.stuck > 0);
-  assert.ok(split.reservedWithoutOrder > 0);
-  assert.ok(split.rejected > 0);
+  assert.equal(split.stuck, 18);
+  assert.equal(split.reservedWithoutOrder, 18);
+  assert.equal(split.rejected, 10);
   assert.equal(split.saved + split.rejected + split.stuck, 1000);
   assert.equal(split.reservedWithoutOrder, split.stuck); // each lost reply left a reservation and a waiting customer
 }

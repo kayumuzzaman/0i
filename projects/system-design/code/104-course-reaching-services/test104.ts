@@ -55,10 +55,29 @@ const json = (status: number, body: object): GatewayResponse => ({
   assert.ok(ownOrder.headers["x-correlation-id"]?.startsWith("gw-"));
   console.log(`s05 c01 reading own order: ${ownOrder.status}`);
 
+  // the object-level check must not fail open: the order list, a query string and a look-alike prefix
+  const asC01 = { authorization: `Bearer ${token("c01")}` };
+  assert.equal((await gateway({ path: "/orders", headers: asC01 })).status, 403);
+  assert.equal((await gateway({ path: "/orders?customer=c02", headers: asC01 })).status, 403);
+  assert.equal((await gateway({ path: "/orders/o-1002?customer=c01", headers: asC01 })).status, 403);
+  assert.equal((await gateway({ path: "/ordersall", headers: asC01 })).status, 404);
+  assert.equal((await gateway({ path: "/orders/o-1001?verbose=1", headers: asC01 })).status, 200);
+  // placing an order is not reading one: POST /orders needs only a signed-in customer
+  assert.equal((await gateway({ method: "POST", path: "/orders", headers: asC01 })).status, 200);
+  assert.equal((await gateway({ method: "POST", path: "/orders", headers: {} })).status, 401);
+  assert.equal((await gateway({ method: "POST", path: "/orders/o-1002", headers: asC01 })).status, 403);
+  // the simple version has the same two rules inside the services
+  assert.equal((await direct({ path: "/orders", headers: asC01 })).status, 403);
+  assert.equal((await direct({ path: "/orders?customer=c02", headers: asC01 })).status, 403);
+  assert.equal((await direct({ path: "/ordersall", headers: asC01 })).status, 404);
+  assert.equal((await direct({ path: "/orders/o-1001", headers: asC01 })).status, 200);
+  assert.equal((await direct({ method: "POST", path: "/orders", headers: asC01 })).status, 200);
+
   // copies behind one address: copy A is stopped, so the balancer skips it
   const copyA = createGateway(routes, shopAuth);
   const copyB = createGateway(routes, shopAuth);
-  const stoppedA: Handler = () => Promise.reject(new Error("copy A stopped"));
+  let copyARunning = false;
+  const stoppedA: Handler = (req) => (copyARunning ? copyA(req) : Promise.reject(new Error("copy A stopped")));
   const serveHundred = async (front: Handler) => {
     let served = 0;
     for (let i = 0; i < 100; i += 1) {
@@ -73,8 +92,13 @@ const json = (status: number, body: object): GatewayResponse => ({
   const pair = await serveHundred(spreadOverCopies([stoppedA, copyB]));
   assert.equal(pair, 100);
   assert.equal(copyA.stats.routed, 0);
+  assert.equal(copyA.stats.denied, 0);
   assert.equal(copyB.stats.routed, 100);
   console.log(`s05 two gateway copies, copy A stopped: ${pair} of 100 requests served, ${copyB.stats.routed} by copy B`);
+  // the same wrapper lets copy A answer once it runs again, so the zero above is a real zero
+  copyARunning = true;
+  assert.equal((await stoppedA({ path: "/orders/o-1001", headers: asC01 })).status, 200);
+  assert.equal(copyA.stats.routed, 1);
 }
 
 // --- s06: aggregation and a backend for each client
@@ -98,6 +122,7 @@ const json = (status: number, body: object): GatewayResponse => ({
   assert.equal(page.roundTrips, 1);
   assert.deepEqual(page.recommendations, []);
   assert.equal(page.orders.length, 2);
+  assert.equal(page.elapsedMs, 600);
   console.log(`s06 aggregated: gateway ready after ${page.gatewayMs} ms, recommendations ${page.recommendations.length}; phone sees page after ${page.elapsedMs} ms`);
 
   const webSim = new Sim(6);
@@ -106,7 +131,8 @@ const json = (status: number, body: object): GatewayResponse => ({
   const mobile = await play(mobileSim, () => mobileBff(mobileSim, svcs));
   assert.equal(web.status, 200);
   assert.equal(mobile.status, 200);
-  assert.ok(mobile.bytes < web.bytes);
+  assert.equal(mobile.bytes, 84);
+  assert.equal(web.bytes, 180);
   console.log(`s06 mobile body ${mobile.bytes} bytes, web body ${web.bytes} bytes`);
 }
 
@@ -119,6 +145,7 @@ const json = (status: number, body: object): GatewayResponse => ({
   const none = await hotClient("none", 7);
   assert.ok(none.normalSuccess < 0.6);
   assert.equal(none.normalServed, 0);
+  assert.equal(none.hotServed, 1200);
   console.log(`s07 no limit: hot client ${none.hotServed} served, normal clients ${Math.round(none.normalSuccess * 100)}% served`);
 
   const bucket = await hotClient("bucket", 7);
@@ -154,20 +181,20 @@ const json = (status: number, body: object): GatewayResponse => ({
   const late = admit(limit, 48_001);
   assert.equal(admitted, VIDEO_NUMBERS.limitPerMinute);
   assert.equal(late.status, 429);
-  assert.ok(late.waitMs > 0);
+  assert.equal(late.waitMs, 599);
   assert.equal(late.headers["retry-after"], String(Math.ceil(late.waitMs / 1000)));
   console.log(`s07 101st request in a minute: ${late.status}, Retry-After: ${late.headers["retry-after"]} (next token in ${late.waitMs} ms)`);
 
   const ownBuckets = await hotClient("bucket-per-copy", 7);
   const sharedBucket = await hotClient("bucket-shared", 7);
-  assert.ok(Math.abs(ownBuckets.hotPerMinute - VIDEO_NUMBERS.limitPerMinute * VIDEO_NUMBERS.gatewayCopies) <= 10);
-  assert.ok(Math.abs(sharedBucket.hotPerMinute - VIDEO_NUMBERS.limitPerMinute) <= 5);
+  assert.equal(ownBuckets.hotPerMinute, 500);
+  assert.equal(sharedBucket.hotPerMinute, 100);
   console.log(`s07 five gateways: own buckets ${ownBuckets.hotPerMinute} per minute, shared bucket ${sharedBucket.hotPerMinute} per minute`);
 
   const window = new FixedWindow(VIDEO_NUMBERS.limitPerMinute, 60_000);
-  assert.equal(window.allow(0), true);
-  assert.equal(window.allow(59_000), true);
-  assert.equal(window.allow(60_000), true);
+  for (let i = 0; i < VIDEO_NUMBERS.limitPerMinute; i += 1) assert.equal(window.allow(i * 100), true);
+  assert.equal(window.allow(59_000), false); // the 101st in the same window is refused
+  assert.equal(window.allow(60_000), true); // a new window starts with an empty count
 }
 
 // --- s08: the synchronous chain
@@ -278,13 +305,15 @@ const json = (status: number, body: object): GatewayResponse => ({
   assert.equal(asCall.told, "declined");
   assert.equal(asCall.state, "canceled");
   assert.equal(asCall.toldAtMs, asCall.settledAtMs);
+  assert.equal(asCall.toldAtMs, 20);
   console.log(`s10 card hold as a call: c05 told ${asCall.told} after ${asCall.toldAtMs} ms, nothing to take back`);
 
   const eventSim = new Sim(10);
   const asEvent = await play(eventSim, () => placeWithCardHold("event", eventSim, new Broker(eventSim), new PaymentCompany(eventSim), deps));
   assert.equal(asEvent.told, "received");
   assert.equal(asEvent.state, "canceled");
-  assert.ok(asEvent.settledAtMs > asEvent.toldAtMs);
+  assert.equal(asEvent.toldAtMs, 0);
+  assert.equal(asEvent.settledAtMs, 25);
   console.log(`s10 card hold as an event: c05 told ${asEvent.told} at ${asEvent.toldAtMs} ms, order ${asEvent.state} at ${asEvent.settledAtMs} ms`);
 }
 
