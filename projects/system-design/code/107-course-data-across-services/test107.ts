@@ -25,7 +25,7 @@ import type { FanOutServices } from "./s27-cqrs.ts";
 
 // --- the shop's kernel is the same ground as chapter 103
 {
-  assert.equal(SHOP_NAME, "SHOP_NAME_TBD");
+  assert.equal(SHOP_NAME, "A'xoShop");
   assert.equal(CURRENCY, "USD");
   assert.equal(dollars(9000), "$90.00");
 }

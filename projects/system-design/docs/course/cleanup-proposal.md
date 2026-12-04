@@ -20,5 +20,6 @@ or fix it once approved. Items can be approved, refused or postponed one at a ti
   This is deliberate: each folder stands alone, and `test108.ts` fails if a copy drifts.
 - The 18 step files that `code/108-course-one-order/` copies from chapters 103 to 107 are deliberate for
   the same reason, and `test108.ts` checks each copy.
-- `SHOP_NAME_TBD` is a placeholder for the shop's name, not leftover text. The rename list is in the
-  final report.
+- The shop is named A'xoShop in the code, the six chapters, the about page and `mapping.md`. The
+  briefs and the plan still say `SHOP_NAME_TBD`, and the spec speaks of a placeholder name: they
+  record the work as it was done, so they are left as they are.

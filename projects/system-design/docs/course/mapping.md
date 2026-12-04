@@ -4,8 +4,8 @@ This is a working document for Part XIII, "One shop, step by step" (chapters 103
 published. Times are the ones checked against the video in [`video-map.md`](video-map.md).
 
 The video sells shoes in its own branded shop. Our shop also sells shoes, so the video's numbers
-carry over, but it has its own placeholder name (`SHOP_NAME_TBD`) and never uses the video's
-brand.
+carry over, but it has its own name, A'xoShop (chosen by the owner on 2026-12-04), and never uses
+the video's brand.
 
 ## 1. Video ↔ our shop
 
@@ -133,14 +133,16 @@ Module recaps (19:48, 45:19, 1:11:00, 1:35:53, 2:02:20) map to each chapter's `#
 
 ## 4. Renaming the shop
 
-The owner picks the final name before the track is published.
+The owner named the shop A'xoShop on 2026-12-04. The code spells it with a plain apostrophe
+(`SHOP_NAME = "A'xoShop"`); the chapters spell it with a typographic one, A’xoShop, because the
+book's prose rules ban straight quotes. To rename it again:
 
 1. Change `SHOP_NAME` in `shop.ts`, then copy `shop.ts` to every `code/10[3-8]-course-*/` folder
    (the drift check in `test108.ts` fails until they all match).
-2. Find every other place the placeholder appears:
+2. Find every other place the name appears, in both spellings:
 
    ```sh
-   cd projects/system-design && grep -rn SHOP_NAME_TBD src/chapters code docs
+   cd projects/system-design && grep -rnE "A'xoShop|A’xoShop" src/chapters src/pages code docs/course
    ```
 
 3. Rebuild with `node build.mjs --strict` and run `sh code/check.sh`.

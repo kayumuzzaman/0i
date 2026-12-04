@@ -123,7 +123,7 @@ async function play<T>(sim: Sim, fn: () => Promise<T>): Promise<T> {
 
 // --- kernel: the seed data
 {
-  assert.equal(SHOP_NAME, "SHOP_NAME_TBD");
+  assert.equal(SHOP_NAME, "A'xoShop");
   assert.equal(CURRENCY, "USD");
   assert.equal(PRODUCTS.length, 12);
   assert.deepEqual(PRODUCTS.map((p) => p.id), ["p01", "p02", "p03", "p04", "p05", "p06", "p07", "p08", "p09", "p10", "p11", "p12"]);
