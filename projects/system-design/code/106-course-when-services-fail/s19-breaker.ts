@@ -37,6 +37,7 @@ export class CircuitBreaker {
   #outcomes: boolean[] = [];
   #probes = 0;
   #lastFailures = 0;
+  #halfOpenEntries = 0;
 
   constructor(config: BreakerConfig = {}) {
     this.#cfg = { ...DEFAULT_BREAKER_CONFIG, ...config };
@@ -46,12 +47,20 @@ export class CircuitBreaker {
     return this.#lastFailures;
   }
 
+  // How many times the cool-down ended and the breaker went half-open; the tests count cycles with it.
+  get halfOpenEntries(): number {
+    return this.#halfOpenEntries;
+  }
+
   get outcomes(): readonly boolean[] {
     return this.#outcomes;
   }
 
   state(sim: Sim): BreakerState {
-    if (this.#state === "open" && sim.now() >= this.#openUntil) this.#state = "half-open";
+    if (this.#state === "open" && sim.now() >= this.#openUntil) {
+      this.#state = "half-open";
+      this.#halfOpenEntries += 1;
+    }
     return this.#state;
   }
 
@@ -112,6 +121,9 @@ export interface PaymentDownResult {
   meanWaitMs: number;
   maxWaitMs: number;
   peakCheckoutsWaiting: number; // checkouts in progress at once: each one holds a thread
+  callsBeforeFirstOpen: number; // breaker mode: calls that reached payment while the breaker was closed
+  trialCalls: number; // breaker mode: calls that reached payment as half-open trials
+  halfOpenCycles: number; // breaker mode: how many times the cool-down ended and trials began
 }
 
 // Payment stops answering for ten minutes while 20 checkouts arrive every second. Every attempt has
@@ -123,12 +135,20 @@ export async function paymentDown(mode: OutageMode, seed: number): Promise<Payme
   const breaker = new CircuitBreaker();
   const checkouts = VIDEO_NUMBERS.checkoutsPerSecond * 10 * 60;
   let failed = 0, callsToPayment = 0, waiting = 0, peak = 0, totalWait = 0, maxWait = 0;
+  let callsWhileClosed = 0, trialCalls = 0;
 
   for (let i = 0; i < checkouts; i += 1) {
     sim.at(i * (1000 / VIDEO_NUMBERS.checkoutsPerSecond), () => {
       const order = orderId(`o-${String(i + 1).padStart(5, "0")}`);
       const req = { order, customer: customerId("c01"), amountCents: 9000, idempotencyKey: idempotencyKey(`${order}:authorize`) };
-      const attempt = () => { callsToPayment += 1; return pay.authorize(req); };
+      const attempt = () => {
+        callsToPayment += 1;
+        if (mode === "breaker") {
+          if (breaker.state(sim) === "half-open") trialCalls += 1;
+          else callsWhileClosed += 1;
+        }
+        return pay.authorize(req);
+      };
       // The timeout sits inside the breaker, so a call that never answers counts as a failure.
       const guarded = () => breaker.call(sim, () => withTimeout(sim, attempt(), PAYMENT_POLICY.timeoutMs));
       const started = sim.now();
@@ -146,5 +166,8 @@ export async function paymentDown(mode: OutageMode, seed: number): Promise<Payme
   }
 
   await sim.run();
-  return { checkouts, failed, callsToPayment, meanWaitMs: Math.round(totalWait / checkouts), maxWaitMs: maxWait, peakCheckoutsWaiting: peak };
+  return {
+    checkouts, failed, callsToPayment, meanWaitMs: Math.round(totalWait / checkouts), maxWaitMs: maxWait, peakCheckoutsWaiting: peak,
+    callsBeforeFirstOpen: callsWhileClosed, trialCalls, halfOpenCycles: breaker.halfOpenEntries,
+  };
 }

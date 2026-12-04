@@ -286,6 +286,10 @@ const shoe = (product: string, size: number, quantity: number) => ({ product: pr
   const made = tangledPlaceOrder(db, JSON.stringify({ customer: "c01", items: [shoe("p07", 42, 1)] }));
   assert.equal(made.status, 201);
   assert.equal(JSON.parse(made.body).totalCents, 9000);
+  // two lines for the same shoe and size count together, as in the core (p03 in size 42: 3 on hand)
+  const twoLines = tangledPlaceOrder(db, JSON.stringify({ customer: "c01", items: [shoe("p03", 42, 2), shoe("p03", 42, 2)] }));
+  assert.equal(twoLines.status, 422);
+  assert.match(twoLines.body, /only 3 left/);
 
   // fix: the same rule in a core that knows no database and no HTTP
   const { core, orders } = memoryCore();

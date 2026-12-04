@@ -46,8 +46,8 @@ export interface HoldOutcome {
 
 // The card hold placed either way. As a call, the checkout waits for the payment company and a
 // declined card stops the order before anything is promised. As an event, the checkout publishes
-// OrderPlaced and answers "received" at once; the hold runs when the event arrives, and a decline
-// has to take back a promise the customer has already seen.
+// OrderPlaced and answers "received" at once; the hold runs when the event arrives, and a decline,
+// or a payment company that cannot be reached, has to take back a promise the customer has already seen.
 export async function placeWithCardHold(
   as: DecisionKind, sim: Sim, broker: Broker, payments: PaymentPort,
   deps: { order: OrderId; customer: CustomerId; items: LineItem[] },
@@ -66,9 +66,14 @@ export async function placeWithCardHold(
   const settled = new Promise<void>((resolve) => {
     broker.subscribe("orders", async (e) => {
       if (e.type !== "OrderPlaced" || e.order !== deps.order) return;
-      const result = await hold(e.order, e.customer);
-      if (result.status === "declined") state.set(e.order, "canceled");
-      resolve();
+      try {
+        const result = await hold(e.order, e.customer);
+        if (result.status === "declined") state.set(e.order, "canceled");
+      } catch {
+        state.set(e.order, "canceled"); // no hold could be placed, so the promise is taken back too
+      } finally {
+        resolve();
+      }
     });
   });
   const placed = await placeOrderPublish(sim, broker, { ...deps, state });

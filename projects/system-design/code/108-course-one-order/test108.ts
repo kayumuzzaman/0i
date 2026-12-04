@@ -5,7 +5,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { COPIED_FROM, TAP_AT_MS, holdOf, runOneOrder } from "./s28-one-order.ts";
+import { COPIED_FROM, TAP_AT_MS, holdOf, readOrderHeaders, runOneOrder } from "./s28-one-order.ts";
 import type { Walkthrough } from "./s28-one-order.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -64,6 +64,18 @@ assert.throws(() => holdOf(emptyPayments, "o-0001"), /no card hold is recorded f
 emptyPayments.prepare("INSERT INTO holds VALUES ('o-0001', 'pay-1', 9000)").run();
 assert.deepEqual({ ...holdOf(emptyPayments, "o-0001") }, { payment_id: "pay-1", amount_cents: 9000 });
 
+// --- takeOrder reads three headers. A request without one of them gets a 400 that names it; it is
+// never bound as undefined.
+const orderHeaders: Record<string, string> = { "x-correlation-id": "cid-1", "idempotency-key": "k-1", "x-order": JSON.stringify({ customer: "c01", items: [] }) };
+assert.deepEqual(readOrderHeaders(orderHeaders), { id: "cid-1", key: "k-1", body: { customer: "c01", items: [] } });
+for (const missing of ["x-correlation-id", "idempotency-key", "x-order"]) {
+  const rest = { ...orderHeaders };
+  delete rest[missing];
+  assert.deepEqual(readOrderHeaders(rest), { error: `the ${missing} header is missing` });
+}
+assert.deepEqual(readOrderHeaders({ ...orderHeaders, "x-order": "{" }), { error: "the x-order header is not valid JSON" });
+console.log("s28 headers: a missing idempotency-key, x-correlation-id or x-order header, or an x-order that is not JSON, gives an error that names it");
+
 // --- the order that goes well
 const ok = await runOneOrder("ok", 108);
 assert.equal(ok.final.status, "confirmed");
@@ -112,11 +124,23 @@ assert.equal(ok.facts.brokerHandlerErrors, 0, "no subscriber error is swallowed 
 assert.equal(ok.facts.workerErrors, 0, "no queue worker leaves a message to come back");
 const dead = ok.steps.find((s) => s.pattern === "dead-letter queue");
 assert.ok(dead?.detail.includes("an error no retry can fix"), "the dead-lettered message is the one with a permanent error");
+assert.ok(dead?.detail.includes("NonRetryableError (no product p99)"), "the worker looked p99 up in the catalog and found no such product");
 console.log(`s28 ok: scraper ${ok.signals.gateway_429_total} of ${ok.facts.scraperRequests} requests refused with 429; broken message in the DLQ after ${ok.facts.dlqAttempts} delivery`);
 // One pair is held although OrderPlaced reached inventory twice: the second copy is turned away.
 assert.equal(ok.facts.stockBefore, 7);
 assert.equal(ok.facts.stockAfter, 6, "the duplicate OrderPlaced reserves one pair");
 console.log(`s28 ok: stock of the Trail runner in size 42 from ${ok.facts.stockBefore} to ${ok.facts.stockAfter}; emails ${ok.emails.map((e) => e.template).join(", ")}`);
+
+// The relay's second publish of OrderPlaced reaches email a few milliseconds after the first one. At
+// the default 100 ms the first send is long finished by then. Polling ten times as fast puts the
+// second copy at email while the first send is still on its way, and only a claim made before the send
+// can turn it away. Asserting this at both speeds shows that the unique row decides, not the timing.
+const fast = await runOneOrder("ok", 108, { relayEveryMs: 10 });
+assert.deepEqual(fast.emails.map((e) => e.template), ["order-received", "order-confirmed"], "one order-received email at any relay speed");
+assert.equal(fast.facts.stockAfter, 6, "one pair is held at any relay speed");
+assert.deepEqual(fast.steps.filter((s) => s.pattern === "idempotent consumer").map((s) => s.component).sort(), ["email", "inventory"]);
+assert.equal(fast.signals.duplicates_rejected_total, 3, "the phone, email and inventory each turn away a duplicate at any relay speed");
+console.log(`s28 ok at a 10 ms relay: emails ${fast.emails.map((e) => e.template).join(", ")}; second OrderPlaced turned away by email and inventory; ${fast.signals.duplicates_rejected_total} duplicates rejected in all`);
 
 const t = (component: string, pattern: string) => firstAt(ok, component, pattern);
 // The timeout step is written when withRetry begins its wait after attempt 1 (see holdCard), so
@@ -174,6 +198,6 @@ assert.deepEqual(compensations, ["payment", "shipping", "inventory", "orders"]);
 console.log(`s28 capture-fails: order ${failed.order} ${failed.final.status}, payment ${failed.final.payment}, captures ${failed.facts.captures}, deliveries ${failed.facts.deliveries}`);
 const c = (component: string) => firstAt(failed, component, "compensating step");
 assert.deepEqual([c("payment"), c("shipping"), c("inventory"), c("orders")], [5251, 5341, 5451, 5550]);
-console.log(`s28 capture-fails timeline: capture refused ${c("payment")} ms, delivery canceled ${c("shipping")}, pair released ${c("inventory")}, order canceled ${c("orders")}`);
+console.log(`s28 capture-fails timeline: hold voided ${c("payment")} ms, delivery canceled ${c("shipping")}, pair released ${c("inventory")}, order canceled ${c("orders")}`);
 console.log(`s28 capture-fails: compensations by ${compensations.join(", ")}; stock back to ${failed.facts.stockAfter}; last email ${failed.emails.at(-1)?.template}`);
 console.log("ok");

@@ -133,6 +133,7 @@ const json = (status: number, body: object): GatewayResponse => ({
   assert.equal(mobile.status, 200);
   assert.equal(mobile.bytes, 84);
   assert.equal(web.bytes, 180);
+  assert.match(web.body, /"alsoBought":\[\]/); // the picks are late, so the web body has none
   console.log(`s06 mobile body ${mobile.bytes} bytes, web body ${web.bytes} bytes`);
 }
 
@@ -315,6 +316,20 @@ const json = (status: number, body: object): GatewayResponse => ({
   assert.equal(asEvent.toldAtMs, 0);
   assert.equal(asEvent.settledAtMs, 25);
   console.log(`s10 card hold as an event: c05 told ${asEvent.told} at ${asEvent.toldAtMs} ms, order ${asEvent.state} at ${asEvent.settledAtMs} ms`);
+
+  // the payment company answers 503: as a call the 503 reaches the caller, as an event the order is canceled
+  const downCall = new Sim(10);
+  const callAttempt = placeWithCardHold("call", downCall, new Broker(downCall), new PaymentCompany(downCall, { latencyMs: 20, unavailable: 1 }), { ...deps, customer: customerId("c01") });
+  const callRejected = callAttempt.then(() => undefined, (e: unknown) => e as { status?: number });
+  await downCall.run();
+  assert.equal((await callRejected)?.status, 503);
+  const downEvent = new Sim(10);
+  const held = placeWithCardHold("event", downEvent, new Broker(downEvent), new PaymentCompany(downEvent, { latencyMs: 20, unavailable: 1 }), { ...deps, customer: customerId("c01") });
+  await downEvent.run();
+  const bounded = await Promise.race([held, new Promise<"hung">((r) => setTimeout(() => r("hung"), 200))]);
+  assert.notEqual(bounded, "hung");
+  assert.deepEqual(bounded, { told: "received", toldAtMs: 0, state: "canceled", settledAtMs: 25 });
+  console.log(`s10 card hold as an event, payment company down: c01 told ${bounded.told} at ${bounded.toldAtMs} ms, order ${bounded.state} at ${bounded.settledAtMs} ms`);
 }
 
 console.log("ok");

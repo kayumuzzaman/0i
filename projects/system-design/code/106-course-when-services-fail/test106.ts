@@ -126,6 +126,15 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   assert.equal(withBreaker.peakCheckoutsWaiting, 60);
   console.log(`s19 same outage with a breaker: ${fmt(withBreaker.failed)} of ${fmt(withBreaker.checkouts)} checkouts failed after ${fmt(withBreaker.meanWaitMs)} ms on average; ${fmt(withBreaker.callsToPayment)} calls to payment; ${withBreaker.peakCheckoutsWaiting} checkouts waiting at once`);
 
+  // The 124 calls split into those that opened the breaker and the half-open trials after it.
+  assert.equal(withBreaker.callsBeforeFirstOpen, 70);
+  assert.equal(withBreaker.trialCalls, 54);
+  assert.equal(withBreaker.halfOpenCycles, 18);
+  assert.equal(withBreaker.callsBeforeFirstOpen + withBreaker.trialCalls, withBreaker.callsToPayment);
+  assert.equal(withBreaker.trialCalls, withBreaker.halfOpenCycles * DEFAULT_BREAKER_CONFIG.halfOpenProbes);
+  assert.equal(without.trialCalls, 0);
+  console.log(`s19 the ${withBreaker.callsToPayment} calls: ${withBreaker.callsBeforeFirstOpen} calls before the breaker opened, ${withBreaker.trialCalls} trial calls in ${withBreaker.halfOpenCycles} half-open cycles of ${DEFAULT_BREAKER_CONFIG.halfOpenProbes}`);
+
   const half = new CircuitBreaker();
   const halfSim = new Sim(20);
   for (let i = 0; i < 10; i += 1) half.observe(halfSim, true);
@@ -165,6 +174,16 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   few.observe(sim, true);
   assert.equal(few.state(sim), "closed");
   console.log(`s19 2 failures in 3 calls, fewer than ${VIDEO_NUMBERS.breakerWindow} calls: breaker ${few.state(sim)}`);
+
+  // Errors the retry rule does not retry are not failures for the breaker either.
+  const skipped = new CircuitBreaker();
+  for (let i = 0; i < VIDEO_NUMBERS.breakerWindow; i += 1) {
+    const error = new HttpError(i % 2 === 0 ? 400 : 500, "not retried");
+    assert.equal(shouldRetry(error), false);
+    await assert.rejects(skipped.call(sim, async () => { throw error; }), HttpError);
+  }
+  assert.equal(skipped.state(sim), "closed");
+  console.log(`s19 ${VIDEO_NUMBERS.breakerWindow} errors the retry rule skips, a 400 or a 500: breaker ${skipped.state(sim)}`);
 
   const declines = new CircuitBreaker();
   for (let i = 0; i < VIDEO_NUMBERS.breakerWindow; i += 1) {

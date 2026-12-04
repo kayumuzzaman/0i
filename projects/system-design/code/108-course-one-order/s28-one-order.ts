@@ -147,7 +147,31 @@ export function holdOf(db: DatabaseSync, order: string): { payment_id: string; a
 const json = (status: number, body: unknown): GatewayResponse =>
   ({ status, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
-export async function runOneOrder(scenario: Scenario, seed: number): Promise<Walkthrough> {
+// The three headers takeOrder needs. A request without one gets an error that names it, so nothing
+// downstream is ever bound to undefined (the key, above all, would make every such order look new).
+export function readOrderHeaders(headers: Record<string, string | undefined>):
+  { id: CorrelationId; key: IdempotencyKey; body: OrderRequest } | { error: string } {
+  const id = headers["x-correlation-id"];
+  const key = headers["idempotency-key"];
+  const order = headers["x-order"];
+  for (const [name, value] of [["x-correlation-id", id], ["idempotency-key", key], ["x-order", order]] as const) {
+    if (value === undefined || value === "") return { error: `the ${name} header is missing` };
+  }
+  let body: OrderRequest;
+  try {
+    body = JSON.parse(order!) as OrderRequest;
+  } catch {
+    return { error: "the x-order header is not valid JSON" };
+  }
+  return { id: correlationId(id!), key: idempotencyKey(key!), body };
+}
+
+// relayEveryMs: how often each service's relay polls its outbox. The run the chapter quotes uses the
+// default; test108.ts also runs the order with a relay ten times as fast.
+export interface RunOptions { relayEveryMs?: number }
+
+export async function runOneOrder(scenario: Scenario, seed: number, options: RunOptions = {}): Promise<Walkthrough> {
+  const relayEveryMs = options.relayEveryMs ?? RELAY_EVERY_MS;
   const sim = new Sim(seed);
   const tel = new Telemetry(sim);
   const steps: WalkStep[] = [];
@@ -326,9 +350,9 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
   });
 
   const takeOrder = async (req: GatewayRequest): Promise<GatewayResponse> => {
-    const id = correlationId(req.headers["x-correlation-id"]!);
-    const key = idempotencyKey(req.headers["idempotency-key"]!);
-    const body = JSON.parse(req.headers["x-order"]!) as OrderRequest;
+    const read = readOrderHeaders(req.headers);
+    if ("error" in read) return json(400, { error: read.error });
+    const { id, key, body } = read;
     log("orders", "order request received", id);
     const seen = ordersDb.prepare("SELECT status FROM idem_keys WHERE key = ?").get(key) as { status: string } | undefined;
     if (seen !== undefined) {
@@ -366,9 +390,9 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
         relayCrashed = true;
         note("relay", "transactional outbox", "The order relay publishes OrderPlaced, then crashes before marking the row sent. The next poll publishes it again: delivery is at least once.");
       }
-      sim.after(RELAY_EVERY_MS, poll);
+      sim.after(relayEveryMs, poll);
     };
-    sim.after(RELAY_EVERY_MS, poll);
+    sim.after(relayEveryMs, poll);
   }
 
   // --- subscriptions: each service queues the events of the step 26 table that it reacts to
@@ -409,12 +433,24 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
   broker.subscribe("orders", async (e) => {
     const template = emailFor[e.type];
     if (template === undefined || !("order" in e)) return;
-    if (emailDb.prepare("SELECT 1 FROM processed_events WHERE consumer = 'email' AND event = ?").get(e.id) !== undefined) {
-      duplicate("email", e);
-      return;
+    // Claim first, then send. A send cannot go inside consumeOnce's transaction (a second BEGIN on this
+    // connection would fail), and a lookup before the send, with the row written after it, lets a second
+    // copy that arrives during the send pass the lookup too. So the unique insert comes first: the copy
+    // that loses it is a duplicate, whatever the relay's speed. The price: a crash between the claim and
+    // the send loses that email, where the other order would send it twice. A send that throws gives the
+    // claim back, so a redelivery can try again.
+    try {
+      emailDb.prepare("INSERT INTO processed_events VALUES ('email', ?, ?)").run(e.id, sim.now());
+    } catch (error) {
+      if (error instanceof Error && /UNIQUE|constraint/i.test(error.message)) return duplicate("email", e);
+      throw error;
     }
-    await email.send(placedOrders.get(e.order)?.customer ?? ANA, template, e.order);
-    await consumeOnce(emailDb, "email", e, () => {}, { nowMs: sim.now() }); // sent, then recorded: at least once
+    try {
+      await email.send(placedOrders.get(e.order)?.customer ?? ANA, template, e.order);
+    } catch (error) {
+      emailDb.prepare("DELETE FROM processed_events WHERE consumer = 'email' AND event = ?").run(e.id);
+      throw error;
+    }
     log("email", `${template} email sent`, e.correlationId);
   });
 
@@ -424,7 +460,7 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
     log(service, `${e.type} ${e.id} again: already processed, skipped`, e.correlationId);
     if (duplicateNoted.has(service)) return;
     duplicateNoted.add(service);
-    note(service, "idempotent consumer", `${e.type} ${e.id} arrives a second time. The processed-events row, unique per consumer and event, turns it away.`);
+    note(service, "idempotent consumer", `${e.type} ${e.id} arrives a second time. The insert into the processed-events table, unique per consumer and event, fails, and that turns the copy away.`);
   };
 
   // --- the saga by choreography: each service reacts to an event and writes the next one
@@ -568,7 +604,12 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
         note(service, "dead-letter queue", `${what}, so it moves to the DLQ with its error and attempt count${pages ? ", and dlq_depth pages someone" : ""}.`);
       };
       try {
-        if (e === undefined) throw new NonRetryableError(`no product ${lease.item.product ?? "?"}`);
+        if (e === undefined) {
+          // Not one of the events this run published: the message the demonstration staged below.
+          // Look its product up in the catalog; a product that does not exist can never be processed.
+          if (!PRODUCTS.some((p) => p.id === lease.item.product)) throw new NonRetryableError(`no product ${lease.item.product ?? "?"}`);
+          throw new Error(`no event ${lease.item.id} was published`);
+        }
         await handlers[service](e, name);
         queue.ack(lease.item.id, lease.token);
       } catch (error) {
@@ -587,7 +628,8 @@ export async function runOneOrder(scenario: Scenario, seed: number): Promise<Wal
     };
     sim.after(POLL_EVERY_MS, poll);
   }
-  // A sale-day message the shop cannot process: an old app sends a product id that no longer exists.
+  // A sale-day message the shop cannot process, put on the queue by hand: an old app names a product id
+  // the catalog does not have. The worker looks the product up in PRODUCTS and finds no p99.
   sim.at(TAP_AT_MS + 500, () => queues.inventory.send({ id: "old-app-1", type: "OrderPlaced", product: "p99" }));
 
   // --- the timeline: shoppers open the page, a scraper hits the limit, Ana taps, Ana opens My orders

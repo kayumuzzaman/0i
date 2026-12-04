@@ -31,6 +31,7 @@ export function tangledPlaceOrder(db: DatabaseSync, httpBody: string): { status:
   if (!customer) return reply(404, { error: "no such customer" });
   if (!Array.isArray(body.items) || body.items.length === 0) return reply(422, { error: "an order needs at least one item" });
   let total = 0;
+  const wanted = new Map<string, number>(); // pairs asked for so far, per product and size
   for (const item of body.items) {
     if (!Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 10) return reply(422, { error: "the quantity must be 1 to 10" });
     const product = db.prepare("SELECT name, price_cents, sizes FROM products WHERE id = ?").get(item.product) as
@@ -39,7 +40,9 @@ export function tangledPlaceOrder(db: DatabaseSync, httpBody: string): { status:
     if (!JSON.parse(product.sizes).includes(item.size)) return reply(422, { error: `${product.name} does not come in size ${item.size}` });
     const stock = db.prepare("SELECT on_hand - reserved AS available FROM stock WHERE product = ? AND size = ?").get(item.product, item.size) as
       { available: number };
-    if (stock.available < item.quantity) return reply(422, { error: `only ${stock.available} left of ${product.name} in size ${item.size}` });
+    const asked = (wanted.get(`${item.product}/${item.size}`) ?? 0) + item.quantity;
+    wanted.set(`${item.product}/${item.size}`, asked);
+    if (stock.available < asked) return reply(422, { error: `only ${stock.available} left of ${product.name} in size ${item.size}` });
     total += item.quantity * product.price_cents;
   }
   const { n } = db.prepare("SELECT COUNT(*) AS n FROM orders").get() as { n: number };
