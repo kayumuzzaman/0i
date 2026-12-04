@@ -1,8 +1,10 @@
-# Code for Parts IX to XII
+# Code for Parts IX to XIII
 
 Every TypeScript listing in the low-level design chapters (Parts IX and X) is an excerpt of a file in
 this folder. In the high-level case studies (Part XI) and the chapters on AI systems (Part XII) the code
-is small, seeded simulations and models that make each chapter's numbers checkable. Every result a
+is small, seeded simulations and models that make each chapter's numbers checkable. The course track
+(Part XIII, chapters 103 to 108) follows one shoe shop through the patterns of a video course, with
+the same kind of seeded simulation. Every result a
 chapter quotes ("in a test, …", "in the simulation, …") is the output of the `test*.ts` file beside it,
 or of the `figures.ts` file that prints the data its figures are drawn from.
 
@@ -53,3 +55,23 @@ Notes on particular chapters:
 - Other timings are measured in Node alone and also differ between machines:
   `95-hld-digital-wallet/measure.ts`, `98-hld-metrics-and-logging/logbench.ts` and the `bench.ts` files.
 - The `.mmd` files in `58-uml-diagrams` are the Mermaid sources shown in that chapter.
+
+## Course track (103 to 108)
+
+Each of the six folders `103-course-one-application` to `108-course-one-order` stands alone: it can be
+read, copied and run without the others. To keep that true, the folders copy their shared code instead
+of importing it from a neighboring folder.
+
+- **The kernel rule.** Five files are the course's kernel: `random.ts` (the seeded random numbers),
+  `sim.ts` (virtual time and a simulated network), `contract.ts` (the shop's types and events),
+  `world.ts` (the payment company, warehouse, email sender, recommendation service and broker) and
+  `shop.ts` (the 12 shoes, five customers and the numbers taken from the video). They are byte-identical
+  in all six folders, and the first line of each says so. Change one only by changing all six.
+- **The drift check.** `108-course-one-order/test108.ts` reads the five kernel files in every folder
+  from 103 to 108 and fails, naming the folder, if any copy differs. It also checks that the step files
+  chapter 108 copies from 103 to 107 are unchanged, so `npm test` catches drift on every run.
+- **`node:sqlite`.** Folders 103, 105, 107 and 108 use Node's built-in SQLite, always in memory
+  (`new DatabaseSync(":memory:")`), so no test writes a file. Node 22 and 24 print an "experimental"
+  warning for it.
+- **Run them** with `sh check.sh 103` and so on for one chapter, or `npm test` for everything. Chapter
+  108's `figures.ts` prints the steps its two figures are drawn from: `node 108-course-one-order/figures.ts`.
