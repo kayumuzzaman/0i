@@ -1,6 +1,6 @@
 // Course kernel file: keep identical in code/103-… to code/108-… (checked by test108.ts).
 // Our shop: a small online shoe store, made up for the course. Every step uses this same data.
-// The owner named the shop A'xoShop; docs/course/mapping.md says how to rename it.
+// The local simulation uses the name A'xoShop.
 import { customerId, productId } from "./contract.ts";
 import type { Cents, CustomerId, ProductRow, StockRow } from "./contract.ts";
 import { seeded } from "./random.ts";
@@ -44,7 +44,7 @@ export const CUSTOMERS: readonly { id: CustomerId; name: string; email: string; 
   { id: customerId("c05"), name: "Eli Moreau", email: "eli@example.com", card: "card_declines" }, // every charge is declined
 ];
 
-// The numbers the video uses, checked against it (docs/course/video-map.md §3).
+// Values used by the course's worked examples.
 export const VIDEO_NUMBERS = {
   hotClientPerMinute: 3000,
   limitPerMinute: 100,
