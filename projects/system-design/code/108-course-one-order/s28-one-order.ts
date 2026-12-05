@@ -40,7 +40,7 @@ import type { ProductView } from "./s23-cache-aside.ts";
 import { checkoutPrice } from "./s24-invalidation.ts";
 import { releaseStockOnce } from "./s25-saga.ts";
 import { choreographySubscriptions } from "./s26-choreo-orch.ts";
-import { myOrdersReadModel, project } from "./s27-cqrs.ts";
+import { myOrdersReadModel, project as projectCqrsReadModel } from "./s27-cqrs.ts";
 import type { MyOrdersRow } from "./s27-cqrs.ts";
 
 // The files this folder copies (17 step files and order-core.ts), and where each one comes from.
@@ -70,6 +70,8 @@ export type Scenario = "ok" | "capture-fails";
 export interface WalkStep { at: number; component: string; pattern: string; detail: string }
 export interface Walkthrough {
   order: OrderId;
+  competingCheckout?: { order: OrderId; final: MyOrdersRow };
+  projectionEvents: ShopEvent[];
   steps: WalkStep[];
   logs: LogLine[];
   final: MyOrdersRow;
@@ -121,6 +123,19 @@ const ORDER_TABLES = `
   CREATE TABLE order_summary (order_id TEXT PRIMARY KEY, customer TEXT NOT NULL, status TEXT NOT NULL,
     total_cents INTEGER NOT NULL, item_count INTEGER NOT NULL, names TEXT NOT NULL, payment TEXT NOT NULL,
     shipment TEXT NOT NULL, updated_at INTEGER NOT NULL);`; // order_summary as in s27-cqrs.ts
+
+export function projectReadModel(db: DatabaseSync, e: ShopEvent): void {
+  projectCqrsReadModel(db, e);
+  if (e.type === "PaymentVoided" || e.type === "PaymentFailed") {
+    db.prepare("UPDATE order_summary SET payment = 'none', updated_at = ? WHERE order_id = ?").run(e.at, e.order);
+  }
+}
+
+export function rebuild(db: DatabaseSync, events: ShopEvent[]): number {
+  db.exec("DELETE FROM order_summary");
+  for (const e of events) projectReadModel(db, e);
+  return (db.prepare("SELECT COUNT(*) AS n FROM order_summary").get() as { n: number }).n;
+}
 
 // Every service owns one database with an outbox and a processed-events table. outboxTables also
 // makes an `orders` table; only the order service writes to it.
@@ -221,8 +236,8 @@ export function readOrderHeaders(headers: Record<string, string | undefined>):
 }
 
 // relayEveryMs: how often each service's relay polls its outbox. The run the chapter quotes uses the
-// default; test108.ts also runs the order with a relay ten times as fast.
-export interface RunOptions { relayEveryMs?: number }
+// default; test108.ts also runs the order with a relay ten times as fast, and races two checkouts.
+export interface RunOptions { relayEveryMs?: number; raceForLastUnit?: boolean }
 
 export async function runOneOrder(scenario: Scenario, seed: number, options: RunOptions = {}): Promise<Walkthrough> {
   const relayEveryMs = options.relayEveryMs ?? RELAY_EVERY_MS;
@@ -250,6 +265,9 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
     CREATE TABLE holds (order_id TEXT PRIMARY KEY, product TEXT NOT NULL, size INTEGER NOT NULL, quantity INTEGER NOT NULL);
     CREATE TABLE releases (order_id TEXT PRIMARY KEY);`); // the tables releaseStockOnce (s25) expects
   seedCatalog(inventoryDb);
+  if (options.raceForLastUnit) {
+    inventoryDb.prepare("UPDATE stock SET on_hand = 1, reserved = 0 WHERE product = ? AND size = ?").run(TRAIL_RUNNER, SIZE);
+  }
   const shippingDb = serviceDb("CREATE TABLE deliveries (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, canceled INTEGER NOT NULL)");
   const paymentsDb = serviceDb("CREATE TABLE holds (order_id TEXT PRIMARY KEY, payment_id TEXT NOT NULL, amount_cents INTEGER NOT NULL)");
   const emailDb = new DatabaseSync(":memory:");
@@ -457,7 +475,10 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
   // --- subscriptions: each service queues the events of the step 26 table that it reacts to
   const subscriptions = choreographySubscriptions();
   const wants = (service: Service, type: ShopEventType): boolean =>
-    subscriptions.some((s) => s.service === service && s.on === type) || (service === "payment" && type === "PaymentAuthorized");
+    subscriptions.some((s) => s.service === service && s.on === type)
+    || (service === "payment" && (type === "PaymentAuthorized" || type === "StockReservationFailed"))
+    || (service === "orders" && type === "StockReservationFailed");
+  const projectionEvents: ShopEvent[] = [];
   const queues: Record<Service, WorkQueue> = {
     inventory: new WorkQueue(sim), shipping: new WorkQueue(sim), payment: new WorkQueue(sim), orders: new WorkQueue(sim),
   };
@@ -480,7 +501,8 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
     });
   }
   broker.subscribe("orders", (e) => {
-    project(ordersDb, e); // the My orders read model
+    projectionEvents.push(e);
+    projectReadModel(ordersDb, e); // the My orders read model
     if (e.type === "OrderPlaced" && !pubsubNoted) {
       pubsubNoted = true;
       note("broker", "publish/subscribe", "Every OrderPlaced on the orders topic reaches every subscriber: inventory, shipping, payment and orders queue it if they react to it, and email and the My orders projection take copies. The code that saved the order names none of them.");
@@ -591,6 +613,17 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
         if (!fresh) duplicate("payment", e);
         return;
       }
+      if (e.type === "StockReservationFailed") {
+        const hold = holdOf(paymentsDb, e.order);
+        await withTimeout(sim, payments.voidAuthorization(paymentId(hold.payment_id), idempotencyKey(`${e.order}:void`)), VIDEO_NUMBERS.timeoutMs);
+        const fresh = await consumeOnce(paymentsDb, "payment", e, () => {
+          writeEvent(paymentsDb, { ...meta(e.correlationId), type: "PaymentVoided", order: e.order, payment: paymentId(hold.payment_id) }, sim.now());
+        }, { nowMs: sim.now() });
+        if (!fresh) return duplicate("payment", e);
+        note("payment", "compensating step", "Stock could not be reserved, so the card authorization is voided before any capture.");
+        log("payment", "authorization voided after stock reservation failed", e.correlationId);
+        return;
+      }
       if (e.type !== "ShipmentBooked") return;
       const hold = holdOf(paymentsDb, e.order);
       const payment = paymentId(hold.payment_id);
@@ -615,18 +648,23 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
       log("payment", `${dollars(hold.amount_cents)} captured`, e.correlationId);
     },
     orders: async (e) => {
-      if (e.type !== "PaymentCaptured" && e.type !== "StockReleased") return;
+      if (e.type !== "PaymentCaptured" && e.type !== "StockReleased" && e.type !== "StockReservationFailed") return;
       const confirmed = e.type === "PaymentCaptured";
+      const reason = e.type === "StockReservationFailed" ? e.reason : "the payment capture failed";
       const fresh = await consumeOnce(ordersDb, "orders", e, () => {
         ordersDb.prepare("UPDATE orders SET status = ? WHERE id = ?").run(confirmed ? "confirmed" : "canceled", e.order);
         writeEvent(ordersDb, confirmed
           ? { ...meta(e.correlationId), type: "OrderConfirmed", order: e.order }
-          : { ...meta(e.correlationId), type: "OrderCanceled", order: e.order, reason: "the payment capture failed" }, sim.now());
+          : { ...meta(e.correlationId), type: "OrderCanceled", order: e.order, reason }, sim.now());
       }, { nowMs: sim.now() });
       if (!fresh) return duplicate("orders", e);
       settledAt = sim.now();
       if (confirmed) note("orders", "saga", "The last local transaction confirms the order. No transaction ever spanned two databases.");
-      else note("orders", "compensating step", "The order is canceled. Its history keeps every step: reserve, book, capture refused, cancel delivery, release, cancel.");
+      else if (e.type === "StockReservationFailed") {
+        note("orders", "compensating step", "No stock was reserved, so the order is canceled and the customer's authorization is voided.");
+      } else {
+        note("orders", "compensating step", "The order is canceled. Its history keeps every step: reserve, book, capture refused, cancel delivery, release, cancel.");
+      }
       log("orders", confirmed ? "order confirmed" : "order canceled", e.correlationId);
     },
   };
@@ -736,6 +774,25 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
     placed = JSON.parse(answer.body) as PlaceOrderResult;
     log("phone", `confirmation shown: ${placed.status}`, ANA_ID);
   });
+  let competingOrder: OrderId | undefined;
+  if (options.raceForLastUnit) {
+    const competingId = correlationId("cid-ana-race-2");
+    const competingKey = idempotencyKey("k-ana-race-2");
+    sim.at(TAP_AT_MS + 1, async () => {
+      const answer = await edge({
+        method: "POST",
+        path: "/orders",
+        headers: {
+          authorization: `Bearer ${ANA_TOKEN}`,
+          "idempotency-key": competingKey,
+          "x-correlation-id": competingId,
+          "x-order": JSON.stringify(request),
+        },
+      });
+      const result = JSON.parse(answer.body) as PlaceOrderResult;
+      if (result.status === "received") competingOrder = result.order;
+    });
+  }
 
   let final: MyOrdersRow | undefined;
   sim.at(MY_ORDERS_AT_MS, () => {
@@ -748,6 +805,12 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
 
   await sim.run(HORIZON_MS);
   if (placed?.status !== "received" || final === undefined) throw new Error(`the order did not reach My orders: ${JSON.stringify(placed)}`);
+  const competingFinal = competingOrder === undefined
+    ? undefined
+    : myOrdersReadModel(ordersDb, ANA).find((r) => r.order === competingOrder);
+  if (competingOrder !== undefined && competingFinal === undefined) {
+    throw new Error(`the competing order did not reach My orders: ${competingOrder}`);
+  }
 
   const counted = (name: string) => tel.metrics.filter((m) => m.name === name).length;
   const stateCode = (s: BreakerState) => ({ closed: 0, "half-open": 1, open: 2 })[s];
@@ -768,6 +831,8 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
   const order = placed.order;
   return {
     order,
+    ...(competingOrder === undefined || competingFinal === undefined ? {} : { competingCheckout: { order: competingOrder, final: competingFinal } }),
+    projectionEvents,
     steps,
     logs: tel.logs,
     final,

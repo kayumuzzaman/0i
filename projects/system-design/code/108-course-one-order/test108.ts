@@ -5,7 +5,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { COPIED_FROM, TAP_AT_MS, deliveryCounter, deliveryOf, holdOf, keyNote, placedOrderOf, readOrderHeaders, runOneOrder } from "./s28-one-order.ts";
+import { COPIED_FROM, TAP_AT_MS, deliveryCounter, deliveryOf, holdOf, keyNote, placedOrderOf, readOrderHeaders, rebuild, runOneOrder } from "./s28-one-order.ts";
 import type { Walkthrough } from "./s28-one-order.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -207,13 +207,56 @@ assert.deepEqual(turnedAway.sort(), ["email", "inventory"], "the relay's second 
 console.log(`s28 ok: the second OrderPlaced turned away by ${turnedAway.join(" and ")}`);
 console.log(`s28 signals: ${Object.entries(ok.signals).map(([k, v]) => `${k} ${v}`).join(", ")}`);
 
+// --- both checkouts read the last unit before either inventory reservation commits
+const race = await runOneOrder("ok", seed, { raceForLastUnit: true });
+assert.equal(race.facts.stockBefore, 1);
+assert.equal(race.facts.stockAfter, 0, "only one checkout reserves the last unit");
+assert.ok(race.competingCheckout !== undefined, "the second checkout reaches the order read model");
+assert.deepEqual([race.final.status, race.competingCheckout.final.status].sort(), ["canceled", "confirmed"],
+  "the reservation loser is canceled instead of remaining pending");
+const canceledRaceOrder = race.final.status === "canceled" ? race.final : race.competingCheckout.final;
+const confirmedRaceOrder = race.final.status === "confirmed" ? race.final : race.competingCheckout.final;
+assert.equal(canceledRaceOrder.payment, "none", "the voided authorization is no longer shown as active");
+assert.equal(confirmedRaceOrder.payment, "captured", "the confirmed checkout's payment is captured");
+assert.ok(race.projectionEvents.some((e) => e.type === "PaymentVoided" && e.order === canceledRaceOrder.order));
+assert.ok(race.projectionEvents.some((e) => e.type === "PaymentCaptured" && e.order === confirmedRaceOrder.order));
+const rebuiltRaceProjection = replayProjection();
+assert.equal(rebuild(rebuiltRaceProjection, race.projectionEvents), 2, "rebuild restores both race orders");
+const rebuiltRacePayments = rebuiltRaceProjection.prepare("SELECT order_id, payment FROM order_summary").all() as
+  { order_id: string; payment: string }[];
+const rebuiltCanceledRaceOrder = rebuiltRacePayments.find((row) => row.order_id === canceledRaceOrder.order);
+const rebuiltConfirmedRaceOrder = rebuiltRacePayments.find((row) => row.order_id === confirmedRaceOrder.order);
+assert.equal(rebuiltCanceledRaceOrder?.payment, "none", "rebuild clears the canceled race order's authorization");
+assert.equal(rebuiltConfirmedRaceOrder?.payment, "captured", "rebuild keeps the winning order's payment captured");
+assert.ok(race.emails.some((e) => e.order === canceledRaceOrder.order && e.template === "order-canceled"),
+  "the canceled checkout sends its terminal notification");
+assert.ok(race.steps.some((s) => s.component === "payment" && s.pattern === "compensating step" && s.detail.includes("authorization is voided")),
+  "the losing checkout's card authorization is compensated");
+assert.ok(race.steps.some((s) => s.component === "orders" && s.pattern === "compensating step" && s.detail.includes("order is canceled")),
+  "StockReservationFailed drives the losing order to canceled");
+console.log(`s28 last-stock race: order ${canceledRaceOrder.order} canceled; the other checkout confirmed; stock ${race.facts.stockAfter}`);
+
+function replayProjection(): DatabaseSync {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE order_summary (order_id TEXT PRIMARY KEY, customer TEXT NOT NULL, status TEXT NOT NULL,
+    total_cents INTEGER NOT NULL, item_count INTEGER NOT NULL, names TEXT NOT NULL, payment TEXT NOT NULL,
+    shipment TEXT NOT NULL, updated_at INTEGER NOT NULL)`);
+  return db;
+}
+console.log("s28 read-model replay: rebuild preserves the canceled race order's cleared payment state");
+
 // --- the order whose capture fails: the saga compensates, newest step first
 const failed = await runOneOrder("capture-fails", seed);
 assert.equal(failed.final.status, "canceled");
 assert.notEqual(failed.final.payment, "captured");
-// The step 27 projection has no case for PaymentFailed, so My orders still says "authorized" for a
-// hold that was voided. The chapter shows this as the finding the walkthrough makes; keep it pinned.
-assert.equal(failed.final.payment, "authorized");
+assert.equal(failed.final.payment, "none", "a failed capture voids the active authorization in My orders");
+const rebuiltFailedProjection = replayProjection();
+assert.equal(rebuild(rebuiltFailedProjection, failed.projectionEvents), 1, "rebuild restores the failed-capture order");
+assert.equal(
+  (rebuiltFailedProjection.prepare("SELECT payment FROM order_summary WHERE order_id = ?").get(failed.order) as { payment: string }).payment,
+  "none",
+  "rebuild replays PaymentFailed as no active authorization",
+);
 assert.equal(failed.emails.at(-1)?.template, "order-canceled", "the customer's last email says canceled");
 assert.equal(failed.facts.brokerHandlerErrors, 0, "no compensation subscriber fails silently");
 assert.equal(failed.facts.workerErrors, 0, "no queue worker leaves a message to come back");

@@ -3,7 +3,8 @@
 - **Video:** "System Design Architecture Patterns Full Course in 2 Hours [FREE]", Cloud X Berry,
   <https://www.youtube.com/watch?v=TnoW2ZrzUWI>, 2:05:39, published 2026-11-13.
 - **Checked:** 2026-12-04, against the description's chapter list and the YouTube transcript
-  (978 segments, 0:00 to 2:05:34).
+  (978 segments, 0:00 to 2:05:34). The transcript is not retained here, so its full contents cannot
+  be independently audited from this repository.
 - **How to link a moment:** `https://www.youtube.com/watch?v=TnoW2ZrzUWI&t=<seconds>s`
 - **Wording:** every summary below is in our own words. The repo holds no transcript text.
 - **The video's shop:** it calls its shop "CXB Shop". We never use that name for our shop (see

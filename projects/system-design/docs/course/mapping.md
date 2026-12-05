@@ -3,9 +3,12 @@
 This is a working document for Part XIII, "One shop, step by step" (chapters 103–108). It is not
 published. Times are the ones checked against the video in [`video-map.md`](video-map.md).
 
-The video sells shoes in its own branded shop. Our shop also sells shoes, so the video's numbers
-carry over, but it has its own name, A'xoShop (chosen by the owner on 2026-12-04), and never uses
-the video's brand.
+**Data status:** The GitHub project data requested for a real-project mapping has not been supplied.
+The tables and seed data below describe only the course's local shoe-shop simulation; they do not
+claim to represent the external project. Replace this mapping when that input is available.
+
+The course simulation has its own name, A'xoShop (chosen by the owner on 2026-12-04), and never
+uses the video's brand.
 
 ## 1. Video ↔ our shop
 
