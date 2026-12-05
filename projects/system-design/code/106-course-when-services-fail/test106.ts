@@ -284,6 +284,8 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   assert.equal(good.stale, false);
   assert.equal(good.orderStatus, "confirmed");
   assert.equal(good.recommendations.length, 3);
+  assert.equal(good.stockPairs, 7);
+  assert.equal(good.stockText, "7 pairs left in size 42");
   assert.deepEqual(good.fallbackCounts, { payment: 0, recommendations: 0, stock: 0 });
   console.log(`s21 classes: payment ${DEPENDENCY_CLASS.payment}, recommendations ${DEPENDENCY_CLASS.recommendations}, stock ${DEPENDENCY_CLASS.stock}; healthy: "${good.stockText}", ${good.recommendations.length} picks, order ${good.orderStatus}`);
 
@@ -320,9 +322,13 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   ];
   assert.deepEqual([...SIGNALS], expected);
   assert.equal(SIGNALS.length, 12);
+  assert.deepEqual(ALERTS, [
+    { signal: "outbox_oldest_unsent_age_ms", because: "work is lost" },
+    { signal: "dlq_depth", because: "work is lost" },
+    { signal: "breaker_state", only: { dependency: "payment" }, because: "customers feel it" },
+  ]);
+  assert.equal(ALERTS.length, 3);
   const paged = ALERTS.map((a) => a.signal);
-  assert.ok(paged.includes("outbox_oldest_unsent_age_ms"));
-  assert.ok(paged.includes("dlq_depth"));
   assert.ok(paged.every((a) => (SIGNALS as readonly string[]).includes(a)));
   assert.ok(paged.length < SIGNALS.length);
   const telemetry = new Telemetry(new Sim(1));
@@ -334,13 +340,15 @@ const fmt = (n: number) => n.toLocaleString("en-US");
 
   const broken = await traceOrder({ seed: 22, propagate: false });
   const brokenIds = new Set(broken.correlationIds).size;
-  assert.ok(brokenIds > 1);
+  assert.equal(broken.logCount, 4);
+  assert.equal(brokenIds, 4);
   console.log(`s22 no propagation: ${broken.logCount} log lines carry ${brokenIds} correlation ids`);
 
   const traced = await traceOrder({ seed: 22, propagate: true });
   const ids = new Set(traced.correlationIds).size;
+  assert.equal(traced.logCount, 4);
   assert.equal(ids, 1);
-  assert.ok(traced.components.length >= 4);
+  assert.deepEqual(traced.components, ["gateway", "orders", "relay", "worker"]);
   assert.ok(traced.telemetry.spans.every((span) => span.correlationId === traced.correlationIds[0]));
   console.log(`s22 with propagation: ${traced.logCount} log lines, ${ids} correlation id, spans from ${traced.components.length} components (${traced.components.join(", ")})`);
 }

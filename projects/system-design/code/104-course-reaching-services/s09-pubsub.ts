@@ -43,7 +43,7 @@ export async function placeOrderPublish(sim: Sim, broker: Broker, deps: PublishD
 }
 
 // Inventory reacts to the same fact by reserving the pair, a moment after the publish.
-export function warehouseSubscriber(state: OrderState): (e: ShopEvent) => void {
+export function inventorySubscriber(state: OrderState): (e: ShopEvent) => void {
   return (e) => {
     if (e.type === "OrderPlaced" && state.get(e.order) === "received") state.set(e.order, "reserved");
   };
@@ -57,7 +57,7 @@ export function emailSubscriber(mail: NotificationPort): (e: ShopEvent) => Promi
 }
 
 // Shipping books the packing request. Like every subscriber, it is not named in the order code.
-export function packingSubscriber(booked: Set<OrderId>): (e: ShopEvent) => void {
+export function shippingSubscriber(booked: Set<OrderId>): (e: ShopEvent) => void {
   return (e) => {
     if (e.type === "OrderPlaced") booked.add(e.order);
   };

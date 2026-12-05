@@ -370,7 +370,7 @@ const shoe = (product: string, size: number, quantity: number) => ({ product: pr
 {
   // break: in a ball of mud, the order code writes the inventory module's table itself
   const mud = createBallOfMud(new DatabaseSync(":memory:"));
-  assert.ok(checkBorders(mud.modules).includes("orders → inventory_stock"));
+  assert.deepEqual(checkBorders(mud.modules), ["orders → catalog_products", "orders → inventory_stock"]);
   console.log(`s03 ball of mud: ${checkBorders(mud.modules).join(", ")}`);
   assert.equal((await mud.placeOrder({ customer: customerId("c01"), items: [shoe("p07", 42, 1)] })).status, "received");
 

@@ -14,6 +14,7 @@ const codeDir = join(here, "..");
 // --- kernel drift. The five kernel files are copied, not imported, so a copy can drift while one
 // chapter is being written. This is a file read, not an import: it names the folder that differs.
 const KERNEL = ["random.ts", "sim.ts", "contract.ts", "world.ts", "shop.ts"];
+assert.equal(KERNEL.length, 5, "the kernel is five files");
 const folders = readdirSync(codeDir).filter((d) => /^10[3-8]-course-/.test(d)).sort();
 assert.deepEqual(folders.map((f) => f.slice(0, 3)), ["103", "104", "105", "106", "107", "108"],
   "the course folders 103 to 108 are all present");
@@ -47,6 +48,7 @@ for (const [file, folder] of Object.entries(COPIED_FROM)) {
 }
 assert.equal(Object.keys(COPIED_FROM).length, 18, "17 step files and order-core.ts");
 const fromChapters = new Set(Object.values(COPIED_FROM).map((f) => f.slice(0, 3)));
+assert.deepEqual([...fromChapters].sort(), ["103", "104", "105", "106", "107"], "the copies come from chapters 103 to 107");
 console.log(`s28 copies ${Object.keys(COPIED_FROM).length} files unchanged from chapters ${[...fromChapters].sort().join(", ")}`);
 
 // When a component first wrote a step for a pattern: the timeline the chapter's figure draws.
@@ -219,7 +221,8 @@ assert.equal(failed.facts.captures, 0);
 // reserve and book steps, so the compensations are known to undo work that happened.
 assert.equal(failed.facts.deliveries, 0, "the delivery was booked, then canceled");
 assert.ok(failed.steps.some((s) => s.component === "shipping" && s.pattern === "saga"), "a delivery was booked before the capture failed");
-assert.equal(failed.facts.stockAfter, failed.facts.stockBefore, "the reserved pair is back");
+assert.equal(failed.facts.stockBefore, 7);
+assert.equal(failed.facts.stockAfter, 7, "the reserved pair is back");
 assert.ok(failed.steps.some((s) => s.component === "inventory" && s.pattern === "saga"), "the pair was reserved before it was released");
 assert.equal(new Set(failed.logs.map((l) => l.correlationId)).size, 1);
 const compensations = failed.steps.filter((s) => s.pattern === "compensating step").map((s) => s.component);

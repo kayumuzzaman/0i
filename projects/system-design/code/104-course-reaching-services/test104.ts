@@ -10,7 +10,7 @@ import { accountPageAggregated, accountPageFromApp, mobileBff, webBff } from "./
 import type { AccountServices } from "./s06-aggregation-bff.ts";
 import { admit, FixedWindow, hotClient, TokenBucket } from "./s07-token-bucket.ts";
 import { placeOrderSyncChain } from "./s08-sync-chain.ts";
-import { emailSubscriber, loyaltySubscriber, packingSubscriber, placeOrderPublish, warehouseSubscriber } from "./s09-pubsub.ts";
+import { emailSubscriber, inventorySubscriber, loyaltySubscriber, placeOrderPublish, shippingSubscriber } from "./s09-pubsub.ts";
 import type { OrderState } from "./s09-pubsub.ts";
 import { decide, placeWithCardHold, SHOP_DEPENDENCIES } from "./s10-call-or-event.ts";
 
@@ -182,6 +182,7 @@ const json = (status: number, body: object): GatewayResponse => ({
   const steady = [1, 2, 3, 4, 5].map((m) => byMinute.get(m) ?? 0);
   assert.ok(steady.every((n) => Math.abs(n - VIDEO_NUMBERS.limitPerMinute) <= 2));
   const rate = Math.round(steady.reduce((a, b) => a + b, 0) / steady.length);
+  assert.equal(rate, 100, "the long run settles at the refill rate");
   console.log(`s07 bucket long run: ${rate} per minute over 5 minutes`);
 
   // 20 at once, then one every 600 ms, as fast as the refill allows: 100 requests by 48 s
@@ -263,9 +264,9 @@ const json = (status: number, body: object): GatewayResponse => ({
   const state: OrderState = new Map();
   const mail = new EmailSender(sim, { latencyMs: emailMs, unavailable: 1 });
   const booked = new Set<OrderId>();
-  broker.subscribe("orders", warehouseSubscriber(state));
+  broker.subscribe("orders", inventorySubscriber(state));
   broker.subscribe("orders", emailSubscriber(mail));
-  broker.subscribe("orders", packingSubscriber(booked));
+  broker.subscribe("orders", shippingSubscriber(booked));
 
   const published = await placeOrderPublish(sim, broker, { order, customer, state, items });
   assert.equal(published.status, "received");
