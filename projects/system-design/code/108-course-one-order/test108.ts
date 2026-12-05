@@ -107,7 +107,6 @@ assert.equal(keyNote("k-ana-1", "in-progress"), "The retry carries key k-ana-1, 
 
 // --- the order that goes well
 const seed = 108;
-assert.equal(seed, 108, "the run is seeded with 108");
 console.log(`s28 seed: ${seed}`);
 const ok = await runOneOrder("ok", seed);
 assert.equal(ok.final.status, "confirmed");
