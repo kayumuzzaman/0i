@@ -106,7 +106,10 @@ assert.equal(keyNote("k-ana-1", "done"), "The retry carries key k-ana-1, already
 assert.equal(keyNote("k-ana-1", "in-progress"), "The retry carries key k-ana-1, still in progress: the shop answers still-processing and makes no second order.");
 
 // --- the order that goes well
-const ok = await runOneOrder("ok", 108);
+const seed = 108;
+assert.equal(seed, 108, "the run is seeded with 108");
+console.log(`s28 seed: ${seed}`);
+const ok = await runOneOrder("ok", seed);
 assert.equal(ok.final.status, "confirmed");
 assert.equal(ok.final.payment, "captured");
 assert.equal(ok.final.order, ok.order, "My orders reads the order from the read model");
@@ -165,7 +168,7 @@ console.log(`s28 ok: stock of the Trail runner in size 42 from ${ok.facts.stockB
 // the default 100 ms the first send is long finished by then. Polling ten times as fast puts the
 // second copy at email while the first send is still on its way, and only a claim made before the send
 // can turn it away. Asserting this at both speeds shows that the unique row decides, not the timing.
-const fast = await runOneOrder("ok", 108, { relayEveryMs: 10 });
+const fast = await runOneOrder("ok", seed, { relayEveryMs: 10 });
 assert.deepEqual(fast.emails.map((e) => e.template), ["order-received", "order-confirmed"], "one order-received email at any relay speed");
 assert.equal(fast.facts.stockAfter, 6, "one pair is held at any relay speed");
 assert.deepEqual(fast.steps.filter((s) => s.pattern === "idempotent consumer").map((s) => s.component).sort(), ["email", "inventory"]);
@@ -206,7 +209,7 @@ console.log(`s28 ok: the second OrderPlaced turned away by ${turnedAway.join(" a
 console.log(`s28 signals: ${Object.entries(ok.signals).map(([k, v]) => `${k} ${v}`).join(", ")}`);
 
 // --- the order whose capture fails: the saga compensates, newest step first
-const failed = await runOneOrder("capture-fails", 108);
+const failed = await runOneOrder("capture-fails", seed);
 assert.equal(failed.final.status, "canceled");
 assert.notEqual(failed.final.payment, "captured");
 // The step 27 projection has no case for PaymentFailed, so My orders still says "authorized" for a
