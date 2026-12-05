@@ -10,7 +10,6 @@ export interface FlowResult {
   stockDelta: number;
   deliveries: number;
   captures: number;
-  refunds: number;
 }
 
 export interface Subscription { on: string; emit: string; service: string }
@@ -31,7 +30,7 @@ export function choreographySubscriptions(): Subscription[] {
 
 // The four services' local steps. Both styles call these same functions; only who calls them differs.
 function makeServices(scenario: FlowScenario) {
-  const state = { status: "pending", reserved: 0, deliveries: 0, captures: 0, refunds: 0 };
+  const state = { status: "pending", reserved: 0, deliveries: 0, captures: 0 };
   let captureAnswer: boolean | undefined;
   return {
     state,
@@ -57,7 +56,7 @@ function result(svc: Services, events: string[], deciders: string[]): FlowResult
   const s = svc.state;
   return {
     finalStatus: s.status, events, deciders,
-    stockDelta: s.reserved, deliveries: s.deliveries, captures: s.captures, refunds: s.refunds,
+    stockDelta: s.reserved, deliveries: s.deliveries, captures: s.captures,
   };
 }
 

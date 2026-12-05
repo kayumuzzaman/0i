@@ -5,7 +5,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { COPIED_FROM, TAP_AT_MS, holdOf, readOrderHeaders, runOneOrder } from "./s28-one-order.ts";
+import { COPIED_FROM, TAP_AT_MS, deliveryCounter, deliveryOf, holdOf, keyNote, placedOrderOf, readOrderHeaders, runOneOrder } from "./s28-one-order.ts";
 import type { Walkthrough } from "./s28-one-order.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -64,6 +64,26 @@ assert.throws(() => holdOf(emptyPayments, "o-0001"), /no card hold is recorded f
 emptyPayments.prepare("INSERT INTO holds VALUES ('o-0001', 'pay-1', 9000)").run();
 assert.deepEqual({ ...holdOf(emptyPayments, "o-0001") }, { payment_id: "pay-1", amount_cents: 9000 });
 
+// --- two more records a handler reads without checking: name the gap instead of a TypeError or a
+// fallback that would email Ana about another customer's order.
+const emptyShipping = new DatabaseSync(":memory:");
+emptyShipping.exec("CREATE TABLE deliveries (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, canceled INTEGER NOT NULL)");
+assert.throws(() => deliveryOf(emptyShipping, "o-9999"), {
+  name: "MissingRecord",
+  message: /no delivery is recorded for o-9999: PaymentFailed arrived before ShipmentBooked was processed/,
+});
+assert.throws(() => placedOrderOf(new Map(), "o-9999"), {
+  name: "MissingRecord",
+  message: /no OrderPlaced was recorded for o-9999/,
+});
+
+// --- the relay's two OrderPlaced copies share an event id but are two queued messages. Each one
+// needs its own budget of deliveries; otherwise the second copy starts at attempt 2.
+const countDelivery = deliveryCounter();
+const copy1 = { id: "e-0001", type: "OrderPlaced" };
+const copy2 = { id: "e-0001", type: "OrderPlaced" };
+assert.deepEqual([countDelivery(copy1), countDelivery(copy2)], [1, 1], "one budget per queued message");
+
 // --- takeOrder reads three headers. A request without one of them gets a 400 that names it; it is
 // never bound as undefined.
 const orderHeaders: Record<string, string> = { "x-correlation-id": "cid-1", "idempotency-key": "k-1", "x-order": JSON.stringify({ customer: "c01", items: [] }) };
@@ -74,7 +94,14 @@ for (const missing of ["x-correlation-id", "idempotency-key", "x-order"]) {
   assert.deepEqual(readOrderHeaders(rest), { error: `the ${missing} header is missing` });
 }
 assert.deepEqual(readOrderHeaders({ ...orderHeaders, "x-order": "{" }), { error: "the x-order header is not valid JSON" });
-console.log("s28 headers: a missing idempotency-key, x-correlation-id or x-order header, or an x-order that is not JSON, gives an error that names it");
+// Valid JSON that is not an order would reach OrderCore and throw a TypeError there. It stops at the door.
+for (const wrong of ["{}", "null", "5", "[]", '"c01"', '{"customer":"c01"}', '{"items":[]}', '{"customer":1,"items":[]}', '{"customer":"c01","items":"x"}']) {
+  assert.deepEqual(readOrderHeaders({ ...orderHeaders, "x-order": wrong }),
+    { error: "the x-order header is not an order: it needs a customer and a list of items" }, `x-order ${wrong}`);
+}
+console.log("s28 headers: a missing idempotency-key, x-correlation-id or x-order header, or an x-order that is not JSON or not an order, gives an error that names it");
+assert.equal(keyNote("k-ana-1", "done"), "The retry carries key k-ana-1, already done: the shop returns the saved answer and makes no second order.");
+assert.equal(keyNote("k-ana-1", "in-progress"), "The retry carries key k-ana-1, still in progress: the shop answers still-processing and makes no second order.");
 
 // --- the order that goes well
 const ok = await runOneOrder("ok", 108);
@@ -108,6 +135,7 @@ assert.equal(ok.signals.retries_total, 1, "the lost payment reply is retried onc
 assert.equal(ok.signals.timeouts_total, 2, "the card hold times out once and the phone once");
 assert.equal(ok.signals.fallbacks_total, 1, "the confirmation page drops recommendations");
 assert.equal(ok.signals.breaker_state, 0, "the payment breaker stays closed");
+assert.equal(ok.facts.breakerOutcomes, 3, "the breaker sees each hold attempt and the capture, not one outcome per checkout");
 // The total counts the phone's retry as well as the relay's duplicate at email and at inventory.
 // Asserting only that it is positive would still pass if the phone's retry were never deduped.
 assert.equal(ok.signals.duplicates_rejected_total, 3, "the phone, email and inventory each turn away a duplicate");
@@ -185,6 +213,7 @@ assert.equal(failed.final.payment, "authorized");
 assert.equal(failed.emails.at(-1)?.template, "order-canceled", "the customer's last email says canceled");
 assert.equal(failed.facts.brokerHandlerErrors, 0, "no compensation subscriber fails silently");
 assert.equal(failed.facts.workerErrors, 0, "no queue worker leaves a message to come back");
+assert.equal(failed.facts.breakerOutcomes, 3, "the breaker sees each hold attempt and the refused capture");
 assert.equal(failed.facts.captures, 0);
 // Zero deliveries and unchanged stock would also hold if the forward steps never ran. Pin the
 // reserve and book steps, so the compensations are known to undo work that happened.

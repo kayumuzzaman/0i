@@ -2,7 +2,7 @@
 // payment at all: closed lets calls through, open fails them in no virtual time, half-open lets a
 // few trials through. A declined card is a customer's answer, not a broken dependency, so it does
 // not count. Time is the Sim's clock, so the 30 s cool-down costs no wall-clock time.
-import { customerId, idempotencyKey, orderId } from "./contract.ts";
+import { HttpError, customerId, idempotencyKey, orderId } from "./contract.ts";
 import { VIDEO_NUMBERS } from "./shop.ts";
 import { Sim } from "./sim.ts";
 import { PaymentCompany } from "./world.ts";
@@ -38,6 +38,7 @@ export class CircuitBreaker {
   #probes = 0;
   #lastFailures = 0;
   #halfOpenEntries = 0;
+  #halfOpenGeneration = 0;
 
   constructor(config: BreakerConfig = {}) {
     this.#cfg = { ...DEFAULT_BREAKER_CONFIG, ...config };
@@ -60,6 +61,7 @@ export class CircuitBreaker {
     if (this.#state === "open" && sim.now() >= this.#openUntil) {
       this.#state = "half-open";
       this.#halfOpenEntries += 1;
+      this.#halfOpenGeneration += 1;
     }
     return this.#state;
   }
@@ -69,13 +71,17 @@ export class CircuitBreaker {
     if (state === "open") throw new BreakerOpen();
     if (state === "half-open" && this.#probes >= this.#cfg.halfOpenProbes) throw new BreakerOpen("too many trials");
     const trial = state === "half-open";
+    const generation = this.#halfOpenGeneration;
     if (trial) this.#probes += 1;
     try {
       const result = await work();
-      this.#record(sim, true, trial); // a declined card arrives here as a result, not a failure
+      this.#record(sim, true, trial, generation); // a declined card arrives here as a result, not a failure
       return result;
     } catch (error) {
-      this.#record(sim, !shouldRetry(error), trial);
+      // A server error is a failure even when the retry rule would not repeat it. A client
+      // error or a decline is the caller's answer, not evidence that payment is broken.
+      const failure = shouldRetry(error) || (error instanceof HttpError && error.status >= 500);
+      this.#record(sim, !failure, trial, generation);
       throw error;
     } finally {
       if (trial) this.#probes -= 1;
@@ -92,8 +98,11 @@ export class CircuitBreaker {
     this.#openUntil = sim.now() + this.#cfg.openMs;
   }
 
-  #record(sim: Sim, ok: boolean, trial: boolean): void {
+  #record(sim: Sim, ok: boolean, trial: boolean, generation = this.#halfOpenGeneration): void {
     if (trial) {
+      // A trial only speaks for the half-open window that admitted it. A late result from an
+      // earlier window must not close a reopened breaker or stretch its cool-down.
+      if (this.#state !== "half-open" || generation !== this.#halfOpenGeneration) return;
       if (ok) {
         this.#state = "closed"; // one good trial is enough; the remaining probes are unused
         this.#outcomes = [];

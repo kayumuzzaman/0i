@@ -25,6 +25,7 @@ import type { GatewayRequest, GatewayResponse } from "./s05-gateway.ts";
 import { TokenBucket, admit } from "./s07-token-bucket.ts";
 import { oldestUnsentAgeMs, outboxTables, relay } from "./s12-outbox.ts";
 import { WorkQueue } from "./s14-competing-consumers.ts";
+import type { WorkItem } from "./s14-competing-consumers.ts";
 import { consumeOnce, idempotencyTables, placeOrderIdempotent } from "./s15-idempotency.ts";
 import { Dlq, NonRetryableError } from "./s16-dlq.ts";
 import { withTimeout } from "./s17-timeouts.ts";
@@ -88,6 +89,7 @@ export interface Walkthrough {
     dlqAttempts: number;
     brokerHandlerErrors: number;
     workerErrors: number;
+    breakerOutcomes: number;
   };
   doneAtMs: number; // when the order reached its final status
 }
@@ -144,8 +146,57 @@ export function holdOf(db: DatabaseSync, order: string): { payment_id: string; a
   return row;
 }
 
+// A missing record is a wiring fault, not a customer answer. Name it instead of letting a cast
+// turn it into a TypeError at the line that uses the field.
+export class MissingRecord extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MissingRecord";
+  }
+}
+
+export function deliveryOf(db: DatabaseSync, order: string): { id: string } {
+  const row = db.prepare("SELECT id FROM deliveries WHERE order_id = ?").get(order) as { id: string } | undefined;
+  if (row === undefined) throw new MissingRecord(`no delivery is recorded for ${order}: PaymentFailed arrived before ShipmentBooked was processed`);
+  return row;
+}
+
+export function placedOrderOf(placed: ReadonlyMap<string, EventOf<"OrderPlaced">>, order: string): EventOf<"OrderPlaced"> {
+  const event = placed.get(order);
+  if (event === undefined) throw new MissingRecord(`no OrderPlaced was recorded for ${order}: a handler needs its customer and items`);
+  return event;
+}
+
+// A retry that finds the key already claimed: the answer depends on whether the first attempt
+// finished. The note must say which answer the shop actually returns.
+export function keyNote(key: string, status: string): string {
+  return status === "done"
+    ? `The retry carries key ${key}, already done: the shop returns the saved answer and makes no second order.`
+    : `The retry carries key ${key}, still in progress: the shop answers still-processing and makes no second order.`;
+}
+
+// One budget per queued message. The relay's duplicate OrderPlaced copies share an event id but
+// are two messages, so they must not spend each other's deliveries. WorkItem objects are stable
+// across redeliveries, which makes them the key, not the event id they carry.
+export function deliveryCounter(): (item: WorkItem) => number {
+  const counts = new WeakMap<WorkItem, number>();
+  return (item) => {
+    const attempt = (counts.get(item) ?? 0) + 1;
+    counts.set(item, attempt);
+    return attempt;
+  };
+}
+
 const json = (status: number, body: unknown): GatewayResponse =>
   ({ status, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+// JSON can be valid and still not be an order. Check the shape at the door: OrderCore assumes a
+// customer and a list of items, and would throw a TypeError on anything else.
+function isOrderRequest(value: unknown): value is OrderRequest {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const body = value as { customer?: unknown; items?: unknown };
+  return typeof body.customer === "string" && Array.isArray(body.items);
+}
 
 // The three headers takeOrder needs. A request without one gets an error that names it, so nothing
 // downstream is ever bound to undefined (the key, above all, would make every such order look new).
@@ -157,13 +208,16 @@ export function readOrderHeaders(headers: Record<string, string | undefined>):
   for (const [name, value] of [["x-correlation-id", id], ["idempotency-key", key], ["x-order", order]] as const) {
     if (value === undefined || value === "") return { error: `the ${name} header is missing` };
   }
-  let body: OrderRequest;
+  let parsed: unknown;
   try {
-    body = JSON.parse(order!) as OrderRequest;
+    parsed = JSON.parse(order!);
   } catch {
     return { error: "the x-order header is not valid JSON" };
   }
-  return { id: correlationId(id!), key: idempotencyKey(key!), body };
+  if (!isOrderRequest(parsed)) {
+    return { error: "the x-order header is not an order: it needs a customer and a list of items" };
+  }
+  return { id: correlationId(id!), key: idempotencyKey(key!), body: parsed };
 }
 
 // relayEveryMs: how often each service's relay polls its outbox. The run the chapter quotes uses the
@@ -270,18 +324,23 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
     try {
       let startedAt = 0;
       let timedOutAt = 0;
-      // withRetry (s18, copied unchanged) offers no hook. It sleeps only after an attempt has failed, and
-      // the one failure in this run is attempt 1's missing reply, so a clock that reports its sleep
-      // shows when its timeout gave up. Everything else goes straight to the real clock.
-      const retryClock: Sim = Object.create(sim);
-      retryClock.after = (ms, fn) => sim.after(ms, fn);
-      retryClock.sleep = (ms) => {
-        timedOutAt = sim.now();
-        tel.count("timeouts_total", { dependency: "payment" });
-        note("orders", "timeout", `No answer to the card hold after ${timedOutAt - startedAt} ms: the order service stops waiting, though the hold may have been made.`);
-        return sim.sleep(ms);
-      };
-      const answer = await holdBreaker.call(sim, () => withRetry(retryClock, (attempt) => {
+      // withRetry (s18) uses random and sleep, and the withTimeout inside it (s17) uses after.
+      // A plain object with those three members is enough. Object.create(sim) would also inherit
+      // now(), which reads Sim's private field and throws on anything that is not a real Sim. The
+      // sleep override records when a timeout gave up; every timer still belongs to the real clock.
+      const retryClock = {
+        after: (ms: number, fn: () => void) => sim.after(ms, fn),
+        sleep: (ms: number) => {
+          timedOutAt = sim.now();
+          tel.count("timeouts_total", { dependency: "payment" });
+          note("orders", "timeout", `No answer to the card hold after ${timedOutAt - startedAt} ms: the order service stops waiting, though the hold may have been made.`);
+          return sim.sleep(ms);
+        },
+        random: () => sim.random(),
+      } as Sim;
+      // The breaker is inside the retry, so it sees every attempt. The timeout is inside the
+      // breaker, so an answer that never comes counts as that attempt's failure.
+      const answer = await withRetry(retryClock, (attempt) => holdBreaker.call(sim, () => {
         tel.count(attempt === 1 ? "first_attempts_total" : "retries_total", { dependency: "payment" });
         if (attempt === 1) {
           startedAt = sim.now();
@@ -291,7 +350,7 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
           note("orders", "retry with backoff and jitter", `Attempt ${attempt} follows a random wait of ${sim.now() - timedOutAt} ms and sends the same key, ${key}:authorize.`);
         }
         log("orders", `card hold, attempt ${attempt}`, id);
-        return payments.authorize({ order, customer, amountCents, idempotencyKey: idempotencyKey(`${key}:authorize`) });
+        return withTimeout(retryClock, payments.authorize({ order, customer, amountCents, idempotencyKey: idempotencyKey(`${key}:authorize`) }), VIDEO_NUMBERS.timeoutMs);
       }));
       note("orders", "circuit breaker", `The payment breaker stays ${holdBreaker.state(sim)}: one lost reply that a retry answered is not an outage.`);
       log("orders", `card hold ${answer.status}`, id);
@@ -357,7 +416,7 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
     const seen = ordersDb.prepare("SELECT status FROM idem_keys WHERE key = ?").get(key) as { status: string } | undefined;
     if (seen !== undefined) {
       tel.count("duplicates_rejected_total", { consumer: "orders-api" });
-      note("orders", "idempotency key", `The retry carries key ${key}, already ${seen.status}: the shop returns the saved answer and makes no second order.`);
+      note("orders", "idempotency key", keyNote(key, seen.status));
       log("orders", "same key again: saved answer returned", id);
     } else {
       note("orders", "idempotency key", `Key ${key} is stored as in-progress before any work, so a retry cannot start a second order.`);
@@ -446,7 +505,8 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
       throw error;
     }
     try {
-      await email.send(placedOrders.get(e.order)?.customer ?? ANA, template, e.order);
+      const placed = placedOrderOf(placedOrders, e.order);
+      await email.send(placed.customer, template, e.order);
     } catch (error) {
       emailDb.prepare("DELETE FROM processed_events WHERE consumer = 'email' AND event = ?").run(e.id);
       throw error;
@@ -502,7 +562,7 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
     },
     shipping: async (e) => {
       if (e.type === "StockReserved") {
-        const placed = placedOrders.get(e.order)!;
+        const placed = placedOrderOf(placedOrders, e.order);
         const shipment = await withTimeout(sim, warehouse.bookDelivery(e.order, placed.items, idempotencyKey(`${e.order}:book`)), VIDEO_NUMBERS.timeoutMs);
         const fresh = await consumeOnce(shippingDb, "shipping", e, () => {
           shippingDb.prepare("INSERT INTO deliveries VALUES (?, ?, 0)").run(shipment, e.order);
@@ -512,8 +572,7 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
         note("shipping", "saga", `Step 2, book delivery: ${shipment} is booked with key ${e.order}:book, so a repeat books nothing new.`);
         log("shipping", `delivery ${shipment} booked`, e.correlationId);
       } else if (e.type === "PaymentFailed") {
-        const row = shippingDb.prepare("SELECT id FROM deliveries WHERE order_id = ?").get(e.order) as { id: string };
-        const shipment = shipmentId(row.id);
+        const shipment = shipmentId(deliveryOf(shippingDb, e.order).id);
         await withTimeout(sim, warehouse.cancelDelivery(shipment, idempotencyKey(`${e.order}:cancel-delivery`)), VIDEO_NUMBERS.timeoutMs);
         const fresh = await consumeOnce(shippingDb, "shipping", e, () => {
           shippingDb.prepare("UPDATE deliveries SET canceled = 1 WHERE id = ?").run(shipment);
@@ -536,7 +595,7 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
       const hold = holdOf(paymentsDb, e.order);
       const payment = paymentId(hold.payment_id);
       try {
-        await captureBreaker.call(sim, () => withRetry(sim, () => payments.capture(payment, idempotencyKey(`${e.order}:capture`))));
+        await withRetry(sim, () => captureBreaker.call(sim, () => payments.capture(payment, idempotencyKey(`${e.order}:capture`))));
       } catch (error) {
         if (!(error instanceof HttpError) || error.status !== 402) throw error; // anything else: redelivered later
         await withTimeout(sim, payments.voidAuthorization(payment, idempotencyKey(`${e.order}:void`)), VIDEO_NUMBERS.timeoutMs);
@@ -575,7 +634,7 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
 
   // --- workers: competing consumers on each queue, idempotent handlers, a dead-letter queue
   const dlq = new Dlq();
-  const deliveries = new Map<string, number>();
+  const countDelivery = deliveryCounter();
   let peakDepth = 0;
   let oldestMessageAgeMs = 0;
   let workerErrors = 0; // handler errors that left a message to come back; none in these runs
@@ -593,8 +652,7 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
         return;
       }
       oldestMessageAgeMs = Math.max(oldestMessageAgeMs, sim.now() - (enqueuedAt.get(lease.item.id) ?? sim.now()));
-      const attempt = (deliveries.get(lease.item.id) ?? 0) + 1;
-      deliveries.set(lease.item.id, attempt);
+      const attempt = countDelivery(lease.item);
       const e = events.get(lease.item.id);
       // moved to the DLQ with its error and attempt count, not deleted
       const deadLetter = (error: Error, what: string): void => {
@@ -729,6 +787,7 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
       dlqAttempts: dlq.entries[0]?.attempts ?? 0,
       brokerHandlerErrors: broker.handlerErrors,
       workerErrors,
+      breakerOutcomes: holdBreaker.outcomes.length + captureBreaker.outcomes.length,
     },
     doneAtMs: settledAt,
   };

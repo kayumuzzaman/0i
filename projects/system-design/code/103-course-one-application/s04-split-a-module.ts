@@ -21,7 +21,7 @@ function makeOrders(sim: Sim, count: number): Order[] {
   });
 }
 
-// The stockroom has plenty of every shoe, so every rejection below comes from the network, not an empty shelf.
+// The test does not model stock, so every reservation succeeds unless the network stops it.
 type Reserve = (sim: Sim, reserveHere: () => boolean) => Promise<boolean>;
 
 async function simulate(seed: number, count: number, reserve: Reserve): Promise<SplitResult> {

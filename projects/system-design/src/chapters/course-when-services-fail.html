@@ -179,7 +179,7 @@ export function withTimeout<T>(sim: Sim, promise: Promise<T>, ms: number): Promi
   <li data-msg="jitter">With jitter each client draws its wait at random inside the window, so the calls spread across the second instead of stacking up.</li>
   <li data-msg="busiest 1 ms: 6">In the test the busiest millisecond now holds six calls instead of three thousand, a load the struggling service can absorb.</li>
   <li data-msg="3 attempts, 1 key">The attempts are capped at three, and every attempt carries the same idempotency key, so a repeat cannot become a second charge.</li>
-  <li data-msg="one layer">Only one layer retries. The others pass the answer through, so one click stays three calls instead of twenty-seven.</li>
+  <li data-msg="one layer">Only one layer retries. The others pass the answer through, so callsPerClick computes three calls instead of twenty-seven.</li>
 </ol>
 <figcaption>Backoff decides how long to wait; jitter decides where in that window each client lands. Without jitter a backoff is a synchronized pause, not a spread.</figcaption>
 </figure>
@@ -211,7 +211,7 @@ export const PAYMENT_POLICY = {
 } as const;
 </pre>
 <p>Three attempts of 2,000 ms plus waits of up to 1,000 and 2,000 ms give a worst case of 9,000 ms, inside the 10,000 ms budget of step 17. The budget is a number to check against, not a rule the code enforces: <code>withRetry</code> does not look at <code>budgetMs</code>, so the 9,000 ms worst case holds for timeouts and jittered waits, and a long Retry-After could exceed it. The test prints <code>s18 payment policy: 3 attempts of 2,000 ms plus up to 1,000 + 2,000 ms of jittered waits; worst case 9,000 ms inside 10,000 ms</code>. Every attempt uses the same key, so a lost reply cannot become a second charge: <code>s18 retry after a lost reply with one idempotency key: charges 1</code>, the same guarantee the payment company gave in <x-ref to="course-messages-arrive#step-15-idempotency">step 15</x-ref>.</p>
-<p>Owning the retry matters as much as timing it. The test prints <code>s18 one click: 27 calls when every layer retries, 3 when one layer owns retries</code>, from the small function below. The phone, the gateway and the order service each making three attempts turn one tap into 27 calls. One owner makes three and leaves the others to report what happened.</p>
+<p>Owning the retry matters as much as timing it. The printed line reports what the small function below computes: <code>s18 one click, computed by callsPerClick: 27 calls when every layer retries, 3 when one layer owns retries</code>. The phone, the gateway and the order service each making three attempts turn one tap into 27 calls. One owner makes three and leaves the others to report what happened.</p>
 <pre data-lang="ts" data-title="s18-retries.ts: one click, three calls or twenty-seven">
 export function callsPerClick(layers: number, attemptsPerLayer: number, owner: RetryOwner): number {
   return owner === "every-layer" ? attemptsPerLayer ** layers : attemptsPerLayer;
@@ -226,11 +226,19 @@ export function callsPerClick(layers: number, attemptsPerLayer: number, owner: R
 <p><strong>The situation.</strong> The retries are capped at three, and then the payment company goes down for ten minutes. It does not refuse the calls; it stops answering them. Every attempt now waits out its full two seconds. The threads are no longer held by one 30-second call, but they are held by up to nine seconds of determined retrying, twenty new checkouts every second. Asking the company again and again has become a way of keeping the shop busy without serving a customer.</p>
 <p><strong>The simple version.</strong> Keep the retry policy and let every checkout run it in full. That is what the shop did at the end of step 18, and for a two-second flicker it is the right answer: the second or third attempt succeeds and nobody notices.</p>
 <pre data-lang="ts" data-title="s19-breaker.ts: each checkout runs the whole policy">
-      const attempt = () => { callsToPayment += 1; return pay.authorize(req); };
-      // ... the breaker version wraps the same attempt ...
+      const attempt = () => {
+        callsToPayment += 1;
+        // …
+        return pay.authorize(req);
+      };
+      // The timeout sits inside the breaker, so a call that never answers counts as a failure.
+      const guarded = () => breaker.call(sim, () => withTimeout(sim, attempt(), PAYMENT_POLICY.timeoutMs));
+      // …
       void withRetry(sim, mode === "breaker" ? guarded : attempt)
+        .catch(() => { failed += 1; })
+        .then(() => {
 </pre>
-<p><strong>How it breaks.</strong> When the outage lasts minutes instead of moments, the policy becomes the problem. The test stops the payment company answering for ten minutes of virtual time and prints <code>s19 payment down for 10 minutes, no breaker: 12,000 of 12,000 checkouts failed after 7,500 ms on average (longest 8,980 ms); 36,000 calls to payment; 161 checkouts waiting at once</code>. Each checkout runs three two-second attempts and two random waits, 7.5 seconds on average and up to 8,980 ms of the 9,000 ms worst case, and then fails anyway. Up to 161 checkouts are in that state at once, each holding one of the order service’s 200 threads, so the starved pool of step 17 is nearly back, this time made of retries. The payment company, trying to recover, receives 36,000 calls it cannot answer.</p>
+<p><strong>How it breaks.</strong> When the outage lasts minutes instead of moments, the policy becomes the problem. The test stops the payment company answering for ten minutes of virtual time and prints <code>s19 payment down for 10 minutes, no breaker: 12,000 of 12,000 checkouts failed after 7,500 ms on average (longest 8,980 ms); 36,000 calls to payment; 161 checkouts waiting at once</code>. Each checkout runs three two-second attempts and two random waits, 7.5 seconds on average and up to 8,980 ms of the 9,000 ms worst case, and then fails anyway. Up to 161 checkouts are in that state at once, each of which would hold a thread, so the starved pool of step 17 is nearly back, this time made of retries. The payment company, trying to recover, receives 36,000 calls it cannot answer.</p>
 <p><strong>The pattern.</strong> A <x-ref to="resilience-patterns#circuit-breaker">circuit breaker</x-ref> watches the recent calls to one dependency and stops sending them when too many fail. Ours opens when more than half of the last 20 calls fail, and only once it has seen 20 calls, so that a quiet night does not trip it. Time is the virtual clock, so the 30-second cool-down is free to test. Each attempt goes through the breaker:</p>
 <pre data-lang="ts" data-title="s19-breaker.ts: calls pass through the breaker">
   async call<T>(sim: Sim, work: () => Promise<T>): Promise<T> {
@@ -238,9 +246,10 @@ export function callsPerClick(layers: number, attemptsPerLayer: number, owner: R
     if (state === "open") throw new BreakerOpen();
     if (state === "half-open" && this.#probes >= this.#cfg.halfOpenProbes) throw new BreakerOpen("too many trials");
     const trial = state === "half-open";
+    const generation = this.#halfOpenGeneration;
     if (trial) this.#probes += 1;
 </pre>
-<p>The states are <code>closed</code>, <code>open</code> and <code>half-open</code>. Closed calls pass and their outcomes are counted. Open throws <code>BreakerOpen</code> without spending any time on the call, and since <code>shouldRetry</code> does not retry that error, the retries stop too. After the cool-down the breaker is half-open and lets up to three trial calls through; one success closes it, one failure opens it again. The count uses the same rule as the retries, so a timeout or a 503 is a failure and a declined card is not. Errors the retry rule does not retry, such as a 400 or a 500, are not failures here either: <code>s19 20 errors the retry rule skips, a 400 or a 500: breaker closed</code>.</p>
+<p>The states are <code>closed</code>, <code>open</code> and <code>half-open</code>. Closed calls pass and their outcomes are counted. Open throws <code>BreakerOpen</code> without spending any time on the call, and since <code>shouldRetry</code> does not retry that error, the retries stop too. After the cool-down the breaker is half-open and lets up to three trial calls through; one success closes it, one failure opens it again. The count follows the retry rule for timeouts and 503s, so a declined card is not a failure. A client error is not a failure either: <code>s19 20 errors the retry rule skips, a 400 or a 404: breaker closed</code>. A server error counts even when the retry rule would not repeat it: <code>s19 20 server errors the retry rule skips, a 500: breaker open</code>. Real breakers count server errors, because a 500 from the dependency is evidence that it is broken even though asking again would meet the same failure.</p>
 
 <figure class="fig wide" id="fig-breaker-cycle">
 <div class="frame">
@@ -294,6 +303,7 @@ export function callsPerClick(layers: number, attemptsPerLayer: number, owner: R
 </pre>
 <p>The same ten-minute outage with the breaker prints <code>s19 same outage with a breaker: 12,000 of 12,000 checkouts failed after 26 ms on average; 124 calls to payment; 60 checkouts waiting at once</code>. Every checkout still fails, because payment is still down, but in 26 ms on average instead of 7.5 seconds. Payment receives 124 calls in ten minutes instead of 36,000. The test prints <code>s19 the 124 calls: 70 calls before the breaker opened, 54 trial calls in 18 half-open cycles of 3</code>: the calls that opened the breaker in the first seconds, when up to 60 checkouts were waiting, and then three trial calls after each 30-second cool-down. The video sends every retry attempt through the breaker, as here. <x-ref to="resilience-patterns#together">Putting the patterns together</x-ref> puts the breaker outside the retry loop instead, so that one decision covers all the attempts; either order works as long as <code>BreakerOpen</code> is never retried.</p>
 <p>The test also walks the cycle step by step. It prints <code>s19 11 of 20 failures: breaker open, next call fails in 0 ms, and retries stop</code>, then <code>s19 after 30,000 ms: breaker half-open</code>, <code>s19 one failed trial: breaker open again</code> and <code>s19 one successful trial: breaker closed</code>. Exactly half is not more than half: <code>s19 10 of 20 failures: breaker closed, since the rule is more than half</code>. The two guards against false alarms also hold: <code>s19 2 failures in 3 calls, fewer than 20 calls: breaker closed</code> and <code>s19 20 declined cards: breaker closed</code>. Two failures at 3 a.m. or a run of bad cards should not cut the shop off from payment.</p>
+<p>A trial result only speaks for the half-open window that admitted it. A late failure arriving after a good trial has closed the breaker is ignored: <code>s19 a late failed trial after a good one: breaker closed</code>. Without that guard, the late failure would reopen a breaker that was serving calls again. A late failure also cannot stretch the cool-down the dependency was given: <code>s19 a late failed trial leaves the cool-down at 30,000 ms: breaker half-open</code>.</p>
 <p><strong>What it costs.</strong> The open breaker gives an instant error, and that error still has to become something a customer can understand; step 21 handles it. A breaker belongs to one dependency, so a shop with eight dependencies has eight sets of counters and thresholds to choose and watch. Each copy of the order service keeps its own counters, so each copy learns about an outage on its own; sharing that state is possible but adds a dependency of its own. Set the threshold too eagerly and a short blip takes payment offline for thirty seconds; set it too lazily and customers keep paying the nine-second policy. A breaker that counts only failures, as this one does, lets a call that succeeds in 1.8 seconds slip past; some libraries can also count slow calls, and step 20 deals with the gap another way.</p>
 <p><strong>When not to use it.</strong> Skip it for a fast, reliable call inside the process, whose failure already means the whole request is over. With little traffic the minimum of 20 calls takes a long time to reach, so the breaker adds state without adding much protection. A breaker is most useful for a dependency outside the shop, where outages are common and recovery takes visible time. It is not a substitute for a timeout: a call with no limit is never counted, so the breaker never learns that it failed.</p>
 <p><strong>Where it lives in the shop.</strong> <code>s19-breaker.ts</code> holds <code>CircuitBreaker</code>, <code>BreakerOpen</code>, <code>DEFAULT_BREAKER_CONFIG</code> and <code>paymentDown</code>, the ten-minute outage with and without a breaker. The error classification comes from <code>shouldRetry</code> in the previous step, so a decline and a 503 are treated differently in both places. The tests are the <code>s19</code> section of <code>test106.ts</code>.</p>
@@ -346,13 +356,13 @@ export function callsPerClick(layers: number, attemptsPerLayer: number, owner: R
 <figcaption>A timeout limits how long one call waits. A bulkhead limits how many calls of one kind may hold threads at once, so a slow optional dependency cannot take the room an essential one needs.</figcaption>
 </figure>
 
-<p><strong>The pattern.</strong> A <x-ref to="resilience-patterns#bulkheads">bulkhead</x-ref> divides the capacity. The same 200 threads become a pool of 20 for recommendations and 90 each for inventory and payment, each sized to its busy-hour concurrency plus room, and a caller that cannot get a thread within 50 ms is turned away. The 21st suggestion in flight waits at most 50 ms and is then turned away. A refused suggestion means a page without socks, not a lost order:</p>
+<p><strong>The pattern.</strong> A <x-ref to="resilience-patterns#bulkheads">bulkhead</x-ref> divides the capacity. The same 200 threads become a pool of 20 for recommendations and 90 each for inventory and payment, each sized to its busy-hour concurrency plus room, and a caller that cannot get a thread within 50 ms is turned away. The test prints and asserts those shares and the wait limit: <code>s20 bulkhead shares: 20 for recommendations, 90 each for stock and payment, 50 ms wait</code>. The 21st suggestion in flight waits at most 50 ms and is then turned away. A refused suggestion means a page without socks, not a lost order:</p>
 <pre data-lang="ts" data-title="s20-bulkheads.ts: a refused suggestion does not stop the order">
         // "Customers also bought": optional. A rejected call means no suggestions, not no order.
         const recsSlot = await recsPool.acquire(sim);
         if (recsSlot === null) recsRejected += 1;
         else {
-          // ... the 1,800 ms call, inside the 2,000 ms timeout and the breaker ...
+          // …
           recsSlot();
         }
         const stockSlot = await stockPool.acquire(sim);
@@ -526,7 +536,7 @@ export const ALERTS: readonly AlertRule[] = [
 <h2 id="costs">What this module cost us</h2>
 <p>The video closes its fourth module with a <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI&amp;t=5753s">recap at 1:35:53</a>. Each of these patterns bought something and charged for it:</p>
 <ul>
-  <li>A two-second timeout kept 200 of 200 order-history views working while payment took 30 seconds; every checkout still failed, and 400 holds were charged after their callers had given up.</li>
+  <li>A two-second timeout kept 200 of 200 order-history views working while payment took 30 seconds; every checkout still failed, and 400 holds were still placed after their callers had given up.</li>
   <li>Retries with jitter brought the peak retry rate from 3,000,000 to 6,000 calls a second, at the cost of a nine-second policy inside a ten-second budget and a rule about which layer owns them.</li>
   <li>A breaker cut ten minutes of a silent payment company from 36,000 calls to 124, and each failed checkout from 7.5 seconds to 26 ms; every checkout still failed and needed a fallback, and slow successes slipped past it.</li>
   <li>Bulkheads cut payment’s 99th percentile from 960 ms to 300 ms by turning away 880 optional recommendation calls, and the divided threads can no longer be lent where they are needed.</li>
@@ -549,7 +559,7 @@ sh check.sh 106</pre>
   <li>Cloud X Berry, <a href="https://www.youtube.com/watch?v=TnoW2ZrzUWI">System Design Architecture Patterns Full Course in 2 Hours</a>, 2026. This chapter follows module 4, 1:13:14 to 1:38:07.</li>
   <li>Michael T. Nygard, <a href="https://pragprog.com/titles/mnee2/release-it-second-edition/">Release It! Second Edition</a>, 2018. The source of the circuit breaker and bulkhead patterns in software.</li>
   <li>Google, <a href="https://sre.google/sre-book/handling-overload/">Site Reliability Engineering, Handling Overload</a>. Why retries amplify overload and how to shed work deliberately.</li>
-  <li>Marc Brooker, <a href="https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/">Timeouts, retries, and backoff with jitter</a>, Amazon Builders’ Library. How Amazon sets timeouts, caps retries and adds jitter.</li>
+  <li>Marc Brooker, <a href="https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter/">Timeouts, retries, and backoff with jitter</a>, Amazon Builders’ Library. How Amazon sets timeouts, caps retries and adds jitter.</li>
   <li>OpenTelemetry, <a href="https://opentelemetry.io/docs/concepts/context-propagation/">Context propagation</a>. How trace context travels from one service to the next, which the shop’s small in-process tracer imitates.</li>
   <li>Mozilla, <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Retry-After">Retry-After response header</a>. The instruction the retry policy in step 18 follows.</li>
 </ol>

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { customerId } from "./contract.ts";
-import type { LineItem } from "./contract.ts";
+import { correlationId, customerId, eventId, orderId, shipmentId } from "./contract.ts";
+import type { LineItem, ShopEvent } from "./contract.ts";
 import { CURRENCY, SHOP_NAME, VIDEO_NUMBERS, dollars } from "./shop.ts";
 import {
   CacheAside, PAGE_VIEWS, checkoutStock, customerPicks, noCachePageViews, seedCatalog, setStock,
@@ -253,10 +253,10 @@ import type { FanOutServices } from "./s27-cqrs.ts";
 
   const orchOk = runOrchestration("ok");
   const orchFail = runOrchestration("capture-fails");
-  const state = (r: { finalStatus: string; stockDelta: number; deliveries: number; captures: number; refunds: number }) =>
-    [r.finalStatus, r.stockDelta, r.deliveries, r.captures, r.refunds];
-  assert.deepEqual(state(choreOk), ["confirmed", 1, 1, 1, 0]);
-  assert.deepEqual(state(choreFail), ["canceled", 0, 0, 0, 0]);
+  const state = (r: { finalStatus: string; stockDelta: number; deliveries: number; captures: number }) =>
+    [r.finalStatus, r.stockDelta, r.deliveries, r.captures];
+  assert.deepEqual(state(choreOk), ["confirmed", 1, 1, 1]);
+  assert.deepEqual(state(choreFail), ["canceled", 0, 0, 0]);
   assert.deepEqual(state(orchOk), state(choreOk));
   assert.deepEqual(state(orchFail), state(choreFail));
   assert.deepEqual(orchOk.events, choreOk.events);
@@ -355,6 +355,23 @@ import type { FanOutServices } from "./s27-cqrs.ts";
   assert.equal(folded, "confirmed");
   assert.equal(held, "confirmed");
   console.log(`s27 foldOrder: ${folded}, the same status the projection holds`);
+
+  // the payment column comes from PaymentCaptured and the parcel column from OrderShipped; nothing in
+  // this track publishes OrderShipped yet, so the test hands the projection one
+  const rowOf = () => myOrdersReadModel(db, customerId("c01")).find((r) => r.order === "o-6")!;
+  const beforeShip = rowOf();
+  assert.equal(beforeShip.payment, "captured");
+  assert.equal(beforeShip.shipment, "none");
+  const shippedEvent: ShopEvent = {
+    id: eventId("e-o-6-shipped"), at: 9, correlationId: correlationId("r-o-6"), type: "OrderShipped",
+    order: orderId("o-6"), shipment: shipmentId("sh-o-6"),
+  };
+  project(db, shippedEvent);
+  const afterShip = rowOf();
+  assert.equal(afterShip.payment, "captured");
+  assert.equal(afterShip.shipment, "shipped");
+  assert.equal(afterShip.status, "shipped");
+  console.log(`s27 payment and parcel columns: before OrderShipped ${beforeShip.payment}/${beforeShip.shipment}, after ${afterShip.payment}/${afterShip.shipment}`);
 }
 
 console.log("ok");

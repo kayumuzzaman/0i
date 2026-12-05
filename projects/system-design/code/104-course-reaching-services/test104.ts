@@ -125,6 +125,16 @@ const json = (status: number, body: object): GatewayResponse => ({
   assert.equal(page.elapsedMs, 600);
   console.log(`s06 aggregated: gateway ready after ${page.gatewayMs} ms, recommendations ${page.recommendations.length}; phone sees page after ${page.elapsedMs} ms`);
 
+  // a piece that fails, not just one that is late: the card link answers 503, the page still renders
+  const brokenSim = new Sim(6);
+  const withoutCard = await play(brokenSim, () => accountPageAggregated(brokenSim, { ...svcs, card: { latencyMs: 80, unavailable: 1 } }, 300));
+  assert.equal(withoutCard.card, null);
+  assert.equal(withoutCard.orders.length, 2);
+  assert.deepEqual(withoutCard.recommendations, []);
+  assert.equal(withoutCard.gatewayMs, 300);
+  assert.equal(withoutCard.elapsedMs, 600);
+  console.log(`s06 card service down: page still arrives after ${withoutCard.elapsedMs} ms with ${withoutCard.orders.length} orders and no card`);
+
   const webSim = new Sim(6);
   const mobileSim = new Sim(6);
   const web = await play(webSim, () => webBff(webSim, svcs));
@@ -177,13 +187,16 @@ const json = (status: number, body: object): GatewayResponse => ({
   // 20 at once, then one every 600 ms, as fast as the refill allows: 100 requests by 48 s
   const limit = new TokenBucket(VIDEO_NUMBERS.bucketSize, VIDEO_NUMBERS.limitPerMinute / 60);
   let admitted = 0;
-  for (let i = 0; i < VIDEO_NUMBERS.bucketSize; i += 1) if (admit(limit, 0).status === 200) admitted += 1;
-  for (let i = 1; i <= 80; i += 1) if (admit(limit, i * 600).status === 200) admitted += 1;
+  let atMs = 0; // when the last admitted request arrived
+  for (let i = 0; i < VIDEO_NUMBERS.bucketSize; i += 1) if (admit(limit, 0).status === 200) { admitted += 1; atMs = 0; }
+  for (let i = 1; i <= 80; i += 1) if (admit(limit, i * 600).status === 200) { admitted += 1; atMs = i * 600; }
   const late = admit(limit, 48_001);
   assert.equal(admitted, VIDEO_NUMBERS.limitPerMinute);
+  assert.equal(atMs, 48_000);
   assert.equal(late.status, 429);
   assert.equal(late.waitMs, 599);
   assert.equal(late.headers["retry-after"], String(Math.ceil(late.waitMs / 1000)));
+  console.log(`s07 100 requests in ${atMs / 1000} seconds: ${admitted} admitted`);
   console.log(`s07 101st request in a minute: ${late.status}, Retry-After: ${late.headers["retry-after"]} (next token in ${late.waitMs} ms)`);
 
   const ownBuckets = await hotClient("bucket-per-copy", 7);

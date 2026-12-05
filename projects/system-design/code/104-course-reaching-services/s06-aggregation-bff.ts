@@ -44,14 +44,15 @@ export async function accountPageFromApp(sim: Sim, svcs: AccountServices): Promi
 }
 
 // Gateway aggregation: one phone round trip, three calls at once, and a deadline per piece. The
-// late recommendations are left out rather than holding the page up.
+// late recommendations are left out rather than holding the page up, and so is a piece that fails.
 export async function accountPageAggregated(sim: Sim, svcs: AccountServices, limitMs: number): Promise<AccountPage> {
   const started = sim.now();
   const ask = async <T>(inner: Link, work: () => T | Promise<T>): Promise<T | null> => {
-    const answer = call(sim, inner, work).then((value) => ({ value, late: false }));
-    const expired = sim.sleep(limitMs).then(() => ({ value: null, late: true }));
+    // a piece that fails is treated like a piece that is late: the page goes on without it
+    const answer = call(sim, inner, work).then((value) => ({ value, missing: false }), () => ({ value: null, missing: true }));
+    const expired = sim.sleep(limitMs).then(() => ({ value: null, missing: true }));
     const first = await Promise.race([answer, expired]);
-    return first.late ? null : first.value;
+    return first.missing ? null : first.value;
   };
   let gatewayMs = 0;
   const page = await call(sim, svcs.phone, async () => {

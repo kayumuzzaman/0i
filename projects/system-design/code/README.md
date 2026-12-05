@@ -73,7 +73,7 @@ of importing it from a neighboring folder.
   in every folder that has one (103, 104, 105, 107 and 108; 106 has none), and it checks that the 18 files
   chapter 108 copies from 103 to 107 are unchanged, so `npm test` catches drift on every run.
 - **`node:sqlite`.** Folders 103, 105, 107 and 108 use Node's built-in SQLite, always in memory
-  (`new DatabaseSync(":memory:")`), so no test writes a file. Node 22 and 24 print an "experimental"
-  warning for it.
+  (`new DatabaseSync(":memory:")`), so no test writes a file. Older Node versions may print an
+  "experimental" warning for it.
 - **Run them** with `sh check.sh 103` and so on for one chapter, or `npm test` for everything. Chapter
   108's `figures.ts` prints the steps its two figures are drawn from: `node 108-course-one-order/figures.ts`.

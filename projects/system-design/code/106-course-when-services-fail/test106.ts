@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { HttpError, customerId, idempotencyKey, orderId } from "./contract.ts";
 import { VIDEO_NUMBERS } from "./shop.ts";
 import { Sim } from "./sim.ts";
@@ -71,7 +72,7 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   const oneLayer = callsPerClick(3, 3, "one-layer");
   assert.equal(everyLayer, VIDEO_NUMBERS.callsPerClickAllLayersRetry);
   assert.equal(oneLayer, 3);
-  console.log(`s18 one click: ${everyLayer} calls when every layer retries, ${oneLayer} when one layer owns retries`);
+  console.log(`s18 one click, computed by callsPerClick: ${everyLayer} calls when every layer retries, ${oneLayer} when one layer owns retries`);
 
   assert.equal(worstCaseMs(), 9000);
   assert.ok(worstCaseMs() <= PAYMENT_POLICY.budgetMs);
@@ -175,15 +176,28 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   assert.equal(few.state(sim), "closed");
   console.log(`s19 2 failures in 3 calls, fewer than ${VIDEO_NUMBERS.breakerWindow} calls: breaker ${few.state(sim)}`);
 
-  // Errors the retry rule does not retry are not failures for the breaker either.
+  // A server error is a failure for the breaker even when the retry rule would not repeat it.
+  const serverError = new CircuitBreaker();
+  let serverErrors = 0;
+  for (let i = 0; i < VIDEO_NUMBERS.breakerWindow; i += 1) {
+    const error = new HttpError(500, "server error");
+    assert.equal(shouldRetry(error), false);
+    await assert.rejects(serverError.call(sim, async () => { throw error; }), HttpError);
+    serverErrors += 1;
+  }
+  assert.equal(serverErrors, 20);
+  assert.equal(serverError.state(sim), "open");
+  console.log(`s19 ${serverErrors} server errors the retry rule skips, a 500: breaker ${serverError.state(sim)}`);
+
+  // Client errors the retry rule does not retry are not failures for the breaker either.
   const skipped = new CircuitBreaker();
   for (let i = 0; i < VIDEO_NUMBERS.breakerWindow; i += 1) {
-    const error = new HttpError(i % 2 === 0 ? 400 : 500, "not retried");
+    const error = new HttpError(i % 2 === 0 ? 400 : 404, "client error");
     assert.equal(shouldRetry(error), false);
     await assert.rejects(skipped.call(sim, async () => { throw error; }), HttpError);
   }
   assert.equal(skipped.state(sim), "closed");
-  console.log(`s19 ${VIDEO_NUMBERS.breakerWindow} errors the retry rule skips, a 400 or a 500: breaker ${skipped.state(sim)}`);
+  console.log(`s19 ${VIDEO_NUMBERS.breakerWindow} errors the retry rule skips, a 400 or a 404: breaker ${skipped.state(sim)}`);
 
   const declines = new CircuitBreaker();
   for (let i = 0; i < VIDEO_NUMBERS.breakerWindow; i += 1) {
@@ -191,12 +205,52 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   }
   assert.equal(declines.state(sim), "closed");
   console.log(`s19 ${VIDEO_NUMBERS.breakerWindow} declined cards: breaker ${declines.state(sim)}`);
+
+  // A trial result that arrives after the breaker has left half-open must be ignored.
+  const stale = new CircuitBreaker();
+  const staleSim = new Sim(20);
+  for (let i = 0; i < 9; i += 1) stale.observe(staleSim, true);
+  for (let i = 0; i < 11; i += 1) stale.observe(staleSim, false);
+  assert.equal(stale.state(staleSim), "open");
+  await play(staleSim, () => staleSim.sleep(VIDEO_NUMBERS.breakerOpenMs));
+  assert.equal(stale.state(staleSim), "half-open");
+  const good = stale.call(staleSim, async () => { await staleSim.sleep(10); return "ok"; });
+  const late = assert.rejects(stale.call(staleSim, async () => { await staleSim.sleep(20); throw new HttpError(503, "late failure"); }), HttpError);
+  await staleSim.run();
+  await late;
+  assert.equal(await good, "ok");
+  assert.equal(stale.state(staleSim), "closed");
+  console.log(`s19 a late failed trial after a good one: breaker ${stale.state(staleSim)}`);
+
+  const cool = new CircuitBreaker();
+  const coolSim = new Sim(21);
+  for (let i = 0; i < 9; i += 1) cool.observe(coolSim, true);
+  for (let i = 0; i < 11; i += 1) cool.observe(coolSim, false);
+  assert.equal(cool.state(coolSim), "open");
+  await play(coolSim, () => coolSim.sleep(VIDEO_NUMBERS.breakerOpenMs));
+  assert.equal(cool.state(coolSim), "half-open");
+  const early = assert.rejects(cool.call(coolSim, async () => { await coolSim.sleep(5); throw new HttpError(503, "early failure"); }), HttpError);
+  const later = assert.rejects(cool.call(coolSim, async () => { await coolSim.sleep(10); throw new HttpError(503, "late failure"); }), HttpError);
+  await coolSim.run();
+  await early;
+  await later;
+  assert.equal(cool.state(coolSim), "open");
+  await play(coolSim, () => coolSim.sleep(VIDEO_NUMBERS.breakerOpenMs - 5));
+  assert.equal(cool.state(coolSim), "half-open");
+  console.log(`s19 a late failed trial leaves the cool-down at ${fmt(VIDEO_NUMBERS.breakerOpenMs)} ms: breaker ${cool.state(coolSim)}`);
 }
 
 // --- s20: bulkheads
 {
   assert.equal(VIDEO_NUMBERS.peakCheckoutsPerSecond, 100);
   assert.equal(VIDEO_NUMBERS.slowRecommendationsMs, 1800);
+  const share = (VIDEO_NUMBERS.threads - VIDEO_NUMBERS.recommendationsPool) / 2;
+  const s20Source = readFileSync(new URL("./s20-bulkheads.ts", import.meta.url), "utf8");
+  const maxWait = /const MAX_WAIT_MS = (\d+);/.exec(s20Source)?.[1];
+  assert.equal(VIDEO_NUMBERS.recommendationsPool, 20);
+  assert.equal(share, 90);
+  assert.equal(maxWait, "50");
+  console.log(`s20 bulkhead shares: ${VIDEO_NUMBERS.recommendationsPool} for recommendations, ${share} each for stock and payment, ${maxWait} ms wait`);
   const shared = await page("shared-pool", 20);
   assert.equal(shared.recsSlotsPeak, 181); // about 180 of 200
   assert.ok(shared.recsSlotsPeak <= VIDEO_NUMBERS.threads);
