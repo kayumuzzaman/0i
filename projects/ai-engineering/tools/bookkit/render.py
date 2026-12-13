@@ -33,7 +33,7 @@ _BOOKLINKS = (("overview", "Overview", "index.html"),
 # The drawer's five books: tile + name + counts only. Each link is relative to
 # the page's own prefix; pagecheck allows escapes into the four sibling slugs.
 _PROJECTS = (("ai-engineering", "AI Engineering", "43 chapters · 8 labs"),
-             ("system-design", "System Design", "102 chapters"),
+             ("system-design", "System Design", "108 chapters"),
              ("sql-and-nosql", "SQL and NoSQL", "17 chapters"),
              ("authentication-and-security", "Behind the Login", "40 chapters"),
              ("url-to-pixels", "URL to Pixels", "24 stages"))
