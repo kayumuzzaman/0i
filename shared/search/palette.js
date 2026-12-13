@@ -395,7 +395,13 @@
         state.loadingAll = true;
         render();
         await ensureIndex();
-        for (const id of order) await loadBook(id);
+        for (const id of order) {
+          await loadBook(id);
+          // Show matches as soon as the book that holds them arrives. Only
+          // re-render while the list is still empty, so a reader who is
+          // already moving through results keeps their place.
+          if (state.open && state.query && !state.options.length) render();
+        }
         for (const id of BOOK_IDS) await loadSteps(id);
         state.allLoaded = true;
         state.stepsLoaded = true;
@@ -583,7 +589,12 @@
         forRow: (r) => ({ step: kind === 'step', current: !!r._current && here(r) }),
       }));
     }
-    if (!result.rows.length) {
+    if (!result.rows.length && state.loadingAll) {
+      // The other books are still arriving, so "No results" would be untrue:
+      // a query typed right after opening found nothing only because the
+      // matching book had not loaded yet. loadAll() re-renders as books land.
+      out.push(`<div class="zis-empty" role="status"><b>Searching for “${escapeHtml(state.query)}”…</b><span>Loading the other books. Results appear as each one arrives.</span></div>`);
+    } else if (!result.rows.length) {
       const advice = state.scope === 'all'
         ? 'Try one shorter word or check the spelling.'
         : 'Try a shorter word, or switch scope to <b>All books</b>.';
@@ -659,7 +670,16 @@
       els.q.setAttribute('aria-expanded', 'true');
       els.q.focus();
       return ensureIndex();
-    }).then(() => { updateCounts(); render(); }).catch(() => {});
+    }).then(() => {
+      updateCounts();
+      // A query typed while the catalog was still loading never reached the
+      // input handler's loadAll() call (it waits for state.catalog), so start
+      // the other books here or that query would end on a false "No results".
+      if (state.query && state.scope === 'all' && !state.allLoaded && !state.allPromise) {
+        loadAll().catch(() => {});
+      }
+      render();
+    }).catch(() => {});
   }
   function closePalette() {
     if (!state.open) return;
