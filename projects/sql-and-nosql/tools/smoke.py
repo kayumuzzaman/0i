@@ -77,7 +77,7 @@ def check(page, slug, label):
             problems.append(f'{slug} {label}: the search trigger has no accessible name')
         drawer = page.locator('#zi-drawer .zi-drawer-books a')
         if drawer.count() != 5 or drawer.locator('small').all_text_contents() != [
-                '43 chapters · 8 labs', '102 chapters', '17 chapters',
+                '43 chapters · 8 labs', '108 chapters', '17 chapters',
                 '40 chapters', '24 stages']:
             problems.append(f'{slug} {label}: the drawer books carry wrong counts or kind words')
         # SHELL v3: the only compact "This book" list lives in the ☰ menu.

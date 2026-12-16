@@ -127,14 +127,45 @@ function checkAbsoluteLinks(file) {
   }
 }
 
+// The drawer's book rows carry fixed counts (see DRAWER_BOOKS in
+// packages/book-kit/build.mjs and the static AI Engineering and URL to Pixels
+// pages), while the home cards count from each book's own source. When a book
+// grows, the fixed copies go stale, as System Design's did at 102 instead of
+// 108. Every drawer row must therefore match the count on the home card.
+const CARD_RE = /<a class="home-book" data-book="([^"]+)"[\s\S]*?<span class="zi-chip is-book home-book-count">([^<]*)<\/span>/g;
+const DRAWER_ROW_RE = /data-book="([^"]+)"[^>]*>\s*<span class="zi-mark"[^>]*>0i<\/span><span><b>[^<]*<\/b><small>([^<]*)<\/small>/g;
+
+function cardCounts() {
+  const home = path.join(PUBLIC, 'index.html');
+  if (!fs.existsSync(home)) return null;
+  const counts = new Map();
+  for (const m of fs.readFileSync(home, 'utf8').matchAll(CARD_RE)) counts.set(m[1], m[2].trim());
+  return counts.size ? counts : null;
+}
+
+function checkDrawerCounts(file, expected) {
+  const html = withoutComments(fs.readFileSync(file, 'utf8'));
+  for (const [, book, shown] of html.matchAll(DRAWER_ROW_RE)) {
+    const want = expected.get(book);
+    if (want && shown.trim() !== want) {
+      fail(file, `drawer shows "${shown.trim()}" for ${book}, but its home card counts "${want}"`);
+    }
+  }
+}
+
 if (!fs.existsSync(PUBLIC)) {
   console.error('public/ does not exist; run scripts/build-site.mjs first');
   process.exit(1);
 }
 
 const files = walk(PUBLIC);
+const expectedCounts = cardCounts();
+if (!expectedCounts) fail(path.join(PUBLIC, 'index.html'), 'no home-book cards found to check drawer counts against');
 for (const file of files) {
-  if (file.endsWith('.html')) checkHtml(file);
+  if (file.endsWith('.html')) {
+    checkHtml(file);
+    if (expectedCounts) checkDrawerCounts(file, expectedCounts);
+  }
   if (/\.(?:html|js|css|xml|txt|json)$/.test(file)) checkAbsoluteLinks(file);
 }
 
