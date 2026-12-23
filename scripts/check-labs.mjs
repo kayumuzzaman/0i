@@ -208,5 +208,7 @@ async function main() {
 }
 
 if (!isMainThread) {
+  // A browser worker survives a promise nobody awaited, and Node would exit. Behave like the browser.
+  process.on('unhandledRejection', () => {});
   parentPort.on('message', async (job) => parentPort.postMessage(await runLab(job)));
 } else await main();

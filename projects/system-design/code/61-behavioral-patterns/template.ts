@@ -11,7 +11,7 @@ export abstract class Importer {
     this.save = save;
   }
 
-  // The template method. Subclasses cannot change it, only fill in its steps.
+  // The template method. Subclasses are meant to leave it alone and only fill in its steps.
   async run(source: string): Promise<ImportReport> {
     const report: ImportReport = { imported: [], skipped: [] };
     for (const name of await this.list(source)) {
