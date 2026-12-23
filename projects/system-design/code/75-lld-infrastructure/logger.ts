@@ -93,10 +93,12 @@ export class Logger {
 
 // ---- Filters
 export const redact = (keys: readonly string[]): Filter => (record) => {
-  const hidden = (value: unknown): unknown =>
-    value !== null && typeof value === "object" && !Array.isArray(value)
-      ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, keys.includes(k) ? "[redacted]" : hidden(v)]))
-      : value;
+  const hidden = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(hidden); // a list of users holds passwords too
+    // A Date or an Error has no own entries to copy: rebuilding it would leave an empty object.
+    if (value === null || typeof value !== "object" || value instanceof Date || value instanceof Error) return value;
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, keys.includes(k) ? "[redacted]" : hidden(v)]));
+  };
   return { ...record, fields: hidden(record.fields) as Fields };
 };
 export const sample = (level: Level, keep: number, random: () => number): Filter => (record) =>

@@ -46,6 +46,8 @@ process.on("unhandledRejection", () => void (unhandled += 1));
   const filtered = Logger.create({ clock, sinks: [kept], level: "debug", filters: [redact(["password", "card"]), sample("debug", 0.1, seeded(5))] });
   filtered.info("payment", { order: 9, card: "4111 1111 1111 1111", payer: { name: "Ana", password: "hunter2" } });
   assert.deepEqual(kept.records[0]?.fields, { order: 9, card: "[redacted]", payer: { name: "Ana", password: "[redacted]" } });
+  const deep = { users: [{ password: "x" }], when: new Date(0), error: new Error("boom") };
+  assert.deepEqual(redact(["password"])({ time: 0, level: "info", msg: "m", fields: deep })?.fields, { ...deep, users: [{ password: "[redacted]" }] });
   for (let i = 0; i < 1000; i += 1) filtered.debug("cache hit", { i });
   const debugKept = kept.records.filter((r) => r.level === "debug").length;
   assert.ok(debugKept > 70 && debugKept < 130);
