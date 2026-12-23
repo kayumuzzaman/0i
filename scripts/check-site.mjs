@@ -161,7 +161,20 @@ if (!fs.existsSync(PUBLIC)) {
 const files = walk(PUBLIC);
 const expectedCounts = cardCounts();
 if (!expectedCounts) fail(path.join(PUBLIC, 'index.html'), 'no home-book cards found to check drawer counts against');
+// Page structure. A browser repairs a page with a missing or misplaced tag without a word, so
+// a chapter once lost its links to the next one and nobody noticed. Say it here instead.
+function checkStructure(file) {
+  const html = withoutComments(fs.readFileSync(file, 'utf8')).replace(/<script\b[\s\S]*?<\/script>/g, '');
+  const where = path.relative(PUBLIC, file);
+  if (/http-equiv="refresh"/.test(html)) return;
+  const count = (re) => (html.match(re) || []).length;
+  if (count(/<main\b/g) !== 1 || count(/<\/main>/g) !== 1) errors.push(`${where}: needs exactly one <main> and one </main>`);
+  if (html.slice(html.lastIndexOf('</html>') + 7).trim() || count(/<\/html>/g) !== 1) errors.push(`${where}: something follows </html>, or it is missing`);
+  if (/ai-engineering\/chapters\/|labs\/.+\/.+\.html$/.test(where) && !/class="zi-pager/.test(html)) errors.push(`${where}: no previous and next links`);
+}
+
 for (const file of files) {
+  if (file.endsWith('.html')) checkStructure(file);
   if (file.endsWith('.html')) {
     checkHtml(file);
     if (expectedCounts) checkDrawerCounts(file, expectedCounts);

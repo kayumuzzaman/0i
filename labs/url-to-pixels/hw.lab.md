@@ -175,10 +175,10 @@ function presses(samples: number[], settle: number): Change[] {
 function presses(samples: number[], settle: number): Change[] {
   const changes: Change[] = [];
   let down = false;
-  let deaf = 0;
+  let ignore = 0;
   samples.forEach((value, at) => {
-    if (deaf > 0) { deaf -= 1; return; }
-    if ((value === 1) !== down) { down = value === 1; deaf = settle; changes.push({ at, down }); }
+    if (ignore > 0) { ignore -= 1; return; }
+    if ((value === 1) !== down) { down = value === 1; ignore = settle; changes.push({ at, down }); }
   });
   return changes;
 }
@@ -186,7 +186,7 @@ function presses(samples: number[], settle: number): Change[] {
 
 hint: Keep one counter: how many readings in a row disagree with what you currently believe.
 hint: A reading that agrees with the current state sets the counter back to 0.
-why: Without this step one press of Enter would arrive as three or four. The price is delay: with five readings, every key is reported a few milliseconds after it really closed. The second wrong version is a real design too, chosen for gaming keyboards because it reports the press at once, and it pays by believing sparks.
+why: Without this step one press of Enter would arrive as three or four. The price is delay: with five readings, every key is reported a few milliseconds after it really closed. Some gaming keyboards do the opposite: they report the first contact at once and then ignore the switch for a while. That is faster, and it turns a spark into a key press.
 
 ## code | matrix | Scan a grid that can lie
 see: s02
@@ -282,7 +282,7 @@ function scan(grid: Grid): string[] | null {
 
 hint: First store all four readings. The rectangle check needs to compare rows, so it cannot run while you are still scanning.
 hint: Two rows form a rectangle when at least two columns are on in both of them.
-why: The third test string would have typed an Enter that nobody pressed. Cheap keyboards refuse the reading, which feels like a dead key when you hold three at once. Better ones put a diode behind every switch, so current cannot flow backwards and no rectangle can form.
+why: In the last check, W, R and Space would have typed an Enter that nobody pressed. Cheap keyboards refuse the reading, which feels like a dead key when you hold three at once. Better ones put a diode behind every switch, so current cannot flow backwards and no rectangle can form.
 
 ## code | report | Pack the eight bytes
 see: s02
@@ -375,4 +375,4 @@ field: Longest time, polled every 1 ms || 6 || 0 || ms
 
 hint: The settling time is always paid in full. Add one full interval for the longest case.
 hint: On average, a moment falls in the middle of an interval, so the average wait is half of it.
-why: Going from 8 ms to 1 ms polling saves 7 ms at worst and 3.5 ms on average. A round trip across an ocean takes ten times that. The faster poll matters in a fast game and does nothing for a page load.
+why: Going from 8 ms to 1 ms polling saves 7 ms at worst and 3.5 ms on average. A round trip across an ocean takes about ten times that. The faster poll matters in a fast game and does nothing for a page load.

@@ -221,6 +221,7 @@ ${next ? `<a class="zi-pager-card" href="${up}labs/${next.id}.html" rel="next"><
 function hubPage(labs, base) {
   const up = '../';
   const tasks = labs.reduce((n, l) => n + l.tasks.length, 0);
+  const total = BOOKS.reduce((n, b) => n + chaptersOf(b.slug).length, 0);
   const sections = BOOKS.filter((b) => labs.some((l) => l.book === b.slug)).map((b) => {
     const mine = labs.filter((l) => l.book === b.slug);
     const parts = [...new Set(mine.map((l) => l.at.part))];
@@ -233,7 +234,7 @@ ${parts.map((p) => `<h3>${esc(p)}</h3>
   const main = `<header class="zi-chead">
   <p class="zi-crumbs"><a href="../index.html">0i</a> / Labs</p>
   <div class="zi-title-row"><h1>Labs</h1></div>
-  <p class="zi-lede">One lab for every chapter. You write the code, the query or the numbers, and the page checks them. Nothing to install and no account.</p>
+  <p class="zi-lede">${labs.length >= total ? 'One lab for every chapter.' : `Labs for ${labs.length} of ${total} chapters so far.`} You write the code, the query or the numbers, and the page checks them. Nothing to install and no account.</p>
   <div class="zi-chips"><span class="zi-chip"><b>${labs.length}</b> labs</span><span class="zi-chip"><b>${tasks}</b> tasks</span></div>
 </header>
 <div class="hub-tools" id="hub-tools" hidden>
@@ -250,7 +251,7 @@ ${parts.map((p) => `<h3>${esc(p)}</h3>
 ${sections}
 <p class="hub-reset"><button type="button" class="zi-btn is-quiet" id="hub-reset" hidden>Clear all lab progress</button></p>`;
   return page({
-    up, title: 'Labs | 0i', description: `${labs.length} hands-on labs, one for every chapter, checked in your browser.`, canonical: `${base}/labs/`, main,
+    up, title: 'Labs | 0i', description: `${labs.length} hands-on labs for the five books, checked in your browser.`, canonical: `${base}/labs/`, main,
     links: BOOKS.filter((b) => labs.some((l) => l.book === b.slug)).map((b) => ['contents', `${b.name} labs`, `#${b.slug}`]),
     tail: `<script type="module" src="${up}shared/lab/hub.js"></script>`,
   });
