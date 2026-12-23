@@ -53,7 +53,10 @@ async function database(name) {
 }
 
 export async function runAnswer(task, text) {
-  if (task.kind === 'sql') return judgeSql(await database(task.db), task, text);
+  if (task.kind === 'sql') {
+    const db = await database(task.db);
+    try { return await judgeSql(db, task, text); } catch (e) { return { ok: false, logs: [], results: [], error: e.message }; }
+  }
   const strip = (s) => (s ? stripTypes(s) : '');
   if (task.kind === 'text') return runJob({ setup: strip(task.setup), tests: strip(task.tests), answer: text });
   let code;

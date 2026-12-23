@@ -228,7 +228,7 @@ why: Fixation works because the attacker knows the identifier before the login g
 ## code | return-to | Refuse to send people elsewhere
 see: redirects
 
-`returnTo` comes from the URL, so an attacker can write it. Finish `safeReturnTo`: return the path, query and fragment when the value stays on `https://app.worksphere.example`, and `/` for everything else. Let the URL parser decide where a value leads, because browsers accept more spellings than a string check will think of.
+`returnTo` comes from the URL, so an attacker can write it. Finish `safeReturnTo`: return the path, query and fragment when the value stays on `https://app.worksphere.example`, and `/` for everything else. Let the URL parser decide where a value leads, because browsers accept more spellings than a string check will think of. Then look at what you are about to return: the browser will read that text again, on its own.
 
 ```ts setup
 const ORIGIN = 'https://app.worksphere.example';
@@ -251,6 +251,12 @@ test('other sites are refused, however they are written', () => {
     assert.equal(safeReturnTo(bad), '/', `returnTo=${bad}`);
   }
 });
+test('the returned text is itself safe to follow', () => {
+  for (const bad of ['/.//evil.example', '/x/..//evil.example', 'https://app.worksphere.example//evil.example']) {
+    const result = safeReturnTo(bad);
+    assert.equal(new URL(result, ORIGIN).origin, ORIGIN, `returnTo=${bad} came back as ${result}, which a browser reads as`);
+  }
+});
 test('script URLs and broken input are refused', () => {
   assert.equal(safeReturnTo('javascript:alert(1)'), '/');
   assert.equal(safeReturnTo('https://'), '/');
@@ -258,6 +264,15 @@ test('script URLs and broken input are refused', () => {
 ```
 
 ```ts solution
+function safeReturnTo(value: string): string {
+  let url: URL;
+  try { url = new URL(value, ORIGIN); } catch { return '/'; }
+  if (url.origin !== ORIGIN || url.pathname.startsWith('//')) return '/';
+  return url.pathname + url.search + url.hash;
+}
+```
+
+```ts wrong | Checks the origin but returns a path that starts with //, which leads elsewhere
 function safeReturnTo(value: string): string {
   let url: URL;
   try { url = new URL(value, ORIGIN); } catch { return '/'; }
@@ -282,4 +297,5 @@ function safeReturnTo(value: string): string {
 
 hint: `new URL(value, ORIGIN)` resolves a relative value the way a browser would, and throws when it cannot.
 hint: Compare `url.origin` with `ORIGIN`, then build the answer from `pathname`, `search` and `hash`.
+hint: `/.//evil.example` has the right origin, and its `pathname` is `//evil.example`. What does a browser do with that?
 why: The browser is the one that will follow the redirect, so the check has to read the value as the browser does. A comparison on the parsed origin does that; a comparison on the text does not.
