@@ -392,4 +392,4 @@ function workersFor(stats: Stats): number {
 hint: You need workers for two jobs: what keeps arriving, and what is already waiting. Add the two.
 hint: Workers at 100% never catch up. Aim for about 75% for the arrivals.
 hint: To clear the waiting messages within a minute you need `waiting / (RATE * 60)` extra workers.
-why: The starter looks reasonable, and its queue settled just below the alarm for the rest of the day, with every message late. Depth alone says little: 10,000 messages are 17 seconds of work for 60 workers and more than 16 minutes for one. The limit of 60 matters too, because a scaler without it clears the queue by breaking the database.
+why: The starter looks reasonable, and after the concert its queue never empties: 5,000 messages stay below the alarm, and from then on every message is late. Depth alone says little: 10,000 messages are 17 seconds of work for 60 workers and more than 16 minutes for one. The limit of 60 matters too, because a scaler without it clears the queue by breaking the database.
