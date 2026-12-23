@@ -13,11 +13,12 @@ export const ruleFor = (rules: readonly Rule[], request: Request): Rule => {
 
 // The decision, in the form of the IETF draft's header fields, and Retry-After when refused.
 export function headersFor(decision: Decision, policy: string, limit: number, windowS: number, resetS: number): Record<string, string> {
+  const wait = decision.allowed ? resetS : Math.ceil(decision.retryAfterMs / 1000);
   const headers: Record<string, string> = {
     "RateLimit-Policy": `"${policy}";q=${limit};w=${windowS}`,
-    "RateLimit": `"${policy}";r=${decision.remaining};t=${resetS}`,
+    "RateLimit": `"${policy}";a=${decision.remaining};w=${wait}`,
   };
-  if (!decision.allowed) headers["Retry-After"] = String(Math.ceil(decision.retryAfterMs / 1000));
+  if (!decision.allowed) headers["Retry-After"] = String(wait);
   return headers;
 }
 

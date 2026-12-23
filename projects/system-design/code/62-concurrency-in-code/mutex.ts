@@ -31,6 +31,7 @@ export class KeyedMutex {
 
 // Takes two locks in a fixed order, whatever order the caller named them in.
 export function withBoth<T>(a: [string, Mutex], b: [string, Mutex], fn: () => Promise<T>): Promise<T> {
+  if (a[0] === b[0]) return a[1].run(fn); // one lock, not two: taking it twice would wait forever
   const [first, second] = a[0] < b[0] ? [a[1], b[1]] : [b[1], a[1]];
   return first.run(() => second.run(fn));
 }

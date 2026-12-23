@@ -148,7 +148,7 @@ export class MemorySink implements Sink {
 // A decorator: puts records in a bounded queue and hands them to the slower sink it wraps, later.
 export class BufferedSink implements Sink {
   private readonly worker: Worker<LogRecord>;
-  constructor(inner: Sink, capacity: number, overflow: Overflow, onError: (error: unknown) => void = () => {}) {
+  constructor(inner: Sink, capacity: number, overflow: Overflow, onError: (error: unknown) => void = (error) => console.error("log sink failed:", error)) {
     this.worker = new Worker(capacity, overflow, (record) => inner.write(record), onError);
   }
   write(record: LogRecord): Promise<void> | undefined {

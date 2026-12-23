@@ -174,12 +174,12 @@ console.log("token bucket and GCRA: identical over 3 x 50,000 requests");
   assert.equal(calls, 5); // the handler never ran for a refused request
   const refused = login(req("POST /login"));
   // nothing left, one request possible in 12 s, and all five back in 60 s
-  assert.deepEqual(refused.headers, { "RateLimit-Policy": "\"login\";q=5;w=60", "RateLimit": "\"login\";r=0;t=60", "Retry-After": "12" });
+  assert.deepEqual(refused.headers, { "RateLimit-Policy": "\"login\";q=5;w=60", "RateLimit": "\"login\";a=0;w=12", "Retry-After": "12" });
   now = 12_000;
   assert.equal(login(req("POST /login")).status, 200); // one token back after 12 seconds
   assert.equal(login(req("POST /login", "ana", "198.51.100.4")).status, 200); // another address has its own allowance
   assert.deepEqual(headersFor({ allowed: true, remaining: 37, retryAfterMs: 0, resetMs: 22_000 }, "default", 100, 60, 22),
-    { "RateLimit-Policy": "\"default\";q=100;w=60", "RateLimit": "\"default\";r=37;t=22" });
+    { "RateLimit-Policy": "\"default\";q=100;w=60", "RateLimit": "\"default\";a=37;w=22" });
 }
 
 // --- Concurrency: twenty requests at once against a remote store, with ten allowed

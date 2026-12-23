@@ -33,7 +33,7 @@
 <tr><th>Cross-tenant attempt</th><td>A Studio North member requests an Acme project ID</td><td>404; cross-tenant deny counted for the alert</td><td>Integration (generated matrix)</td></tr>
 <tr><th>Disabled account</th><td>Disable, then use the existing session, access token and refresh token</td><td>Session: next request refused. Refresh: <code>invalid_grant</code>. Access token: high-risk routes refuse within 60 s, others at expiry</td><td>End to end</td></tr>
 <tr><th>Revoked session or refresh token</th><td>Logout, then replay the old cookie; revoke a family, then refresh</td><td>Cookie refused; <code>invalid_grant</code></td><td>Integration</td></tr>
-<tr><th>Refresh-token reuse</th><td>Refresh with token A (get B), then present A again</td><td><code>invalid_grant</code>, family revoked, B also refused, <code>authn_token_reuse</code> event</td><td>Integration</td></tr>
+<tr><th>Refresh-token reuse</th><td>Refresh with token A (get B), then present A again after the 20-second retry grace window</td><td><code>invalid_grant</code>, family revoked, B also refused, <code>authn_token_reuse</code> event</td><td>Integration</td></tr>
 <tr><th>Signing-key rotation</th><td>Token signed with the next key <code>ws-2027-01</code> before and after it appears in the JWKS</td><td>Unknown <code>kid</code> triggers one rate-limited JWKS refetch; accepted once published</td><td>Integration</td></tr>
 <tr><th>Clock skew and expiry boundaries</th><td>API clock 25 s and 35 s ahead of the issuer; <code>nbf</code> in the future; token expiring during a long request</td><td>Within tolerance accepted, beyond refused; the decision uses one <code>now</code> per request</td><td>Unit</td></tr>
 <tr><th>Policy service or IdP outage</th><td>Membership lookups time out; JWKS unreachable; token endpoint down</td><td>503 with <code>Retry-After</code> (indeterminate); cached keys still validate; unknown <code>kid</code> refused</td><td>Drill (staging)</td></tr>
@@ -45,6 +45,7 @@
 
 <pre data-lang="ts" data-kind="illustrative" data-title="test/helpers/tokens.ts: real validation, test keys">
 import { generateKeyPair, exportJWK, SignJWT, type JWTPayload } from 'jose';
+import { clock } from './harness'; // the fake clock that the API under test reads
 
 export const ISS = 'https://id.worksphere.example';
 export const AUD = 'https://api.worksphere.example';
@@ -59,7 +60,7 @@ export async function jwks(includeNext = false) {
 }
 
 export async function token(claims: JWTPayload = {}, o: { kid?: string; key?: 'current' | 'next' | 'stranger'; now?: number } = {}) {
-  const now = Math.floor((o.now ?? Date.now()) / 1000);
+  const now = Math.floor((o.now ?? clock.now()) / 1000);
   const key = { current, next, stranger }[o.key ?? 'current'].privateKey;
   return new SignJWT({ scope: 'projects:read projects:write', ...claims })
     .setProtectedHeader({ alg: 'ES256', typ: 'at+jwt', kid: o.kid ?? 'ws-2026-10' })
@@ -133,11 +134,12 @@ describe('refresh at the identity provider (contract test against the staging te
   it('revokes the whole family on reuse', async () => {
     const a = await idp.loginAs('test-user-1');
     const b = await idp.refresh(a.refresh_token);
+    await new Promise((r) => setTimeout(r, 21_000)); // past the 20 s grace window, where a repeat is a harmless retry
     const reuse = await idp.refreshRaw(a.refresh_token);
     expect(reuse.status).toBe(400);
     expect(reuse.body.error).toBe('invalid_grant');
     expect((await idp.refreshRaw(b.refresh_token)).body.error).toBe('invalid_grant'); // ✓ B dies with the family
-  });
+  }, 30_000);
 
   it('lets no session or family survive a logout that races a refresh', async () => {
     const a = await idp.loginAs('test-user-2');
@@ -187,7 +189,7 @@ actors: Mobile app | API
 </div>
 
 <h2 id="evidence">Following one request through every system</h2>
-<p>A <dfn>correlation ID</dfn> is an identifier assigned to one unit of work at the first system that sees it and carried, unchanged, through every system that work touches, so that their records can be joined. At WorkSphere the edge assigns <code>x-request-id</code> to each browser or app request, and the services pass W3C Trace Context along with it. <span class="claim req">Requirement</span> Trace Context Level 1, a W3C Recommendation since November 2021, defines the <code>traceparent</code> header as a version, a 16-byte trace ID, an 8-byte parent ID and flags, in hex (<code>00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01</code>). OpenTelemetry SDKs propagate it by default (their default propagator setting is <code>tracecontext,baggage</code>; checked October 2026). The OWASP Logging Cheat Sheet calls the same idea an interaction identifier.</p>
+<p>A <dfn>correlation ID</dfn> is an identifier assigned to one unit of work at the first system that sees it and carried, unchanged, through every system that work touches, so that their records can be joined. At WorkSphere the edge assigns <code>x-request-id</code> to each browser or app request, and the services pass W3C Trace Context along with it. <span class="claim req">Requirement</span> Trace Context Level 1, a W3C Recommendation since 2020 (current text dated 23 November 2021), defines the <code>traceparent</code> header as a version, a 16-byte trace ID, an 8-byte parent ID and flags, in hex (<code>00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01</code>). OpenTelemetry SDKs propagate it by default (their default propagator setting is <code>tracecontext,baggage</code>; checked October 2026). The OWASP Logging Cheat Sheet calls the same idea an interaction identifier.</p>
 <p>A request ID joins the systems on one request path. It does not join records across paths: the identity provider issues a token in one request and the API receives it in another. For that, WorkSphere logs safe join keys: the token’s <code>jti</code>, the refresh-token family ID, the session’s ID hash prefix, the subject and the client ID. Each identifies a credential or a principal without being a credential.</p>
 <p>An <dfn>audit event</dfn> is a durable, structured record of a security-relevant or business-relevant action, stating who did what to which resource, when, from where and with what outcome, kept so that the organization and its customers can reconstruct and prove what happened. It differs from a log line in three ways: it is part of the product, so customers can ask for it; it has a schema that changes only with a migration; and it is retained for a defined period, independently of debug logs. “Priya added Omar to Acme as member” is an audit event. “Token rejected: expired” is an operational log line. A deny from the decision module is a decision log entry that may raise an audit event if it crosses a tenant boundary.</p>
 
@@ -413,7 +415,7 @@ boundary: Mobile app
 
 <h3 id="cors-cookies">Two failures that look like authentication and are not</h3>
 <p><b>CORS errors.</b> A browser reports a CORS error when page script cannot read a cross-origin response, and that happens most often when the server answered with an error that lacks the CORS headers its success responses have. The real problem is the 401 or 500 behind it, visible in the network panel and in the server log by request ID. CORS is not authentication: it never stopped the request from reaching the server, which is why CSRF defenses exist (<x-ref to="http-browsers-and-trust"></x-ref>). WorkSphere’s web app avoids the whole class by calling the API server-side.</p>
-<p><b>Cookies not sent.</b> The browser decides whether to attach a cookie from its attributes and the request’s context. <code>SameSite=Lax</code> withholds the session cookie on cross-site subrequests and cross-site POSTs, by design. A cookie inside a third-party iframe is subject to the browser’s third-party cookie policy: Safari and Firefox block or partition them by default, and Chrome, after dropping its deprecation plan in 2025, still allows them by default while letting users block them (checked October 2026). Silent renew through a hidden iframe at the identity provider breaks under those policies, which is one reason WorkSphere renews tokens server-side (<x-ref to="spa-bff-server-rendered"></x-ref>). The test: open the request in the network panel; if the cookie is absent from the request headers, the server never had a chance.</p>
+<p><b>Cookies not sent.</b> The browser decides whether to attach a cookie from its attributes and the request’s context. <code>SameSite=Lax</code> withholds the session cookie on cross-site subrequests and cross-site POSTs, by design. A cookie inside a third-party iframe is subject to the browser’s third-party cookie policy: Safari and Firefox block or partition them by default, and Chrome, after dropping its deprecation plan in 2025, still allows them by default while letting users block them (checked October 2026). Silent renew through a hidden iframe breaks under those policies when the identity provider is on another site, which is one reason WorkSphere renews tokens server-side (<x-ref to="spa-bff-server-rendered"></x-ref>). The test: open the request in the network panel; if the cookie is absent from the request headers, the server never had a chance.</p>
 
 <div class="mcq" data-qid="testing-and-observability-q3" data-answer="d">
 <p class="mcq-q">A developer’s new admin page on <code>https://admin.worksphere.example</code> calls the API with <code>fetch(…, { credentials: 'include' })</code> and the console shows a CORS error. The API log shows a 401 for that request ID. What is the best first conclusion?</p>
