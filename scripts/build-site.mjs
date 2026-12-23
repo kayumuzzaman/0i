@@ -154,7 +154,7 @@ function card(project, labs) {
   // Relative, so the home page works locally and in previews, not only on the live host.
   const { count, label } = chapterInfo(project);
   const sticker = label === 'chapters' && project.slug === 'ai-engineering'
-    ? `${count} ${label} · ${labs} labs`
+    ? `${count} ${label} · ${labs} projects`
     : `${count} ${label}`;
   const icon = BOOK_ICONS[project.slug] || BOOK_ICONS['system-design'];
   const titles = BOOK_TITLES[project.slug] || { short: project.title, full: project.title };

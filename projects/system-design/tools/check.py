@@ -278,7 +278,7 @@ async def main():
                    all(len(hrefs) == 5 and all(x.startswith('../') and x.endswith('/index.html') for x in hrefs)
                        for _, hrefs, *_ in chrome))
             expect('reader', 'the five book rows show counts only, not kind words',
-                   all(metas == ['43 chapters · 8 labs', '108 chapters', '17 chapters',
+                   all(metas == ['43 chapters · 8 projects', '108 chapters', '17 chapters',
                                  '40 chapters', '24 stages'] for _, _, metas, *_ in chrome))
             expect('reader', 'the single "This book" list is in the menu',
                    all(len(blocks) == 1 and [name for name, _ in blocks] == ['Book menu'] and
