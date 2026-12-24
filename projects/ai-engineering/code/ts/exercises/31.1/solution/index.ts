@@ -37,9 +37,9 @@ export function aggregateTraceTree(spans: Span[]): TraceSummary {
   }
 
   const totalTokens = promptTokens + completionTokens;
-  // Cost: $3.00/M prompt, $15.00/M completion
+  // Claude Sonnet 5.5: $2 per million input tokens, $10 per million output
   const cost =
-    (promptTokens / 1_000_000) * 3.0 + (completionTokens / 1_000_000) * 15.0;
+    (promptTokens / 1_000_000) * 2.0 + (completionTokens / 1_000_000) * 10.0;
 
   return {
     totalDurationMs: rootDuration,

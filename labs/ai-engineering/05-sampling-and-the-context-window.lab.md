@@ -40,6 +40,9 @@ test('it adapts to a flat distribution', () => {
   assert.deepEqual(kept(minP([0.26, 0.25, 0.25, 0.24], 0.5)), [0, 1, 2, 3], 'every token is at least half as likely as the best one');
 });
 test('a fraction of 0 switches the filter off', () => { minP(DRINKS, 0).forEach((p, i) => assert.close(p, DRINKS[i], 1e-3)); });
+test('a token exactly on the cutoff stays', () => {
+  assert.deepEqual(kept(minP([0.5, 0.25, 0.25], 0.5)), [0, 1, 2], 'at least fraction times the highest');
+});
 ```
 
 ```ts solution
@@ -63,6 +66,15 @@ function minP(probs: number[], fraction: number): number[] {
 function minP(probs: number[], fraction: number): number[] {
   const cutoff = fraction * Math.max(...probs);
   return probs.map((p) => (p >= cutoff ? p : 0));
+}
+```
+
+```ts wrong | Drops the token that sits exactly on the cutoff
+function minP(probs: number[], fraction: number): number[] {
+  const cutoff = fraction * Math.max(...probs);
+  const kept = probs.map((p) => (p > cutoff ? p : 0));
+  const mass = kept.reduce((a, b) => a + b, 0);
+  return kept.map((p) => p / mass);
 }
 ```
 
@@ -204,6 +216,10 @@ test('an unknown reason stays unknown', () => {
   assert.deepEqual(outcome('openai', openai('brand_new_reason', 'Hello')), { kind: 'other', reason: 'brand_new_reason' }, 'do not guess that it is complete');
 });
 test('Ollama has to say that it is done', () => { assert.deepEqual(outcome('ollama', ollama(false, undefined, 'The')), { kind: 'other', reason: 'not done' }); });
+test('the answer is not always the first content block', () => {
+  const thought: Anthropic = { stop_reason: 'end_turn', content: [{ type: 'thinking' }, { type: 'text', text: '1967' }] };
+  assert.deepEqual(outcome('anthropic', thought), { kind: 'complete', text: '1967' });
+});
 ```
 
 ```ts solution
@@ -246,6 +262,29 @@ function outcome(provider: 'openai' | 'anthropic' | 'ollama', body: unknown): Ou
   const text: string = b.response ?? b.choices?.[0].message.content ?? b.content?.[0]?.text ?? '';
   if (['length', 'max_tokens'].includes(reason)) return { kind: 'truncated' };
   if (['stop', 'end_turn', 'stop_sequence'].includes(reason)) return { kind: 'complete', text };
+  return { kind: 'other', reason };
+}
+```
+
+```ts wrong | Reads only the first content block, which can be thinking
+const COMPLETE = { openai: ['stop'], anthropic: ['end_turn', 'stop_sequence'], ollama: ['stop'] };
+const TRUNCATED = { openai: ['length'], anthropic: ['max_tokens', 'model_context_window_exceeded'], ollama: ['length'] };
+
+function outcome(provider: 'openai' | 'anthropic' | 'ollama', body: unknown): Outcome {
+  let reason: string;
+  let text: string;
+  if (provider === 'openai') {
+    const choice = (body as OpenAI).choices[0];
+    reason = choice.finish_reason; text = choice.message.content ?? '';
+  } else if (provider === 'anthropic') {
+    const message = body as Anthropic;
+    reason = message.stop_reason; text = message.content[0]?.text ?? '';
+  } else {
+    const reply = body as Ollama;
+    reason = reply.done ? reply.done_reason ?? 'unknown' : 'not done'; text = reply.response;
+  }
+  if (TRUNCATED[provider].includes(reason)) return { kind: 'truncated' };
+  if (COMPLETE[provider].includes(reason)) return { kind: 'complete', text };
   return { kind: 'other', reason };
 }
 ```

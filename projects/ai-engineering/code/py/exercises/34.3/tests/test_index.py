@@ -9,6 +9,10 @@ from bookrun.target import load
 ex_mod = load("index")
 
 
+def no_sleep(_seconds: float) -> None:
+    pass
+
+
 def test_processes_batch_with_discount() -> None:
     records = [
         ex_mod.BulkRecord(id="rec-1", prompt="Triage ticket 1", tokens=100),
@@ -38,7 +42,7 @@ def test_handles_transient_retries_and_failures() -> None:
         ex_mod.BulkRecord(id="rec-3", prompt="Triage ticket 3", tokens=300),
     ]
 
-    scheduler = ex_mod.BatchScheduler(0.00001, 2, 0.5)
+    scheduler = ex_mod.BatchScheduler(0.00001, 2, 0.5, sleep=no_sleep)
     errors = {"rec-2": 1, "rec-3": 3}
     res = scheduler.process_batch(records, errors)
 
@@ -78,3 +82,23 @@ def test_resumes_from_checkpoint() -> None:
     }
     assert res.checkpoint.tokens_processed == 1000
     assert math.isclose(res.checkpoint.total_cost_usd, 0.005)
+
+
+def test_waits_before_each_retry_with_full_jitter() -> None:
+    waits: list[float] = []
+    scheduler = ex_mod.BatchScheduler(
+        0.00001,
+        3,
+        0.5,
+        sleep=waits.append,
+        random_fn=lambda: 0.5,
+        base_delay_ms=100,
+        max_delay_ms=300,
+    )
+    res = scheduler.process_batch(
+        [ex_mod.BulkRecord(id="rec-1", prompt="Triage ticket 1", tokens=100)], {"rec-1": 9}
+    )
+    # Half of 100, 200 and then 400 capped at 300, in seconds. No wait after the last try.
+    assert waits == [0.05, 0.1, 0.15]
+    assert res.results[0].status == "FAILED"
+    assert res.results[0].retries == 3

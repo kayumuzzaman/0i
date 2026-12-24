@@ -137,8 +137,9 @@
 
   btnEvalBias.addEventListener("click", function () {
     const threshold = parseFloat(slider.value);
-    // EXAMPLE approval rates — illustrative figures, not measured. The four-fifths
-    // (80%) rule itself is the EEOC Uniform Guidelines standard the slider defaults to.
+    // EXAMPLE approval rates — illustrative figures, not measured. The slider
+    // defaults to the four-fifths (80%) rule of thumb from the 1978 Uniform
+    // Guidelines, which the EEOC voted to rescind in December 2026 (Chapter 33).
     const approvalA = 0.90;
     const approvalB = 0.82;
     const ratio = approvalB / approvalA;

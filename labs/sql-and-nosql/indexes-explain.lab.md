@@ -100,6 +100,10 @@ FROM big_orders
 WHERE date(placed_at) = '2026-07-01';
 ```
 
+```sql variant
+INSERT INTO big_orders VALUES (200001, 1, 'paid', '2026-07-01 23:59:59.5+06', 500);
+```
+
 ```sql verify
 -- The view returns every order of 1 July and no other
 SELECT count(*) AS orders, min(placed_at) AS first, max(placed_at) AS last, sum(total) AS taka FROM orders_of_1_july;
@@ -127,6 +131,13 @@ CREATE VIEW orders_of_1_july AS
 SELECT id, placed_at, total
 FROM big_orders
 WHERE placed_at::date = '2026-07-01';
+```
+
+```sql wrong | Ends the day at 23:59:59, which misses the last second
+CREATE VIEW orders_of_1_july AS
+SELECT id, placed_at, total
+FROM big_orders
+WHERE placed_at BETWEEN '2026-07-01' AND '2026-07-01 23:59:59';
 ```
 
 hint: The index is sorted by `placed_at`. It knows nothing about the order of `date(placed_at)`.

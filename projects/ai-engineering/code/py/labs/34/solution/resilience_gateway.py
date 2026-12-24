@@ -10,6 +10,9 @@ prompt fails closed instead of receiving a canned reply.
 
 from __future__ import annotations
 
+import hashlib
+import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -33,18 +36,16 @@ class PromptCache:
         self.total_cost_saved_usd = 0.0
 
     @staticmethod
-    def _hash(prompt: str) -> str:
-        clean = prompt.strip().lower()
-        hash_val = 0
-        for ch in clean:
-            hash_val = ((hash_val << 5) - hash_val) + ord(ch)
-            hash_val = hash_val & 0xFFFFFFFF
-            if hash_val >= 0x80000000:
-                hash_val -= 0x100000000
-        return f"h_{hash_val}"
+    def _key(prompt: str, tenant_id: str, access_groups: Sequence[str]) -> str:
+        """hash(query, tenant_id, acl_scope): a cached answer never crosses either."""
+        scope = sorted(set(access_groups))
+        payload = json.dumps([prompt.strip().lower(), tenant_id, scope])
+        return hashlib.sha256(payload.encode()).hexdigest()
 
-    def get(self, prompt: str, now_ms: int = 0) -> CacheEntry | None:
-        key = self._hash(prompt)
+    def get(
+        self, prompt: str, tenant_id: str, access_groups: Sequence[str], now_ms: int = 0
+    ) -> CacheEntry | None:
+        key = self._key(prompt, tenant_id, access_groups)
         entry = self._store.get(key)
         if entry is None:
             self.misses += 1
@@ -61,12 +62,14 @@ class PromptCache:
     def set(
         self,
         prompt: str,
+        tenant_id: str,
+        access_groups: Sequence[str],
         response: str,
         tokens: int,
         cost_per_token: float,
         now_ms: int = 0,
     ) -> None:
-        self._store[self._hash(prompt)] = CacheEntry(
+        self._store[self._key(prompt, tenant_id, access_groups)] = CacheEntry(
             prompt=prompt,
             response=response,
             tokens_saved=tokens,
@@ -169,6 +172,8 @@ class ScriptedProvider(ModelProvider):
 class GatewayRequest:
     id: str
     prompt: str
+    tenant_id: str
+    access_groups: list[str]
 
 
 @dataclass
@@ -197,7 +202,7 @@ class ResilienceGateway:
         self.cache = PromptCache(cache_ttl_ms)
 
     def route(self, req: GatewayRequest, now_ms: int = 0) -> GatewayResponse:
-        cached = self.cache.get(req.prompt, now_ms)
+        cached = self.cache.get(req.prompt, req.tenant_id, req.access_groups, now_ms)
         if cached is not None:
             return GatewayResponse(
                 request_id=req.id,
@@ -217,6 +222,8 @@ class ResilienceGateway:
                 self.breaker.record_success()
                 self.cache.set(
                     req.prompt,
+                    req.tenant_id,
+                    req.access_groups,
                     result.text,
                     result.tokens,
                     self.primary.cost_per_token,

@@ -73,6 +73,16 @@ test('a closed breaker that recovered needs three new failures', () => {
   fail(b, 1100, 2);
   assert.equal(b.state, 'closed');
 });
+test('each probe round needs two new successes', () => {
+  const b = breaker();
+  fail(b, 0, 3);
+  b.allow(1000);
+  b.record(true, 1000);
+  fail(b, 1001);
+  b.allow(2001);
+  b.record(true, 2001);
+  assert.equal(b.state, 'half-open');
+});
 ```
 
 ```ts solution
@@ -129,6 +139,25 @@ function breaker(): Breaker {
       if (++failures >= 3) {
         this.state = 'open';
         openedAt = now;
+      }
+    },
+  };
+}
+```
+```ts wrong | Carries probe successes over to the next half-open round
+function breaker(): Breaker {
+  let fails = 0, oks = 0, openedAt = 0;
+  return {
+    state: 'closed',
+    allow(now) {
+      if (this.state === 'open') { if (now - openedAt < 1000) return false; this.state = 'half-open'; }
+      return true;
+    },
+    record(ok, now) {
+      if (this.state === 'closed') { fails = ok ? 0 : fails + 1; if (fails >= 3) { this.state = 'open'; openedAt = now; } }
+      else if (this.state === 'half-open') {
+        if (!ok) { this.state = 'open'; openedAt = now; }
+        else if (++oks >= 2) { this.state = 'closed'; fails = 0; }
       }
     },
   };

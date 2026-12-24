@@ -65,6 +65,12 @@ test('the model had the article and still got it wrong', () => {
 test('the right answer was spoiled on the way to the screen', () => {
   assert.equal(faultLayer({ ...good, shown: '30 d…' }), 'product');
 });
+test('with two faults, the first one in the order of travel wins', () => {
+  assert.equal(faultLayer({ ...good, retrieved: ['shipping'], prompt: ['shipping'], status: 529, reply: '', shown: 'Something went wrong' }), 'retrieval');
+});
+test('a lucky answer does not make a missed search healthy', () => {
+  assert.equal(faultLayer({ ...good, retrieved: ['shipping'], prompt: ['shipping'] }), 'retrieval');
+});
 ```
 
 ```ts solution
@@ -92,6 +98,30 @@ function faultLayer(trace: Trace): Layer | null {
 ```ts wrong | Checks the search results and forgets that an article can be cut from the prompt
 function faultLayer(trace: Trace): Layer | null {
   if (!trace.retrieved.includes(trace.gold)) return 'retrieval';
+  if (trace.status !== 200) return 'api';
+  if (trace.reply !== trace.expected) return 'model';
+  if (trace.shown !== trace.reply) return 'product';
+  return null;
+}
+```
+
+```ts wrong | Checks the call before the search, so an outage hides a fault that came first
+function faultLayer(trace: Trace): Layer | null {
+  if (trace.status !== 200) return 'api';
+  if (!trace.retrieved.includes(trace.gold)) return 'retrieval';
+  if (!trace.prompt.includes(trace.gold)) return 'context';
+  if (trace.status !== 200) return 'api';
+  if (trace.reply !== trace.expected) return 'model';
+  if (trace.shown !== trace.reply) return 'product';
+  return null;
+}
+```
+
+```ts wrong | Calls the trace healthy whenever the customer saw the right answer
+function faultLayer(trace: Trace): Layer | null {
+  if (trace.shown === trace.expected) return null;
+  if (!trace.retrieved.includes(trace.gold)) return 'retrieval';
+  if (!trace.prompt.includes(trace.gold)) return 'context';
   if (trace.status !== 200) return 'api';
   if (trace.reply !== trace.expected) return 'model';
   if (trace.shown !== trace.reply) return 'product';

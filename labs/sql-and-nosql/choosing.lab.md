@@ -67,7 +67,8 @@ INSERT INTO products (sku, name, category_id, price, stock, active, attrs) VALUE
   ('LAB-03', 'Lab radio', 3, 900, 5, true, '{"battery_hours": 12}'),
   ('LAB-04', 'Lab lantern', 9, 900, 0, false, '{"battery_hours": 40, "water_resistance": "IPX4"}'),
   ('LAB-05', 'Lab dry bag', 6, 500, 5, true, '{"water_resistance": "IPX8"}'),
-  ('LAB-06', 'Lab mystery box', 1, 500, 5, true, NULL);
+  ('LAB-06', 'Lab mystery box', 1, 500, 5, true, NULL),
+  ('LAB-07', 'Lab clip light', 9, 500, 5, true, '{"battery_hours": 8, "water_resistance": "IPX4"}');
 ```
 
 ```sql wrong | Casts to integer, which stops the page at the first product with 8.5 hours
@@ -84,6 +85,15 @@ WHERE attrs ? 'water_resistance' AND (attrs ->> 'battery_hours')::numeric >= 8
 ORDER BY id;
 ```
 
+```sql wrong | Says more than 8 where the page says at least 8
+SELECT id, name, (attrs ->> 'battery_hours')::numeric AS hours
+FROM products
+WHERE active
+  AND attrs ? 'water_resistance'
+  AND (attrs ->> 'battery_hours')::numeric > 8
+ORDER BY id;
+```
+
 hint: `->>` gives text. In text, `'10'` comes before `'8'`, because the first character decides.
 hint: Put the extraction in brackets and cast it: `(attrs ->> '…')::numeric`.
 why: Nothing here failed loudly. In a real column `battery_hours numeric`, the wrong comparison would have been the right one, because the type is part of the table. That is the price of the flexible corner, and the reason why identity, money and relationships stay in columns.
@@ -93,13 +103,14 @@ see: decide
 
 Loyalty points live in `customers.points`, which has `CHECK (points >= 0)`, and in `points_ledger (customer_id, order_id, points)`, where each order may appear once.
 
-The rider's app reports that order 1026 has arrived. Write the SQL that sets the order to `delivered` at `2026-10-29 10:00+06`, writes one ledger row, and adds the points to the customer: one point for every full 100 taka of the order's lines. Everything must happen together or not at all.
+The rider's app reports that order 1026 has arrived. Write the SQL that sets the order to `delivered` at `2026-10-29 10:00+06`, writes one ledger row, and adds the points to the customer: one point for every full 100 taka of the order's total, the sum of its lines. In this lab, order 1026 has three more lines than in the chapters. Everything must happen together or not at all.
 
 The app repeats the report when the connection is bad. If the order is no longer `shipped`, your SQL must change **nothing** and raise no error.
 
 ```sql before
 ALTER TABLE customers ADD COLUMN points integer NOT NULL DEFAULT 0 CHECK (points >= 0);
 UPDATE customers SET points = 40 WHERE id = 5;
+INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (1026, 9, 1, 380), (1026, 10, 1, 290), (1026, 11, 1, 240);
 CREATE TABLE points_ledger (
   id          integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   customer_id integer NOT NULL REFERENCES customers (id),
@@ -110,7 +121,7 @@ CREATE TABLE points_ledger (
 
 ```sql starter
 UPDATE orders SET status = 'delivered', delivered_at = '2026-10-29 10:00+06' WHERE id = 1026;
-UPDATE customers SET points = points + 46 WHERE id = 5;
+UPDATE customers SET points = points + 55 WHERE id = 5;
 ```
 
 ```sql verify
@@ -126,8 +137,8 @@ SELECT (SELECT count(*) FROM orders WHERE status = 'delivered') AS delivered, (S
 
 ```sql variant
 UPDATE orders SET status = 'delivered', delivered_at = '2026-10-29 09:58+06' WHERE id = 1026;
-INSERT INTO points_ledger (customer_id, order_id, points) VALUES (5, 1026, 46);
-UPDATE customers SET points = points + 46 WHERE id = 5;
+INSERT INTO points_ledger (customer_id, order_id, points) VALUES (5, 1026, 55);
+UPDATE customers SET points = points + 55 WHERE id = 5;
 ```
 
 ```sql solution
@@ -153,23 +164,38 @@ WHERE c.id = e.customer_id;
 ```sql wrong | One transaction, but the second report runs into the UNIQUE constraint and raises an error
 BEGIN;
 UPDATE orders SET status = 'delivered', delivered_at = '2026-10-29 10:00+06' WHERE id = 1026 AND status = 'shipped';
-INSERT INTO points_ledger (customer_id, order_id, points) VALUES (5, 1026, 46);
-UPDATE customers SET points = points + 46 WHERE id = 5;
+INSERT INTO points_ledger (customer_id, order_id, points) VALUES (5, 1026, 55);
+UPDATE customers SET points = points + 55 WHERE id = 5;
 COMMIT;
 ```
 
 ```sql wrong | Guards the order and the ledger, and still pays the points again
 BEGIN;
 UPDATE orders SET status = 'delivered', delivered_at = '2026-10-29 10:00+06' WHERE id = 1026 AND status = 'shipped';
-INSERT INTO points_ledger (customer_id, order_id, points) VALUES (5, 1026, 46) ON CONFLICT (order_id) DO NOTHING;
-UPDATE customers SET points = points + 46 WHERE id = 5;
+INSERT INTO points_ledger (customer_id, order_id, points) VALUES (5, 1026, 55) ON CONFLICT (order_id) DO NOTHING;
+UPDATE customers SET points = points + 55 WHERE id = 5;
 COMMIT;
+```
+
+```sql wrong | Rounds down line by line, which loses points that the whole order has earned
+WITH delivered AS (
+  UPDATE orders SET status = 'delivered', delivered_at = '2026-10-29 10:00+06'
+  WHERE id = 1026 AND status = 'shipped'
+  RETURNING id, customer_id
+), earned AS (
+  INSERT INTO points_ledger (customer_id, order_id, points)
+  SELECT d.customer_id, d.id, sum(oi.quantity * oi.unit_price / 100)
+  FROM delivered AS d JOIN order_items AS oi ON oi.order_id = d.id
+  GROUP BY d.customer_id, d.id
+  RETURNING customer_id, points
+)
+UPDATE customers AS c SET points = c.points + e.points FROM earned AS e WHERE c.id = e.customer_id;
 ```
 
 hint: Only the first report finds the order in status `shipped`. Make everything else depend on the row that this `UPDATE` returns.
 hint: `WITH a AS (UPDATE … RETURNING …), b AS (INSERT … SELECT … FROM a RETURNING …) UPDATE … FROM b` is one statement, so it is one transaction.
 hint: `sum(quantity * unit_price) / 100` divides whole numbers and drops the rest, which is "every full 100 taka".
-why: With points in MongoDB or Redis, no statement could do this, and you would be writing the next task by hand for every delivery. The ledger is not decoration either: when a customer asks why the balance is 86, it has the answer.
+why: With points in MongoDB or Redis, no statement could do this, and you would be writing the next task by hand for every delivery. The ledger is not decoration either: when a customer asks why the balance is 95, it has the answer.
 
 ## code | outbox | Crash it anywhere
 see: together

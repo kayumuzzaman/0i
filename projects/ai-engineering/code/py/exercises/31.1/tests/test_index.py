@@ -24,7 +24,7 @@ def test_aggregates_nominal_trace() -> None:
     result = ex_mod.aggregate_trace_tree(spans)
     assert result.total_duration_ms == 450
     assert result.total_tokens == 1200
-    assert result.estimated_cost_usd == 0.006
+    assert result.estimated_cost_usd == 0.004
     assert result.failed_span_ids == []
 
 

@@ -164,6 +164,11 @@ test('a plan that keeps failing is abandoned', () => {
   assert.equal(plans, 3);
   assert.deepEqual(r, { done: [], finished: false });
 });
+test('the planner is told what is already done and why the step failed', () => {
+  const asked: [string[], string | null][] = [];
+  run('explain the alert', (g, done, failure) => { asked.push([[...done], failure]); return planner(g, done, failure); }, world, 3);
+  assert.deepEqual(asked, [[[], null], [['read alert'], 'replica is down']]);
+});
 ```
 
 ```ts solution
@@ -193,6 +198,24 @@ function run(goal: string, plan: Plan, execute: Execute, maxPlans: number) {
     else finished = false;
   }
   return { done, finished };
+}
+```
+
+```ts wrong | Plans again without saying what has already been done
+function run(goal: string, plan: Plan, execute: Execute, maxPlans: number) {
+  const done: string[] = [];
+  let failure: string | null = null;
+  for (let attempt = 0; attempt < maxPlans; attempt++) {
+    const steps = plan(goal, [], failure);
+    failure = null;
+    for (const step of steps) {
+      const result = execute(step);
+      if (!result.ok) { failure = result.note; break; }
+      done.push(step);
+    }
+    if (failure === null) return { done, finished: true };
+  }
+  return { done, finished: false };
 }
 ```
 

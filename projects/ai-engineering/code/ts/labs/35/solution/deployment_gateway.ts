@@ -88,6 +88,7 @@ export interface ModelRelease {
   endpoint: string;
   costPerToken: number;
   expectedLatencyMs: number;
+  zeroDataRetention: boolean;
 }
 
 export interface ProviderOutput {
@@ -233,23 +234,6 @@ export class DeploymentGateway {
       };
     }
 
-    const compliance = this.tenantManager.validateDataCompliance(
-      req.tenantId,
-      req.targetRegion,
-      true,
-    );
-    if (!compliance.compliant) {
-      return {
-        ...base,
-        servedByVersion: "none",
-        response: `Policy Violation: ${compliance.reason}`,
-        status: "REJECTED_COMPLIANCE",
-        costUsd: 0,
-        latencyMs: 5,
-        flagApplied: null,
-      };
-    }
-
     let selected = this.baseline;
     let flagApplied: string | null = null;
     const forceFlag = `force_candidate:${req.userId}`;
@@ -262,6 +246,23 @@ export class DeploymentGateway {
       base.bucket < this.canaryPercent
     ) {
       selected = this.candidate;
+    }
+
+    const compliance = this.tenantManager.validateDataCompliance(
+      req.tenantId,
+      req.targetRegion,
+      selected.zeroDataRetention,
+    );
+    if (!compliance.compliant) {
+      return {
+        ...base,
+        servedByVersion: "none",
+        response: `Policy Violation: ${compliance.reason}`,
+        status: "REJECTED_COMPLIANCE",
+        costUsd: 0,
+        latencyMs: 5,
+        flagApplied,
+      };
     }
 
     const quota = this.tenantManager.consumeTokens(

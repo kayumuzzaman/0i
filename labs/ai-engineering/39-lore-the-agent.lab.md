@@ -48,6 +48,12 @@ test('approving after a denial changes nothing', () => {
   const no = next(waiting(), { type: 'resolve', approved: false, callId: 'c1' });
   assert.equal(next(no, { type: 'resolve', approved: true, callId: 'c1' }).name, 'aborted');
 });
+test('a denial must name the pending call too', () => {
+  assert.equal(next(waiting(), { type: 'resolve', approved: false, callId: 'c0' }).name, 'waiting');
+});
+test('a new plan cannot replace one that is waiting', () => {
+  assert.deepEqual(next(waiting(), { type: 'plan', risk: 'read', callId: 'c2' }), waiting());
+});
 ```
 
 ```ts solution
@@ -69,6 +75,13 @@ function next(state: State, event: Event): State {
   }
   if (state.name !== 'waiting') return state;
   return { name: event.approved ? 'executed' : 'aborted', callId: state.callId };
+}
+```
+```ts wrong | Lets any denial through, whichever call it names
+function next(state: State, event: Event): State {
+  if (state.name === 'running' && event.type === 'plan') return event.risk === 'read' ? { name: 'executed', callId: state.callId } : { name: 'waiting', callId: event.callId };
+  if (state.name === 'waiting' && event.type === 'resolve' && (event.approved === false || event.callId === state.callId)) return { name: event.approved ? 'executed' : 'aborted', callId: state.callId };
+  return state;
 }
 ```
 
@@ -126,6 +139,15 @@ test('a retry that overlaps the first call gets 409', () => {
   assert.equal(inner, 409);
   assert.equal(runs, 1);
 });
+test('a running call does not block other keys', () => {
+  const call = idempotent();
+  let other = 0;
+  call('k1', restart, () => {
+    other = call('k2', { deployment: 'billing' }, () => 'ok').status;
+    return 'ok';
+  });
+  assert.equal(other, 200);
+});
 ```
 
 ```ts solution
@@ -157,6 +179,29 @@ function idempotent(): Call {
     const result = action();
     seen.set(key, { hash, result });
     return { status: 200, result };
+  };
+}
+```
+```ts wrong | One busy flag for all keys
+function idempotent(): Call {
+  let busy = false;
+  const m = new Map<string, { p: string; done: boolean; r?: string }>();
+  return (key, payload, action) => {
+    const p = JSON.stringify(payload);
+    const e = m.get(key);
+    if (busy) return { status: 409 };
+    if (e) {
+      if (e.p !== p) return { status: 422 };
+      if (!e.done) return { status: 409 };
+      return { status: 200, result: e.r };
+    }
+    const n: { p: string; done: boolean; r?: string } = { p, done: false };
+    m.set(key, n);
+    busy = true;
+    n.r = action();
+    busy = false;
+    n.done = true;
+    return { status: 200, result: n.r };
   };
 }
 ```

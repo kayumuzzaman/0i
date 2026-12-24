@@ -217,9 +217,11 @@ export function runDemo(): string {
 
   // 4. Content Disclosure & Provenance
   lines.push("[4] AI Content Disclosure & Provenance (C2PA / SynthID):");
-  lines.push("    Watermark Status: SYNTHID_VERIFIED");
   lines.push(
-    "    Provenance Manifest: urn:c2pa:kestrel:genai:doc_response_88192",
+    "    Watermark Status: none added (a hosted model API gives no way to add SynthID)",
+  );
+  lines.push(
+    "    Provenance Manifest: not signed (urn:c2pa:kestrel:genai:doc_response_88192 is an example id)",
   );
   lines.push("");
   lines.push(

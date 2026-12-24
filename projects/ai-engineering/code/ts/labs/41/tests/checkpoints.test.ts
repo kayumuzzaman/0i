@@ -47,6 +47,7 @@ describe("Lab 41: Lore Continuous Evals, Tracing Diagnostics & Drift Monitor", (
     const resMiss = monitor.diagnoseFailure({
       query: "How to rotate Redis credentials?",
       response: "Unknown service.",
+      requiredEvidence: ["rotate redis"],
       claims: ["Unknown service."],
       promptContext: "Empty context.",
       retrievedDocs: [
@@ -64,6 +65,7 @@ describe("Lab 41: Lore Continuous Evals, Tracing Diagnostics & Drift Monitor", (
     const resExcision = monitor.diagnoseFailure({
       query: "How to rotate Redis credentials?",
       response: "Restart the node.",
+      requiredEvidence: ["vault secret write redis/creds"],
       claims: ["Restart the node."],
       promptContext: "Kafka broker configuration and cluster topology.",
       retrievedDocs: [
@@ -83,6 +85,7 @@ describe("Lab 41: Lore Continuous Evals, Tracing Diagnostics & Drift Monitor", (
     const resHallucination = monitor.diagnoseFailure({
       query: "What port does Redis run on?",
       response: "Redis runs on port 9092 without TLS.",
+      requiredEvidence: ["port 6379"],
       claims: ["Redis runs on port 9092 without TLS."],
       promptContext:
         "Redis cluster runs on port 6379 with TLS encryption enabled.",
@@ -123,5 +126,36 @@ describe("Lab 41: Lore Continuous Evals, Tracing Diagnostics & Drift Monitor", (
     expect(drifted.driftPercentage).toBeGreaterThan(0.2);
     expect(drifted.alertMessage).toContain("[CRITICAL]");
     expect(drifted.alertMessage).toContain("drifted 24.2% below baseline");
+  });
+
+  it("Checkpoint 2: asks whether the needed evidence reached the prompt", () => {
+    const monitor = new labMod.LoreEvalMonitor();
+    const head = "Runbook 7: rotating Redis credentials. ";
+    const step = "Never restart the node during rotation.";
+    const diagnose = (promptContext: string, docs: Array<[number, string]>) =>
+      monitor.diagnoseFailure({
+        query: "Can I restart during rotation?",
+        response: "Yes.",
+        claims: ["Yes, restart the node."],
+        requiredEvidence: [step],
+        promptContext,
+        retrievedDocs: docs.map(([similarity, text], i) => ({
+          id: `d${i}`,
+          similarity,
+          text,
+        })),
+      }).rootCause;
+
+    // Cut right before the key instruction: the first 30 characters survive.
+    expect(diagnose(head, [[0.95, head + step]])).toBe("CONTEXT_EXCISION");
+    // The top document was dropped, but another one delivered the evidence.
+    expect(
+      diagnose(step, [
+        [0.95, head],
+        [0.9, step],
+      ]),
+    ).toBe("GENERATION_HALLUCINATION");
+    // A high score on the wrong document is still a retrieval miss.
+    expect(diagnose(head, [[0.95, head]])).toBe("RETRIEVAL_MISS");
   });
 });

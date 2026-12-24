@@ -49,4 +49,13 @@ describe("Chapter 38 Example: Lore RAG Pipeline", () => {
     expect(answer).toContain("[doc_kafka_01]");
     expect(answer).toContain("[doc_runbook_04]");
   });
+
+  it("does not claim to run an embedding model", () => {
+    const output = readFileSync(
+      new URL("lore_rag.txt", import.meta.url),
+      "utf8",
+    );
+    expect(output).not.toContain("Embedding Query with ONNX");
+    expect(output).toContain("no model runs");
+  });
 });

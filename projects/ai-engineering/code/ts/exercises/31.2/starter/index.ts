@@ -25,7 +25,8 @@ export interface DiagnosticReport {
 }
 
 export function classifyRootCause(_spans: SpanRecord[]): DiagnosticReport {
-  // TODO: Implement diagnostic classification logic across the 7 pipeline stages
+  // TODO: Implement diagnostic classification logic across the 7 pipeline stages.
+  // Check the stages in pipeline order (2 first, 7 last) over every span: blame the earliest.
   return {
     stage: "HEALTHY",
     culpritSpanId: null,

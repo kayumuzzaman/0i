@@ -92,25 +92,41 @@ class LoreEvalEngine:
         claims: list[str],
         retrieved_docs: list[dict[str, Any]],
         prompt_context: str,
+        required_evidence: list[str],
     ) -> RootCauseReport:
         details: list[str] = []
 
-        if not retrieved_docs or retrieved_docs[0]["similarity"] < 0.7:
-            details.append("Retrieval step returned insufficient or low-relevance documents.")
+        def normalize(text: str) -> str:
+            return " ".join(text.lower().split())
+
+        evidence = [e for e in map(normalize, required_evidence) if e]
+        if not evidence:
+            raise ValueError("required_evidence must name what the answer needs")
+        prompt = normalize(prompt_context)
+        delivered = all(needed in prompt for needed in evidence)
+        relevant = [doc for doc in retrieved_docs if doc["similarity"] >= 0.7]
+        retrieved = all(
+            any(needed in normalize(doc["text"]) for doc in relevant) for needed in evidence
+        )
+
+        if not delivered and not retrieved:
+            details.append("Retrieval step did not return the evidence the answer needs.")
             return RootCauseReport(incident_id, query, output, "RETRIEVAL_MISS", details)
 
-        top_doc = retrieved_docs[0]
-        details.append(
-            f"Retrieval Span: Retrieved doc '{top_doc['id']}' with similarity {top_doc['similarity']:.2f}."
-        )
+        if relevant:
+            top_doc = relevant[0]
+            details.append(
+                f"Retrieval Span: Retrieved doc '{top_doc['id']}' with similarity {top_doc['similarity']:.2f}."
+            )
+        else:
+            details.append("Retrieval Span: No retrieved document; the prompt got the evidence elsewhere.")
 
-        if top_doc["text"][:30] not in prompt_context:
-            details.append("Retrieved document snippet was dropped or excised during prompt assembly.")
+        if not delivered:
+            details.append("Retrieved evidence was dropped or excised during prompt assembly.")
             return RootCauseReport(incident_id, query, output, "CONTEXT_EXCISION", details)
 
-        details.append(
-            f"Context Span: Prompt context included snippet '{top_doc['text'][:30]}'."
-        )
+        quoted = "', '".join(required_evidence)
+        details.append(f"Context Span: Prompt context included the evidence '{quoted}'.")
         _, ungrounded = self.evaluate_faithfulness(claims, prompt_context)
         if ungrounded:
             details.append("Root Cause Classification: GENERATION_HALLUCINATION (groundedness mismatch)")
@@ -211,6 +227,7 @@ def run_demo() -> str:
         claims,
         retrieved_docs,
         prompt_context,
+        ["capped at 200 records"],
     )
 
     lines.append("[3] Root-Causing Bad Answer (Audit Incident INC-402):")

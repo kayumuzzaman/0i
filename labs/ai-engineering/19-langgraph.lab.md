@@ -47,6 +47,9 @@ test('the old state is untouched', () => {
   merge(before, two);
   assert.deepEqual(before, START);
 });
+test('of two new statuses, the last one wins', () => {
+  assert.equal(merge(structuredClone(START), [{ status: 'waiting' }, { status: 'done' }]).status, 'done');
+});
 ```
 
 ```ts solution
@@ -62,6 +65,16 @@ function merge(state: State, updates: Update[]): State {
 ```ts wrong | Has no append reducer, so the last writer wins
 function merge(state: State, updates: Update[]): State {
   return updates.reduce<State>((s, u) => ({ ...s, ...u, tokens: s.tokens + (u.tokens ?? 0) }), state);
+}
+```
+
+```ts wrong | Keeps the first new status it meets
+function merge(state: State, updates: Update[]): State {
+  return updates.reduce<State>((s, u) => ({
+    messages: [...s.messages, ...(u.messages ?? [])],
+    tokens: s.tokens + (u.tokens ?? 0),
+    status: s.status === state.status ? u.status ?? s.status : s.status,
+  }), state);
 }
 ```
 

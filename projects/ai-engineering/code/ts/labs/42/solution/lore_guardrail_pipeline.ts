@@ -2,6 +2,8 @@
  * Lab 42 Solution: Lore Guardrail Pipeline
  */
 
+import { createHash } from "node:crypto";
+
 export interface PiiScrubResult {
   cleanedText: string;
   piiCount: number;
@@ -18,8 +20,26 @@ export interface CachedDeliveryResult {
   source: "CACHE" | "GENERATED" | "HELD_BACK";
 }
 
+/** An inline Markdown image with a plain https URL: `![alt](url "title")`. */
+const INLINE_IMAGE = /!\[[^[\]]*\]\((https:\/\/[^\s()<>\\]+)(?:\s+"[^"]*")?\)/g;
+
 export class LoreGuardrailPipeline {
   private cache = new Map<string, string>();
+
+  constructor(private readonly allowedImageHosts: string[] = []) {}
+
+  /**
+   * A client fetches an image as soon as it renders, so its URL can carry data
+   * out. Only inline images on allowed hosts pass; any other image syntax
+   * (another host, reference style, raw HTML) counts as unsafe.
+   */
+  private hasUnsafeImage(answer: string): boolean {
+    const rest = answer.replace(INLINE_IMAGE, (image, url: string) => {
+      const host = URL.canParse(url) ? new URL(url).hostname : "";
+      return this.allowedImageHosts.includes(host) ? "" : image;
+    });
+    return rest.includes("![") || /<img\b/i.test(rest);
+  }
 
   scrubPii(input: string): PiiScrubResult {
     let cleaned = input;
@@ -71,23 +91,37 @@ export class LoreGuardrailPipeline {
 
   deliverAnswerWithCache(
     tenantId: string,
+    accessGroups: string[],
     query: string,
+    retrievedChunks: string[],
     generateAnswer: () => string,
   ): CachedDeliveryResult {
-    const injection = this.scanPromptInjection(query);
-    if (!injection.safe) {
-      return {
-        delivered: false,
-        answer: "Query rejected by security guardrails.",
-        source: "HELD_BACK",
-      };
+    // Retrieved text is untrusted too: check it before it reaches the model.
+    for (const text of [query, ...retrievedChunks]) {
+      if (!this.scanPromptInjection(text).safe) {
+        return {
+          delivered: false,
+          answer: "Query rejected by security guardrails.",
+          source: "HELD_BACK",
+        };
+      }
     }
 
-    const scrubbed = this.scrubPii(query);
-    const cacheKey = `${tenantId}:${scrubbed.cleanedText.trim().toLowerCase()}`;
+    // The whole query, not a redacted copy, which would merge "alice@…" with
+    // "bob@…". The hash keeps the raw text out of the cache keys.
+    const normalized = query.trim().toLowerCase().replace(/\s+/g, " ");
+    const cacheKey = createHash("sha256")
+      .update(
+        JSON.stringify([
+          tenantId,
+          [...new Set(accessGroups)].sort(),
+          normalized,
+        ]),
+      )
+      .digest("hex");
 
     const existing = this.cache.get(cacheKey);
-    if (existing) {
+    if (existing !== undefined) {
       return {
         delivered: true,
         answer: existing,
@@ -95,8 +129,14 @@ export class LoreGuardrailPipeline {
       };
     }
 
-    const generated = generateAnswer();
-    const scrubbedAnswer = this.scrubPii(generated).cleanedText;
+    const scrubbedAnswer = this.scrubPii(generateAnswer()).cleanedText;
+    if (this.hasUnsafeImage(scrubbedAnswer)) {
+      return {
+        delivered: false,
+        answer: "Answer withheld by security guardrails.",
+        source: "HELD_BACK",
+      };
+    }
     this.cache.set(cacheKey, scrubbedAnswer);
 
     return {

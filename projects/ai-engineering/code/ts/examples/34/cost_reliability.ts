@@ -8,6 +8,14 @@
  * 4. Batch job queueing with token cost accounting.
  */
 
+import { createHash } from "node:crypto";
+
+/** An estimate, about 4 characters per token. A real gateway bills the usage
+ *  the provider reports. */
+export function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
 export interface CacheEntry {
   prompt: string;
   response: string;
@@ -23,18 +31,25 @@ export class ExactPromptCache {
 
   constructor(private readonly ttlMs: number = 60_000) {}
 
-  private hashPrompt(prompt: string): string {
-    let hash = 0;
-    const clean = prompt.trim().toLowerCase();
-    for (let i = 0; i < clean.length; i++) {
-      hash = (hash << 5) - hash + clean.charCodeAt(i);
-      hash |= 0;
-    }
-    return `h_${hash}`;
+  /** hash(query, tenant_id, acl_scope): a cached answer never crosses either. */
+  private key(
+    prompt: string,
+    tenantId: string,
+    accessGroups: string[],
+  ): string {
+    const scope = [...new Set(accessGroups)].sort();
+    return createHash("sha256")
+      .update(JSON.stringify([prompt.trim().toLowerCase(), tenantId, scope]))
+      .digest("hex");
   }
 
-  get(prompt: string, nowMs: number = Date.now()): CacheEntry | null {
-    const key = this.hashPrompt(prompt);
+  get(
+    prompt: string,
+    tenantId: string,
+    accessGroups: string[],
+    nowMs: number = Date.now(),
+  ): CacheEntry | null {
+    const key = this.key(prompt, tenantId, accessGroups);
     const entry = this.store.get(key);
     if (!entry) {
       this.misses++;
@@ -51,12 +66,14 @@ export class ExactPromptCache {
 
   set(
     prompt: string,
+    tenantId: string,
+    accessGroups: string[],
     response: string,
     tokens: number,
     costPerToken: number,
     nowMs: number = Date.now(),
   ): void {
-    const key = this.hashPrompt(prompt);
+    const key = this.key(prompt, tenantId, accessGroups);
     this.store.set(key, {
       prompt,
       response,
@@ -143,11 +160,13 @@ export class AdaptiveModelRouter {
 
   route(
     prompt: string,
+    tenantId: string,
+    accessGroups: string[],
     simulatePrimaryFail: boolean = false,
     nowMs: number = 0,
   ): RoutedRequestResult {
     // 1. Check cache
-    const cached = this.cache.get(prompt, nowMs);
+    const cached = this.cache.get(prompt, tenantId, accessGroups, nowMs);
     if (cached) {
       return {
         servedBy: "cache",
@@ -163,11 +182,13 @@ export class AdaptiveModelRouter {
       if (!simulatePrimaryFail) {
         this.primaryBreaker.recordSuccess();
         const cost =
-          (prompt.length * this.primary.inputCostPer1M +
+          (estimateTokens(prompt) * this.primary.inputCostPer1M +
             80 * this.primary.outputCostPer1M) /
           1_000_000;
         this.cache.set(
           prompt,
+          tenantId,
+          accessGroups,
           `Response from ${this.primary.name}`,
           120,
           this.primary.inputCostPer1M / 1_000_000,
@@ -186,7 +207,7 @@ export class AdaptiveModelRouter {
 
     // 3. Fallback route
     const fallbackCost =
-      (prompt.length * this.fallback.inputCostPer1M +
+      (estimateTokens(prompt) * this.fallback.inputCostPer1M +
         80 * this.fallback.outputCostPer1M) /
       1_000_000;
     return {
@@ -202,53 +223,56 @@ export class AdaptiveModelRouter {
 export function runDemo(): void {
   const cache = new ExactPromptCache(10_000);
   const primaryModel: ModelTier = {
-    name: "claude-3-5-sonnet",
-    inputCostPer1M: 3.0,
-    outputCostPer1M: 15.0,
+    name: "claude-sonnet-5-5",
+    inputCostPer1M: 2.0,
+    outputCostPer1M: 10.0,
     averageLatencyMs: 650,
   };
   const fallbackModel: ModelTier = {
-    name: "claude-3-5-haiku",
-    inputCostPer1M: 0.25,
-    outputCostPer1M: 1.25,
+    name: "claude-haiku-5-5",
+    inputCostPer1M: 0.1, // prompts up to 100,000 tokens
+    outputCostPer1M: 0.5,
     averageLatencyMs: 220,
   };
 
   const router = new AdaptiveModelRouter(primaryModel, fallbackModel, cache);
 
   console.log("=== Chapter 34: Cost, Latency and Reliability Gateway ===");
+  console.log("Costs are estimates: tokens are counted as characters / 4.");
+  const ask = (prompt: string, fail: boolean, nowMs: number) =>
+    router.route(prompt, "tenant-acme", ["eng"], fail, nowMs);
 
   // Request 1: Fresh call to primary
-  const r1 = router.route("Explain token bucket rate limiting", false, 1000);
+  const r1 = ask("Explain token bucket rate limiting", false, 1000);
   console.log(
     `Req 1: ${r1.servedBy} | Cache: ${r1.fromCache} | Latency: ${r1.latencyMs}ms | Cost: $${r1.costUsd.toFixed(6)}`,
   );
 
   // Request 2: Identical call hits cache
-  const r2 = router.route("Explain token bucket rate limiting", false, 1100);
+  const r2 = ask("Explain token bucket rate limiting", false, 1100);
   console.log(
     `Req 2: ${r2.servedBy} | Cache: ${r2.fromCache} | Latency: ${r2.latencyMs}ms | Cost: $${r2.costUsd.toFixed(6)}`,
   );
 
   // Request 3 & 4: Primary failures trip the circuit breaker
-  const r3 = router.route("Analyze database migration deadlock", true, 1200);
+  const r3 = ask("Analyze database migration deadlock", true, 1200);
   console.log(
     `Req 3 (Primary Err 1): ${r3.servedBy} | Circuit: ${router.primaryBreaker.state}`,
   );
 
-  const r4 = router.route("Analyze memory leak in Node.js", true, 1300);
+  const r4 = ask("Analyze memory leak in Node.js", true, 1300);
   console.log(
     `Req 4 (Primary Err 2): ${r4.servedBy} | Circuit: ${router.primaryBreaker.state}`,
   );
 
   // Request 5: Circuit is OPEN -> instant fast fallback without trying primary
-  const r5 = router.route("Summarize release notes", false, 1400);
+  const r5 = ask("Summarize release notes", false, 1400);
   console.log(
     `Req 5 (Circuit Open): ${r5.servedBy} | Latency: ${r5.latencyMs}ms | Circuit: ${router.primaryBreaker.state}`,
   );
 
   // Request 6: After recovery timeout (1000ms later at t=2500), breaker probes in HALF_OPEN
-  const r6 = router.route("Generate SQL schema for billing", false, 2500);
+  const r6 = ask("Generate SQL schema for billing", false, 2500);
   console.log(
     `Req 6 (Probe Recovery): ${r6.servedBy} | Circuit: ${router.primaryBreaker.state}`,
   );

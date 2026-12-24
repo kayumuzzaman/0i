@@ -9,6 +9,8 @@
  * prompt fails closed instead of receiving a canned reply.
  */
 
+import { createHash } from "node:crypto";
+
 export interface CacheEntry {
   prompt: string;
   response: string;
@@ -26,18 +28,25 @@ export class PromptCache {
 
   constructor(public readonly ttlMs: number = 30_000) {}
 
-  private hash(prompt: string): string {
-    let h = 0;
-    const clean = prompt.trim().toLowerCase();
-    for (let i = 0; i < clean.length; i++) {
-      h = (h << 5) - h + clean.charCodeAt(i);
-      h |= 0;
-    }
-    return `h_${h}`;
+  /** hash(query, tenant_id, acl_scope): a cached answer never crosses either. */
+  private key(
+    prompt: string,
+    tenantId: string,
+    accessGroups: string[],
+  ): string {
+    const scope = [...new Set(accessGroups)].sort();
+    return createHash("sha256")
+      .update(JSON.stringify([prompt.trim().toLowerCase(), tenantId, scope]))
+      .digest("hex");
   }
 
-  get(prompt: string, nowMs: number = 0): CacheEntry | null {
-    const key = this.hash(prompt);
+  get(
+    prompt: string,
+    tenantId: string,
+    accessGroups: string[],
+    nowMs: number = 0,
+  ): CacheEntry | null {
+    const key = this.key(prompt, tenantId, accessGroups);
     const entry = this.store.get(key);
     if (!entry) {
       this.misses++;
@@ -56,12 +65,14 @@ export class PromptCache {
 
   set(
     prompt: string,
+    tenantId: string,
+    accessGroups: string[],
     response: string,
     tokens: number,
     costPerToken: number,
     nowMs: number = 0,
   ): void {
-    this.store.set(this.hash(prompt), {
+    this.store.set(this.key(prompt, tenantId, accessGroups), {
       prompt,
       response,
       tokensSaved: tokens,
@@ -163,6 +174,8 @@ export class ScriptedProvider implements ModelProvider {
 export interface GatewayRequest {
   id: string;
   prompt: string;
+  tenantId: string;
+  accessGroups: string[];
 }
 
 export interface GatewayResponse {
@@ -191,7 +204,12 @@ export class ResilienceGateway {
   }
 
   route(req: GatewayRequest, nowMs: number = 0): GatewayResponse {
-    const cached = this.cache.get(req.prompt, nowMs);
+    const cached = this.cache.get(
+      req.prompt,
+      req.tenantId,
+      req.accessGroups,
+      nowMs,
+    );
     if (cached) {
       return {
         requestId: req.id,
@@ -209,6 +227,8 @@ export class ResilienceGateway {
         this.breaker.recordSuccess();
         this.cache.set(
           req.prompt,
+          req.tenantId,
+          req.accessGroups,
           result.text,
           result.tokens,
           this.primary.costPerToken,

@@ -96,6 +96,11 @@ test('when no release is allowed, reject', () => {
   const r = { ...acme(50, us), regions: ['ap'] };
   assert.equal(route(r, false), 'rejected');
 });
+test('a blocked baseline does not send other users to the candidate', () => {
+  const req: Req = { bucket: 50, regions: ['eu'], needsZdr: false, baseline: us, candidate: euRc };
+  assert.equal(route(req, false), 'rejected');
+  assert.equal(route({ ...req, bucket: 3 }, true), 'rejected');
+});
 ```
 
 ```ts solution
@@ -112,6 +117,14 @@ function route(req: Req, rolledBack: boolean): string {
   const allowed = (r: Release) => req.regions.includes(r.region);
   const chosen = !rolledBack && req.bucket < 10 && allowed(req.candidate) ? req.candidate : req.baseline;
   return allowed(chosen) ? chosen.version : 'rejected';
+}
+```
+```ts wrong | Falls back to the candidate when the baseline is blocked
+function route(req: Req, rolledBack: boolean): string {
+  const ok = (r: Release) => req.regions.includes(r.region) && (!req.needsZdr || r.zdr);
+  const pref = !rolledBack && req.bucket < 10 ? req.candidate : req.baseline;
+  if (ok(pref)) return pref.version;
+  return ok(req.baseline) ? req.baseline.version : ok(req.candidate) ? req.candidate.version : 'rejected';
 }
 ```
 

@@ -31,7 +31,8 @@ ORDER BY p.id;
 
 ```sql variant
 INSERT INTO products (sku, name, category_id, price, stock, active) VALUES
-  ('LAB-01', 'Lab lantern', 9, 1500, 5, true), ('LAB-02', 'Lab pen', 8, 30, 5, true), ('LAB-03', 'Lab radio', 3, 9000, 5, true);
+  ('LAB-01', 'Lab lantern', 9, 1500, 5, true), ('LAB-02', 'Lab pen', 8, 30, 5, true), ('LAB-03', 'Lab radio', 3, 9000, 5, true),
+  ('LAB-04', 'Lab old lamp', 9, 400, 0, false);
 ```
 
 ```sql wrong | Forgets the aliases, so the inner query compares category_id with itself
@@ -49,6 +50,13 @@ ORDER BY p.id;
 SELECT p.id, p.name, p.price
 FROM products AS p
 WHERE p.price >= (SELECT avg(q.price) FROM products AS q WHERE q.category_id = p.category_id)
+ORDER BY p.id;
+```
+
+```sql wrong | Leaves products that are off sale out of the average, which nobody asked for
+SELECT p.id, p.name, p.price
+FROM products AS p
+WHERE p.price > (SELECT avg(q.price) FROM products AS q WHERE q.category_id = p.category_id AND q.active)
 ORDER BY p.id;
 ```
 

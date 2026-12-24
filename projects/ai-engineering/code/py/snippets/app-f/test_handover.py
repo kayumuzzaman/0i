@@ -42,3 +42,9 @@ def test_two_recent_low_confidence_turns():
 
 def test_stays_with_the_agent_otherwise():
     assert handover([turn("old", 0.1)], turn("hello", 0.9)) == {"escalate": False}
+
+def test_matches_requests_not_words_that_contain_agent():
+    for query in ["Can I talk to a person?", "I want to speak to an agent", "Please transfer me to a representative", "I need a real human", "agent, please", "Let me talk to someone"]:
+        assert handover([], turn(query, 0.9)).get("reason") == "user_requested", query
+    for query in ["The agent crashed again", "Our user agent string is wrong", "Is this agentic workflow safe?", "The operator pattern restarts the pod", "How many people attend in person?", "Humanize the error message"]:
+        assert handover([], turn(query, 0.9)) == {"escalate": False}, query

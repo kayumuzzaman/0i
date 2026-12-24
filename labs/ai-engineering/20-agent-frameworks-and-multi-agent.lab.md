@@ -14,7 +14,7 @@ Four agents work in turn, for three rounds: twelve turns in all. Each turn write
 In design A, each turn reads the task and **everything written before it**. In design B, each turn reads the task and a blackboard that holds only the **latest entry of each of the four agents** (an agent's new entry replaces its old one).
 
 field: Input tokens over all twelve turns, design A || 45000 || 0 || tokens
-field: Input tokens over all twelve turns, design B || 33000 || 0 || tokens
+field: Input tokens over all twelve turns, design B || 31000 || 0 || tokens
 hint: In A, turn n reads 1000 + 500 × (n − 1). In B, the blackboard grows for the first four turns and then stays at four entries.
 why: With forwarding, the total grows with the square of the number of turns. A blackboard of fixed keys caps what each turn reads.
 
@@ -165,6 +165,9 @@ test('below the threshold is rejected', () => {
 test('an empty panel has no quorum', () => {
   assert.equal(consensus([], 0.5, 1), 'no_quorum');
 });
+test('a share exactly at the threshold approves', () => {
+  assert.equal(consensus(['approve', 'reject'], 0.5, 2), 'approved', 'at least the threshold');
+});
 ```
 
 ```ts solution
@@ -182,6 +185,15 @@ function consensus(votes: Vote[], threshold: number, quorum: number): string {
   const yes = votes.filter((v) => v === 'approve').length;
   const cast = yes + votes.filter((v) => v === 'reject').length;
   return yes / cast >= threshold ? 'approved' : 'rejected';
+}
+```
+
+```ts wrong | Wants more than the threshold
+function consensus(votes: Vote[], threshold: number, quorum: number): string {
+  const yes = votes.filter((v) => v === 'approve').length;
+  const cast = yes + votes.filter((v) => v === 'reject').length;
+  if (cast < quorum) return 'no_quorum';
+  return yes / cast > threshold ? 'approved' : 'rejected';
 }
 ```
 

@@ -59,6 +59,9 @@ test('90 days old is still fresh, 91 is not', () => {
   assert.equal(one('2026-09-24'), 1, '90 days before 23 December');
   assert.equal(one('2026-09-23'), 0, '91 days before');
 });
+test('a document that fills the budget exactly still fits', () => {
+  assert.deepEqual(select(DOCS, SAM, '2026-12-23', 90).picked, ['export-runbook', 'faq'], '60 + 30 is at most 90');
+});
 ```
 
 ```ts solution
@@ -87,6 +90,22 @@ function select(docs: Doc[], user: User, today: string, budget: number): { picke
     if (used + d.tokens <= budget) { picked.push(d); used += d.tokens; } else dropped.push(d);
   }
   return { picked: picked.filter(ok).map((d) => d.id), dropped: dropped.filter(ok).map((d) => d.id) };
+}
+```
+
+```ts wrong | Wants one token to spare
+function select(docs: Doc[], user: User, today: string, budget: number): { picked: string[]; dropped: string[] } {
+  const days = (date: string) => Math.round((Date.parse(today) - Date.parse(date)) / 86_400_000);
+  const candidates = docs
+    .filter((d) => d.tenant === user.tenant && d.readers.includes(user.role) && days(d.date) <= 90)
+    .sort((a, b) => b.score - a.score);
+  const picked: string[] = [];
+  const dropped: string[] = [];
+  let used = 0;
+  for (const d of candidates) {
+    if (used + d.tokens < budget) { picked.push(d.id); used += d.tokens; } else dropped.push(d.id);
+  }
+  return { picked, dropped };
 }
 ```
 

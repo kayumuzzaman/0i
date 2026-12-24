@@ -44,4 +44,40 @@ describe("Exercise 31.2: 7-Stage Root-Cause Diagnostic Classifier", () => {
       "STAGE_7_GUARDRAIL_EGRESS",
     );
   });
+
+  it("blames the earliest stage in pipeline order", () => {
+    const span = (
+      spanId: string,
+      name: string,
+      status: "OK" | "ERROR" = "ERROR",
+      attributes: Record<string, unknown> = {},
+    ): ExModule.SpanRecord => ({ spanId, name, status, attributes });
+    const retrieval = span("r1", "rag.query", "OK", { hits: 0 });
+    const context = span("c1", "chat m", "OK", { tokens: 40_000 });
+    const model = span("m1", "chat m");
+    const tool = span("t1", "execute_tool a");
+    const parse = span("p1", "tool.parse_output");
+    const guard = span("g1", "guardrail.verify");
+    // Listed downstream first: the order of the stages decides, not the list.
+    const all = [guard, parse, tool, model, context, retrieval];
+    const stages = all.map((_, i) => exMod.classifyRootCause(all.slice(i)));
+    expect(stages.map((r) => r.stage)).toEqual([
+      "STAGE_2_RETRIEVAL",
+      "STAGE_2_RETRIEVAL",
+      "STAGE_2_RETRIEVAL",
+      "STAGE_2_RETRIEVAL",
+      "STAGE_2_RETRIEVAL",
+      "STAGE_2_RETRIEVAL",
+    ]);
+    const without = (list: ExModule.SpanRecord[]) =>
+      exMod.classifyRootCause(list).stage;
+    expect(without([guard, parse, tool, model, context])).toBe(
+      "STAGE_3_PROMPT_CONTEXT",
+    );
+    expect(without([guard, parse, tool, model])).toBe(
+      "STAGE_4_MODEL_INFERENCE",
+    );
+    expect(without([guard, parse, tool])).toBe("STAGE_5_TOOL_EXECUTION");
+    expect(without([guard, parse])).toBe("STAGE_6_TOOL_OUTPUT");
+  });
 });

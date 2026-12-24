@@ -282,6 +282,10 @@ test('a target that no width reaches gives null', () => {
   const c = corpus(2);
   assert.equal(cheapestWidth(c.docs, c.questions, [2], 0.99), null);
 });
+test('a recall of exactly the target is enough', () => {
+  const c = corpus(2);
+  assert.equal(cheapestWidth(c.docs, c.questions, [32], measure(c, 32))?.width, 32, 'at least the target');
+});
 ```
 
 ```ts solution
@@ -325,6 +329,24 @@ function cheapestWidth(docs: Doc[], questions: Question[], widths: number[], tar
     })), 5);
     if (recall >= target) return last;
     last = { width, recall, bytes: docs.length * width * 4 };
+  }
+  return null;
+}
+```
+
+```ts wrong | Asks for more than the target
+function cheapestWidth(docs: Doc[], questions: Question[], widths: number[], target: number): Choice | null {
+  for (const width of widths) {
+    const results = questions.map((q) => {
+      const query = q.vector.slice(0, width);
+      const ranked = docs
+        .map((d) => ({ id: d.id, score: cosine(query, d.vector.slice(0, width)) }))
+        .sort((a, b) => b.score - a.score)
+        .map((d) => d.id);
+      return { ranked, relevant: q.relevant };
+    });
+    const recall = recallAtK(results, 5);
+    if (recall > target) return { width, recall, bytes: docs.length * width * 4 };
   }
   return null;
 }

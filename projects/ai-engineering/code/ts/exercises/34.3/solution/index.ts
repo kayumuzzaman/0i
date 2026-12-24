@@ -23,18 +23,38 @@ export interface BatchCheckpoint {
   tokensProcessed: number;
 }
 
+export interface Backoff {
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+}
+
 export class BatchScheduler {
   constructor(
     public readonly costPerToken: number = 0.000001,
     public readonly maxRetries: number = 2,
     public readonly batchTierDiscount: number = 0.5, // 50% discount for batch tier
+    private readonly backoff: Backoff = {},
   ) {}
 
-  processBatch(
+  /** Exponential backoff with full jitter: random up to base * 2^retry, capped. */
+  private async wait(retry: number): Promise<void> {
+    const {
+      sleep = (ms: number) =>
+        new Promise<void>((resolve) => setTimeout(resolve, ms)),
+      random = Math.random,
+      baseDelayMs = 500,
+      maxDelayMs = 30_000,
+    } = this.backoff;
+    await sleep(random() * Math.min(maxDelayMs, baseDelayMs * 2 ** retry));
+  }
+
+  async processBatch(
     records: BulkRecord[],
     simulateErrors?: Record<string, number>, // id -> count of transient errors before success
     existingCheckpoint?: BatchCheckpoint,
-  ): { results: BatchResultItem[]; checkpoint: BatchCheckpoint } {
+  ): Promise<{ results: BatchResultItem[]; checkpoint: BatchCheckpoint }> {
     const completedSet = new Set(existingCheckpoint?.completedIds || []);
     const failedSet = new Set(existingCheckpoint?.failedIds || []);
     let totalCost = existingCheckpoint?.totalCostUsd || 0;
@@ -47,17 +67,18 @@ export class BatchScheduler {
         continue; // Skip already completed items upon resumption
       }
 
-      let attempts = 0;
+      let retries = 0;
       let succeeded = false;
-      const errorQuota = simulateErrors?.[rec.id] || 0;
+      const errorQuota = simulateErrors?.[rec.id] || 0; // simulated 429s
 
-      while (attempts <= this.maxRetries) {
-        if (attempts < errorQuota) {
-          attempts++;
-        } else {
+      while (true) {
+        if (retries >= errorQuota) {
           succeeded = true;
           break;
         }
+        if (retries >= this.maxRetries) break;
+        await this.wait(retries);
+        retries++;
       }
 
       const effectiveCost =
@@ -71,16 +92,16 @@ export class BatchScheduler {
           id: rec.id,
           output: `Processed: ${rec.id}`,
           costUsd: effectiveCost,
-          retries: attempts,
+          retries,
           status: "COMPLETED",
         });
       } else {
         failedSet.add(rec.id);
         results.push({
           id: rec.id,
-          output: `Failed after ${attempts} attempts`,
+          output: `Failed after ${retries + 1} attempts`,
           costUsd: 0,
-          retries: attempts,
+          retries,
           status: "FAILED",
         });
       }

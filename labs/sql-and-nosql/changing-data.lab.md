@@ -36,7 +36,8 @@ WHERE oi.order_id = 1007
 ```
 
 ```sql variant
-INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (1007, 2, 1, 1650), (1007, 6, 1, 1250), (1007, 8, 2, 4200), (1007, 14, 11, 2600);
+INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (1007, 2, 1, 1650), (1007, 6, 1, 1250), (1007, 8, 2, 4200), (1007, 14, 11, 2600), (1007, 16, 1, 900);
+UPDATE products SET active = false WHERE id = 16; -- off sale, with 15 still on the shelf
 ```
 
 ```sql verify
@@ -60,6 +61,14 @@ SELECT 1031, oi.product_id, oi.quantity, p.price
 FROM order_items AS oi
 JOIN products AS p ON p.id = oi.product_id
 WHERE oi.order_id = 1007 AND p.active AND p.stock > 0;
+```
+
+```sql wrong | Checks the stock and forgets that a product can be off sale while some is left
+INSERT INTO order_items (order_id, product_id, quantity, unit_price)
+SELECT 1031, oi.product_id, oi.quantity, p.price
+FROM order_items AS oi
+JOIN products AS p ON p.id = oi.product_id
+WHERE oi.order_id = 1007 AND p.stock >= oi.quantity;
 ```
 
 hint: The old line knows what he bought. Which table knows what it costs today, and whether it can be sold?

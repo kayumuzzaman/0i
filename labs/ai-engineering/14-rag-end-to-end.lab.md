@@ -246,6 +246,9 @@ test('each id is listed once, and other brackets are not citations', () => {
   const got = checkAnswer('Relay [the webhook service] sends them [KES-DOC-001-0], see [1] and again [KES-DOC-001-0][KES-DOC-019-0].', HANDED);
   assert.deepEqual(got, { cited: ['KES-DOC-001-0', 'KES-DOC-019-0'], unknown: [], ok: true });
 });
+test('only the refusal itself is excused, not an answer that merely contains it', () => {
+  assert.equal(checkAnswer(`${REFUSAL} It is probably 24 hours.`, HANDED).ok, false, 'a guess without a citation is not a refusal');
+});
 ```
 
 ```ts solution
@@ -277,6 +280,16 @@ function checkAnswer(answer: string, handed: string[]): Check {
 function checkAnswer(answer: string, handed: string[]): Check {
   const cited = handed.filter((id) => answer.includes(`[${id}]`));
   return { cited, unknown: [], ok: cited.length > 0 || answer === REFUSAL };
+}
+```
+
+```ts wrong | Excuses any answer that contains the refusal sentence
+function checkAnswer(answer: string, handed: string[]): Check {
+  const ids = [...new Set([...answer.matchAll(/\[(KES-DOC-[^\]]*)\]/g)].map((m) => m[1]))];
+  const cited = ids.filter((id) => handed.includes(id));
+  const unknown = ids.filter((id) => !handed.includes(id));
+  const ok = answer.includes(REFUSAL) || (cited.length > 0 && unknown.length === 0);
+  return { cited, unknown, ok };
 }
 ```
 

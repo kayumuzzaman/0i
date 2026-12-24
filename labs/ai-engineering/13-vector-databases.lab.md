@@ -50,6 +50,9 @@ test('it stays where it is when no neighbour is closer', () => {
 test('it stops in a dead end, although 017 is the true nearest', () => {
   assert.equal(short(walk(LAYER, 'KES-DOC-001', d(9, 8, 5, 4, 7, 1))), '001 > 013 > 008', 'a greedy walk never moves away from the query, even when that is the way there');
 });
+test('a neighbour that is only as close is not closer', () => {
+  assert.equal(short(walk(LAYER, 'KES-DOC-008', d(9, 8, 4, 4, 7, 6))), '008');
+});
 ```
 
 ```ts solution
@@ -84,6 +87,19 @@ function walk(links: Links, start: string, distance: (id: string) => number): st
     const next = links[path[path.length - 1]].filter((id) => !path.includes(id)).sort((a, b) => distance(a) - distance(b))[0];
     if (!next) return path;
     path.push(next);
+  }
+}
+```
+
+```ts wrong | Moves on a tie, although nothing got closer
+function walk(links: Links, start: string, distance: (id: string) => number): string[] {
+  const path = [start];
+  for (;;) {
+    const here = path[path.length - 1];
+    let best = here;
+    for (const id of links[here]) if (!path.includes(id) && distance(id) <= distance(best)) best = id;
+    if (best === here) return path;
+    path.push(best);
   }
 }
 ```
@@ -184,6 +200,13 @@ test('ef = 40 finds at least 97% of the true five nearest', () => {
 test('ef smaller than k still returns k results', () => {
   assert.equal(search(graph, queries[1], 1, 5).length, 5);
 });
+test('the upper layers are used: they reach a cluster that layer 0 cannot', () => {
+  const tiny = new Graph(1, 4);
+  tiny.points = [{ x: 0, y: 0 }, { x: 0.1, y: 0 }, { x: 1, y: 0 }, { x: 0.9, y: 0 }];
+  tiny.layers = [new Map([[0, [1]], [1, [0]], [2, [3]], [3, [2]]]), new Map([[0, [2]], [2, [0]]]), new Map([[0, [] as number[]]])];
+  tiny.entry = 0;
+  assert.deepEqual(search(tiny, { x: 1, y: 0 }, 2, 1), [2], 'walk down from the top layer before you search layer 0');
+});
 ```
 
 ```ts solution
@@ -244,6 +267,33 @@ function search(graph: Graph, query: Point, ef: number, k: number): number[] {
     const next = sort(todo).shift()!;
     if (best.length >= ef && far(next) > far(best[best.length - 1])) break;
     for (const id of graph.layers[0].get(next)!) if (!seen.has(id)) { seen.add(id); todo.push(id); best = sort([...best, id]).slice(0, ef); }
+  }
+  return best.slice(0, k);
+}
+```
+
+```ts wrong | Starts the beam at the entry point and skips the upper layers
+function search(graph: Graph, query: Point, ef: number, k: number): number[] {
+  const far = (id: number) => graph.distance(query, id);
+  const byDistance = (a: number, b: number) => far(a) - far(b);
+  let at = graph.entry;
+  for (let l = graph.layers.length - 1; l > 0; l -= 1) at = graph.entry;
+  const width = Math.max(ef, k);
+  const seen = new Set([at]);
+  const todo = [at];
+  let best = [at];
+  while (todo.length > 0) {
+    todo.sort(byDistance);
+    const next = todo.shift()!;
+    if (best.length >= width && far(next) > far(best[best.length - 1])) break;
+    for (const id of graph.layers[0].get(next)!) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (best.length < width || far(id) < far(best[best.length - 1])) {
+        todo.push(id);
+        best = [...best, id].sort(byDistance).slice(0, width);
+      }
+    }
   }
   return best.slice(0, k);
 }
@@ -406,6 +456,10 @@ test('multiplying all the scores of one search by 1,000 changes nothing', () => 
 test('a small k makes a first place worth more', () => {
   assert.equal(fuse([DENSE, KEYWORD], 0)[0].id, 'KES-DOC-007', 'with k = 0, first place alone scores 1 and 017 scores 1/3 + 1/2');
 });
+test('equal scores: the smaller id comes first', () => {
+  const tied = fuse([[{ id: 'b', score: 2 }], [{ id: 'a', score: 1 }]]);
+  assert.deepEqual(tied.map((h) => h.id), ['a', 'b']);
+});
 ```
 
 ```ts solution
@@ -440,6 +494,18 @@ function fuse(lists: Hit[][], k = 60): Hit[] {
 function fuse(lists: Hit[][], k = 60): Hit[] {
   return lists[0].filter((h) => lists.every((l) => l.some((x) => x.id === h.id)))
     .map((h) => ({ id: h.id, score: lists.reduce((s, l) => s + 1 / (k + l.findIndex((x) => x.id === h.id) + 1), 0) }))
+    .sort((a, b) => b.score - a.score);
+}
+```
+
+```ts wrong | Leaves tied documents in the order it met them
+function fuse(lists: Hit[][], k = 60): Hit[] {
+  const total = new Map<string, number>();
+  for (const list of lists) {
+    list.forEach((hit, i) => total.set(hit.id, (total.get(hit.id) ?? 0) + 1 / (k + i + 1)));
+  }
+  return [...total]
+    .map(([id, score]) => ({ id, score }))
     .sort((a, b) => b.score - a.score);
 }
 ```

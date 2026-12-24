@@ -284,7 +284,104 @@
 <figcaption>FIG 19.1: The cyclic graph in this chapter, compiled by LangGraph. Each step is checkpointed by the real in-memory saver; a durable backend would implement the same interface.</figcaption>
 </figure>
 
-<p>A useful pattern to pair with a graph is the <span id="topic-ai-agents-cW8O4vLLKEG-Q0dE8E5Zp" data-topic="ai-agents:cW8O4vLLKEG-Q0dE8E5Zp">RAG Agent</span>: retrieval becomes a tool the model can call, rather than a fixed prelude. <span id="topic-audit-J3" data-topic="audit:J3" hidden></span> Agentic search without an index uses <span id="topic-ai-agents-BoJqZvdGam4cd6G6yK2IV" data-topic="ai-agents:BoJqZvdGam4cd6G6yK2IV">File System Access</span> to grep, glob and read files when exact identifiers or a small, fast-changing collection beat a vector index. <span id="topic-audit-F10" data-topic="audit:F10" hidden></span> A real comparison against Ch 14 retrieval metrics is deferred.</p>
+<p><span id="topic-audit-J3" data-topic="audit:J3">Agentic search without an index</span> uses <span id="topic-ai-agents-BoJqZvdGam4cd6G6yK2IV" data-topic="ai-agents:BoJqZvdGam4cd6G6yK2IV">File System Access</span> to grep, glob and read files when exact identifiers or a small, fast-changing collection beat a vector index. A real comparison against Ch 14 retrieval metrics is deferred.</p>
+
+<h3>Agentic RAG: retrieval the model controls</h3>
+<p><span id="topic-audit-F10" data-topic="audit:F10">Agentic RAG</span> turns the fixed retrieve-then-answer pipeline of Chapter 14 into a loop. The <span id="topic-ai-agents-cW8O4vLLKEG-Q0dE8E5Zp" data-topic="ai-agents:cW8O4vLLKEG-Q0dE8E5Zp">RAG Agent</span> is given retrieval as a tool and first decides whether the question needs it at all: a greeting or a rephrasing request does not. After a search, a grading step keeps only the passages that bear on the question. If none survive, the model rewrites the query, perhaps replacing a user’s vague wording with the term the documents use, and searches again. The loop is a conditional edge, so it needs a hard limit on rounds that the model cannot argue with. When the limit is reached with nothing relevant, the answer step should say that it found nothing rather than guess. LangGraph’s recursion limit remains as a backstop, but it ends the run with an error, so count the rounds in state.</p>
+<p>The listing below wires this up with LangGraph. The model and the search function are passed in, so it runs against recorded fixtures or a real provider. Invoke the compiled graph with <code>{ question }</code>; <code>answer</code> is told whether a search ran, so it can say that nothing was found. In a real provider, <code>wantsSearch</code> (<code>wants_search</code> in Python) is an ordinary tool call, as in Chapter 16.</p>
+<pre class="code" data-lang-only="ts"><code>import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
+
+const MAX_ROUNDS = 3; // the hard limit on searches per question
+
+const State = Annotation.Root({
+  question: Annotation&lt;string&gt;,
+  query: Annotation&lt;string&gt;,
+  docs: Annotation&lt;string[]&gt;,
+  rounds: Annotation&lt;number&gt;,
+  answer: Annotation&lt;string&gt;,
+});
+
+export interface Model {
+  wantsSearch(question: string): Promise&lt;boolean&gt;;
+  keepRelevant(question: string, found: string[]): Promise&lt;string[]&gt;;
+  rewrite(question: string, query: string): Promise&lt;string&gt;;
+  answer(question: string, docs: string[], searched: boolean): Promise&lt;string&gt;;
+}
+
+export function build(model: Model, search: (query: string) =&gt; Promise&lt;string[]&gt;) {
+  return new StateGraph(State)
+    .addNode("retrieve", async (state) =&gt; {
+      const found = await search(state.query ?? state.question);
+      const docs = await model.keepRelevant(state.question, found); // grade
+      return { docs, rounds: (state.rounds ?? 0) + 1 };
+    })
+    .addNode("rewrite", async (state) =&gt; ({
+      query: await model.rewrite(state.question, state.query ?? state.question),
+    }))
+    .addNode("respond", async (state) =&gt; ({
+      // searched and found nothing is not the same as never searched
+      answer: await model.answer(state.question, state.docs ?? [], (state.rounds ?? 0) &gt; 0),
+    }))
+    .addConditionalEdges(
+      START, // the model chooses whether to call the retrieval tool
+      async (state) =&gt; ((await model.wantsSearch(state.question)) ? "retrieve" : "respond"),
+      ["retrieve", "respond"],
+    )
+    .addConditionalEdges(
+      "retrieve",
+      (state) =&gt; (state.docs.length &gt; 0 || state.rounds &gt;= MAX_ROUNDS ? "respond" : "rewrite"),
+      ["rewrite", "respond"],
+    )
+    .addEdge("rewrite", "retrieve")
+    .addEdge("respond", END)
+    .compile();
+}</code></pre>
+<pre class="code" data-lang-only="py"><code>from typing import TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+MAX_ROUNDS = 3  # the hard limit on searches per question
+
+
+class State(TypedDict):
+    question: str
+    query: str
+    docs: list[str]
+    rounds: int
+    answer: str
+
+
+def build(model, search):
+    def decide(state):  # the model chooses whether to call the retrieval tool
+        return "retrieve" if model.wants_search(state["question"]) else "respond"
+
+    def retrieve(state):  # search, then keep only what the grader accepts
+        found = search(state.get("query", state["question"]))
+        good = model.keep_relevant(state["question"], found)
+        return {"docs": good, "rounds": state.get("rounds", 0) + 1}
+
+    def after_grading(state):
+        if state["docs"] or state["rounds"] &gt;= MAX_ROUNDS:
+            return "respond"
+        return "rewrite"
+
+    def rewrite(state):
+        return {"query": model.rewrite(state["question"], state.get("query", state["question"]))}
+
+    def respond(state):  # searched and found nothing is not the same as never searched
+        searched = state.get("rounds", 0) &gt; 0
+        return {"answer": model.answer(state["question"], state.get("docs", []), searched)}
+
+    graph = StateGraph(State)
+    graph.add_node("retrieve", retrieve)
+    graph.add_node("rewrite", rewrite)
+    graph.add_node("respond", respond)
+    graph.add_conditional_edges(START, decide, ["retrieve", "respond"])
+    graph.add_conditional_edges("retrieve", after_grading, ["rewrite", "respond"])
+    graph.add_edge("rewrite", "retrieve")
+    graph.add_edge("respond", END)
+    return graph.compile()</code></pre>
+<p>Compare the cost with Chapter 14’s pipeline, which spends one retrieval and one model call per question. Here, a search that succeeds first time takes one retrieval and three model calls: decide, grade and answer. With a limit of three rounds, the worst case is three retrievals and seven model calls (one decision, three gradings, two rewrites and one answer), all in sequence, so latency grows with them. A question that needs no search takes two calls. Use the loop when measurements show single retrieval missing answers that a reworded query would find.</p>
 
 <div id="graph-timetravel-playground" class="playground-section">
 <h3>Interactive Playground: Graph Checkpoints &amp; Time Travel</h3>
@@ -323,7 +420,7 @@
 <aside class="verified-detail"><h3>Verified detail · Interrupts in real LangGraph</h3><p><!-- sync:fact id="ch19-langgraph-interrupts" -->LangGraph interrupts pause graph execution, save state through the checkpointer and wait for a resume value supplied with Command(resume=...). Using interrupt requires a checkpointer to persist state and a thread ID in the config so the runtime knows which state to resume; a thread ID is selected with configurable.thread_id.<!-- /sync:fact --></p></aside>
 <p><strong>WHAT IS REAL, WHAT IS A FIXTURE.</strong> The approval gate in the lab calls the real <code>interrupt()</code> inside a node; LangGraph persists the paused state and resumes the node when a <code>Command(resume=...)</code> arrives with the supervisor's decision. Without a checkpointer and thread ID there is nothing to resume — a mutation test proves that. The checkpointer here is the in-memory saver; a durable Postgres backend would plug in through the same interface. What is <em>not</em> real is the model: the agent turns are recorded fixtures, and every test asserts that no gold answer or authored quote reaches that seam.</p>
 <p>On resume the node does not continue from the line that paused. It runs again from its first line, so put side effects after <code>interrupt()</code>, or make them safe to repeat.</p>
-<p>This build exercises streaming of state updates and subgraphs through the shared adapter; the adapter's tests cover both. A short-term thread state and a longer-term memory store, prebuilt agents and middleware, and agentic RAG where retrieval is a tool the agent chooses to call are production concerns beyond this chapter. Agentic search without an index — grep, glob and read — is useful for exact identifiers and small or fast-changing collections; Exercise 19.3 measures it against vector search on a supplied corpus.</p>
+<p>This build exercises streaming of state updates and subgraphs through the shared adapter; the adapter's tests cover both. A short-term thread state and a longer-term memory store, prebuilt agents and middleware are production concerns beyond this chapter. Agentic search without an index — grep, glob and read — is useful for exact identifiers and small or fast-changing collections; Exercise 19.3 measures it against vector search on a supplied corpus.</p>
 <p>Run the example and its exercises from your workbench:</p>
 <pre data-lang-only="ts"><code>cd code/ts
 pnpm exec tsx examples/19/graph.ts

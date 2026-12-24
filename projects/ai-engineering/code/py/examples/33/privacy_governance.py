@@ -235,9 +235,11 @@ def run_demo() -> str:
 
     # 4. Content Disclosure & Provenance
     lines.append("[4] AI Content Disclosure & Provenance (C2PA / SynthID):")
-    lines.append("    Watermark Status: SYNTHID_VERIFIED")
     lines.append(
-        "    Provenance Manifest: urn:c2pa:kestrel:genai:doc_response_88192"
+        "    Watermark Status: none added (a hosted model API gives no way to add SynthID)"
+    )
+    lines.append(
+        "    Provenance Manifest: not signed (urn:c2pa:kestrel:genai:doc_response_88192 is an example id)"
     )
     lines.append("")
     lines.append(

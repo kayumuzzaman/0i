@@ -35,7 +35,7 @@ ORDER BY price, id;
 ```sql variant
 INSERT INTO products (sku, name, category_id, price, stock, active) VALUES
   ('LAB-01', 'Lab radio', 3, 3000, 4, true), ('LAB-02', 'Lab headset', 3, 1000, 4, true), ('LAB-03', 'Lab amplifier', 3, 2000, 0, true),
-  ('LAB-04', 'Lab kettle', 5, 2000, 4, false), ('LAB-05', 'Lab pot', 5, 1800, 4, true), ('LAB-06', 'Lab megaphone', 3, 9000, 4, true);
+  ('LAB-04', 'Lab kettle', 5, 2000, 4, false), ('LAB-05', 'Lab pot', 5, 1800, 4, true), ('LAB-06', 'Lab megaphone', 3, 9000, 4, true), ('LAB-07', 'Lab stool', 4, 1500, 4, true);
 ```
 
 ```sql wrong | Turns the last OR into AND and still has no parentheses, so every Audio product passes
@@ -53,6 +53,15 @@ FROM products
 WHERE category_id IN (3, 5)
   AND active AND stock > 0
   AND price > 1000 AND price < 3000
+ORDER BY price, id;
+```
+
+```sql wrong | Reads the two ticks as a range, which lets in category 4 between them
+SELECT id, name, price
+FROM products
+WHERE category_id BETWEEN 3 AND 5
+  AND active AND stock > 0
+  AND price BETWEEN 1000 AND 3000
 ORDER BY price, id;
 ```
 
@@ -88,7 +97,8 @@ ORDER BY placed_at, id;
 
 ```sql variant
 INSERT INTO orders (id, customer_id, status, placed_at, ship_city) VALUES
-  (1032, 11, 'placed', '2026-09-30 23:59:30+06', 'Dhaka'), (1033, 12, 'placed', '2026-10-01 00:00+06', 'Dhaka'), (1034, 12, 'placed', '2026-09-01 00:00+06', 'Dhaka');
+  (1032, 11, 'placed', '2026-09-30 23:59:30+06', 'Dhaka'), (1033, 12, 'placed', '2026-10-01 00:00+06', 'Dhaka'), (1034, 12, 'placed', '2026-09-01 00:00+06', 'Dhaka'),
+  (1035, 11, 'placed', '2025-09-15 12:00+06', 'Dhaka'), (1036, 11, 'placed', '2026-08-31 23:00+06', 'Dhaka'), (1037, 12, 'placed', '2026-09-30 23:59:59.5+06', 'Dhaka');
 ```
 
 ```sql wrong | Patches the end to 23:59, which loses the last minute
@@ -102,6 +112,20 @@ ORDER BY placed_at, id;
 SELECT id, placed_at
 FROM orders
 WHERE placed_at BETWEEN '2026-09-01' AND '2026-10-01'
+ORDER BY placed_at, id;
+```
+
+```sql wrong | Ends at 23:59:59, which still misses the last second
+SELECT id, placed_at
+FROM orders
+WHERE placed_at BETWEEN '2026-09-01' AND '2026-09-30 23:59:59'
+ORDER BY placed_at, id;
+```
+
+```sql wrong | Looks at the month alone, so September of every year is counted
+SELECT id, placed_at
+FROM orders
+WHERE extract(month FROM placed_at) = 9
 ORDER BY placed_at, id;
 ```
 

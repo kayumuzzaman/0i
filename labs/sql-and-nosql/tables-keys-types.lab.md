@@ -284,7 +284,7 @@ see: keys
 The frying pan is sold out, and customers want a message when it is back. Create the table `stock_alerts` with three columns: `customer_id` (integer), `product_id` (integer) and `asked_on` (date, always filled in). The database itself must guarantee that:
 
 - the same customer cannot ask for the same product twice,
-- the customer and the product both exist.
+- every row names a customer and a product, and both exist.
 
 The checks then try good rows and bad rows against your table.
 
@@ -318,6 +318,8 @@ INSERT INTO stock_alerts (customer_id, product_id, asked_on) VALUES (99, 8, '202
 INSERT INTO stock_alerts (customer_id, product_id, asked_on) VALUES (3, 99, '2026-10-29');
 -- A row without a customer is refused
 INSERT INTO stock_alerts (customer_id, product_id, asked_on) VALUES (NULL, 8, '2026-10-29');
+-- A row without a product is refused
+INSERT INTO stock_alerts (customer_id, product_id, asked_on) VALUES (4, NULL, '2026-10-29');
 -- A row without a date is refused
 INSERT INTO stock_alerts (customer_id, product_id, asked_on) VALUES (4, 8, NULL);
 -- Only the three good rows are stored
@@ -350,6 +352,15 @@ CREATE TABLE stock_alerts (
 );
 ```
 
+```sql wrong | Uses UNIQUE and remembers NOT NULL for the customer only
+CREATE TABLE stock_alerts (
+  customer_id integer NOT NULL REFERENCES customers (id),
+  product_id integer REFERENCES products (id),
+  asked_on date NOT NULL,
+  UNIQUE (customer_id, product_id)
+);
+```
+
 hint: `order_items` in the chapter has the same shape: two pointers, and a key made of both.
 hint: A primary key gives you "unique" and "not null" in one line. A foreign key alone accepts `NULL`.
-why: You tested the table by attacking it, which is the only test that counts for a constraint. Whatever program writes to this table next year, these five kinds of bad row cannot get in.
+why: You tested the table by attacking it, which is the only test that counts for a constraint. Whatever program writes to this table next year, these six kinds of bad row cannot get in.

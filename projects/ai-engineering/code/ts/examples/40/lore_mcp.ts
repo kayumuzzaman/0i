@@ -10,6 +10,22 @@ export interface McpTool {
   execute: (args: Record<string, unknown>) => string;
 }
 
+/** What goes back over HTTP. Authorisation failures are HTTP statuses with a
+ *  WWW-Authenticate challenge, not JSON-RPC errors. */
+export interface McpResponse {
+  status: 200 | 401 | 403;
+  wwwAuthenticate?: string;
+  body?: {
+    jsonrpc: "2.0";
+    id: number | string;
+    result?: unknown;
+    error?: { code: number; message: string };
+  };
+}
+
+const RESOURCE_METADATA =
+  "https://lore.example/.well-known/oauth-protected-resource";
+
 export class LoreMcpService {
   private tools = new Map<string, McpTool>();
   private activeTokens = new Map<
@@ -35,69 +51,56 @@ export class LoreMcpService {
       params?: Record<string, unknown>;
     },
     bearerToken?: string,
-  ): {
-    jsonrpc: "2.0";
-    id: number | string;
-    result?: unknown;
-    error?: { code: number; message: string };
-  } {
+  ): McpResponse {
+    const tokenRecord = bearerToken
+      ? this.activeTokens.get(bearerToken)
+      : undefined;
+    if (!tokenRecord) {
+      return {
+        status: 401,
+        wwwAuthenticate: `Bearer resource_metadata="${RESOURCE_METADATA}"`,
+      };
+    }
+    const reply = (
+      outcome:
+        | { result: unknown }
+        | { error: { code: number; message: string } },
+    ): McpResponse => ({
+      status: 200,
+      body: { jsonrpc: "2.0", id: request.id, ...outcome },
+    });
+
     if (request.method === "tools/list") {
       const toolList = Array.from(this.tools.values()).map((t) => ({
         name: t.name,
         description: t.description,
         requiredScope: t.requiredScope,
       }));
-      return { jsonrpc: "2.0", id: request.id, result: { tools: toolList } };
+      return reply({ result: { tools: toolList } });
     }
 
     if (request.method === "tools/call") {
       const toolName = request.params?.name as string;
       const tool = this.tools.get(toolName);
       if (!tool) {
-        return {
-          jsonrpc: "2.0",
-          id: request.id,
-          error: { code: -32601, message: "Tool not found" },
-        };
-      }
-
-      const tokenRecord = bearerToken
-        ? this.activeTokens.get(bearerToken)
-        : undefined;
-      if (!tokenRecord) {
-        return {
-          jsonrpc: "2.0",
-          id: request.id,
-          error: { code: -32001, message: "Unauthorized" },
-        };
+        // MCP reports an unknown tool as invalid params.
+        return reply({ error: { code: -32602, message: "Unknown tool" } });
       }
 
       if (!tokenRecord.scopes.includes(tool.requiredScope)) {
         return {
-          jsonrpc: "2.0",
-          id: request.id,
-          error: {
-            code: -32003,
-            message: `Forbidden: lacks scope ${tool.requiredScope}`,
-          },
+          status: 403,
+          wwwAuthenticate: `Bearer error="insufficient_scope", scope="${tool.requiredScope}"`,
         };
       }
 
       const output = tool.execute(
         (request.params?.arguments as Record<string, unknown>) ?? {},
       );
-      return {
-        jsonrpc: "2.0",
-        id: request.id,
-        result: { content: [{ type: "text", text: output }] },
-      };
+      return reply({ result: { content: [{ type: "text", text: output }] } });
     }
 
-    return {
-      jsonrpc: "2.0",
-      id: request.id,
-      error: { code: -32601, message: "Method not supported" },
-    };
+    return reply({ error: { code: -32601, message: "Method not supported" } });
   }
 
   triggerAmbientDigest(
@@ -111,7 +114,7 @@ export class LoreMcpService {
   } {
     return {
       digestId: `digest_${teamId}_20261123`,
-      summary: `Daily Digest for Team ${teamId}: Processed ${eventCount} telemetry signals. 0 critical anomalies.`,
+      summary: `Weekly Digest for Team ${teamId}: Processed ${eventCount} telemetry signals. 0 critical anomalies.`,
       status: "DRAFT_READY",
     };
   }
@@ -149,9 +152,13 @@ export function runDemo(): void {
     token,
   );
   const tools = (
-    listRes.result as { tools: Array<{ name: string; requiredScope: string }> }
-  ).tools;
-  for (const t of tools) {
+    listRes.body?.result as
+      | {
+          tools: Array<{ name: string; requiredScope: string }>;
+        }
+      | undefined
+  )?.tools;
+  for (const t of tools ?? []) {
     console.log(`    - Tool: ${t.name} (Scope: ${t.requiredScope})`);
   }
   console.log();
@@ -167,8 +174,9 @@ export function runDemo(): void {
     },
     token,
   );
-  const textOutput = (callRes.result as { content: Array<{ text: string }> })
-    .content[0].text;
+  const textOutput = (
+    callRes.body?.result as { content: Array<{ text: string }> } | undefined
+  )?.content[0].text;
   console.log(`    Result: ${textOutput}\n`);
 
   // Step 4: Call unauthorized tool
@@ -185,7 +193,7 @@ export function runDemo(): void {
     token,
   );
   console.log(
-    `    Error Code: ${unauthRes.error?.code}, Message: '${unauthRes.error?.message}'\n`,
+    `    HTTP ${unauthRes.status}, WWW-Authenticate: ${unauthRes.wwwAuthenticate}\n`,
   );
 
   // Step 5: Ambient Scheduled Digest

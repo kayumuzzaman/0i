@@ -73,4 +73,13 @@ describe("Chapter 33 Example: Privacy, Governance & Compliance", () => {
     );
     expect(out).toContain("Verdict: PASSED_COMPLIANT");
   });
+
+  it("claims no watermark it did not add", () => {
+    const output = readFileSync(
+      new URL("privacy_governance.txt", import.meta.url),
+      "utf8",
+    );
+    expect(output).not.toContain("SYNTHID_VERIFIED");
+    expect(output).toContain("Watermark Status: none added");
+  });
 });

@@ -52,7 +52,7 @@ describe("Chapter 31 Example: Observability Pipeline", () => {
     const metrics = aggregateTrace(spans);
     expect(metrics.totalDurationMs).toBe(500);
     expect(metrics.totalTokens).toBe(1200);
-    expect(metrics.estimatedCostUsd).toBe(0.006);
+    expect(metrics.estimatedCostUsd).toBe(0.004);
     expect(metrics.errorCount).toBe(0);
   });
 
@@ -78,5 +78,28 @@ describe("Chapter 31 Example: Observability Pipeline", () => {
 
     const identical = [1, 2, 3];
     expect(computeSemanticDrift(identical, identical)).toBe(0.0);
+  });
+
+  it("blames the earliest stage, looking at every span", () => {
+    const span = (spanId: string, name: string, status: "OK" | "ERROR") => ({
+      spanId,
+      name,
+      durationMs: 1,
+      status,
+      attributes: {},
+    });
+    const tool = span("tool", "execute_tool a", "ERROR");
+    expect(
+      diagnoseTrace([tool, span("llm", "chat m", "ERROR")]).culpritSpanId,
+    ).toBe("llm");
+    expect(
+      diagnoseTrace([span("first", "execute_tool a", "OK"), tool])
+        .culpritSpanId,
+    ).toBe("tool");
+    const big = {
+      ...span("big", "chat m", "OK"),
+      attributes: { promptTokens: 40_000 },
+    };
+    expect(diagnoseTrace([tool, big]).stage).toBe("STAGE_3_PROMPT_CONTEXT");
   });
 });

@@ -254,7 +254,8 @@ def test_footer_brand_and_tagline(ctx):
     assert [p.text() for p in footer.find_all("p", class_="zi-foot-tagline")] == [
         "Every claim cited, every version stamped."]
     facts = footer.find_all("p", class_="zi-foot-facts")[0]
-    assert "Facts last checked November 2026" in facts.text()
+    newest = max(fact.checked for fact in ctx[2].values())
+    assert f"Facts last checked {newest:%B %Y}" in facts.text()
     assert "© Kayumuzzaman Robin" in facts.text()
     assert "Sources and acknowledgements" in facts.text()
     assert footer.find_all("nav") == [] and footer.find_all("a", class_="zi-totop") == []

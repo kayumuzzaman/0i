@@ -61,6 +61,10 @@ test('an unknown tool becomes something the model can read', () => {
   assert.equal(r.status, 'done');
   assert.match(r.history[2]!.content, /error/);
 });
+test('a name every object inherits is not a tool', () => {
+  const r = runAgent(script({ call: { name: 'constructor', args: {} } }, { answer: 'ok' }), TOOLS, 'x', 3);
+  assert.match(r.history[2]!.content, /error/, 'the model chooses the name, so look only at your own tools');
+});
 ```
 
 ```ts solution
@@ -69,7 +73,7 @@ function runAgent(model: Model, tools: Tools, task: string, maxSteps: number) {
   for (let step = 0; step < maxSteps; step++) {
     const reply = model(history);
     if ('answer' in reply) return { status: 'done', answer: reply.answer, history };
-    const tool = tools[reply.call.name];
+    const tool = Object.hasOwn(tools, reply.call.name) ? tools[reply.call.name] : undefined;
     const result = tool ? tool(reply.call.args) : { error: `no tool called ${reply.call.name}` };
     history.push({ role: 'assistant', content: JSON.stringify(reply.call) });
     history.push({ role: 'tool', content: JSON.stringify(result) });
@@ -85,6 +89,21 @@ function runAgent(model: Model, tools: Tools, task: string, maxSteps: number) {
     const reply = model(history);
     if ('answer' in reply) return { status: 'done', answer: reply.answer, history };
     tools[reply.call.name]?.(reply.call.args);
+  }
+  return { status: 'step_limit', answer: null, history };
+}
+```
+
+```ts wrong | Looks the tool up with a plain index, which also finds inherited names
+function runAgent(model: Model, tools: Tools, task: string, maxSteps: number) {
+  const history: Message[] = [{ role: 'user', content: task }];
+  for (let step = 0; step < maxSteps; step++) {
+    const reply = model(history);
+    if ('answer' in reply) return { status: 'done', answer: reply.answer, history };
+    const tool = tools[reply.call.name];
+    const result = tool ? tool(reply.call.args) : { error: `no tool called ${reply.call.name}` };
+    history.push({ role: 'assistant', content: JSON.stringify(reply.call) });
+    history.push({ role: 'tool', content: JSON.stringify(result) });
   }
   return { status: 'step_limit', answer: null, history };
 }
@@ -131,6 +150,12 @@ test('different arguments, or one repeat of an older call, are not a cycle', () 
   assert.equal(cycleLength([a]), 0);
   assert.equal(cycleLength([]), 0);
 });
+test('the name, the order of a list and a nested value all count', () => {
+  assert.equal(cycleLength([b, { name: 'restart_service', args: b.args }]), 0, 'another tool');
+  assert.equal(cycleLength([{ name: 'page', args: { to: ['ana', 'ben'] } }, { name: 'page', args: { to: ['ben', 'ana'] } }]), 0, 'only keys may move, not list items');
+  const since = (n: number): Call => ({ name: 'search', args: { filter: { since: n } } });
+  assert.equal(cycleLength([since(1), since(2)]), 0, 'a nested value changed');
+});
 ```
 
 ```ts solution
@@ -152,6 +177,16 @@ function cycleLength(calls: Call[]): number {
 ```ts wrong | Compares the arguments as they were written
 function cycleLength(calls: Call[]): number {
   const keys = calls.map((c) => JSON.stringify(c));
+  for (let L = 1; 2 * L <= keys.length; L++) {
+    if (keys.slice(-L).every((k, i) => k === keys[keys.length - 2 * L + i])) return L;
+  }
+  return 0;
+}
+```
+
+```ts wrong | Sorts keys with a JSON.stringify key list, which silently drops nested ones
+function cycleLength(calls: Call[]): number {
+  const keys = calls.map((c) => c.name + JSON.stringify(c.args, Object.keys(c.args as object).sort()));
   for (let L = 1; 2 * L <= keys.length; L++) {
     if (keys.slice(-L).every((k, i) => k === keys[keys.length - 2 * L + i])) return L;
   }

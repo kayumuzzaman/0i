@@ -54,7 +54,7 @@ def test_checkpoint_1_aggregates_trace_metrics() -> None:
     assert summary.total_tokens == 1500
     assert summary.prompt_tokens == 1200
     assert summary.completion_tokens == 300
-    assert summary.estimated_cost_usd == 0.0081
+    assert summary.estimated_cost_usd == 0.0054
     assert summary.total_duration_ms == 800
 
 
@@ -211,3 +211,29 @@ def test_checkpoint_4_collector_exports_spans_and_alerts_on_measured_drift() -> 
     steady = stable.monitor_windows(100, 0.2)
     assert len(steady) == 1
     assert steady[0].alert_triggered is False
+
+def test_checkpoint_2_blames_the_earliest_stage_looking_at_every_span() -> None:
+    pipeline = obs_mod.ObservabilityPipeline()
+
+    def span(span_id: str, name: str, status: str, **attributes: int) -> object:
+        return obs_mod.OpenTelemetrySpan(
+            span_id=span_id,
+            name=name,
+            service="s",
+            start_time_ms=0,
+            duration_ms=1,
+            status=status,
+            attributes={k.replace("__", "."): v for k, v in attributes.items()},
+        )
+
+    retrieval = span("rag", "rag.search", "OK", retrieval__hit_count=0)
+    guard = span("guard", "guardrail.egress", "ERROR")
+    assert pipeline.diagnose_root_cause([guard, retrieval]).culprit_span_id == "rag"
+    # The first span of each kind is fine; the second one failed.
+    for name in ("chat m", "execute_tool t"):
+        diag = pipeline.diagnose_root_cause(
+            [span("first", name, "OK"), span("second", name, "ERROR"), guard]
+        )
+        assert diag.culprit_span_id == "second"
+    first = span("first", "rag.search", "OK", retrieval__hit_count=2)
+    assert pipeline.diagnose_root_cause([first, retrieval]).culprit_span_id == "rag"

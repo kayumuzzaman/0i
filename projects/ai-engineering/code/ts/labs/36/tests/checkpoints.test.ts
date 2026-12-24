@@ -133,4 +133,30 @@ describe("Lab 36: product handover, feedback eval sets and A/B testing", () => {
       }),
     ).toThrow(/rating/);
   });
+
+  it("Checkpoint 3: hands off on a request for a person, not on a bare word", () => {
+    const pipeline = new labMod.ProductHandoffPipeline();
+    const asks = (message: string) =>
+      pipeline.evaluateHandoff("s", "u", message, 0.9, "draft").needsHandoff;
+    for (const message of [
+      "Can I talk to a person?",
+      "I want to speak to an agent",
+      "Please transfer me to a representative",
+      "I need a real human",
+      "agent, please",
+      "Let me talk to someone",
+    ]) {
+      expect(asks(message), message).toBe(true);
+    }
+    for (const message of [
+      "The agent crashed again",
+      "Our user agent string is wrong",
+      "Is this agentic workflow safe?",
+      "The operator pattern restarts the pod",
+      "How many people attend in person?",
+      "Humanize the error message",
+    ]) {
+      expect(asks(message), message).toBe(false);
+    }
+  });
 });

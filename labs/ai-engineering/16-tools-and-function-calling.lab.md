@@ -58,6 +58,9 @@ test('an unknown tool is answered with the tools that exist', () => {
 test('what the tool complained about reaches the model', () => {
   assert.match(body(call('{"issue_id":"KES-ISSUE-999"}')).error ?? '', /not found/);
 });
+test('a name that every object inherits is still an unknown tool', () => {
+  for (const name of ['constructor', 'toString']) assert.match(body(call('{"issue_id":"x"}', name)).error ?? '', /lookup_issue/, `${name} was treated as a tool`);
+});
 ```
 
 ```ts solution
@@ -80,6 +83,21 @@ function execute(call: Call): Output {
   let value: unknown;
   try { value = TOOLS[call.name]!(JSON.parse(call.arguments)); } catch { value = { error: 'tool failed' }; }
   return { type: 'function_call_output', call_id: call.call_id, output: JSON.stringify(value) };
+}
+```
+
+```ts wrong | Looks the tool up with a plain index, which also finds inherited names
+function execute(call: Call): Output {
+  const reply = (value: unknown): Output => ({ type: 'function_call_output', call_id: call.call_id, output: JSON.stringify(value) });
+  const tool = TOOLS[call.name];
+  if (!tool) return reply({ error: `no tool called ${call.name}; available: ${Object.keys(TOOLS).join(', ')}` });
+  try {
+    const args = JSON.parse(call.arguments);
+    if (typeof args?.issue_id !== 'string') return reply({ error: 'issue_id must be a string' });
+    return reply(tool(args));
+  } catch (e) {
+    return reply({ error: (e as Error).message });
+  }
 }
 ```
 
@@ -242,6 +260,9 @@ test('status can be left empty and cannot be invented', () => {
   assert.equal(s.enum?.length, 4, 'three statuses and null');
   for (const v of ['open', 'in_progress', 'closed', null]) assert.ok(s.enum.includes(v), `enum is missing ${v}`);
 });
+test('query is required text, not an optional value', () => {
+  assert.equal(tool().parameters.properties.query.type, 'string');
+});
 ```
 
 ```json solution
@@ -274,6 +295,24 @@ test('status can be left empty and cannot be invented', () => {
       "status": { "type": "string", "enum": ["open", "in_progress", "closed"] }
     },
     "required": ["query"],
+    "additionalProperties": false
+  },
+  "strict": true
+}
+```
+
+```json wrong | Makes every property nullable, also the one that is required text
+{
+  "type": "function",
+  "name": "search_issues",
+  "description": "Search Kestrel issues by keyword, optionally by status. Use it when you do not know the issue ID; for a known ID call lookup_issue. Returns a short list of id, title and status.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "query": { "type": ["string", "null"], "description": "Words to look for in title and body" },
+      "status": { "type": ["string", "null"], "enum": ["open", "in_progress", "closed", null], "description": "null for any status" }
+    },
+    "required": ["query", "status"],
     "additionalProperties": false
   },
   "strict": true

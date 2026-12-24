@@ -5,6 +5,7 @@ Complete the TODO sections to pass all checkpoints.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -26,13 +27,18 @@ class PromptCache:
         self.total_tokens_saved = 0
         self.total_cost_saved_usd = 0.0
 
-    def get(self, prompt: str, now_ms: int = 0) -> CacheEntry | None:
-        # TODO: exact lookup, TTL eviction, savings accounting.
+    def get(
+        self, prompt: str, tenant_id: str, access_groups: Sequence[str], now_ms: int = 0
+    ) -> CacheEntry | None:
+        # TODO: key on a SHA-256 of (normalized prompt, tenant, sorted access
+        # groups), evict expired entries, account for savings.
         raise NotImplementedError
 
     def set(
         self,
         prompt: str,
+        tenant_id: str,
+        access_groups: Sequence[str],
         response: str,
         tokens: int,
         cost_per_token: float,
@@ -103,6 +109,8 @@ class ScriptedProvider(ModelProvider):
 class GatewayRequest:
     id: str
     prompt: str
+    tenant_id: str
+    access_groups: list[str]
 
 
 @dataclass

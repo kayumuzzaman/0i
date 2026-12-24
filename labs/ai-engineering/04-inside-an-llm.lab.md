@@ -67,6 +67,9 @@ test('the prompt you were handed is not changed', () => {
   generate(toy, prompt, 4);
   assert.deepEqual(prompt, ['The', ' cat']);
 });
+test('on a tie, the first token wins', () => {
+  assert.equal(generate(() => [1, 1, 0, 0, 0, 0], ['The'], 1).text, 'The sat');
+});
 ```
 
 ```ts solution
@@ -105,6 +108,19 @@ function generate(model: Model, prompt: string[], maxNew: number): Reply {
     tokens.push(next);
   }
   return { text: tokens.join(''), outputTokens: maxNew, stopped: tokens[tokens.length - 1] === '.' ? 'end' : 'limit' };
+}
+```
+
+```ts wrong | Takes the last of two tied tokens
+function generate(model: Model, prompt: string[], maxNew: number): Reply {
+  const tokens = [...prompt];
+  for (let outputTokens = 1; outputTokens <= maxNew; outputTokens += 1) {
+    const scores = model(tokens);
+    const next = VOCABULARY[scores.lastIndexOf(Math.max(...scores))];
+    if (next === END) return { text: tokens.join(''), outputTokens, stopped: 'end' };
+    tokens.push(next);
+  }
+  return { text: tokens.join(''), outputTokens: maxNew, stopped: 'limit' };
 }
 ```
 

@@ -264,7 +264,7 @@ WHERE c.code = 'EID10' AND t.order_id = o.id AND o.id = 1030;
 
 ```sql variant
 UPDATE coupons SET percent = 15 WHERE code = 'EID10';
-INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (1030, 10, 1, 290);
+INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (1030, 10, 3, 290);
 ```
 
 ```sql verify
@@ -280,6 +280,8 @@ SELECT id, discount FROM orders WHERE id = 1030;
 UPDATE orders SET coupon_id = 99 WHERE id = 1028;
 -- A negative discount is refused
 UPDATE orders SET discount = -5 WHERE id = 1028;
+-- A missing discount is refused
+UPDATE orders SET discount = NULL WHERE id = 1028;
 ```
 
 ```sql wrong | Copies the percentage into the discount, which is 10 taka and not 10 percent
@@ -303,6 +305,24 @@ ALTER TABLE orders
   ADD COLUMN discount integer NOT NULL DEFAULT 0 CHECK (discount >= 0);
 UPDATE orders SET coupon_id = c.id,
   discount = round((SELECT sum(quantity * unit_price) FROM order_items WHERE order_id = 1030) * c.percent / 100.0)
+FROM coupons AS c WHERE c.code = 'EID10' AND orders.id = 1030;
+```
+
+```sql wrong | Gives the discount a default and still lets it be empty
+ALTER TABLE orders
+  ADD COLUMN coupon_id integer REFERENCES coupons (id),
+  ADD COLUMN discount integer DEFAULT 0 CHECK (discount >= 0);
+UPDATE orders SET coupon_id = c.id,
+  discount = round((SELECT sum(quantity * unit_price) FROM order_items WHERE order_id = 1030) * c.percent / 100.0)
+FROM coupons AS c WHERE c.code = 'EID10' AND orders.id = 1030;
+```
+
+```sql wrong | Adds up unit prices and leaves out the quantities
+ALTER TABLE orders
+  ADD COLUMN coupon_id integer REFERENCES coupons (id),
+  ADD COLUMN discount integer NOT NULL DEFAULT 0 CHECK (discount >= 0);
+UPDATE orders SET coupon_id = c.id,
+  discount = round((SELECT sum(unit_price) FROM order_items WHERE order_id = 1030) * c.percent / 100.0)
 FROM coupons AS c WHERE c.code = 'EID10' AND orders.id = 1030;
 ```
 

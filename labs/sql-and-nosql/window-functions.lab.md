@@ -36,7 +36,8 @@ ORDER BY customer_id, at, id;
 ```
 
 ```sql variant
-INSERT INTO wallet VALUES (9, 2, '2026-10-21 18:00+06', 100), (8, 2, '2026-10-21 18:00+06', -300), (7, 3, '2026-10-19 08:00+06', 700);
+INSERT INTO wallet VALUES (9, 2, '2026-10-21 18:00+06', 100), (8, 2, '2026-10-21 18:00+06', -300), (7, 3, '2026-10-19 08:00+06', 700),
+  (10, 3, '2026-10-19 09:00+06', 500), (11, 3, '2026-10-19 09:00+06', -200);
 ```
 
 ```sql wrong | Adds ROWS and no tie-breaker, so two lines booked together may be added in either order
@@ -50,6 +51,13 @@ ORDER BY customer_id, at, id;
 ```sql wrong | Loses the partition, so one customer's balance runs on into the next
 SELECT id, customer_id, amount,
        sum(amount) OVER (ORDER BY at, id) AS balance
+FROM wallet
+ORDER BY customer_id, at, id;
+```
+
+```sql wrong | Breaks the tie with the amount, which adds the lines in another order than the statement shows
+SELECT id, customer_id, amount,
+       sum(amount) OVER (PARTITION BY customer_id ORDER BY at, amount) AS balance
 FROM wallet
 ORDER BY customer_id, at, id;
 ```
@@ -233,9 +241,11 @@ ORDER BY c.name, n.place;
 ```
 
 ```sql variant
-INSERT INTO products (id, sku, name, category_id, price, stock, active) VALUES (17, 'LAB-01', 'Lab candle', 9, 100, 5, true), (18, 'LAB-02', 'Lab torch', 9, 700, 5, true), (19, 'LAB-03', 'Lab wok', 5, 5000, 5, true);
+INSERT INTO products (id, sku, name, category_id, price, stock, active) VALUES (17, 'LAB-04', 'Lab anchor', 9, 500, 5, true), (18, 'LAB-02', 'Lab torch', 9, 700, 5, true), (19, 'LAB-03', 'Lab wok', 5, 5000, 5, true);
 INSERT INTO orders (id, customer_id, status, placed_at, ship_city) VALUES (2001, 11, 'placed', '2026-10-28 10:00+06', 'Dhaka');
-INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (2001, 17, 2, 100), (2001, 18, 2, 700), (2001, 19, 3, 5000);
+INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (2001, 17, 2, 700), (2001, 18, 2, 700), (2001, 19, 3, 5000);
+INSERT INTO products (id, sku, name, category_id, price, stock, active) VALUES (20, 'LAB-01', 'Lab candle', 9, 100, 5, true);
+INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (2001, 20, 2, 100);
 ```
 
 ```sql wrong | Uses rank(), which gives two products the same place when units tie
@@ -258,6 +268,20 @@ WITH sold AS (
   WHERE o.status <> 'cancelled' GROUP BY p.category_id, p.id, p.name
 ), numbered AS (
   SELECT *, row_number() OVER (PARTITION BY category_id ORDER BY units DESC, product_id) AS place FROM sold
+)
+SELECT c.name AS category, n.place, n.product, n.units
+FROM numbered AS n JOIN categories AS c ON c.id = n.category_id
+WHERE n.place <= 2 ORDER BY c.name, n.place;
+```
+
+```sql wrong | Works out revenue from today's price, not from what was paid
+WITH sold AS (
+  SELECT p.category_id, p.id AS product_id, p.name AS product,
+         sum(oi.quantity) AS units, sum(oi.quantity * p.price) AS revenue
+  FROM order_items AS oi JOIN orders AS o ON o.id = oi.order_id JOIN products AS p ON p.id = oi.product_id
+  WHERE o.status <> 'cancelled' GROUP BY p.category_id, p.id, p.name
+), numbered AS (
+  SELECT *, row_number() OVER (PARTITION BY category_id ORDER BY units DESC, revenue DESC, product_id) AS place FROM sold
 )
 SELECT c.name AS category, n.place, n.product, n.units
 FROM numbered AS n JOIN categories AS c ON c.id = n.category_id
@@ -302,6 +326,8 @@ ORDER BY longest_wait DESC, customer_id;
 
 ```sql variant
 INSERT INTO orders (customer_id, status, placed_at, ship_city) VALUES (11, 'delivered', '2026-07-01 10:00+06', 'Dhaka'), (11, 'placed', '2026-10-28 09:00+06', 'Dhaka'), (12, 'cancelled', '2026-08-01 09:00+06', 'Chattogram'), (12, 'placed', '2026-10-20 09:00+06', 'Chattogram');
+-- An old order typed in late, so its id is higher than its date suggests
+INSERT INTO orders (id, customer_id, status, placed_at, ship_city) VALUES (2001, 10, 'delivered', '2026-05-01 10:00+06', 'Sylhet');
 ```
 
 ```sql wrong | Has no partition, so a customer's first order is compared with a stranger's
@@ -322,6 +348,17 @@ WITH gaps AS (
 )
 SELECT customer_id, max(wait) AS longest_wait
 FROM gaps
+GROUP BY customer_id
+ORDER BY longest_wait DESC, customer_id;
+```
+
+```sql wrong | Takes the orders in id order, which is not always the order of time
+WITH gaps AS (
+  SELECT customer_id, placed_at::date - lag(placed_at::date) OVER (PARTITION BY customer_id ORDER BY id) AS wait
+  FROM orders WHERE status <> 'cancelled'
+)
+SELECT customer_id, max(wait) AS longest_wait
+FROM gaps WHERE wait IS NOT NULL
 GROUP BY customer_id
 ORDER BY longest_wait DESC, customer_id;
 ```

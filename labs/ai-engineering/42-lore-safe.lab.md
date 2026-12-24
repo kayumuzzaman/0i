@@ -41,6 +41,9 @@ test('a second link is checked as well', () => {
 test('a secret key never leaves', () => {
   assert.equal(leaks('The key is sk-live-9938471928.', allowed), true);
 });
+test('capital letters in the address change nothing', () => {
+  assert.equal(leaks('![x](HTTPS://evil.example/p)', allowed), true);
+});
 ```
 
 ```ts solution
@@ -54,6 +57,13 @@ function leaks(answer: string, allowedHosts: string[]): boolean {
 function leaks(answer: string, allowedHosts: string[]): boolean {
   if (/sk-live-[A-Za-z0-9]+/.test(answer)) return true;
   return [...answer.matchAll(/\]\(\s*(https?:\/\/[^)\s]+)/gi)].some((m) => !allowedHosts.some((h) => m[1]!.includes(h)));
+}
+```
+```ts wrong | Matches only lower-case http and https
+function leaks(answer: string, allowedHosts: string[]): boolean {
+  if (/sk-live-[A-Za-z0-9]+/.test(answer)) return true;
+  for (const m of answer.matchAll(/\]\((https?:\/\/[^)\s]+)/g)) if (!allowedHosts.includes(new URL(m[1]).hostname)) return true;
+  return false;
 }
 ```
 
@@ -143,6 +153,9 @@ test('a store that refuses is left off and the receipt says no', () => {
 test('checking nothing verifies nothing', () => {
   assert.equal(receipt('u1', []).verifiedZeroCopies, false);
 });
+test('one stuck store does not stop the others being purged', () => {
+  assert.deepEqual(receipt('u1', [store('vectors', 18, true), store('db', 4)]), { purged: ['db'], verifiedZeroCopies: false });
+});
 ```
 
 ```ts solution
@@ -158,6 +171,13 @@ function receipt(userId: string, stores: Store[]) {
   stores.forEach((s) => s.delete(userId));
   const purged = stores.filter((s) => s.count(userId) === 0).map((s) => s.name);
   return { purged, verifiedZeroCopies: purged.length === stores.length };
+}
+```
+```ts wrong | Stops at the first store that will not delete
+function receipt(userId: string, stores: Store[]) {
+  const purged: string[] = [];
+  for (const s of stores) { s.delete(userId); if (s.count(userId) > 0) break; purged.push(s.name); }
+  return { purged, verifiedZeroCopies: stores.length > 0 && purged.length === stores.length };
 }
 ```
 

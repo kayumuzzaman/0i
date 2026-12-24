@@ -6,12 +6,12 @@ const exMod = await load<typeof ExModule>("index");
 
 describe("Exercise 34.2: Model Router with Latency Budget & Circuit Breaker", () => {
   const fast: ExModule.ModelSpec = {
-    name: "claude-3-5-haiku",
+    name: "claude-haiku-5-5",
     expectedLatencyMs: 200,
     costPer1kTokens: 0.001,
   };
   const reasoning: ExModule.ModelSpec = {
-    name: "claude-3-5-sonnet",
+    name: "claude-sonnet-5-5",
     expectedLatencyMs: 800,
     costPer1kTokens: 0.015,
   };
@@ -19,7 +19,7 @@ describe("Exercise 34.2: Model Router with Latency Budget & Circuit Breaker", ()
   it("routes to fast model when budget is tight (< 800ms)", () => {
     const router = new exMod.LatencyBudgetRouter(fast, reasoning);
     const decision = router.route(1000, 400);
-    expect(decision.selectedModel).toBe("claude-3-5-haiku");
+    expect(decision.selectedModel).toBe("claude-haiku-5-5");
     expect(decision.fallbackUsed).toBe(false);
     expect(decision.estimatedCost).toBeCloseTo(0.001);
   });
@@ -27,7 +27,7 @@ describe("Exercise 34.2: Model Router with Latency Budget & Circuit Breaker", ()
   it("routes to reasoning model when budget is generous (>= 800ms)", () => {
     const router = new exMod.LatencyBudgetRouter(fast, reasoning);
     const decision = router.route(1000, 1000);
-    expect(decision.selectedModel).toBe("claude-3-5-sonnet");
+    expect(decision.selectedModel).toBe("claude-sonnet-5-5");
     expect(decision.fallbackUsed).toBe(false);
     expect(decision.estimatedCost).toBeCloseTo(0.015);
   });
@@ -37,7 +37,7 @@ describe("Exercise 34.2: Model Router with Latency Budget & Circuit Breaker", ()
 
     // Fail 1
     const d1 = router.route(1000, 1000, false, true, 100);
-    expect(d1.selectedModel).toBe("claude-3-5-haiku");
+    expect(d1.selectedModel).toBe("claude-haiku-5-5");
     expect(d1.fallbackUsed).toBe(true);
 
     // Fail 2 -> trips reasoning breaker to OPEN
@@ -46,7 +46,7 @@ describe("Exercise 34.2: Model Router with Latency Budget & Circuit Breaker", ()
 
     // Next request routes directly to fallback without trying reasoning
     const d3 = router.route(1000, 1000, false, false, 300);
-    expect(d3.selectedModel).toBe("claude-3-5-haiku");
+    expect(d3.selectedModel).toBe("claude-haiku-5-5");
     expect(d3.fallbackUsed).toBe(true);
   });
 });

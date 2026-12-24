@@ -1,6 +1,6 @@
 """Lore Chapter 38 Example: Multi-Tenant RAG Pipeline.
 
-Demonstrates JWT user access control, ONNX embedding generation, and cited response synthesis.
+Demonstrates JWT user access control, a placeholder embedding, and cited response synthesis.
 """
 
 from dataclasses import dataclass
@@ -18,7 +18,7 @@ class DocumentRecord:
 
 class LoreRagPipeline:
     def generate_embedding(self, text: str) -> dict[str, float | int]:
-        # Simulated in-process ONNX MiniLM-L6-v2 embedding model
+        # Stands in for an in-process ONNX MiniLM-L6-v2 model. Nothing is computed.
         return {"dim": 384, "norm": 1.0}
 
     def filter_and_retrieve(
@@ -86,7 +86,7 @@ def run_demo() -> None:
     )
     print(f"Query: '{query}'\n")
 
-    print("[1] Embedding Query with ONNX minilm-l6-v2...")
+    print("[1] Embedding Query (simulated: no model runs, the vector is a placeholder)...")
     emb = pipeline.generate_embedding(query)
     norm_val = float(emb["norm"])
     print(f"    Embedding vector dim: {emb['dim']}, norm: {norm_val:.4f}\n")

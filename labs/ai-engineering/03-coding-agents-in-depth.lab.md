@@ -160,6 +160,10 @@ test('an ask rule beats an allow rule, whatever the mode', () => {
 test('nobody is there to answer in dontAsk', () => {
   assert.equal(decide('dontAsk', team, call('Bash', 'git push origin main')), 'deny');
 });
+test('an ask rule on Read is heard too', () => {
+  const careful: Rules = { deny: [], ask: ['Read(secrets*)'], allow: [] };
+  assert.equal(decide('default', careful, call('Read', 'secrets/plan.md')), 'ask');
+});
 ```
 
 ```ts solution
@@ -196,6 +200,20 @@ function decide(mode: Mode, rules: Rules, call: Call): Decision {
   if (hit(rules.ask)) return ask;
   if (call.tool === 'Read' || mode === 'bypassPermissions') return 'allow';
   return mode === 'acceptEdits' && call.tool !== 'Bash' ? 'allow' : ask;
+}
+```
+
+```ts wrong | Allows every Read before looking at the ask rules
+function decide(mode: Mode, rules: Rules, call: Call): Decision {
+  const hit = (list: string[]) => list.some((r) => matches(r, call));
+  const ask: Decision = mode === 'dontAsk' ? 'deny' : 'ask';
+  if (hit(rules.deny)) return 'deny';
+  if (call.tool === 'Read') return 'allow';
+  if (hit(rules.ask)) return ask;
+  if (hit(rules.allow)) return 'allow';
+  if (call.tool === 'Read' || mode === 'bypassPermissions') return 'allow';
+  if (mode === 'acceptEdits' && call.tool !== 'Bash') return 'allow';
+  return ask;
 }
 ```
 
@@ -274,6 +292,9 @@ test('what the hook cannot read, it blocks', () => {
   for (const e of ['', 'not json', 'null', '{}']) assert.ok(!ran(e), `input ${JSON.stringify(e)}: the hook failed and the tool ran`);
 });
 test('a block says why, so the agent can change course', () => { assert.ok(harness(guard, file('Read', '.env')).reason.length > 5, 'write a reason to stderr'); });
+test('only the tests folder at the root is protected', () => {
+  assert.ok(ran(file('Edit', 'src/tests/fixtures.ts')), 'src/tests/ is not the tests/ folder at the root');
+});
 ```
 
 ```ts solution
@@ -324,6 +345,30 @@ function guard(stdin: string): HookResult {
     if (isEnv(path) || (event.tool_name !== 'Read' && path.startsWith('tests/'))) return no;
     return { exit: 0, stderr: '' };
   } catch { return no; }
+}
+```
+
+```ts wrong | Protects every folder called tests, not only the one at the root
+function guard(stdin: string): HookResult {
+  const block = (reason: string): HookResult => ({ exit: 2, stderr: `Blocked: ${reason}` });
+  const isEnv = (path: string) => {
+    const name = path.split('/').pop() ?? '';
+    return (name === '.env' || name.startsWith('.env.')) && name !== '.env.example';
+  };
+  try {
+    const event = JSON.parse(stdin);
+    if (typeof event.tool_name !== 'string') return block('the event has no tool_name.');
+    if (event.tool_name === 'Bash') {
+      const words = String(event.tool_input.command).split(/[\s'"`=<>|&;()]+/);
+      return words.some(isEnv) ? block('env files hold secrets. Read .env.example instead.') : { exit: 0, stderr: '' };
+    }
+    const path = normalise(String(event.tool_input?.file_path ?? ''));
+    if (isEnv(path)) return block('env files hold secrets. Read .env.example instead.');
+    if (event.tool_name !== 'Read' && `/${path}`.includes('/tests/')) return block('tests are the specification. Change the code, or ask.');
+    return { exit: 0, stderr: '' };
+  } catch {
+    return block('the hook could not read this event.');
+  }
 }
 ```
 
@@ -415,7 +460,7 @@ test('the token can read and nothing else', () => {
 });
 test('the agent can read and nothing else', () => {
   assert.equal(flag('permission-mode'), 'dontAsk', '--permission-mode');
-  assert.deepEqual((flag('allowedTools') ?? '(missing)').split(/[\s,]+/), ['Read'], '--allowedTools');
+  assert.deepEqual((flag('allowedTools') ?? flag('allowed-tools') ?? '(missing)').split(/[\s,]+/), ['Read'], '--allowedTools');
 });
 test('it still does its job', () => {
   assert.match(command, /claude -p /);

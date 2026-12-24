@@ -22,7 +22,7 @@ describe("Exercise 31.1: OpenTelemetry Trace Tree Aggregator", () => {
     const result = exMod.aggregateTraceTree(spans);
     expect(result.totalDurationMs).toBe(450);
     expect(result.totalTokens).toBe(1200);
-    expect(result.estimatedCostUsd).toBe(0.006);
+    expect(result.estimatedCostUsd).toBe(0.004);
     expect(result.failedSpanIds).toEqual([]);
   });
 

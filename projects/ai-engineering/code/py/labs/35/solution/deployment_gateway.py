@@ -100,6 +100,7 @@ class ModelRelease:
     endpoint: str
     cost_per_token: float
     expected_latency_ms: int
+    zero_data_retention: bool
 
 
 @dataclass
@@ -246,21 +247,6 @@ class DeploymentGateway:
                 flag_applied="kill_switch",
             )
 
-        compliance = self.tenant_manager.validate_data_compliance(
-            req.tenant_id, req.target_region, True
-        )
-        if not compliance.compliant:
-            return DeploymentResponse(
-                request_id=req.request_id,
-                served_by_version="none",
-                response=f"Policy Violation: {compliance.reason}",
-                status="REJECTED_COMPLIANCE",
-                cost_usd=0.0,
-                latency_ms=5,
-                bucket=bucket,
-                flag_applied=None,
-            )
-
         selected = self.baseline
         flag_applied: str | None = None
         force_flag = f"force_candidate:{req.user_id}"
@@ -273,6 +259,21 @@ class DeploymentGateway:
             and bucket < self.canary_percent
         ):
             selected = self.candidate
+
+        compliance = self.tenant_manager.validate_data_compliance(
+            req.tenant_id, req.target_region, selected.zero_data_retention
+        )
+        if not compliance.compliant:
+            return DeploymentResponse(
+                request_id=req.request_id,
+                served_by_version="none",
+                response=f"Policy Violation: {compliance.reason}",
+                status="REJECTED_COMPLIANCE",
+                cost_usd=0.0,
+                latency_ms=5,
+                bucket=bucket,
+                flag_applied=flag_applied,
+            )
 
         quota = self.tenant_manager.consume_tokens(
             req.tenant_id, req.tokens, selected.cost_per_token

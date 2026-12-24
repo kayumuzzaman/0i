@@ -25,6 +25,8 @@ class TraceRecord:
     query: str
     response: str
     claims: list[str]
+    # The passages a correct answer needs, quoted from the source.
+    required_evidence: list[str]
     prompt_context: str
     retrieved_docs: list[RetrievedDoc]
 
@@ -66,7 +68,8 @@ class LoreEvalMonitor:
 
     # Checkpoint 2: Root-Cause Diagnostics
     def diagnose_failure(self, _trace: TraceRecord) -> DiagnosticResult:
-        # TODO: Diagnose failure into RETRIEVAL_MISS, CONTEXT_EXCISION, or GENERATION_HALLUCINATION
+        # TODO: Diagnose failure into RETRIEVAL_MISS, CONTEXT_EXCISION, or GENERATION_HALLUCINATION,
+        # by whether the required evidence was retrieved and reached the prompt
         return DiagnosticResult(root_cause="RETRIEVAL_MISS", explanation="Not implemented")
 
     # Checkpoint 3: Metric Drift & Alerting

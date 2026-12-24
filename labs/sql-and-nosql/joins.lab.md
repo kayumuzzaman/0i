@@ -118,7 +118,7 @@ ORDER BY c.id;
 ```
 
 ```sql variant
-INSERT INTO orders (customer_id, status, placed_at, ship_city) VALUES (11, 'placed', '2026-10-28 10:00+06', 'Dhaka'), (12, 'placed', '2026-09-30 10:00+06', 'Chattogram');
+INSERT INTO orders (customer_id, status, placed_at, ship_city) VALUES (11, 'placed', '2026-10-28 10:00+06', 'Dhaka'), (12, 'placed', '2026-09-30 10:00+06', 'Chattogram'), (10, 'placed', '2026-10-01 00:00+06', 'Sylhet');
 ```
 
 ```sql wrong | Counts rows with count(*), so a customer with no orders shows 1
@@ -126,6 +126,16 @@ SELECT c.name, count(*) AS october_orders
 FROM customers AS c
 LEFT JOIN orders AS o ON o.customer_id = c.id
   AND o.placed_at >= '2026-10-01'
+WHERE c.id BETWEEN 9 AND 12
+GROUP BY c.id, c.name
+ORDER BY c.id;
+```
+
+```sql wrong | Starts after the first moment of October, not at it
+SELECT c.name, count(o.id) AS october_orders
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.id
+  AND o.placed_at > '2026-10-01'
 WHERE c.id BETWEEN 9 AND 12
 GROUP BY c.id, c.name
 ORDER BY c.id;

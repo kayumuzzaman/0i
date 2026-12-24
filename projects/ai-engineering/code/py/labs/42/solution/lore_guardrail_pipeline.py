@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
+from urllib.parse import urlsplit
+
+# An inline Markdown image with a plain https URL: ![alt](url "title")
+INLINE_IMAGE = re.compile(r'!\[[^\[\]]*\]\((https://[^\s()<>\\]+)(?:\s+"[^"]*")?\)')
 
 
 @dataclass
@@ -28,8 +34,25 @@ class CachedDeliveryResult:
 
 
 class LoreGuardrailPipeline:
-    def __init__(self) -> None:
+    def __init__(self, allowed_image_hosts: Sequence[str] = ()) -> None:
         self.cache: dict[str, str] = {}
+        self.allowed_image_hosts = list(allowed_image_hosts)
+
+    def _has_unsafe_image(self, answer: str) -> bool:
+        """A client fetches an image as soon as it renders, so its URL can carry data
+        out. Only inline images on allowed hosts pass; any other image syntax
+        (another host, reference style, raw HTML) counts as unsafe.
+        """
+
+        def drop_allowed(match: re.Match[str]) -> str:
+            try:
+                host = urlsplit(match[1]).hostname
+            except ValueError:
+                host = None
+            return "" if host in self.allowed_image_hosts else match[0]
+
+        rest = INLINE_IMAGE.sub(drop_allowed, answer)
+        return "![" in rest or re.search(r"<img\b", rest, re.IGNORECASE) is not None
 
     def scrub_pii(self, input_text: str) -> PiiScrubResult:
         cleaned = input_text
@@ -66,19 +89,26 @@ class LoreGuardrailPipeline:
     def deliver_answer_with_cache(
         self,
         tenant_id: str,
+        access_groups: Sequence[str],
         query: str,
+        retrieved_chunks: Sequence[str],
         generate_answer: Callable[[], str],
     ) -> CachedDeliveryResult:
-        injection = self.scan_prompt_injection(query)
-        if not injection.safe:
-            return CachedDeliveryResult(
-                delivered=False,
-                answer="Query rejected by security guardrails.",
-                source="HELD_BACK",
-            )
+        # Retrieved text is untrusted too: check it before it reaches the model.
+        for text in (query, *retrieved_chunks):
+            if not self.scan_prompt_injection(text).safe:
+                return CachedDeliveryResult(
+                    delivered=False,
+                    answer="Query rejected by security guardrails.",
+                    source="HELD_BACK",
+                )
 
-        scrubbed = self.scrub_pii(query)
-        cache_key = f"{tenant_id}:{scrubbed.cleaned_text.strip().lower()}"
+        # The whole query, not a redacted copy, which would merge "alice@…" with
+        # "bob@…". The hash keeps the raw text out of the cache keys.
+        normalized = " ".join(query.lower().split())
+        cache_key = hashlib.sha256(
+            json.dumps([tenant_id, sorted(set(access_groups)), normalized]).encode()
+        ).hexdigest()
 
         if cache_key in self.cache:
             return CachedDeliveryResult(
@@ -87,8 +117,13 @@ class LoreGuardrailPipeline:
                 source="CACHE",
             )
 
-        generated = generate_answer()
-        scrubbed_answer = self.scrub_pii(generated).cleaned_text
+        scrubbed_answer = self.scrub_pii(generate_answer()).cleaned_text
+        if self._has_unsafe_image(scrubbed_answer):
+            return CachedDeliveryResult(
+                delivered=False,
+                answer="Answer withheld by security guardrails.",
+                source="HELD_BACK",
+            )
         self.cache[cache_key] = scrubbed_answer
 
         return CachedDeliveryResult(

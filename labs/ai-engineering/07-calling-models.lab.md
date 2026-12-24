@@ -47,6 +47,9 @@ test('an event is not handed out before its blank line', () => {
   assert.deepEqual(push('n"}\n'), [], 'the line is complete, the event is not');
   assert.deepEqual(push('\n'), [{ event: null, data: '{"text":"Pin"}' }]);
 });
+test('only one space after the colon is dropped', () => {
+  assert.deepEqual(feed(['data:  two spaces \n\ndata:none\n\n']), [{ event: null, data: ' two spaces ' }, { event: null, data: 'none' }]);
+});
 ```
 
 ```ts solution
@@ -101,6 +104,29 @@ function makeParser(): (chunk: string) => SseEvent[] {
       if (line === '') event = null;
       else if (line.startsWith('event:')) event = line.slice(6).replace(/^ /, '');
       else if (line.startsWith('data:')) out.push({ event, data: line.slice(5).replace(/^ /, '') });
+    }
+    return out;
+  };
+}
+```
+
+```ts wrong | Trims the value and eats spaces that belong to it
+function makeParser(): (chunk: string) => SseEvent[] {
+  let buffer = '';
+  let event: string | null = null;
+  let data: string[] = [];
+  return (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split('\n');
+    buffer = lines.pop()!; // the unfinished line waits for the next read
+    const out: SseEvent[] = [];
+    for (const raw of lines) {
+      const line = raw.replace(/\r$/, '');
+      if (line === '') {
+        if (data.length > 0) out.push({ event, data: data.join('\n') });
+        event = null; data = [];
+      } else if (line.startsWith('event:')) event = line.slice(6).replace(/^ /, '');
+      else if (line.startsWith('data:')) data.push(line.slice(5).trim());
     }
     return out;
   };
@@ -179,6 +205,11 @@ test('a tool call is handed over only when its block is closed', () => {
 test('an error after HTTP 200 is a failure, not a short answer', () => {
   assert.throws(() => translate([start, open(0, 'text'), say(0, 'Pin'), { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }]), /Overloaded/);
 });
+test('the other natural end, and a count that is a running total', () => {
+  const r = translate([start, open(0, 'text'), say(0, 'Yes'), close(0), end('stop_sequence', 5), end('stop_sequence', 12)]);
+  assert.equal(r.stopReason, 'stop');
+  assert.equal(r.outputTokens, 12, 'each message_delta reports the total so far, so do not add them');
+});
 ```
 
 ```ts solution
@@ -251,6 +282,34 @@ function translate(events: Ev[]): Result {
       const r = e.delta.stop_reason;
       out.stopReason = r === 'end_turn' ? 'stop' : r === 'tool_use' ? 'tool_calls' : r === 'max_tokens' || r === 'model_context_window_exceeded' ? 'length' : 'error';
       out.outputTokens = e.usage.output_tokens;
+    } else if (e.type === 'error') throw new Error(e.error.message);
+  }
+  return out;
+}
+```
+
+```ts wrong | Adds up the output counts, which are already running totals
+const STOPS: Record<string, Result['stopReason']> = { end_turn: 'stop', stop_sequence: 'stop', max_tokens: 'length', model_context_window_exceeded: 'length', tool_use: 'tool_calls' };
+
+function translate(events: Ev[]): Result {
+  const out: Result = { text: '', stopReason: 'error', inputTokens: 0, outputTokens: 0, toolCalls: [] };
+  const open = new Map<number, { name: string; arguments: string }>();
+  for (const e of events) {
+    if (e.type === 'message_start') {
+      const u = e.message.usage;
+      out.inputTokens = u.input_tokens + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
+    } else if (e.type === 'content_block_start' && e.content_block.type === 'tool_use') {
+      open.set(e.index, { name: e.content_block.name!, arguments: '' });
+    } else if (e.type === 'content_block_delta') {
+      if (e.delta.type === 'text_delta') out.text += e.delta.text;
+      const tool = open.get(e.index);
+      if (tool && e.delta.type === 'input_json_delta') tool.arguments += e.delta.partial_json;
+    } else if (e.type === 'content_block_stop') {
+      const tool = open.get(e.index);
+      if (tool) out.toolCalls.push(tool);
+    } else if (e.type === 'message_delta') {
+      out.stopReason = STOPS[e.delta.stop_reason ?? ''] ?? 'error';
+      out.outputTokens += e.usage.output_tokens;
     } else if (e.type === 'error') throw new Error(e.error.message);
   }
   return out;

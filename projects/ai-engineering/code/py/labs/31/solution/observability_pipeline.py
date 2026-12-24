@@ -75,8 +75,8 @@ class ObservabilityPipeline:
             completion_tokens += ct
 
         total_tokens = prompt_tokens + completion_tokens
-        # Cost: $3.00/M prompt, $15.00/M completion
-        cost = (prompt_tokens / 1_000_000.0) * 3.0 + (completion_tokens / 1_000_000.0) * 15.0
+        # Claude Sonnet 5.5: $2 per million input tokens, $10 per million output
+        cost = (prompt_tokens / 1_000_000.0) * 2.0 + (completion_tokens / 1_000_000.0) * 10.0
 
         return TraceSummary(
             trace_id=trace_id,
@@ -90,47 +90,18 @@ class ObservabilityPipeline:
         )
 
     def diagnose_root_cause(self, spans: list[OpenTelemetrySpan]) -> RootCauseDiagnosis:
-        # Stage 7: Guardrail / Egress Policy check
+        """Stages are checked in pipeline order: the earliest anomaly is blamed."""
+        # Stage 2: Retrieval
         for span in spans:
-            if span.name.startswith("guardrail.") and span.status == "ERROR":
-                return RootCauseDiagnosis(
-                    stage="STAGE_7_GUARDRAIL_EGRESS",
-                    culprit_span_id=span.span_id,
-                    summary="Egress guardrail policy violation or sensitive data leakage blocked.",
-                    remediation_advice="Inspect filtered output for PII or prohibited instruction patterns.",
-                )
-
-        # Stage 6: Tool Output Ingestion
-        for span in spans:
-            if span.name.startswith("tool.parse_output") and span.status == "ERROR":
-                return RootCauseDiagnosis(
-                    stage="STAGE_6_TOOL_OUTPUT",
-                    culprit_span_id=span.span_id,
-                    summary="Agent failed to parse or deserialize tool output observation.",
-                    remediation_advice="Verify downstream API JSON contract and truncation limits.",
-                )
-
-        # Stage 5: Tool Execution
-        for span in spans:
-            if span.name.startswith("execute_tool") and span.status == "ERROR":
-                err = str(span.attributes.get("error.type", "ExecutionError"))
-                return RootCauseDiagnosis(
-                    stage="STAGE_5_TOOL_EXECUTION",
-                    culprit_span_id=span.span_id,
-                    summary=f"Tool execution failed: {err}.",
-                    remediation_advice="Check external system network timeouts, credentials, and error status.",
-                )
-
-        # Stage 4: Model Inference
-        for span in spans:
-            if span.name.startswith("chat ") and span.status == "ERROR":
-                err = str(span.attributes.get("error.type", "InferenceError"))
-                return RootCauseDiagnosis(
-                    stage="STAGE_4_MODEL_INFERENCE",
-                    culprit_span_id=span.span_id,
-                    summary=f"Model generation failed: {err}.",
-                    remediation_advice="Check provider rate limits, API quotas, or structured decoding grammars.",
-                )
+            if span.name.startswith("rag."):
+                hits = span.attributes.get("retrieval.hit_count", -1)
+                if hits == 0 or span.status == "ERROR":
+                    return RootCauseDiagnosis(
+                        stage="STAGE_2_RETRIEVAL",
+                        culprit_span_id=span.span_id,
+                        summary="Vector retrieval returned zero documents or query failed.",
+                        remediation_advice="Review similarity search thresholds, query expansion, and collection health.",
+                    )
 
         # Stage 3: Prompt & Context Window (over 32k tokens)
         total_tokens = sum(
@@ -146,17 +117,47 @@ class ObservabilityPipeline:
                 remediation_advice="Add trajectory deduplication, loop breakers, and message truncation.",
             )
 
-        # Stage 2: Retrieval
+        # Stage 4: Model Inference
         for span in spans:
-            if span.name.startswith("rag."):
-                hits = span.attributes.get("retrieval.hit_count", -1)
-                if hits == 0 or span.status == "ERROR":
-                    return RootCauseDiagnosis(
-                        stage="STAGE_2_RETRIEVAL",
-                        culprit_span_id=span.span_id,
-                        summary="Vector retrieval returned zero documents or query failed.",
-                        remediation_advice="Review similarity search thresholds, query expansion, and collection health.",
-                    )
+            if span.name.startswith("chat ") and span.status == "ERROR":
+                err = str(span.attributes.get("error.type", "InferenceError"))
+                return RootCauseDiagnosis(
+                    stage="STAGE_4_MODEL_INFERENCE",
+                    culprit_span_id=span.span_id,
+                    summary=f"Model generation failed: {err}.",
+                    remediation_advice="Check provider rate limits, API quotas, or structured decoding grammars.",
+                )
+
+        # Stage 5: Tool Execution
+        for span in spans:
+            if span.name.startswith("execute_tool") and span.status == "ERROR":
+                err = str(span.attributes.get("error.type", "ExecutionError"))
+                return RootCauseDiagnosis(
+                    stage="STAGE_5_TOOL_EXECUTION",
+                    culprit_span_id=span.span_id,
+                    summary=f"Tool execution failed: {err}.",
+                    remediation_advice="Check external system network timeouts, credentials, and error status.",
+                )
+
+        # Stage 6: Tool Output Ingestion
+        for span in spans:
+            if span.name.startswith("tool.parse_output") and span.status == "ERROR":
+                return RootCauseDiagnosis(
+                    stage="STAGE_6_TOOL_OUTPUT",
+                    culprit_span_id=span.span_id,
+                    summary="Agent failed to parse or deserialize tool output observation.",
+                    remediation_advice="Verify downstream API JSON contract and truncation limits.",
+                )
+
+        # Stage 7: Guardrail / Egress Policy check
+        for span in spans:
+            if span.name.startswith("guardrail.") and span.status == "ERROR":
+                return RootCauseDiagnosis(
+                    stage="STAGE_7_GUARDRAIL_EGRESS",
+                    culprit_span_id=span.span_id,
+                    summary="Egress guardrail policy violation or sensitive data leakage blocked.",
+                    remediation_advice="Inspect filtered output for PII or prohibited instruction patterns.",
+                )
 
         return RootCauseDiagnosis(
             stage="HEALTHY",

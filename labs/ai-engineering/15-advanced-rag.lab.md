@@ -167,6 +167,13 @@ test('a run that died halfway is finished by the next one', () => {
   sync(three(), index, m.embed);
   assert.deepEqual(m.paid, ['Links are valid for 15 minutes'], 'the first two were already embedded and paid for');
 });
+test('a document that moves to another tenant moves in the index too', () => {
+  const index: Index = new Map();
+  sync(three(), index, model().embed);
+  const next = three(); next[0] = { ...next[0]!, tenant: 'kestrel-commerce' };
+  sync(next, index, model().embed);
+  assert.equal(index.get('KES-DOC-001')?.tenant, 'kestrel-commerce', 'the old tenant can still read it');
+});
 ```
 
 ```ts solution
@@ -222,6 +229,24 @@ function sync(source: SourceDoc[], index: Index, embed: (text: string) => number
   }
   const removed = [...index.keys()].filter((id) => !next.has(id)).length;
   index.clear(); next.forEach((e, id) => index.set(id, e));
+  return { embedded, removed };
+}
+```
+
+```ts wrong | Updates the groups of an unchanged document and keeps the old tenant
+function sync(source: SourceDoc[], index: Index, embed: (text: string) => number[]): Report {
+  const live = new Set(source.map((d) => d.id));
+  let removed = 0;
+  for (const id of [...index.keys()]) {
+    if (!live.has(id)) { index.delete(id); removed += 1; }
+  }
+  let embedded = 0;
+  for (const d of source) {
+    const old = index.get(d.id);
+    if (old && old.text === d.text) { old.groups = [...d.groups]; continue; }
+    index.set(d.id, { text: d.text, vector: embed(d.text), tenant: d.tenant, groups: [...d.groups] });
+    embedded += 1;
+  }
   return { embedded, removed };
 }
 ```

@@ -318,6 +318,11 @@ test('a rate limit that never ends stops after three calls too', async () => {
   await assert.rejects(callWithCare(p.call, p.wait), /rate limited/);
   assert.deepEqual(p.log, { calls: 3, waits: [5, 5] });
 });
+test('a plain 500 is a server error too', async () => {
+  const p = provider(new ApiError(500, 'internal error'), 'done');
+  assert.equal(await callWithCare(p.call, p.wait), 'done');
+  assert.deepEqual(p.log, { calls: 2, waits: [1] });
+});
 ```
 
 ```ts solution
@@ -363,6 +368,21 @@ async function callWithCare<T>(call: () => Promise<T>, wait: Wait): Promise<T> {
     }
   }
   throw new Error('gave up');
+}
+```
+
+```ts wrong | Treats 500 itself as hopeless
+async function callWithCare<T>(call: () => Promise<T>, wait: Wait): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await call();
+    } catch (error) {
+      if (!(error instanceof ApiError) || attempt === 3) throw error;
+      if (error.status === 429 && error.retryAfter !== undefined) await wait(error.retryAfter);
+      else if (error.status > 500) await wait(attempt);
+      else throw error;
+    }
+  }
 }
 ```
 

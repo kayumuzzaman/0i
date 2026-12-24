@@ -202,6 +202,9 @@ test('quality is a limit, and price decides among those that meet it', () => {
 test('a model that solves nothing is left out, not divided by zero', () => {
   assert.deepEqual(names(rank([{ name: 'lost', usdPerCall: 0.001, needs: [never, never] }, TESTED[3]], 3, 0.1)), ['example-large']);
 });
+test('a share of exactly the minimum is enough', () => {
+  assert.deepEqual(names(rank(TESTED.filter((c) => c.name === 'example-tiny'), 3, 0.5)), ['example-tiny'], 'below the minimum is left out, on it is not');
+});
 ```
 
 ```ts solution
@@ -234,6 +237,19 @@ function rank(candidates: Candidate[], maxTries: number, minShare: number): Rank
     const solved = c.needs.filter((need) => need <= maxTries).length;
     return { name: c.name, share: solved / c.needs.length, usdPerCorrect: (calls * c.usdPerCall) / c.needs.length };
   }).filter((r) => r.share >= minShare).sort((a, b) => a.usdPerCorrect - b.usdPerCorrect);
+}
+```
+
+```ts wrong | Leaves out a model that meets the minimum share exactly
+function rank(candidates: Candidate[], maxTries: number, minShare: number): Ranked[] {
+  return candidates
+    .map((c) => {
+      const calls = c.needs.reduce((n, need) => n + Math.min(need, maxTries), 0);
+      const solved = c.needs.filter((need) => need <= maxTries).length;
+      return { name: c.name, share: solved / c.needs.length, usdPerCorrect: (calls * c.usdPerCall) / solved };
+    })
+    .filter((r) => r.share > minShare)
+    .sort((a, b) => a.usdPerCorrect - b.usdPerCorrect);
 }
 ```
 
@@ -295,6 +311,10 @@ test('with an even number of models, the median lies between the two middle gaps
   assert.deepEqual(audit(four, 0.15).suspects, ['m3'], 'gaps 0, 0, 0.2 and 0.3: the median is 0.1');
 });
 test('your input stays in its order', () => { const copy = structuredClone(board); audit(copy, 0.05); assert.deepEqual(copy, board); });
+test('a gap of exactly the limit above the median is not more than the limit', () => {
+  const edge: Score[] = [0, 0, 0.25].map((gap, i) => ({ name: `e${i}`, original: 0.75, paraphrased: 0.75 - gap }));
+  assert.deepEqual(audit(edge, 0.25).suspects, []);
+});
 ```
 
 ```ts solution
@@ -326,6 +346,19 @@ function audit(scores: Score[], limit: number): { ranking: string[]; suspects: s
   return {
     ranking: [...scores].sort((a, b) => b.paraphrased - a.paraphrased).map((s) => s.name),
     suspects: scores.filter((s) => gap(s) - mean > limit).map((s) => s.name),
+  };
+}
+```
+
+```ts wrong | Flags a model that is exactly at the limit
+function audit(scores: Score[], limit: number): { ranking: string[]; suspects: string[] } {
+  const gap = (s: Score) => s.original - s.paraphrased;
+  const gaps = scores.map(gap).sort((a, b) => a - b);
+  const half = Math.floor(gaps.length / 2);
+  const median = gaps.length % 2 === 1 ? gaps[half] : (gaps[half - 1] + gaps[half]) / 2;
+  return {
+    ranking: [...scores].sort((a, b) => b.paraphrased - a.paraphrased).map((s) => s.name),
+    suspects: scores.filter((s) => gap(s) - median >= limit).map((s) => s.name),
   };
 }
 ```
