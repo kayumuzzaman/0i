@@ -170,6 +170,14 @@ function checkStructure(file) {
   const count = (re) => (html.match(re) || []).length;
   if (count(/<main\b/g) !== 1 || count(/<\/main>/g) !== 1) errors.push(`${where}: needs exactly one <main> and one </main>`);
   if (html.slice(html.lastIndexOf('</html>') + 7).trim() || count(/<\/html>/g) !== 1) errors.push(`${where}: something follows </html>, or it is missing`);
+  const ids = [...html.replace(/<template\b[\s\S]*?<\/template>/g, '').matchAll(/<[^>]*?\sid="([^"]+)"/g)].map((m) => m[1]);
+  const twice = ids.filter((id, i) => ids.indexOf(id) !== i);
+  if (twice.length) errors.push(`${where}: id used twice: ${[...new Set(twice)].slice(0, 5).join(', ')}`);
+  for (const tag of ['header', 'section', 'article', 'figure', 'nav', 'footer', 'aside', 'details', 'table']) {
+    const open = count(new RegExp(`<${tag}\\b`, 'g')); const closed = count(new RegExp(`</${tag}>`, 'g'));
+    if (open !== closed) errors.push(`${where}: ${open} <${tag}> and ${closed} </${tag}>`);
+  }
+  if (/ai-engineering\/chapters\//.test(where) && !/class="zi-lede"/.test(html)) errors.push(`${where}: no opening summary, so the contents page has none either`);
   if (/ai-engineering\/chapters\/|labs\/.+\/.+\.html$/.test(where) && !/class="zi-pager/.test(html)) errors.push(`${where}: no previous and next links`);
 }
 

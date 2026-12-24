@@ -4971,12 +4971,12 @@ window.SEARCH_DATA = {
    "url": "chapters/20-agent-frameworks-and-multi-agent.html#sources"
   },
   {
-   "excerpt": "In this chapter you will learn: How durable execution lets agents survive restarts, container terminations, and network timeouts. Why idempotent keys, deduplication, undo and dry runs protect external systems from duplicate writes. How...",
+   "excerpt": "AI Engineering / Part V · Agents / Chapter 21 of 43 Chapter 21 of 43 Some jobs take hours, and the machine under them will restart. This chapter makes an agent that survives it: it writes its progress down, resumes from a checkpoint,...",
    "kind": "chapter",
    "milestone": "M7",
    "section": "",
    "status": "finished",
-   "text": "In this chapter you will learn: How durable execution lets agents survive restarts, container terminations, and network timeouts. Why idempotent keys, deduplication, undo and dry runs protect external systems from duplicate writes. How a Planner Executor coordinates asynchronous, long-horizon workflows. How File System Access provides persistent scratchpads and durable progress files. How Personal assistant and ambient agents operate autonomously overnight. What a managed agent runtime takes over from your code. How async tools and mid-session steering work. How timeout budgets and turn limits (bounded agent Loops) stop a runaway run. Chapter 21 · Part V: Agents · Core Track AI Engineering / Part V · Agents / Chapter 21 of 43 Chapter 21 of 43",
+   "text": "AI Engineering / Part V · Agents / Chapter 21 of 43 Chapter 21 of 43 Some jobs take hours, and the machine under them will restart. This chapter makes an agent that survives it: it writes its progress down, resumes from a checkpoint, never repeats an effect it already had, and stays within limits while nobody is watching. In this chapter you will learn: How durable execution lets agents survive restarts, container terminations, and network timeouts. Why idempotent keys, deduplication, undo and dry runs protect external systems from duplicate writes. How a Planner Executor coordinates asynchronous, long-horizon workflows. How File System Access provides persistent scratchpads and durable progress files. How Personal assistant and ambient agents operate autonomously overnight. What a managed agent runtime takes over from your code. How async tools and mid-session steering work. How timeout budgets and turn limits (bounded agent Loops) stop a runaway run.",
    "title": "Long-running, background and ambient agents",
    "url": "chapters/21-long-running-agents.html"
   },
@@ -5071,12 +5071,12 @@ window.SEARCH_DATA = {
    "url": "chapters/21-long-running-agents.html#sources-title"
   },
   {
-   "excerpt": "In this chapter you will learn: Why model-generated code must always be treated as untrusted input. How one sandbox interface serves both language tracks. How Sandboxing and Tool sandboxing / Permissioning enforce execution boundaries....",
+   "excerpt": "AI Engineering / Part V · Agents / Chapter 22 of 43 Chapter 22 of 43 Code written by a model is untrusted input. This chapter decides where it runs and what it may touch: isolation from a child process up to a microVM, permission rules...",
    "kind": "chapter",
    "milestone": "M7",
    "section": "",
    "status": "finished",
-   "text": "In this chapter you will learn: Why model-generated code must always be treated as untrusted input. How one sandbox interface serves both language tracks. How Sandboxing and Tool sandboxing / Permissioning enforce execution boundaries. The operational trade-offs of isolation levels: in-process, subprocess, containers, and cloud sandboxes (Modal, E2B, Daytona, Vercel Sandbox). How to build a secure Code Execution / REPL for Code generation and Data analysis. How to prevent Remote Code Execution, Code Injection, and Unauthorized Access. How Agentic AI Security, Authorization, and Infrastructure Security protect host machines. How permission modes and layered allow, ask and deny rules differ, and how modes are configured with permissions. How agent identity and tool-security boundaries inform delegated credentials. How a sandboxed code agent relates to smolagents and code-acting loops. How delegated agent identity in the lab models a short-lived read-only database role. How File System Access is restricted to isolated scratch directories. Chapter 22 · Part V: Agents · Core Track AI Engineering / Part V · Agents / Chapter 22 of 43 Chapter 22 of 43",
+   "text": "AI Engineering / Part V · Agents / Chapter 22 of 43 Chapter 22 of 43 Code written by a model is untrusted input. This chapter decides where it runs and what it may touch: isolation from a child process up to a microVM, permission rules that fail closed, and credentials that are narrow and expire. In this chapter you will learn: Why model-generated code must always be treated as untrusted input. How one sandbox interface serves both language tracks. How Sandboxing and Tool sandboxing / Permissioning enforce execution boundaries. The operational trade-offs of isolation levels: in-process, subprocess, containers, and cloud sandboxes (Modal, E2B, Daytona, Vercel Sandbox). How to build a secure Code Execution / REPL for Code generation and Data analysis. How to prevent Remote Code Execution, Code Injection, and Unauthorized Access. How Agentic AI Security, Authorization, and Infrastructure Security protect host machines. How permission modes and layered allow, ask and deny rules differ, and how modes are configured with permissions. How agent identity and tool-security boundaries inform delegated credentials. How a sandboxed code agent relates to smolagents and code-acting loops. How delegated agent identity in the lab models a short-lived read-only database role. How File System Access is restricted to isolated scratch directories.",
    "title": "Sandboxes and permissions",
    "url": "chapters/22-sandboxes-and-permissions.html"
   },
@@ -5261,12 +5261,12 @@ window.SEARCH_DATA = {
    "url": "chapters/23-computer-use-and-browser-agents.html#sources"
   },
   {
-   "excerpt": "In this chapter you will learn: How MCP standardises tool connections. The roles of hosts, clients and servers. How the data layer and the two transports, stdio and Streamable HTTP, fit together. How to build a server and a client, and...",
+   "excerpt": "AI Engineering / Part V · Agents / Chapter 24 of 43 Chapter 24 of 43 Every tool used to need its own adapter for every model and every host. This chapter replaces that with open protocols: MCP between a host and its tools, and A2A...",
    "kind": "chapter",
    "milestone": "M7",
    "section": "",
    "status": "finished",
-   "text": "In this chapter you will learn: How MCP standardises tool connections. The roles of hosts, clients and servers. How the data layer and the two transports, stdio and Streamable HTTP, fit together. How to build a server and a client, and how to connect a host to a local or a remote server. Tool poisoning, rug pulls and unsafe tool arguments, and how to contain them. How OAuth authenticates and authorises requests over HTTP. What A2A adds: Agent Cards, Messages and Tasks. Chapter 24 · Part V: Agents · Core Track AI Engineering / Part V · Agents / Chapter 24 of 43 Chapter 24 of 43",
+   "text": "AI Engineering / Part V · Agents / Chapter 24 of 43 Chapter 24 of 43 Every tool used to need its own adapter for every model and every host. This chapter replaces that with open protocols: MCP between a host and its tools, and A2A between one agent and another, with the security checks that a third-party tool needs before you trust it. In this chapter you will learn: How MCP standardises tool connections. The roles of hosts, clients and servers. How the data layer and the two transports, stdio and Streamable HTTP, fit together. How to build a server and a client, and how to connect a host to a local or a remote server. Tool poisoning, rug pulls and unsafe tool arguments, and how to contain them. How OAuth authenticates and authorises requests over HTTP. What A2A adds: Agent Cards, Messages and Tasks.",
    "title": "MCP, A2A and agent interoperability",
    "url": "chapters/24-mcp-a2a-and-interoperability.html"
   },
@@ -5548,7 +5548,7 @@ window.SEARCH_DATA = {
    "status": "finished",
    "text": "Why is Real-Time Factor (RTF) alone insufficient to measure conversational responsiveness? RTF measures processing throughput relative to audio duration (processing time / audio duration), but does not capture Time to First Token (TTFT) or Time to First Audio (TTFA). A system could have a blazing RTF of 0.10 but an unacceptably sluggish 2-second initial latency buffer before streaming commences. Why do production realtime voice agents prefer WebRTC over WebSocket for audio transport? WebRTC operates over UDP (via SRTP) and incorporates adaptive jitter buffers, packet loss concealment (PLC), and is normally paired with the browser's built-in echo cancellation. WebSockets run over TCP, where packet loss triggers head-of-line blocking and cumulative audio latency spikes. What is the purpose of an end-of-speech hang-over timer in Voice Activity Detection? Humans do not speak in continuous waveforms; sentences contain natural micro-pauses (50–250ms) between clauses. The hang-over timer delays triggering the turn boundary until a sustained period of silence (typically 400–700ms) confirms the speaker has actually finished.",
    "title": "Voice and realtime agents",
-   "url": "chapters/26-voice-and-realtime-agents.html#check-yourself"
+   "url": "chapters/26-voice-and-realtime-agents.html#check-title"
   },
   {
    "excerpt": "RFC 8825: Overview: Real-Time Protocols for Browser-Based Applications — IETF standard for realtime audio transport and peer media streams. OpenAI: Realtime API guide — WebRTC/WebSocket and ephemeral client secrets (checked 24 Nov...",
@@ -6151,12 +6151,12 @@ window.SEARCH_DATA = {
    "url": "chapters/32-security.html#sources"
   },
   {
-   "excerpt": "AI Engineering / Part VIII · Production / Chapter 33 of 43 Chapter 33 of 43 Chapter 33 Part VIII · Production AI engineering in enterprise production cannot treat compliance as an afterthought. Beyond network firewalls and injection...",
+   "excerpt": "AI Engineering / Part VIII · Production / Chapter 33 of 43 Chapter 33 of 43 Chapter 33 Part VIII · Production A language model system copies personal data into many places: prompts, logs, embeddings, caches and training sets. This...",
    "kind": "chapter",
    "milestone": "M11",
    "section": "",
    "status": "finished",
-   "text": "AI Engineering / Part VIII · Production / Chapter 33 of 43 Chapter 33 of 43 Chapter 33 Part VIII · Production AI engineering in enterprise production cannot treat compliance as an afterthought. Beyond network firewalls and injection defenses, production AI systems must respect user privacy through in-flight Data Privacy + PII Redaction, address foundational AI Safety and Ethics and Ethical Considerations, resolve Security and Privacy Concerns, measure and mitigate algorithmic unfairness with Bias \u0026 Toxicity Guardrails and Bias and Fairness audits, implement Content Moderation APIs to prevent adversarial Safety Filter Bypasses, and enforce strict regulatory requirements (Data retention and deletion reaching every copy). In this chapter, we master compliance engineering (Compliance engineering: audit trails, lineage, model cards), map multi-store data lineages (Deletion lineage map, Data Lineage), measure demographic parity (Measuring bias and fairness), understand customer use cases (Know your Customers / Usecases), enforce enterprise AI Governance, align with Industry Standards and Risk Management frameworks, and implement verifiable \"forget-this-user\" deletions (deletion across every copy).",
+   "text": "AI Engineering / Part VIII · Production / Chapter 33 of 43 Chapter 33 of 43 Chapter 33 Part VIII · Production A language model system copies personal data into many places: prompts, logs, embeddings, caches and training sets. This chapter shows how to redact it on the way in, delete it everywhere when a person asks, measure whether the system treats groups fairly, moderate what goes in and out, and keep the records that an auditor will want. This chapter touches these roadmap topics; Appendix A gives the depth of each: Data Privacy + PII Redaction; Ethical Considerations; Security and Privacy Concerns; Bias \u0026 Toxicity Guardrails; Bias and Fairness; Safety Filter Bypasses; Data retention and deletion reaching every copy; Compliance engineering: audit trails, lineage, model cards; Deletion lineage map; Data Lineage; Measuring bias and fairness; AI Governance; Industry Standards; Risk Management; deletion across every copy.",
    "title": "Privacy, governance and compliance",
    "url": "chapters/33-privacy-governance-and-compliance.html"
   },
