@@ -163,6 +163,12 @@ test('typing the stolen SHA-256 value into the login form does not work', async 
   const row = await wrap(await legacy('EXAMPLE-summer2019'));
   assert.equal((await login(row, stolen)).ok, false, 'the old hash has become a password');
 });
+test('a row that is already direct is not hashed again, and one the job has not reached still works', async () => {
+  const direct: Row = { scheme: 'slow', hash: await slowHash('EXAMPLE-b') };
+  assert.deepEqual(await login(direct, 'EXAMPLE-b'), { ok: true, row: direct });
+  const old = await legacy('EXAMPLE-c');
+  assert.deepEqual(await login(old, 'EXAMPLE-c'), { ok: true, row: old });
+});
 ```
 
 ```ts solution

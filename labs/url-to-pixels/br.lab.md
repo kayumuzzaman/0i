@@ -132,6 +132,12 @@ test('a scheme settles it', () => { assert.equal(opened('http://intranet/wiki'),
 test('special characters survive the trip to the search engine', () => {
   assert.equal(searched('c++ & c# = ?'), 'c++ & c# = ?', 'encode the text before you put it into a URL');
 });
+test('a name needs a dot with something on both sides, and 255 is still a number of an address', () => {
+  assert.equal(searched('com'), 'com');
+  assert.equal(searched('.com'), '.com');
+  assert.equal(opened('255.255.255.0'), 'http://255.255.255.0/');
+  assert.equal(searched('1.1.1.1e1'), '1.1.1.1e1', 'digits only');
+});
 ```
 
 ```ts solution

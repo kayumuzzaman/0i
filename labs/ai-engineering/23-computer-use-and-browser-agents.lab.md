@@ -99,6 +99,10 @@ test('an action nobody planned for waits', () => {
   assert.equal(needsApproval('press_enter', node('textbox', 'Card number')), true);
   assert.equal(needsApproval('upload', node('link', 'Attach')), true);
 });
+test('an ordinary link runs by itself', () => {
+  assert.equal(needsApproval('click', node('link', 'Invoice 1042')), false);
+  assert.equal(needsApproval('fill', node('checkbox', 'Invoice number')), true, 'only a textbox is safe to fill');
+});
 ```
 
 ```ts solution
@@ -149,6 +153,12 @@ test('plain http, other schemes, credentials and rubbish are refused', () => {
   for (const u of ['http://kestrel.internal/', 'javascript:alert(1)', 'https://admin:pw@kestrel.internal/', 'not a url']) {
     assert.equal(allowed(u, DOMAINS), false, u);
   }
+});
+test('a user name alone, or a password alone, is refused too', () => {
+  const domains = ['example.com'];
+  assert.equal(allowed('https://example.com/', domains), true);
+  assert.equal(allowed('https://ana@example.com/', domains), false);
+  assert.equal(allowed('https://:secret@example.com/', domains), false);
 });
 ```
 

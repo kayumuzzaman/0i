@@ -315,6 +315,13 @@ test('a gap of exactly the limit above the median is not more than the limit', (
   const edge: Score[] = [0, 0, 0.25].map((gap, i) => ({ name: `e${i}`, original: 0.75, paraphrased: 0.75 - gap }));
   assert.deepEqual(audit(edge, 0.25).suspects, []);
 });
+test('the median is the middle of the sorted gaps, not of the list', () => {
+  const list: Score[] = [
+    { name: 'a', original: 0.5, paraphrased: 0.5 }, { name: 'b', original: 0.5, paraphrased: 0.5 }, { name: 'c', original: 0.9, paraphrased: 0.5 },
+    { name: 'd', original: 0.5, paraphrased: 0.5 }, { name: 'e', original: 0.5, paraphrased: 0.5 },
+  ];
+  assert.deepEqual(audit(list, 0.05).suspects, ['c']);
+});
 ```
 
 ```ts solution

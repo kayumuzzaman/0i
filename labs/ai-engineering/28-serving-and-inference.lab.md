@@ -64,6 +64,15 @@ test('released blocks are used again, wherever they are', () => {
   assert.equal(p.grow('d', 48), true, 'three free blocks need not be next to each other');
   assert.ok(p.table('d').every((n) => n >= 0 && n < 4));
 });
+test('a released sequence holds nothing, and releasing it again frees nothing', () => {
+  const p = pool(2, 16);
+  p.grow('a', 32);
+  p.release('a');
+  p.release('a');
+  assert.deepEqual(p.table('a'), []);
+  assert.equal(p.grow('b', 32), true);
+  assert.equal(p.grow('c', 16), false, 'two blocks exist, and both are taken');
+});
 ```
 
 ```ts solution

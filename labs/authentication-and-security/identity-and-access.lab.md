@@ -47,6 +47,10 @@ test('a 404 page with a different text is a leak too', () => {
 test('a clean set of routes gives an empty list', () => {
   assert.deepEqual(findLeaks([safe], 'u_51', 'p_19', 'p_0'), []);
 });
+test('a different status with the same text is a leak', () => {
+  const quiet = route('PUT /projects/:id', { status: 403, body: 'Not found' });
+  assert.deepEqual(findLeaks([quiet, safe], 'u_51', 'p_19', 'p_0'), ['PUT /projects/:id']);
+});
 ```
 
 ```ts solution

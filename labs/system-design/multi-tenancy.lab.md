@@ -306,6 +306,13 @@ test('every job starts exactly once', () => {
   assert.equal(new Set(started).size, 77, 'different jobs started');
   assert.equal(started.length, 77, 'jobs started');
 });
+test('a tenant whose queue ran empty can come back', () => {
+  const q = new FairQueue(5);
+  q.push('acme', 'a1');
+  assert.equal(q.pop()?.job, 'a1');
+  q.push('acme', 'a2');
+  assert.equal(q.pop()?.job, 'a2', 'the second job was never started');
+});
 ```
 
 ```ts solution

@@ -64,6 +64,9 @@ test('the daily cap is three, not four', () => {
 test('a stale code is dropped, not sent late', () => {
   assert.equal(decide(item({ expiresAt: 100, now: 100 }), user, 14), 'expired');
 });
+test('before the quiet hours start, a notification is sent', () => {
+  assert.equal(decide(item(), { ...user, quiet: { from: 13, to: 15 } }, 9), 'send');
+});
 ```
 
 ```ts solution
@@ -206,6 +209,12 @@ test('a probe that succeeds closes it', () => {
   b.record(true, 5200);
   assert.equal(b.allow(5201), true);
   assert.equal(b.allow(5202), true);
+});
+test('a late failure from an older call does not push the probe back', () => {
+  const b = new Breaker(3, 5000);
+  fail(b, 3, 0);
+  b.record(false, 4000);
+  assert.equal(b.allow(5000), true, 'five seconds have passed since it opened');
 });
 ```
 

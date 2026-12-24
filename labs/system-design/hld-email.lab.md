@@ -58,6 +58,9 @@ test('a mailing list copy is not rejected on the policy alone', () => {
 test('a forgery that also looks like spam is refused', () => {
   assert.equal(verdict(msg(false, 'shop.example', false, '', true), 'reject').action, 'reject');
 });
+test('quarantine means spam, even when the content looks suspicious', () => {
+  assert.equal(verdict(msg(false, 'shop.example', false, '', true), 'quarantine').action, 'spam');
+});
 ```
 
 ```ts solution

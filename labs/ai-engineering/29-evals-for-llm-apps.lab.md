@@ -33,6 +33,10 @@ test('each trace counts once for each category it shows', () => {
 test('no traces, no categories', () => {
   assert.deepEqual(taxonomy([]), []);
 });
+test('the most common category comes first, and ties go by name', () => {
+  const traces: Trace[] = [{ id: 'a', codes: ['tone', 'access_leak'] }, { id: 'b', codes: ['zero_hits'] }, { id: 'c', codes: ['zero_hits'] }];
+  assert.deepEqual(taxonomy(traces), [['zero_hits', 2], ['access_leak', 1], ['tone', 1]]);
+});
 ```
 
 ```ts solution

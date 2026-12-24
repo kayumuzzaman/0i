@@ -60,6 +60,10 @@ test('the later commit wins, not the later change', () => {
 test('a committed delete removes the key', () => {
   assert.deepEqual(Object.fromEntries(recover(['set 1 a 1;', 'commit 1;', 'del 2 a;', 'commit 2;'])), {});
 });
+test('half of "commit 21" is not "commit 2"', () => {
+  assert.deepEqual(Object.fromEntries(recover(['set 2 ana 15;', 'commit 21'])), {});
+  assert.deepEqual(Object.fromEntries(recover(['set 2 ana 15;', 'commit 2'])), {});
+});
 ```
 
 ```ts solution

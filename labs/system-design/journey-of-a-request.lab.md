@@ -126,6 +126,10 @@ test('once a connection is open, the version makes no difference', () => {
   assert.equal(firstByte({ ...base, version: '1.1', reuse: 'open', method: 'POST' }), 140);
   assert.equal(firstByte({ ...base, version: '3', reuse: 'open', method: 'POST' }), 140);
 });
+test('HEAD is safe to repeat as well, and HTTP/2 does not gain from old keys in this task', () => {
+  assert.equal(firstByte({ ...base, version: '3', reuse: 'resumed', method: 'HEAD' }), 180);
+  assert.equal(firstByte({ ...base, version: '2', reuse: 'resumed' }), 300);
+});
 ```
 
 ```ts solution

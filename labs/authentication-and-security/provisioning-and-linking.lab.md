@@ -99,6 +99,11 @@ test('a renamed employee keeps her account, and the next owner of her address ge
   assert.equal(hire.kind, 'in', 'nobody uses this address any more');
   assert.notEqual(hire.kind === 'in' && hire.user, jane.kind === 'in' && jane.user, 'the new hire landed in Jane\'s account');
 });
+test('the second factor without the password is not enough', () => {
+  const store = new Store();
+  assert.deepEqual(confirm(store, acme, priya, { user: 'u_7', password: false, totp: true }), { kind: 'refused' });
+  assert.equal(store.links.size, 0);
+});
 ```
 
 ```ts solution

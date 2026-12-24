@@ -166,6 +166,11 @@ test('a client that sends no Accept-Encoding gets an uncompressed copy', () => {
   const url = 'https://img.example.com/p/1.jpg?w=640';
   assert.notEqual(cacheKey({ url, headers: {} }), cacheKey({ url, headers: { 'accept-encoding': 'gzip' } }));
 });
+test('a missing parameter is the same as an empty one', () => {
+  const headers = { 'accept-encoding': 'br' };
+  const url = 'https://img.example.com/p/1.jpg';
+  assert.equal(cacheKey({ url, headers }), cacheKey({ url: `${url}?w=&fmt=`, headers }));
+});
 ```
 
 ```ts solution

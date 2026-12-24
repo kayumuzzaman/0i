@@ -130,6 +130,10 @@ test('a failing second tool call is found too', () => {
 test('a model error comes before a later tool error', () => {
   assert.equal(diagnose([s('execute_tool a', 'ERROR'), s('chat m', 'ERROR')]), 4);
 });
+test('a guardrail alone is stage 7, and a search that fails is stage 2', () => {
+  assert.equal(diagnose([s('retrieval', 'OK', 3), s('chat m'), s('guardrail egress', 'ERROR')]), 7);
+  assert.equal(diagnose([s('retrieval', 'ERROR'), s('chat m', 'ERROR')]), 2);
+});
 ```
 
 ```ts solution

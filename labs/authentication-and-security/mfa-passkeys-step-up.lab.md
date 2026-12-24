@@ -113,6 +113,10 @@ test('a counter that goes back means a copy, on a device-bound key', async () =>
   const good = await attempt({ counter: 8 }, { counter: 7, deviceBound: true });
   assert.deepEqual([good.ok, good.stored.counter], [true, 8], 'store the new counter');
 });
+test('a passkey that is not backed up is fine, and a backup without eligibility is not', async () => {
+  assert.equal((await attempt({ flags: 0b00000101 })).ok, true, 'UP and UV only: a device-bound passkey');
+  assert.equal((await attempt({ flags: 0b00010101 })).ok, false, 'BS without BE');
+});
 ```
 
 ```ts solution

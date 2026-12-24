@@ -288,6 +288,10 @@ test('one broken document does not take the catalog down', () => {
   const { products, rejected } = readCatalog([{ _id: 1, name: 'Router', price: 3200, stock: 14 }, { _id: 2, name: 'Earbuds' }, { _id: 3, name: 'Smartphone', price: '21500', stock: 6 }]);
   assert.deepEqual([products.map((p) => p.id), rejected], [[1, 3], [2]]);
 });
+test('only digits count as a price in text', () => {
+  const odd = ['1e3', '0x10', ' 7 ', '+5'].map((price, i) => ({ _id: i, name: 'x', price }));
+  assert.deepEqual(readCatalog(odd), { products: [], rejected: [0, 1, 2, 3] });
+});
 ```
 
 ```ts solution

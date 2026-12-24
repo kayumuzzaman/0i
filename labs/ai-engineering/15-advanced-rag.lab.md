@@ -487,6 +487,10 @@ test('leak 5: the trace does not name a forbidden document', () => {
   r.search(SAM, Q, 3);
   assert.ok(!r.trace.some((id) => ['KES-DOC-028', 'KES-DOC-036', 'KES-DOC-099'].includes(id)), `the trace holds ${r.trace.join(', ')}`);
 });
+test('the same group name in another tenant opens nothing', () => {
+  const r = new Retriever(DOCS, aclOf());
+  assert.deepEqual(r.search({ tenant: PLATFORM, groups: ['finance'] }, Q, 5), [], 'finance at another tenant is not this finance');
+});
 ```
 
 ```ts solution

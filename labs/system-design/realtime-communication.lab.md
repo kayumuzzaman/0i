@@ -79,6 +79,13 @@ test('the connection drops in the middle of event 4103: the server has to send i
 test('an event does not inherit the type of the one before it', () => {
   assert.deepEqual(new EventReader().push('event: like\ndata: 1\n\ndata: 2\n\n').map((e) => e.event), ['like', 'message']);
 });
+test('whole lines of an event that was cut off are thrown away too', () => {
+  const reader = new EventReader();
+  assert.deepEqual(reader.push('id: 7\nevent: typing\ndata: half\n'), []);
+  reader.dropped();
+  assert.deepEqual(reader.push('data: new\n\n'), [{ event: 'message', data: 'new' }]);
+  assert.equal(reader.lastId, '', 'event 7 was never complete');
+});
 ```
 
 ```ts solution
@@ -247,6 +254,13 @@ test('a backlog that does not fit closes the socket as well', () => {
   const tiny = new Socket(2); room.connect(tiny, 0);
   assert.equal(texts(tiny), 'm1 m2'); assert.equal(tiny.closed, true);
   room.send('ana', 'm6'); assert.equal(texts(tiny), 'm1 m2', 'after a gap, nothing more may be written to it');
+});
+test('a socket that was closed is not written to again', () => {
+  const room = new Room([]); const dead = new Socket(); room.connect(dead, 0);
+  let writes = 0;
+  dead.write = () => { writes += 1; return false; };
+  room.send('ana', 'one'); room.send('ana', 'two'); room.send('ana', 'three');
+  assert.equal(writes, 1, 'writes to a socket that had already failed');
 });
 ```
 

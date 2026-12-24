@@ -128,6 +128,9 @@ test('a legal hold beats the owner, in either order of the rules', () => {
   assert.equal(decide([...policies].reverse(), held), 'deny');
   assert.equal(ask({ photo: { ...photo, legalHold: true } }), 'allow', 'the hold forbids deleting only');
 });
+test('the office network and an open case are not enough without the role', () => {
+  assert.equal(ask({ user: 'ben', groups: ['sales'], network: 'office' }), 'deny');
+});
 ```
 
 ```ts solution
@@ -198,6 +201,11 @@ test('a parent of a parent counts, and a cycle does not hang', () => {
   const nested = [...facts, t('album:lisbon', 'parent', 'folder:trips'), t('folder:trips', 'viewer', 'user:eve'), t('folder:trips', 'parent', 'album:lisbon')];
   assert.ok(check(nested, 'user:eve', 'viewer', 'photo:871'));
   assert.ok(!check(nested, 'user:ben', 'viewer', 'photo:871'));
+});
+test('the rule is about viewers only, and about parents only', () => {
+  const more = [...facts, t('group:family', 'owner', 'user:ana'), t('photo:871', 'copied_from', 'album:x'), t('album:x', 'viewer', 'user:zoe')];
+  assert.ok(!check(more, 'user:ana', 'member', 'group:family'), 'owning a group does not make you a member');
+  assert.ok(!check(more, 'user:zoe', 'viewer', 'photo:871'), 'only a parent passes its viewers on');
 });
 ```
 

@@ -169,6 +169,11 @@ function check(minRecall: number, best: number) {
 test('find at least half of the bugs: no false alarm is needed', () => { check(0.5, 1); });
 test('find at least 80% of the bugs', () => { check(0.8, 5 / 6); });
 test('miss no bug at all', () => { check(1, 6 / 9); });
+test('a higher threshold is not always more precise', () => {
+  const odd = [...make('bug', 0.5, 0.9), ...make('question', 0.95, 0.96)];
+  const t = pickThreshold(odd, 0.5);
+  assert.ok(t <= 0.5, `threshold ${t} is right for one call in three; at 0.50 it is one in two`);
+});
 ```
 
 ```ts solution

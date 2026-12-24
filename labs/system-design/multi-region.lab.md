@@ -143,6 +143,9 @@ test('residency outranks availability: European data is never served from the US
 test('with home and standby both down, the answer is null, not the nearest region', () => {
   assert.equal(route(own('ana'), directory, without('eu-west', 'eu-central')), null);
 });
+test('a user nobody has heard of gets null, not an error', () => {
+  assert.equal(route(own('zoe'), directory, all), null);
+});
 ```
 
 ```ts solution

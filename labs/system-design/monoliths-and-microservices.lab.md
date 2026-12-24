@@ -268,7 +268,9 @@ test('shadow answers from the monolith and records the difference', () => {
   const { router } = setup('shadow');
   assert.equal(router.handle(get('/notifications/42')), 'old');
   assert.deepEqual(router.differences, ['/notifications/42']);
-  assert.deepEqual(setup('shadow', 0, () => 'old').router.differences, []);
+  const same = setup('shadow', 0, () => 'old').router;
+  same.handle(get('/notifications/42'));
+  assert.deepEqual(same.differences, [], 'both services gave the same answer');
 });
 test('in shadow mode a crash of the new service never reaches the user', () => {
   const { router } = setup('shadow', 0, () => { throw new Error('boom'); });
@@ -294,6 +296,11 @@ test('raising the share only adds users, and rolling back is one setting', () =>
   assert.ok(early.every((u) => later.has(u)), 'a user went back to the monolith when the share grew');
   router.settings = { ...router.settings, mode: 'off' };
   assert.equal(onNew(router).length, 0, 'users on the new service after the rollback');
+});
+test('off leaves the new service alone', () => {
+  const { router, calls } = setup('off');
+  router.handle(get('/notifications'));
+  assert.deepEqual(calls, []);
 });
 ```
 

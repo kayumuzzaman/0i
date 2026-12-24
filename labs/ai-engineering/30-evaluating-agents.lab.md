@@ -63,6 +63,9 @@ test('rephrased queries are not identical, but the turn budget catches them', ()
   const s = [call('get_ticket'), ...['a', 'b', 'c', 'd'].map((q) => call('search_docs', q))];
   assert.deepEqual(run(s, 4), ['budget']);
 });
+test('only the draft has to wait for the ticket', () => {
+  assert.deepEqual(run([call('search_docs'), call('get_ticket'), call('draft_ticket')]), []);
+});
 ```
 
 ```ts solution

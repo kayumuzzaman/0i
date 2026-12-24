@@ -182,6 +182,10 @@ test('no gain, no promotion', () => {
 test('a missing case is not a pass', () => {
   assert.equal(canPromote([50, 90], [70]), false);
 });
+test('a shorter or an empty list is refused, whatever its scores', () => {
+  assert.equal(canPromote([10, 10, 10], [90, 90]), false);
+  assert.equal(canPromote([], [90]), false);
+});
 ```
 
 ```ts solution

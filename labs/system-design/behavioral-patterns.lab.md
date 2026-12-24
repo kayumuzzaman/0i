@@ -275,6 +275,17 @@ test('a command remembers what it replaced when it runs, not when it is made', (
   h.undo();
   assert.equal(size(p), '3000x3000');
 });
+test('width and height are both changed, and an edit that was redone can be undone', () => {
+  const p = { width: 4000, height: 3000 };
+  const h = new History();
+  h.run(new Crop(p, 3000, 2000));
+  assert.equal(size(p), '3000x2000');
+  h.undo();
+  h.redo();
+  assert.equal(size(p), '3000x2000');
+  assert.equal(h.undo(), true, 'after a redo there is something to undo again');
+  assert.equal(size(p), '4000x3000');
+});
 ```
 
 ```ts solution

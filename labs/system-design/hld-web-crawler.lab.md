@@ -150,6 +150,10 @@ test('mail links and junk are refused', () => {
   assert.equal(normalize('mailto:ana@a.example'), null);
   assert.equal(normalize('not a url'), null);
 });
+test('http is allowed as well as https, and other schemes are not', () => {
+  assert.equal(normalize('http://a.example/p#x'), 'http://a.example/p');
+  assert.equal(normalize('ftp://a.example/p'), null);
+});
 ```
 
 ```ts solution
@@ -207,6 +211,9 @@ test('a missing file allows everything', () => {
 test('a failing server forbids everything', () => {
   assert.equal(mayFetch(503, [], '/p/7'), false);
   assert.equal(mayFetch(null, [], '/p/7'), false);
+});
+test('with a 4xx, a list from an earlier visit does not count', () => {
+  assert.equal(mayFetch(404, ['/private'], '/private/a'), true);
 });
 ```
 

@@ -370,6 +370,12 @@ test('300 changes, each delivered twice, in 50 random orders', () => {
     assert.deepEqual(wrong, [], `photos that are wrong in the index after round ${round + 1}`);
   }
 });
+test('a deleted photo is gone, not empty', () => {
+  const indexer = new Indexer();
+  for (const c of [first, gone]) indexer.apply(c);
+  assert.equal(indexer.docs.has(871), false);
+  assert.equal(indexer.docs.size, 0);
+});
 ```
 
 ```ts solution

@@ -101,6 +101,9 @@ test('at the turning point it takes the call for the other way', () => {
   assert.ok(shouldStop(car({ down: [5, 2], inside: [1] })), 'everything else is below');
   assert.ok(shouldStop(car({ heading: 'down', up: [5], inside: [9] })));
 });
+test('with nothing further on and nobody here, it does not stop', () => {
+  assert.equal(shouldStop({ floor: 5, heading: 'up', inside: [], up: [], down: [3] }), false);
+});
 ```
 
 ```ts solution

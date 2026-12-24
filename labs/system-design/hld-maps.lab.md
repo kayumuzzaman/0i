@@ -108,6 +108,11 @@ test('one way roads stay one way, and impossible pairs are left out', () => {
 test('customizing again with the jam gives the new times', () => {
   assert.deepEqual(customize(cell, boundary, jam), { '1>3': 90, '1>4': 105, '3>1': 40, '3>4': 15 });
 });
+test('the order of the roads in the list does not matter', () => {
+  const roads: Edge[] = [[1, 4, 10], [1, 2, 50], [4, 2, 10], [2, 3, 5]];
+  assert.equal(customize(cell, [1, 3], roads)['1>3'], 25);
+  assert.equal(customize(cell, [1, 3], [...roads].reverse())['1>3'], 25);
+});
 ```
 
 ```ts solution

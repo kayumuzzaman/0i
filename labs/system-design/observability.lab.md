@@ -155,6 +155,10 @@ test('a missing or all-zero header starts a fresh trace', () => {
   const zero = `00-${'0'.repeat(32)}-${context.spanId}-01`;
   assert.deepEqual(consume({ body: 'x', headers: { traceparent: zero } }, ids), fresh);
 });
+test('an all-zero span ID is not valid either', () => {
+  const header = `00-${context.traceId}-${'0'.repeat(16)}-01`;
+  assert.equal(consume({ body: 'x', headers: { traceparent: header } }, ids).parentId, null);
+});
 ```
 
 ```ts solution
@@ -217,6 +221,10 @@ test('a slow leak of 0.15% opens a ticket and wakes nobody', () => {
 });
 test('a healthy service is left alone', () => {
   assert.equal(alert(0.999, w(0.0004), w(0.0004), w(0.0004)), 'none');
+});
+test('a short burst alone is not enough: both rates must be over', () => {
+  const calm: Window = { long: 0.0001, short: 0.0001 };
+  assert.equal(alert(0.999, { long: 0.001, short: 0.05 }, calm, calm), 'none');
 });
 ```
 

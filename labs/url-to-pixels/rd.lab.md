@@ -452,6 +452,9 @@ test('pixels can be computed in any order, and the list stays as it was', () => 
   const there = all.map(([x, y]) => pixel(x, y, layers)); const back = [...all].reverse().map(([x, y]) => pixel(x, y, layers)).reverse();
   assert.deepEqual(there, back); assert.ok(layers.every((l, i) => l === copy[i]), 'the list was reordered: sort a copy');
 });
+test('the left and the top edge are inside, and one step before them is not', () => {
+  assert.deepEqual([pixel(20, 20, [page, card])[1], pixel(19, 30, [page, card])[1], pixel(30, 19, [page, card])[1]], [0, 255, 255]);
+});
 ```
 
 ```ts solution

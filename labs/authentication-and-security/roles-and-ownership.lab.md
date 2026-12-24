@@ -82,6 +82,12 @@ test('ownership does not override the rules of the workspace', () => {
   assert.deepEqual(ask('u_42', 'w_acme', 'link', 'p_14'), stop(403, 'settings'), 'Dana owns p_14, and Acme turned links off');
   assert.deepEqual(ask('u_7', 'w_acme', 'link', 'p_15'), stop(403, 'settings'), 'an admin can change the setting, not ignore it');
 });
+test('an owner and an admin of the workspace see and do everything in it', () => {
+  const own = new Db();
+  own.roles['u_1 w_studio'] = 'owner'; own.roles['u_2 w_studio'] = 'admin';
+  const secret: Project = { id: 'p_99', workspaceId: 'w_studio', ownerId: 'u_42', visibility: 'private' };
+  for (const userId of ['u_1', 'u_2']) assert.deepEqual(judge({ userId, currentWorkspace: 'w_studio' }, 'delete', secret, own), stop(200, null), userId);
+});
 ```
 
 ```ts solution

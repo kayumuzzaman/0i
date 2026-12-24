@@ -370,6 +370,13 @@ test('in 20,000 random events, every acknowledged record is on two replicas', ()
   }
   assert.ok(end > 1000, `only ${end} records were accepted: a follower that caught up must count again`);
 });
+test('one follower and the leader are two replicas, and a follower that has not reported has nothing', () => {
+  const p = new PartitionLeader(['b2'], 2);
+  p.append();
+  assert.equal(p.highWatermark(), 0, 'b2 has not fetched anything yet');
+  p.fetched('b2', 1);
+  assert.equal(p.acknowledged(0), true, 'the leader counts as a replica');
+});
 ```
 
 ```ts solution

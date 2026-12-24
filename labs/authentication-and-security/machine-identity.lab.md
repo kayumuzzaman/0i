@@ -214,6 +214,12 @@ test('a client is never given more than its list', async () => {
   assert.deepEqual(await send(await assertion(exportsPair), { scope: '*' }), { status: 400, error: 'invalid_scope' });
   assert.deepEqual(await send(await assertion(exportsPair), { scope: 'exports:run cleanup:expired' }), { status: 400, error: 'invalid_scope' });
 });
+test('a jti that is empty or not a string is refused, and a matching client_id is fine', async () => {
+  const { exportsPair } = await world;
+  await refused(await assertion(exportsPair, { jti: '' }), 'an empty jti');
+  await refused(await assertion(exportsPair, { jti: 7 }), 'a number as jti');
+  assert.equal((await send(await assertion(exportsPair), { client_id: 'ws-exports' })).status, 200);
+});
 ```
 
 ```ts solution

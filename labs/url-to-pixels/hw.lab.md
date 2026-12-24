@@ -324,6 +324,10 @@ test('six keys fit', () => {
 test('seven keys report "too many" and keep the modifiers', () => {
   assert.equal(hex(report([4, 5, 6, 7, 8, 9, 10, LEFT_SHIFT])), '02 00 01 01 01 01 01 01');
 });
+test('0xE7 is the last modifier, and what lies outside the range is an ordinary key', () => {
+  assert.equal(hex(report([0xe7])), '80 00 00 00 00 00 00 00');
+  assert.equal(hex(report([0xe8])), '00 00 e8 00 00 00 00 00');
+});
 ```
 
 ```ts solution

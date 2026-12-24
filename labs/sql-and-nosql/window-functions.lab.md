@@ -138,6 +138,9 @@ test('the input keeps its order', () => {
   over(sold, best, 'rank');
   assert.equal(sold[0].product, 'Rice cooker', 'sort a list of positions, not the rows you were given');
 });
+test('with ROWS, peers get different running totals', () => {
+  assert.deepEqual(over(sold, best, { sum: 'units', frame: 'ROWS' }).sort((a, b) => a - b), [5, 9, 13, 16, 19, 22]);
+});
 ```
 
 ```ts solution

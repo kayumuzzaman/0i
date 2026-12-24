@@ -272,6 +272,9 @@ test('ordinary fields survive and the input is not changed', () => {
   assert.equal(out.user, 'u_7');
   assert.equal(entry.headers.authorization, 'Bearer EXAMPLE-at', 'the request itself still needs its header');
 });
+test('a list stays a list', () => {
+  assert.deepEqual(redact(['a', { password: 'EXAMPLE-pw' }]), ['a', { password: '[redacted]' }]);
+});
 ```
 
 ```ts solution

@@ -48,6 +48,18 @@ test('later than the allowed lateness is dropped', () => {
   assert.deepEqual(aggregate(late, 10, 60), [{ minute: 0, total: 1 }]);
   assert.deepEqual(aggregate(late, 10, 7200), [{ minute: 0, total: 1 }, { minute: 0, total: 2 }]);
 });
+test('a click in a minute that is still open writes nothing', () => {
+  assert.deepEqual(aggregate([c('a', 30), c('b', 50)], 10, 0), []);
+});
+test('lateness counts from the end of the minute, and the limit itself is allowed', () => {
+  const late = [c('a', 5), c('b', 200), c('z', 10)]; // the watermark is 190, so minute 0 ended 130 s ago
+  assert.equal(aggregate(late, 10, 130).length, 2);
+  assert.equal(aggregate(late, 10, 129).length, 1);
+});
+test('an old click does not turn the watermark back, and a closed minute is written once for each change', () => {
+  assert.deepEqual(aggregate([c('a', 5), c('b', 200), c('y', 10), c('z', 12)], 10, 7200).map((w) => w.total), [1, 2, 3]);
+  assert.deepEqual(aggregate([c('a', 5), c('b', 200), c('d', 201)], 10, 7200), [{ minute: 0, total: 1 }]);
+});
 ```
 
 ```ts solution

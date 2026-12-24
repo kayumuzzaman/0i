@@ -262,6 +262,13 @@ test('however old, a tombstone stays until a repair has run since the delete', (
   repair(a, b);
   assert.equal(a.get('k')?.deleted, true, 'the deleted value came back from the other copy');
 });
+test('repair works in both directions', () => {
+  const a: Copy = new Map([['k', live]]);
+  const b: Copy = new Map([['k', dead]]);
+  repair(a, b);
+  assert.equal(a.get('k')?.deleted, true, 'the newer record was in the second copy');
+  assert.equal(b.get('k')?.deleted, true);
+});
 ```
 
 ```ts solution

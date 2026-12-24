@@ -65,6 +65,14 @@ test('an admin of the workspace may export it', () => {
 test('being admin somewhere else counts for nothing', () => {
   assert.equal(exportProject('u_88', 'p_12').status, 404);
 });
+test('a private project opens for its owner and for an admin, and for nobody else', () => {
+  projects.push({ id: 'p_15', workspaceId: 'w_acme', ownerId: 'u_42', visibility: 'private', files: ['notes.md'] });
+  try {
+    assert.equal(exportProject('u_42', 'p_15').status, 200, 'Dana owns it');
+    assert.equal(exportProject('u_7', 'p_15').status, 200, 'Priya is an admin there, and does not own it');
+    assert.equal(exportProject('u_88', 'p_15').status, 404);
+  } finally { projects.pop(); }
+});
 ```
 
 ```ts solution
@@ -269,6 +277,9 @@ test('membership is judged at the time of the read, not today', () => {
   const events = [ev('before', 100, 'u_42', 'w_acme'), ev('after', 500, 'u_42', 'w_acme'), ev('early', 800, 'u_new', 'w_globex'), ev('joined', 900, 'u_new', 'w_globex')];
   assert.deepEqual(crossTenantReads(events, members), ['after', 'early']);
 });
+test('somebody else’s membership does not help', () => {
+  assert.deepEqual(crossTenantReads([ev('r9', 50, 'u_res', 'w_studio')], members), ['r9'], 'Dana belongs to w_studio, u_res does not');
+});
 ```
 
 ```ts solution
@@ -335,6 +346,11 @@ test('a burst that straddles the top of the hour is still a burst', () => {
 });
 test('slow probing below the threshold stays quiet', () => {
   assert.deepEqual(probers(run('eve', 0, 12, 720)), [], 'at most 5 of these fall within any one hour');
+});
+test('each subject is counted alone, and the list is alphabetical', () => {
+  const half = (who: string, from: number) => run(who, 100, 6, 60).slice(from, from + 3);
+  assert.deepEqual(probers([...half('bob', 0), ...half('eve', 3)]), [], 'three objects each');
+  assert.deepEqual(probers([...run('zed', 100, 6, 60), ...run('ann', 5000, 6, 60)]), ['ann', 'zed']);
 });
 ```
 

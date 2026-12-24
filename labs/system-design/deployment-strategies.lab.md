@@ -195,6 +195,9 @@ test('a canary that is better than the baseline is promoted', () => {
 test('two groups without a single error are promoted', () => {
   assert.equal(judge(c(1500, 0), c(1500, 0), 1268), 'promote');
 });
+test('a baseline that is too small means wait too', () => {
+  assert.equal(judge(c(100, 0), c(2000, 40), 1268), 'wait');
+});
 ```
 
 ```ts solution

@@ -217,6 +217,14 @@ test('early events in the wrong order do not move the payment back', () => {
   assert.equal(state.payments.get('p9'), 'captured', 'the waiting events follow the same forward-only rule');
   assert.equal(state.waiting.length, 0);
 });
+test('creating one payment does not touch the events of another', () => {
+  const s = empty();
+  receive(s, { id: 'e1', payment: 'p1', type: 'authorized' });
+  receive(s, { id: 'e2', payment: 'p2', type: 'captured' });
+  create(s, 'p1');
+  assert.equal(s.payments.has('p2'), false, 'p2 was never created');
+  assert.deepEqual(s.waiting.map((e) => e.id), ['e2']);
+});
 ```
 
 ```ts solution

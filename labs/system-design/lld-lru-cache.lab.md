@@ -176,6 +176,12 @@ test('an item that can never fit evicts nothing', () => {
   assert.equal(held(c, 'ab'), 'a');
   assert.equal(c.total, 4);
 });
+test('touching a key that is not held does nothing', () => {
+  const c = new WeightedLru(10);
+  c.touch('ghost');
+  assert.equal(c.has('ghost'), false);
+  assert.equal(c.total, 0);
+});
 ```
 
 ```ts solution
@@ -270,6 +276,14 @@ test('after the popular set moves, the cache follows it', () => {
   let hits = 0;
   for (let i = 0; i < 5000; i += 1) if (c.request(`new${Math.floor(random() * 40)}`)) hits += 1;
   assert.ok(hits / 5000 > 0.6, `hit ratio after the shift was ${Math.round(hits / 50)}%`);
+});
+test('a hit adds to the count, and moves the entry to the end of the line', () => {
+  const c = new AgingLfu(2, 1000);
+  for (const k of ['a', 'a', 'a', 'b', 'c']) c.request(k);
+  assert.ok(c.request('a'), 'a was used three times and b once');
+  const e = new AgingLfu(2, 1000);
+  for (const k of ['a', 'b', 'b', 'a', 'c']) e.request(k);
+  assert.ok(e.request('a'), 'the counts were equal, and b was used longer ago');
 });
 ```
 

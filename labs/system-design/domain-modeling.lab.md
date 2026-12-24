@@ -148,6 +148,9 @@ test('code outside cannot set the status', () => {
   try { (o as { status: string }).status = 'draft'; } catch { /* no setter is what we want */ }
   assert.equal(o.status, 'placed', 'status was overwritten from outside');
 });
+test('a quantity is a whole number of at least 1', () => {
+  for (const bad of [0, -1, 1.5]) assert.throws(() => new Order().add('a', bad, 50), undefined, `a quantity of ${bad} was accepted`);
+});
 ```
 
 ```ts solution

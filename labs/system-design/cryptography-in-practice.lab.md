@@ -77,6 +77,9 @@ test('a code that is right except for its last character is refused', async () =
   const off = header.slice(0, -1) + (header.endsWith('0') ? '1' : '0');
   assert.equal(await verify(body, off, 'whsec', at), false, 'compare every character of the code');
 });
+test('the right code with something added to it is refused', async () => {
+  assert.equal(await verify(body, `${await good()}00`, 'whsec', at), false, 'the whole code must match');
+});
 ```
 
 ```ts solution

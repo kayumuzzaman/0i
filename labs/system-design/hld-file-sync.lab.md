@@ -62,6 +62,11 @@ test('the chunks are small enough to be worth it', () => {
 test('a long run of identical bytes is still cut', () => {
   assert.ok(boundaries(new Uint8Array(1000)).length >= 4);
 });
+test('without any natural boundary, a chunk is exactly 256 bytes and never more', () => {
+  const same = new Uint8Array(1000);
+  let start = 0;
+  for (const end of boundaries(same)) { assert.ok(end - start <= 256, `a chunk from ${start} to ${end}`); start = end; }
+});
 ```
 
 ```ts solution

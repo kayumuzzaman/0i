@@ -53,6 +53,10 @@ test('anything under /orders that names no owned order is refused', () => {
   for (const path of ['/orders', '/orders/', '/orders/o-9999']) assert.equal(get(path), 403, path);
   assert.equal(gateway({ method: 'POST', path: '/orders', token: 'tok-c01' }), 200, 'placing an order is allowed');
 });
+test('an order that exists can only be read, not posted to', () => {
+  assert.equal(gateway({ method: 'POST', path: '/orders/o-1001', token: 'tok-c01' }), 403);
+  assert.equal(gateway({ method: 'POST', path: '/orders/o-1002', token: 'tok-c01' }), 403);
+});
 ```
 
 ```ts solution
@@ -64,7 +68,7 @@ function gateway(req: Req): number {
   if (!route) return 404;
   if (route === '/orders') {
     if (req.method === 'POST' && path === '/orders') return 200;
-    return OWNERS[path.slice('/orders/'.length)] === user ? 200 : 403;
+    return req.method === 'GET' && OWNERS[path.slice('/orders/'.length)] === user ? 200 : 403;
   }
   return 200;
 }

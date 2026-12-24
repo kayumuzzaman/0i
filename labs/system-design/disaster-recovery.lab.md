@@ -115,6 +115,10 @@ test('after a differential, later incrementals are still needed', () => {
   const mixed: Backup[] = [{ day: 0, kind: 'full' }, { day: 1, kind: 'incremental' }, { day: 2, kind: 'differential' }, { day: 3, kind: 'incremental' }];
   assert.deepEqual(restoreSet(mixed, 3), [0, 2, 3]);
 });
+test('a differential after a newer full backup needs that one, not the first', () => {
+  const two: Backup[] = [{ day: 0, kind: 'full' }, { day: 3, kind: 'incremental' }, { day: 7, kind: 'full' }, { day: 9, kind: 'differential' }];
+  assert.deepEqual(restoreSet(two, 9), [7, 9]);
+});
 ```
 
 ```ts solution

@@ -179,6 +179,15 @@ test('when every pod is failing, requests still go out', () => {
   const r = s.send(50, 1000);
   assert.equal(r.on('p1') + r.on('p2'), 50, 'requests sent while every pod is resting');
 });
+test('failures that are not in a row do not rest a pod', () => {
+  const s = start('p1');
+  for (let i = 0; i < 5; i += 1) {
+    s.cluster.failing.add('p1'); s.send(1);
+    s.cluster.failing.delete('p1'); s.send(1);
+  }
+  s.client.update(['p1', 'p2']);
+  assert.ok(s.send(100).on('p1') > 20, 'p1 never failed twice in a row, and it is resting');
+});
 ```
 
 ```ts solution

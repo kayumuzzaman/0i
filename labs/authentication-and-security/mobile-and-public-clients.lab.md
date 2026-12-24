@@ -282,6 +282,10 @@ test('other pages of the site stay in the browser', () => {
 test('Eve\'s own domain can only speak for itself', () => {
   assert.deepEqual(receivers('https://cal.mallory.example/cb', [eve, real], files), ['WS Quick Notes']);
 });
+test('another app of the same developer does not count either', () => {
+  const sister: App = { ...real, name: 'WorkSphere Beta', pkg: 'example.worksphere.beta' };
+  assert.deepEqual(receivers(link, [sister], files), ['browser'], 'the certificate is right, the package is not');
+});
 ```
 
 ```ts solution

@@ -192,6 +192,11 @@ test('a refused request takes nothing from the shared limit', () => {
   assert.ok(g.acquire('ana'), 'refused requests used up the service limit');
   assert.equal(g.acquire('bo'), null, 'the service limit of 2 is now full');
 });
+test('a finished request frees a place in the service limit too', () => {
+  const g = new InProgress(1, 1);
+  g.acquire('ana')!();
+  assert.ok(g.acquire('bo'), 'nothing is running, and the service still says it is full');
+});
 ```
 
 ```ts solution

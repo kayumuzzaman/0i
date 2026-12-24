@@ -342,6 +342,10 @@ test('a fault on one server in 20 slips through the first wave and is caught by 
   assert.ok(fleet.crashedOnce.size <= 1, `${fleet.crashedOnce.size} servers crashed`);
   assert.ok(Array.from({ length: 300 }, (_, i) => i).every((i) => fleet.version(i) === 'v1'), 'the first wave has to go back as well');
 });
+test('text where the list should be is not a list', () => {
+  assert.deepEqual(load(['good'], '{"entries": "all of them"}'), ['good']);
+  assert.deepEqual(load(['good'], '{"entries": {"length": 3}}'), ['good']);
+});
 ```
 
 ```ts solution

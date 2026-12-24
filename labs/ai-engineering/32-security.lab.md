@@ -100,6 +100,10 @@ test('two properties are fine', () => {
 test('a tool that both fetches a page and calls out can complete the trio', () => {
   assert.equal(decide({ untrusted: false, privateData: true }, fetchPage, false), 'ask');
 });
+test('a tool that reads private data and calls out can complete the trio as well', () => {
+  const exportCustomers: Tool = { name: 'export_customers', external: true, reads: 'private' };
+  assert.equal(decide({ untrusted: true, privateData: false }, exportCustomers, false), 'ask');
+});
 ```
 
 ```ts solution
@@ -172,6 +176,9 @@ test('nothing from the ticket or the extraction reaches the planner', () => {
 test('the planner chooses the tool, you only fill in the value', () => {
   const call = run('t', () => 'bo@example.com', () => ({ tool: 'open_case', to: '$VAR1' }));
   assert.deepEqual(call, { tool: 'open_case', to: 'bo@example.com' });
+});
+test('an address the planner chose itself is left alone', () => {
+  assert.deepEqual(run('t', () => 'bo@example.com', () => ({ tool: 'send_reply', to: 'support@kestrel.example' })), { tool: 'send_reply', to: 'support@kestrel.example' });
 });
 ```
 

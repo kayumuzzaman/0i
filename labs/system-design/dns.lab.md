@@ -95,6 +95,12 @@ test('looking too early costs ten minutes: "no such name" is cached as well', ()
   assert.deepEqual(count(), [], 'questions while the negative answer is fresh');
   assert.equal(r.lookup('new.example.com', 600), '203.0.113.30');
 });
+test('a referral is used only while it is valid', () => {
+  const { r, count } = fresh();
+  r.lookup('www.example.com', 0); count();
+  assert.equal(r.lookup('www.example.com', 172800), '203.0.113.10');
+  assert.deepEqual(count(), ['root', 'ns.com', 'ns1.example'], 'after two days the referrals are too old');
+});
 ```
 
 ```ts solution

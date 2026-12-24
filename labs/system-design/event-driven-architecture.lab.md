@@ -319,6 +319,10 @@ test('an order with two payments is stuck if one of them led to nothing', () => 
 test('each stuck order is named once, even if its payment was delivered twice', () => {
   assert.deepEqual(stuck([...log, log[6]], 5 * HOUR), ['77aa']);
 });
+test('another effect of the payment, such as a receipt, is not a shipment', () => {
+  const paid = [ev('g1', 'order.placed', '88bb', null, 0), ev('g2', 'payment.captured', '88bb', 'g1', 0), ev('g3', 'receipt.sent', '88bb', 'g2', 10)];
+  assert.deepEqual(stuck(paid, 2 * HOUR), ['88bb']);
+});
 ```
 
 ```ts solution

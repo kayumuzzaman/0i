@@ -36,6 +36,9 @@ test('only the first pair counts', () => {
   assert.equal(hashedPart('{a}:{b}'), 'a');
   assert.equal(hashedPart('x{{a}}'), '{a');
 });
+test('a closing brace alone means nothing', () => {
+  assert.equal(hashedPart('a}b'), 'a}b');
+});
 ```
 
 ```ts solution
@@ -203,6 +206,14 @@ test('a successful probe closes it for everyone', () => {
   b.success();
   assert.equal(b.allow(1001), true);
   assert.equal(b.allow(1002), true);
+});
+test('after a recovery, the next outage gets its probe too', () => {
+  const b = opened();
+  b.allow(1000);
+  b.success();
+  for (let i = 0; i < 5; i += 1) b.failure(3000);
+  assert.equal(b.allow(3500), false);
+  assert.equal(b.allow(4000), true, 'the first probe was over long ago');
 });
 ```
 

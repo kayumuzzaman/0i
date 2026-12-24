@@ -174,6 +174,9 @@ test('more people rank higher', () => {
   const events = [e('a', 'tea'), e('b', 'tea'), e('a', 'ten'), e('b', 'ten'), e('c', 'ten')];
   assert.deepEqual(eligible(events, 2), ['ten', 'tea']);
 });
+test('with equally many people, the order is alphabetical', () => {
+  assert.deepEqual(eligible([e('a', 'ten'), e('b', 'ten'), e('a', 'tea'), e('b', 'tea')], 2), ['tea', 'ten']);
+});
 ```
 
 ```ts solution

@@ -64,6 +64,12 @@ test('enabling the account again does not bring the stolen session back', () => 
   db.users.get('u_42')!.status = 'active'; // Dana calls support, and gets her account back
   assert.equal(principalOf(db, 'S2'), null, 'the thief still holds S2');
 });
+test('disabling sets the account status too', () => {
+  const db = world();
+  disableAccount(db, 'u_42');
+  assert.equal(db.users.get('u_42')!.status, 'disabled', 'or she could simply sign in again');
+  assert.equal(db.users.get('u_7')!.status, 'active');
+});
 ```
 
 ```ts solution

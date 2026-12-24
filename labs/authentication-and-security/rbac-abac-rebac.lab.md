@@ -227,6 +227,11 @@ test('R6: fresh MFA does not make a member or a guest an admin', () => {
 test('an action without a rule is refused', () => {
   assert.equal(decide(f, 'dana', 'archive', 'p_31', 1), false);
 });
+test('R6: an owner may export as well as an admin', () => {
+  const owners = { role: () => 'owner', related: () => true } as unknown as Facts;
+  assert.equal(decide(owners, 'ana', 'export', 'p_1', 5), true);
+  assert.equal(decide(owners, 'ana', 'export', 'p_1', 16), false);
+});
 ```
 
 ```ts solution

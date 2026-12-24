@@ -96,6 +96,10 @@ test('500 MB: the real q4 file does not fit, q4f16 does', () => { assert.equal(p
 test('300 MB fits nothing', () => { assert.equal(pick(FILES, 300e6), null, 'say so, so that the page can use a server instead'); });
 test('a file that is exactly the budget fits', () => { assert.equal(pick(FILES, 483_003_582), 'q4f16'); });
 test('the order of the list does not matter', () => { assert.equal(pick([...FILES].reverse(), 600e6), 'q8'); });
+test('with equal precision, the smaller file wins, in any order', () => {
+  assert.equal(pick(FILES.slice(3), 800e6), 'q4f16');
+  assert.equal(pick(FILES.slice(3).reverse(), 800e6), 'q4f16');
+});
 ```
 
 ```ts solution

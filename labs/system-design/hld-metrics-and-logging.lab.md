@@ -36,6 +36,10 @@ test('the edges of each range', () => {
   assert.deepEqual([64, 65, -63, -64].map(one), [9, 12, 9, 12]);
   assert.deepEqual([256, 2048, 2049].map(one), [12, 16, 36]);
 });
+test('early scrapes have edges too', () => {
+  const one = (change: number) => timeBits([0, 10_000, 20_000 + change])[0];
+  assert.deepEqual([-255, -256, -2047, -2048].map(one), [12, 16, 16, 36]);
+});
 ```
 
 ```ts solution
@@ -102,6 +106,9 @@ test('many quiet minutes dilute one slow minute, as they should', () => {
   let all = slow;
   for (let i = 0; i < 59; i += 1) all = merge(all, quiet);
   assert.equal(p99(all.buckets), 250);
+});
+test('the order of the two periods does not matter', () => {
+  assert.deepEqual(merge(slow, quiet), merge(quiet, slow));
 });
 ```
 

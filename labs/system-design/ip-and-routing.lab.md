@@ -48,6 +48,10 @@ test('the two extremes: one machine and everywhere', () => {
   assert.equal(range('0.0.0.0/0').size, 4294967296);
   assert.equal(contains('0.0.0.0/0', '203.0.113.10'), true, '/0 matches every address');
 });
+test('an address below the block is outside it', () => {
+  assert.equal(contains('10.20.0.0/22', '10.19.255.255'), false, 'one address too low');
+  assert.equal(contains('10.20.0.0/22', '10.20.0.0'), true, 'the first address');
+});
 ```
 
 ```ts solution
@@ -164,6 +168,12 @@ test('two statements for one block allow two origins', () => {
   const heard = [{ ...table[2], origin: 64500 }];
   assert.deepEqual(accept(heard, [...signed, { block: '203.0.113.0/24', as: 64500 }]), heard);
 });
+test('a statement speaks only for its own block', () => {
+  const other: Route[] = [{ block: '192.0.2.0/25', origin: 64501, via: 'transit A' }];
+  assert.deepEqual(accept(other, signed), other, 'the statement is about another network');
+  const wider: Route[] = [{ block: '203.0.113.0/16', origin: 64497, via: 'transit A' }];
+  assert.deepEqual(accept(wider, signed), wider, 'a statement for a /24 does not cover a /16');
+});
 ```
 
 ```ts solution
@@ -277,6 +287,19 @@ test('ports run out toward one destination, and a port that is idle can be used 
   assert.equal(nat.outbound({ from: '10.0.1.7:51000', to: server }, 200_000), null, 'both ports are taken');
   assert.equal(nat.outbound({ from: '10.0.1.7:51000', to: '192.0.2.20:443' }, 200_000)?.from, '198.51.100.7:40001', 'another destination has all ports free');
   assert.equal(nat.outbound({ from: '10.0.1.7:51000', to: server }, 300_000)?.from, '198.51.100.7:40001', 'the laptop was idle for five minutes');
+});
+test('one private port may talk to two servers, and each reply finds its way back', () => {
+  const nat = make();
+  const other = '192.0.2.20:443';
+  const a = nat.outbound({ from: '10.0.1.5:51000', to: server }, 0)!.from;
+  const b = nat.outbound({ from: '10.0.1.5:51000', to: other }, 0)!.from;
+  assert.deepEqual(nat.inbound({ from: server, to: a }, 1), { from: server, to: '10.0.1.5:51000' });
+  assert.deepEqual(nat.inbound({ from: other, to: b }, 1), { from: other, to: '10.0.1.5:51000' });
+});
+test('packets that only go out keep a connection alive too', () => {
+  const nat = make();
+  for (let minute = 0; minute <= 20; minute += 4) nat.outbound({ from: '10.0.1.5:51000', to: server }, minute * 60_000);
+  assert.ok(nat.inbound({ from: server, to: '198.51.100.7:40001' }, 21 * 60_000));
 });
 ```
 

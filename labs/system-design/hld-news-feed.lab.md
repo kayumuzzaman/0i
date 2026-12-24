@@ -78,6 +78,10 @@ test('a job that has shrunk below 100 batches is still big', () => {
   const given = schedule([{ id: 'star', size: 2000, left: 50 }, { id: 'ana', size: 3, left: 3 }], 3);
   assert.deepEqual([...given], [['ana', 3]]);
 });
+test('a small job is counted once, even if it is older than the big one', () => {
+  const given = schedule([{ id: 'ana', size: 3, left: 3 }, { id: 'star', size: 2000, left: 2000 }], 10);
+  assert.deepEqual([...given], [['ana', 3], ['star', 7]]);
+});
 ```
 
 ```ts solution

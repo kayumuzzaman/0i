@@ -348,6 +348,11 @@ test('the cart on the customer\'s screen keeps its order', async () => {
   await everyTiming(() => new Shop({ 8: 1, 9: 1 }), [(tx) => checkoutCart(tx, lines)], () => {});
   assert.deepEqual(lines.map((l) => l.id), [9, 8], 'sort a copy, because sort() changes the array you were given');
 });
+test('an order has one line for each product', async () => {
+  await everyTiming(() => new Shop({ 8: 5, 9: 5 }), [(tx) => checkoutCart(tx, cart(9, 8))], (shop) => {
+    assert.equal(shop.orders.length, 2, 'the stock went down, and the order lines are missing');
+  });
+});
 ```
 
 ```ts solution

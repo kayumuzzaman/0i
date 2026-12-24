@@ -141,6 +141,10 @@ test('a tool that fails is a result the model can read, not a protocol error', (
   assert.equal(r.result.isError, true);
   assert.match(r.result.content[0].text, /no such incident/);
 });
+test('each of the two _meta fields is required', () => {
+  assert.equal(handle(request(undefined, undefined, { [C]: {} })).error.code, -32602, 'no protocol version');
+  assert.equal(handle(request(undefined, undefined, { [V]: '2026-07-28' })).error.code, -32602, 'no client capabilities');
+});
 ```
 
 ```ts solution

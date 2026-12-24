@@ -75,6 +75,12 @@ test('copying an answer does not make it younger', () => {
   assert.deepEqual(lookup('google.com', m), { ip: '203.0.113.80', from: 'server' }, 'both copies end at 100');
 });
 test('an unknown name is null', () => { assert.equal(lookup('gogle.example', machine()), null); });
+test('an answer from the server is kept by the operating system as well', () => {
+  const m = machine();
+  lookup('google.com', m);
+  m.browser.clear();
+  assert.equal(lookup('google.com', m)?.from, 'os', 'another browser on this machine needs no trip over the network');
+});
 ```
 
 ```ts solution

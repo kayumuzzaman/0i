@@ -51,6 +51,11 @@ test('deletes are denied and writes are asked about', () => {
   assert.equal(classify('rm -rf build'), 'deny');
   assert.equal(classify('git commit -m fix'), 'ask');
 });
+test('two words are not a reason to run, and an option of cat is not a file name', () => {
+  assert.equal(classify('git push'), 'ask');
+  assert.equal(classify('cat -v'), 'ask');
+  assert.equal(classify('cat notes.md todo.md'), 'ask', 'one file name only');
+});
 ```
 
 ```ts solution
@@ -118,6 +123,11 @@ test('another table is refused, wherever it is', () => {
 });
 test('a column name that contains a keyword is fine', () => {
   assert.equal(check(CRED, 'select updated_at from issues', 10), 'ok');
+});
+test('one statement, and it starts with select', () => {
+  assert.equal(check(CRED, 'select 1 from issues; select 2 from issues', 10), 'not_read_only');
+  assert.equal(check(CRED, 'truncate issues', 10), 'not_read_only');
+  assert.equal(check(CRED, 'call wipe()', 10), 'not_read_only');
 });
 ```
 

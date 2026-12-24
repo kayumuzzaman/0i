@@ -164,6 +164,9 @@ test('the evidence may sit in a later chunk', () => {
 test('null when the longest option is still shorter than the evidence', () => {
   assert.equal(cheapestCut([FINCH], [{ size: 120, overlap: 40 }, { size: 200, overlap: 100 }]), null);
 });
+test('for equal sizes, the smaller overlap is cheaper', () => {
+  assert.deepEqual(cheapestCut([RELAY], [{ size: 900, overlap: 200 }, { size: 900, overlap: 50 }]), { size: 900, overlap: 50 });
+});
 ```
 
 ```ts solution

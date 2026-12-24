@@ -205,6 +205,10 @@ test('signing in twice creates one account', () => {
   assert.equal(signIn(accounts, token, 'n1'), signIn(accounts, token, 'n1'));
   assert.equal(accounts.length, 1);
 });
+test('two people at the same provider are two accounts', () => {
+  const id = signIn([{ ...ben }], { ...token, sub: '2202', email: 'chi@example.net' }, 'n1');
+  assert.ok(id !== null && id !== 'ben-1', 'Chi was signed in as Ben');
+});
 ```
 
 ```ts solution
