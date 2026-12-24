@@ -276,6 +276,7 @@ class OpenAITranslator:
                 self.usage["outputTokens"] = counts["output_tokens"]
                 details = obj(counts.get("input_tokens_details"))
                 self.usage["cacheReadTokens"] = details.get("cached_tokens") or 0
+                self.usage["cacheWriteTokens"] = details.get("cache_write_tokens") or 0
         elif kind == "error":
             # Responses stream errors carry code and message at the top level.
             raise ProviderError(str(data.get("message") or "stream error"), 200, str(data.get("code") or "error"))

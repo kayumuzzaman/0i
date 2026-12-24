@@ -77,7 +77,7 @@ export interface Usage {
   outputTokens: number;
   /** The part of inputTokens read from a prompt cache. */
   cacheReadTokens: number;
-  /** The part of inputTokens written to a prompt cache (Claude reports this). */
+  /** The part of inputTokens written to a prompt cache (Claude and OpenAI report this). */
   cacheWriteTokens: number;
 }
 
