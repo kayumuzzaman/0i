@@ -24,6 +24,8 @@ class TraceRecord:
     query: str
     response: str
     claims: list[str]
+    # The passages a correct answer needs, quoted from the source.
+    required_evidence: list[str]
     prompt_context: str
     retrieved_docs: list[RetrievedDoc]
 
@@ -102,20 +104,34 @@ class LoreEvalMonitor:
 
     # Checkpoint 2: Root-Cause Diagnostics
     def diagnose_failure(self, trace: TraceRecord) -> DiagnosticResult:
-        # 1. Check retrieval step
-        if not trace.retrieved_docs or trace.retrieved_docs[0].similarity < 0.7:
-            return DiagnosticResult(
-                root_cause="RETRIEVAL_MISS",
-                explanation="Relevant document missing or retrieval similarity score below cutoff threshold (0.70).",
-            )
+        def normalize(text: str) -> str:
+            return " ".join(text.lower().split())
 
-        # 2. Check context excision
-        top_doc = trace.retrieved_docs[0]
-        top_doc_snippet = top_doc.text[:30].lower()
-        if top_doc_snippet not in trace.prompt_context.lower():
+        evidence = [e for e in map(normalize, trace.required_evidence) if e]
+        if not evidence:
+            raise ValueError("required_evidence must name what the answer needs")
+        prompt = normalize(trace.prompt_context)
+
+        # If the evidence did not all reach the prompt, find where it was lost.
+        if not all(needed in prompt for needed in evidence):
+            retrieved = [
+                normalize(doc.text) for doc in trace.retrieved_docs if doc.similarity >= 0.7
+            ]
+
+            # 1. Check retrieval step
+            if not all(any(needed in text for text in retrieved) for needed in evidence):
+                return DiagnosticResult(
+                    root_cause="RETRIEVAL_MISS",
+                    explanation=(
+                        "Needed evidence is in no retrieved document at or above "
+                        "the similarity cutoff threshold (0.70)."
+                    ),
+                )
+
+            # 2. Check context excision
             return DiagnosticResult(
                 root_cause="CONTEXT_EXCISION",
-                explanation="Document was retrieved but lost or truncated during prompt context packing.",
+                explanation="Evidence was retrieved but lost or truncated during prompt context packing.",
             )
 
         # 3. Check generation faithfulness

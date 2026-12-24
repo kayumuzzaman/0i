@@ -55,7 +55,7 @@
   Array.prototype.forEach.call(document.querySelectorAll('.widget[data-widget="rotation-schedule"]'), function (root) {
     H.bind(root, function () {
       var v = { life: H.val(root, 'life'), proc: H.val(root, 'proc'), http: H.val(root, 'http'), skew: H.val(root, 'skew'), period: H.val(root, 'period'), plan: H.val(root, 'plan') };
-      var okIn = v.life >= 1 && v.life <= 1440 && v.proc >= 0 && v.proc <= 1440 && v.http >= 0 && v.http <= 10080 && v.skew >= 0 && v.skew <= 600 && v.period >= 1 && v.period <= 1095 && v.plan >= 0 && v.plan <= 2160;
+      var okIn = v.life >= 1 && v.life <= 43200 && v.proc >= 0 && v.proc <= 1440 && v.http >= 0 && v.http <= 10080 && v.skew >= 0 && v.skew <= 600 && v.period >= 1 && v.period <= 1095 && v.plan >= 0 && v.plan <= 2160;
       if (!okIn) {
         ['stale', 'switch', 'retire', 'total'].forEach(function (k) { H.out(root, k, 'n/a'); });
         H.noPaper(root);

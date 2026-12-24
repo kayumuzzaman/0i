@@ -94,16 +94,18 @@ export async function consumeCheckThenInsert(
 export async function consumeOnce(
   db: DatabaseSync, consumer: string, event: ShopEvent, handler: Handler, opts: ConsumeOptions = {},
 ): Promise<boolean> {
+  let claimed = false;
   db.exec("BEGIN");
   try {
     db.prepare("INSERT INTO processed_events VALUES (?, ?, ?)").run(consumer, event.id, opts.nowMs ?? 0);
+    claimed = true;
     await opts.interleave?.();
     await handler(event);
     db.exec("COMMIT");
     return true;
   } catch (e) {
     db.exec("ROLLBACK");
-    if (e instanceof Error && /UNIQUE|constraint/i.test(e.message)) return false;
+    if (!claimed && e instanceof Error && /UNIQUE|constraint/i.test(e.message)) return false;
     throw e;
   }
 }

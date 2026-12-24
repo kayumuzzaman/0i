@@ -21,6 +21,9 @@ class McpTool:
         self.execute = execute
 
 
+RESOURCE_METADATA = "https://lore.example/.well-known/oauth-protected-resource"
+
+
 class LoreMcpService:
     def __init__(self) -> None:
         self._tools: dict[str, McpTool] = {}
@@ -39,8 +42,19 @@ class LoreMcpService:
         request: dict[str, Any],
         bearer_token: str | None = None,
     ) -> dict[str, Any]:
+        # Authorisation failures are HTTP statuses with a WWW-Authenticate
+        # challenge, not JSON-RPC errors.
+        if not bearer_token or bearer_token not in self._active_tokens:
+            return {
+                "status": 401,
+                "wwwAuthenticate": f'Bearer resource_metadata="{RESOURCE_METADATA}"',
+            }
+        token_record = self._active_tokens[bearer_token]
         req_id = request.get("id")
         method = request.get("method")
+
+        def reply(**outcome: Any) -> dict[str, Any]:
+            return {"status": 200, "body": {"jsonrpc": "2.0", "id": req_id, **outcome}}
 
         if method == "tools/list":
             tool_list = [
@@ -51,57 +65,36 @@ class LoreMcpService:
                 }
                 for t in self._tools.values()
             ]
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tool_list}}
+            return reply(result={"tools": tool_list})
 
         if method == "tools/call":
             params = cast(dict[str, Any], request.get("params") or {})
             tool_name = str(params.get("name") or "")
             tool = self._tools.get(tool_name)
             if not tool:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": "Tool not found"},
-                }
+                # MCP reports an unknown tool as invalid params.
+                return reply(error={"code": -32602, "message": "Unknown tool"})
 
-            if not bearer_token or bearer_token not in self._active_tokens:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32001, "message": "Unauthorized"},
-                }
-
-            token_record = self._active_tokens[bearer_token]
             if tool.required_scope not in token_record["scopes"]:
                 return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32003,
-                        "message": f"Forbidden: lacks scope {tool.required_scope}",
-                    },
+                    "status": 403,
+                    "wwwAuthenticate": (
+                        f'Bearer error="insufficient_scope", scope="{tool.required_scope}"'
+                    ),
                 }
 
             tool_args = cast(dict[str, Any], params.get("arguments") or {})
             output = tool.execute(tool_args)
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"content": [{"type": "text", "text": output}]},
-            }
+            return reply(result={"content": [{"type": "text", "text": output}]})
 
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32601, "message": "Method not supported"},
-        }
+        return reply(error={"code": -32601, "message": "Method not supported"})
 
     def trigger_ambient_digest(
         self, team_id: str, event_count: int, idempotency_key: str
     ) -> dict[str, Any]:
         return {
             "digestId": f"digest_{team_id}_20261123",
-            "summary": f"Daily Digest for Team {team_id}: Processed {event_count} telemetry signals. 0 critical anomalies.",
+            "summary": f"Weekly Digest for Team {team_id}: Processed {event_count} telemetry signals. 0 critical anomalies.",
             "status": "DRAFT_READY",
         }
 
@@ -139,7 +132,7 @@ def run_demo() -> None:
     list_res = service.handle_json_rpc(
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, token
     )
-    tools = list_res["result"]["tools"]
+    tools = list_res["body"]["result"]["tools"]
     for t in tools:
         print(f"    - Tool: {t['name']} (Scope: {t['requiredScope']})")
     print()
@@ -155,7 +148,7 @@ def run_demo() -> None:
         },
         token,
     )
-    text_output = call_res["result"]["content"][0]["text"]
+    text_output = call_res["body"]["result"]["content"][0]["text"]
     print(f"    Result: {text_output}\n")
 
     # Step 4: Call unauthorized tool
@@ -169,8 +162,9 @@ def run_demo() -> None:
         },
         token,
     )
-    err = unauth_res.get("error", {})
-    print(f"    Error Code: {err.get('code')}, Message: '{err.get('message')}'\n")
+    print(
+        f"    HTTP {unauth_res['status']}, WWW-Authenticate: {unauth_res['wwwAuthenticate']}\n"
+    )
 
     # Step 5: Ambient Scheduled Digest
     print("[5] Cloud Scheduler Ambient Digest Trigger:")

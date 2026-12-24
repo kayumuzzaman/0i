@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 def is_allowed_url(raw_url: str, allowed_domains: list[str]) -> bool:
     try:
         parsed = urlparse(raw_url)
-        if parsed.scheme not in ("https", "http"):
+        if parsed.scheme != "https":
             return False
 
         if parsed.username or parsed.password:

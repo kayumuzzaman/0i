@@ -1,6 +1,6 @@
 NODE_BOOKS := system-design authentication-and-security sql-and-nosql
 
-.PHONY: site serve test test-books test-ai check
+.PHONY: site serve test test-books test-ai check check-labs
 
 # Build and validate the whole static site.
 site:
@@ -8,6 +8,10 @@ site:
 	node scripts/check-site.mjs
 
 check: site
+
+# Prove every hands-on lab: starters fail, solutions pass, mistakes are caught, no chapter is missing.
+check-labs:
+	node scripts/check-labs.mjs --coverage
 
 # Serve from a temp folder with a 0i → public symlink, so the local
 # sub-path matches production. Bind to localhost only.

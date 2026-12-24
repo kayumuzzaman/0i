@@ -98,12 +98,26 @@ export class LoreEvalEngine {
     claims: string[],
     retrievedDocs: Array<{ id: string; similarity: number; text: string }>,
     promptContext: string,
+    requiredEvidence: string[],
   ): RootCauseReport {
     const details: string[] = [];
 
-    if (retrievedDocs.length === 0 || retrievedDocs[0].similarity < 0.7) {
+    const normalize = (text: string) =>
+      text.toLowerCase().replace(/\s+/g, " ").trim();
+    const evidence = requiredEvidence.map(normalize).filter(Boolean);
+    if (evidence.length === 0) {
+      throw new Error("requiredEvidence must name what the answer needs");
+    }
+    const prompt = normalize(promptContext);
+    const delivered = evidence.every((needed) => prompt.includes(needed));
+    const relevant = retrievedDocs.filter((doc) => doc.similarity >= 0.7);
+    const retrieved = evidence.every((needed) =>
+      relevant.some((doc) => normalize(doc.text).includes(needed)),
+    );
+
+    if (!delivered && !retrieved) {
       details.push(
-        "Retrieval step returned insufficient or low-relevance documents.",
+        "Retrieval step did not return the evidence the answer needs.",
       );
       return {
         incidentId,
@@ -114,14 +128,16 @@ export class LoreEvalEngine {
       };
     }
 
-    const topDoc = retrievedDocs[0];
+    const topDoc = relevant[0];
     details.push(
-      `Retrieval Span: Retrieved doc '${topDoc.id}' with similarity ${topDoc.similarity.toFixed(2)}.`,
+      topDoc
+        ? `Retrieval Span: Retrieved doc '${topDoc.id}' with similarity ${topDoc.similarity.toFixed(2)}.`
+        : "Retrieval Span: No retrieved document; the prompt got the evidence elsewhere.",
     );
 
-    if (!promptContext.includes(topDoc.text.slice(0, 30))) {
+    if (!delivered) {
       details.push(
-        "Retrieved document snippet was dropped or excised during prompt assembly.",
+        "Retrieved evidence was dropped or excised during prompt assembly.",
       );
       return {
         incidentId,
@@ -133,7 +149,7 @@ export class LoreEvalEngine {
     }
 
     details.push(
-      `Context Span: Prompt context included snippet '${topDoc.text.slice(0, 30)}'.`,
+      `Context Span: Prompt context included the evidence '${requiredEvidence.join("', '")}'.`,
     );
     const { ungrounded } = this.evaluateFaithfulness(claims, promptContext);
     if (ungrounded.length > 0) {
@@ -261,6 +277,7 @@ export function runDemo(): string {
     claims,
     retrievedDocs,
     promptContext,
+    ["capped at 200 records"],
   );
 
   lines.push("[3] Root-Causing Bad Answer (Audit Incident INC-402):");

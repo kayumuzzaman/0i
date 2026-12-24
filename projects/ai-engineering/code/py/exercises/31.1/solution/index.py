@@ -39,8 +39,8 @@ def aggregate_trace_tree(spans: list[Span]) -> TraceSummary:
         completion_tokens += span.completion_tokens
 
     total_tokens = prompt_tokens + completion_tokens
-    # Cost: $3.00/M prompt, $15.00/M completion
-    cost = (prompt_tokens / 1_000_000.0) * 3.0 + (completion_tokens / 1_000_000.0) * 15.0
+    # Claude Sonnet 5.5: $2 per million input tokens, $10 per million output
+    cost = (prompt_tokens / 1_000_000.0) * 2.0 + (completion_tokens / 1_000_000.0) * 10.0
 
     return TraceSummary(
         total_duration_ms=root_duration,

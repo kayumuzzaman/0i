@@ -101,11 +101,11 @@ async function timeEach(label: string, make: () => (string | number)[], times = 
   out[label] = Math.round(((performance.now() - t0) * 1000) / times);   // microseconds
 }
 await timeEach("zrevrankMicros", () => ["ZREVRANK", "board:2026-10", `p${Math.floor(random() * N)}`]);
-await timeEach("top10Micros", () => ["ZREVRANGE", "board:2026-10", 0, 9, "WITHSCORES"]);
+await timeEach("top10Micros", () => ["ZRANGE", "board:2026-10", 0, 9, "REV", "WITHSCORES"]);
 await timeEach("pingMicros", () => ["PING"]);
 // equal scores: Redis orders them by member name, and the reverse commands reverse that too
 await r.send("ZADD", "tie", 500, "carol", 500, "alice", 500, "bob");
-out.tieOrder = await r.send("ZREVRANGE", "tie", 0, -1);
+out.tieOrder = await r.send("ZRANGE", "tie", 0, -1, "REV");
 await r.send("ZADD", "small", 1, "a", 2, "b");
 out.smallEncoding = await r.send("OBJECT", "ENCODING", "small");
 console.log(JSON.stringify(out));

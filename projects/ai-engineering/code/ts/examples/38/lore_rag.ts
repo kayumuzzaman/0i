@@ -1,6 +1,6 @@
 /**
  * Lore Chapter 38 Example: Multi-Tenant RAG Pipeline
- * Demonstrates JWT user access control, ONNX embedding generation, and cited response synthesis.
+ * Demonstrates JWT user access control, a placeholder embedding, and cited response synthesis.
  */
 
 export interface DocumentRecord {
@@ -14,7 +14,7 @@ export interface DocumentRecord {
 
 export class LoreRagPipeline {
   generateEmbedding(_text: string): { dim: number; norm: number } {
-    // Simulated in-process ONNX MiniLM-L6-v2 embedding model
+    // Stands in for an in-process ONNX MiniLM-L6-v2 model. Nothing is computed.
     return { dim: 384, norm: 1.0 };
   }
 
@@ -82,7 +82,9 @@ export function runDemo(): void {
   );
   console.log(`Query: '${query}'\n`);
 
-  console.log("[1] Embedding Query with ONNX minilm-l6-v2...");
+  console.log(
+    "[1] Embedding Query (simulated: no model runs, the vector is a placeholder)...",
+  );
   const emb = pipeline.generateEmbedding(query);
   console.log(
     `    Embedding vector dim: ${emb.dim}, norm: ${emb.norm.toFixed(4)}\n`,

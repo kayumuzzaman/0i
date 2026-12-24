@@ -63,6 +63,7 @@ class ModelRelease:
     endpoint: str
     cost_per_token: float
     expected_latency_ms: int
+    zero_data_retention: bool
 
 
 @dataclass

@@ -22,7 +22,8 @@ class DiagnosticReport:
 
 
 def classify_root_cause(spans: list[SpanRecord]) -> DiagnosticReport:
-    # TODO: Classify failure stage from trace spans
+    # TODO: Classify failure stage from trace spans.
+    # Check the stages in pipeline order (2 first, 7 last) over every span: blame the earliest.
     return DiagnosticReport(
         stage="HEALTHY",
         culprit_span_id=None,

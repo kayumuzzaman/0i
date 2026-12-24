@@ -1,6 +1,9 @@
 """Tests for Lab 39: ReAct Agent Tool Loop with Human Approvals & Idempotency."""
 
+from collections.abc import Callable
 from typing import Any
+
+import pytest
 
 from bookrun.target import load
 
@@ -97,3 +100,96 @@ def test_checkpoint_3_resolves_approval_and_enforces_idempotency() -> None:
     step2 = loop.resolve_approval(call_id2, True, idempotency_key=key)
     assert "run #1" in step2.observation
     assert exec_count == 1
+
+
+def restart_loop(execute: Callable[[dict[str, Any]], str], store: Any = None) -> Any:
+    loop = lab.AgentToolLoop(store)
+    loop.register_tool(
+        lab.ToolSpec(
+            name="restart",
+            description="Restart a service",
+            is_dangerous=True,
+            execute=execute,
+        )
+    )
+    return loop
+
+
+def plan(loop: Any, service: str) -> str:
+    loop.run_turn("Restart", planned_tool={"name": "restart", "args": {"service": service}})
+    return str(loop.pending_approval["callId"])
+
+
+def status_of(fn: Callable[[], object]) -> int | None:
+    try:
+        fn()
+    except lab.IdempotencyError as err:
+        return err.status
+    return None
+
+
+def test_checkpoint_3_requires_an_idempotency_key() -> None:
+    runs: list[str] = []
+    loop = restart_loop(lambda _: runs.append("x") or "ok")
+    call_id = plan(loop, "auth")
+    assert status_of(lambda: loop.resolve_approval(call_id, True, "")) == 400
+    assert runs == []
+
+
+def test_checkpoint_3_answers_a_retry_from_the_store() -> None:
+    runs: list[str] = []
+    loop = restart_loop(lambda _: runs.append("x") or f"run {len(runs)}")
+    call_id = plan(loop, "auth")
+    first = loop.resolve_approval(call_id, True, "k1")
+    # The response was lost, so the client sends the same request again.
+    assert loop.resolve_approval(call_id, True, "k1").observation == first.observation
+    assert len(runs) == 1
+
+
+def test_checkpoint_3_refuses_a_reused_key_with_another_payload() -> None:
+    runs: list[str] = []
+    loop = restart_loop(lambda _: runs.append("x") or "ok")
+    loop.resolve_approval(plan(loop, "auth"), True, "k1")
+    other = plan(loop, "billing")
+    assert status_of(lambda: loop.resolve_approval(other, True, "k1")) == 422
+    assert len(runs) == 1
+
+
+def test_checkpoint_3_answers_409_while_still_running() -> None:
+    runs: list[str] = []
+    inner: list[int | None] = []
+    call_id = ""
+
+    def execute(_: dict[str, Any]) -> str:
+        runs.append("x")
+        inner.append(status_of(lambda: loop.resolve_approval(call_id, True, "k1")))
+        return "ok"
+
+    loop = restart_loop(execute)
+    call_id = plan(loop, "auth")
+    loop.resolve_approval(call_id, True, "k1")
+    assert inner == [409]
+    assert len(runs) == 1
+
+
+def test_checkpoint_3_never_reruns_an_unrecorded_action() -> None:
+    runs: list[str] = []
+    records: dict[str, Any] = {}
+
+    class DyingStore(dict[str, Any]):
+        """The process dies after the restart, before the result is saved."""
+
+        def __setitem__(self, key: str, record: Any) -> None:
+            if record.observation is not None:
+                raise OSError("crash")
+            records[key] = record
+
+    before = restart_loop(lambda _: runs.append("x") or "ok", DyingStore())
+    call_id = plan(before, "auth")
+    with pytest.raises(OSError, match="crash"):
+        before.resolve_approval(call_id, True, "k1")
+
+    after = restart_loop(lambda _: runs.append("x") or "ok", records)
+    again = plan(after, "auth")
+    assert status_of(lambda: after.resolve_approval(again, True, "k1")) == 409
+    assert len(runs) == 1

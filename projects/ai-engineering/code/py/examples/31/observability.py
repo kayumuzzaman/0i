@@ -51,10 +51,10 @@ def aggregate_trace(spans: list[Span]) -> TraceMetrics:
         if span.status == "ERROR":
             error_count += 1
 
-    # Cost model: $3.00/M prompt, $15.00/M completion
-    estimated_cost_usd = (prompt_tokens / 1_000_000.0) * 3.0 + (
+    # Claude Sonnet 5.5: $2 per million input tokens, $10 per million output
+    estimated_cost_usd = (prompt_tokens / 1_000_000.0) * 2.0 + (
         completion_tokens / 1_000_000.0
-    ) * 15.0
+    ) * 10.0
 
     return TraceMetrics(
         total_duration_ms=total_duration_ms,
@@ -74,6 +74,7 @@ class DiagnosticResult:
 
 
 def diagnose_trace(spans: list[Span]) -> DiagnosticResult:
+    """Stages are checked in pipeline order: the earliest anomaly is blamed."""
     # Check Stage 2: Retrieval
     for span in spans:
         if span.name.startswith("rag."):
@@ -84,27 +85,6 @@ def diagnose_trace(spans: list[Span]) -> DiagnosticResult:
                     culprit_span_id=span.span_id,
                     summary="Zero documents returned from vector search or retrieval index error.",
                 )
-
-    # Check Stage 5: Tool Execution
-    for span in spans:
-        if span.name.startswith("execute_tool") and span.status == "ERROR":
-            tool_name = span.attributes.get("tool_name", "unknown")
-            err_type = span.attributes.get("error_type", "unhandled error")
-            return DiagnosticResult(
-                stage="STAGE_5_TOOL_EXECUTION",
-                culprit_span_id=span.span_id,
-                summary=f"Tool '{tool_name}' failed execution: {err_type}.",
-            )
-
-    # Check Stage 4: Model Inference
-    for span in spans:
-        if span.name.startswith("chat ") and span.status == "ERROR":
-            err_type = span.attributes.get("error_type", "inference exception")
-            return DiagnosticResult(
-                stage="STAGE_4_MODEL_INFERENCE",
-                culprit_span_id=span.span_id,
-                summary=f"Model generation failed: {err_type}.",
-            )
 
     # Check Stage 3: Prompt & Context Window (over 32,000 tokens)
     total_tokens = sum(
@@ -117,6 +97,27 @@ def diagnose_trace(spans: list[Span]) -> DiagnosticResult:
             culprit_span_id=None,
             summary=f"Excessive token budget consumption ({total_tokens} tokens) indicating context thrashing or loop.",
         )
+
+    # Check Stage 4: Model Inference
+    for span in spans:
+        if span.name.startswith("chat ") and span.status == "ERROR":
+            err_type = span.attributes.get("error_type", "inference exception")
+            return DiagnosticResult(
+                stage="STAGE_4_MODEL_INFERENCE",
+                culprit_span_id=span.span_id,
+                summary=f"Model generation failed: {err_type}.",
+            )
+
+    # Check Stage 5: Tool Execution
+    for span in spans:
+        if span.name.startswith("execute_tool") and span.status == "ERROR":
+            tool_name = span.attributes.get("tool_name", "unknown")
+            err_type = span.attributes.get("error_type", "unhandled error")
+            return DiagnosticResult(
+                stage="STAGE_5_TOOL_EXECUTION",
+                culprit_span_id=span.span_id,
+                summary=f"Tool '{tool_name}' failed execution: {err_type}.",
+            )
 
     return DiagnosticResult(
         stage="HEALTHY",

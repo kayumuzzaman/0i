@@ -1,5 +1,6 @@
 """Tests for Chapter 36 examples (Building AI Products & Human Handover)."""
 
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -26,3 +27,16 @@ def test_chapter36_example_output_matches_recorded_txt() -> None:
         check=True,
     )
     assert result.stdout == expected_txt.read_text(encoding="utf-8")
+
+
+def test_chapter36_handoff_needs_a_request_for_a_person() -> None:
+    script = Path(__file__).resolve().parent.parent / "examples" / "36" / "product_scoping.py"
+    suite = runpy.run_path(str(script))["ProductScopingSuite"]()
+
+    def asks(message: str) -> bool:
+        return bool(suite.evaluate_turn_handoff("s", "u", message, 0.95, "draft").needs_handoff)
+
+    for message in ["Can I talk to a person?", "I want to speak to an agent", "agent, please"]:
+        assert asks(message), message
+    for message in ["The agent crashed again", "Our user agent string is wrong", "Is this agentic workflow safe?", "How many people attend in person?"]:
+        assert not asks(message), message

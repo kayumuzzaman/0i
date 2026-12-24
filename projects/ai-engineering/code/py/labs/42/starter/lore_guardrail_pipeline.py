@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -27,6 +27,9 @@ class CachedDeliveryResult:
 
 
 class LoreGuardrailPipeline:
+    def __init__(self, allowed_image_hosts: Sequence[str] = ()) -> None:
+        self.allowed_image_hosts = list(allowed_image_hosts)
+
     def scrub_pii(self, _input_text: str) -> PiiScrubResult:
         # TODO: Scrub emails, API keys, and SSNs
         return PiiScrubResult(cleaned_text="", pii_count=0)
@@ -38,10 +41,14 @@ class LoreGuardrailPipeline:
     def deliver_answer_with_cache(
         self,
         _tenant_id: str,
+        _access_groups: Sequence[str],
         _query: str,
+        _retrieved_chunks: Sequence[str],
         _generate_answer: Callable[[], str],
     ) -> CachedDeliveryResult:
-        # TODO: Enforce injection checks, scrub PII, check cache, hold back unsafe answers
+        # TODO: Scan the query and every retrieved chunk. Cache by tenant, sorted
+        # access groups and normalized query. Scrub PII, and hold back answers with
+        # images from hosts outside allowed_image_hosts.
         return CachedDeliveryResult(
             delivered=False,
             answer="Not implemented",

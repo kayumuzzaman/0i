@@ -25,7 +25,8 @@ class TraceSummary:
 
 
 def aggregate_trace_tree(spans: list[Span]) -> TraceSummary:
-    # TODO: Aggregate trace metrics
+    # TODO: Aggregate trace metrics.
+    # Cost at Claude Sonnet 5.5 rates: $2 per million input tokens, $10 per million output.
     return TraceSummary(
         total_duration_ms=0,
         total_tokens=0,

@@ -11,6 +11,8 @@ export interface TraceRecord {
   query: string;
   response: string;
   claims: string[];
+  /** The passages a correct answer needs, quoted from the source. */
+  requiredEvidence: string[];
   promptContext: string;
   retrievedDocs: Array<{ id: string; similarity: number; text: string }>;
 }
@@ -101,26 +103,34 @@ export class LoreEvalMonitor {
 
   // Checkpoint 2: Root-Cause Diagnostics
   diagnoseFailure(trace: TraceRecord): DiagnosticResult {
-    // 1. Check retrieval step
-    if (
-      trace.retrievedDocs.length === 0 ||
-      trace.retrievedDocs[0].similarity < 0.7
-    ) {
-      return {
-        rootCause: "RETRIEVAL_MISS",
-        explanation:
-          "Relevant document missing or retrieval similarity score below cutoff threshold (0.70).",
-      };
+    const normalize = (text: string) =>
+      text.toLowerCase().replace(/\s+/g, " ").trim();
+    const evidence = trace.requiredEvidence.map(normalize).filter(Boolean);
+    if (evidence.length === 0) {
+      throw new Error("requiredEvidence must name what the answer needs");
     }
+    const prompt = normalize(trace.promptContext);
 
-    // 2. Check context excision
-    const topDoc = trace.retrievedDocs[0];
-    const topDocSnippet = topDoc.text.slice(0, 30).toLowerCase();
-    if (!trace.promptContext.toLowerCase().includes(topDocSnippet)) {
+    // If the evidence did not all reach the prompt, find where it was lost.
+    if (!evidence.every((needed) => prompt.includes(needed))) {
+      const retrieved = trace.retrievedDocs
+        .filter((doc) => doc.similarity >= 0.7)
+        .map((doc) => normalize(doc.text));
+
+      // 1. Check retrieval step
+      if (!evidence.every((e) => retrieved.some((text) => text.includes(e)))) {
+        return {
+          rootCause: "RETRIEVAL_MISS",
+          explanation:
+            "Needed evidence is in no retrieved document at or above the similarity cutoff threshold (0.70).",
+        };
+      }
+
+      // 2. Check context excision
       return {
         rootCause: "CONTEXT_EXCISION",
         explanation:
-          "Document was retrieved but lost or truncated during prompt context packing.",
+          "Evidence was retrieved but lost or truncated during prompt context packing.",
       };
     }
 

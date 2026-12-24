@@ -125,3 +125,14 @@ def test_mutation_ties_and_small_samples_never_declare_a_winner() -> None:
                 timestamp_ms=0,
             )
         )
+
+def test_checkpoint_3_needs_a_request_for_a_person_not_a_bare_word() -> None:
+    pipeline = lab.ProductHandoffPipeline()
+
+    def asks(message: str) -> bool:
+        return bool(pipeline.evaluate_handoff("s", "u", message, 0.9, "draft").needs_handoff)
+
+    for message in ["Can I talk to a person?", "I want to speak to an agent", "Please transfer me to a representative", "I need a real human", "agent, please", "Let me talk to someone"]:
+        assert asks(message), message
+    for message in ["The agent crashed again", "Our user agent string is wrong", "Is this agentic workflow safe?", "The operator pattern restarts the pod", "How many people attend in person?", "Humanize the error message"]:
+        assert not asks(message), message

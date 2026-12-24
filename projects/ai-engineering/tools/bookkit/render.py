@@ -32,7 +32,7 @@ _BOOKLINKS = (("overview", "Overview", "index.html"),
               ("capstone", "Capstone", "capstone.html"))
 # The drawer's five books: tile + name + counts only. Each link is relative to
 # the page's own prefix; pagecheck allows escapes into the four sibling slugs.
-_PROJECTS = (("ai-engineering", "AI Engineering", "43 chapters · 8 labs"),
+_PROJECTS = (("ai-engineering", "AI Engineering", "43 chapters · 8 projects"),
              ("system-design", "System Design", "108 chapters"),
              ("sql-and-nosql", "SQL and NoSQL", "17 chapters"),
              ("authentication-and-security", "Behind the Login", "40 chapters"),
@@ -208,7 +208,7 @@ def _drawer_contents(book: Book, p: str, page_path: str) -> str:
 def _drawer_books(p: str, book: Book) -> str:
     rows = []
     for slug, title, meta in _PROJECTS:
-        detail = (f"{len(book.chapters)} chapters · {len(book.projects)} labs"
+        detail = (f"{len(book.chapters)} chapters · {len(book.projects)} projects"
                   if slug == "ai-engineering" else meta)
         cur = ' aria-current="page"' if slug == "ai-engineering" else ""
         # This book's own home is local; the other four are siblings in public/.

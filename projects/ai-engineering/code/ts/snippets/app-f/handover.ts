@@ -4,12 +4,17 @@
 type Reason = "user_requested" | "low_confidence" | "frustration";
 type Turn = { userQuery: string; confidence: number; frustrated: boolean };
 type Decision = { escalate: boolean; reason?: Reason };
-const HUMAN_WORDS = ["human", "agent", "representative", "operator"];
+// Match a request for a person. "agent" alone also appears in "user agent".
+const HUMAN_REQUEST = [
+  /\b(talk|speak|chat) (to|with) ((a|an|the) )?((real|live|human) )?(human|person|agent|representative|operator|someone)\b/i,
+  /\b(transfer|connect) me to ((a|an) )?((real|live|human) )?(human|person|agent|representative|operator)\b/i,
+  /\b(want|need) (a )?((real|live) )?(human|person|representative|operator)\b/i,
+  /\b(real|live) (person|human)\b|\b(human|live) agent\b/i,
+  /^\W*(human|agent|representative|operator)(,? please)?\W*$/i,
+];
 
 function handover(history: Turn[], current: Turn, threshold = 0.65): Decision {
-  if (
-    HUMAN_WORDS.some((word) => current.userQuery.toLowerCase().includes(word))
-  ) {
+  if (HUMAN_REQUEST.some((pattern) => pattern.test(current.userQuery))) {
     return { escalate: true, reason: "user_requested" };
   }
   if (current.frustrated) return { escalate: true, reason: "frustration" };
@@ -26,4 +31,4 @@ function handover(history: Turn[], current: Turn, threshold = 0.65): Decision {
 // #endregion handover
 
 export type { Decision, Reason, Turn };
-export { HUMAN_WORDS, handover };
+export { HUMAN_REQUEST, handover };

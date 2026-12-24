@@ -84,7 +84,7 @@ export const relationAllows = (rel: Relation | null, a: Action) => rel !== null 
 </tbody>
 </table>
 <p>The consequential difference is between scopes and everything else. A <b>scope</b> answers a question about the <em>client application</em>: has the user allowed the mobile app to read projects on their behalf? It says nothing about which projects the user may read. <x-ref to="oauth2"></x-ref> defines scopes properly. A <b>claim</b> is a statement by a token issuer, and <x-ref to="jwt-jws-jwe"></x-ref> covers its validation. A role is a fact WorkSphere owns and can change at any moment, which is why WorkSphere reads it from <code>memberships</code> on every request rather than copying it into a token.</p>
-<p>Here is the case the brief asks for, as a preview of Stage 3. Omar uses the mobile app. Its access token carries the scope <code>projects:read</code>, valid, unexpired, issued to him. He requests <code>p_27</code>. The scope check passes: the app is allowed to read projects for Omar. The resource check then denies: Omar is a guest without a grant on <code>p_27</code>. A scope narrows a client’s power. It never widens a user’s. Both checks run, in that order, and the resource check is the one that knows about projects.</p>
+<p>Here is a case that Stage 3 will make common. Omar uses the mobile app. Its access token carries the scope <code>projects:read</code>, valid, unexpired, issued to him. He requests <code>p_27</code>. The scope check passes: the app is allowed to read projects for Omar. The resource check then denies: Omar is a guest without a grant on <code>p_27</code>. A scope narrows a client’s power. It never widens a user’s. Both checks run, in that order, and the resource check is the one that knows about projects.</p>
 
 <figure class="fig wide swap" id="fig-gates">
 <div class="frame">
@@ -376,6 +376,7 @@ X-Request-Id: req_51d0a3
 <li><b>Separate table, separate type.</b> <code>share_links</code> holds the SHA-256 of a 256-bit random token, the project, the workspace, the creator, <code>expires_at</code> (required, default 7 days, at most 30) and <code>revoked_at</code>. A link is never a <code>project_grants</code> row with a null user.</li>
 <li><b>Viewer only.</b> A link cannot grant edit. Editing requires a named person.</li>
 <li><b>Sign-in required.</b> Opening a link with no session sends the user to log in first, so every use has a principal for the decision log and the audit trail, and link-preview bots that fetch URLs pasted in chat get nothing.</li>
+<li><b>Opening shows, confirming redeems.</b> The GET only shows which project the link opens. Pressing the button sends a POST with a CSRF token, and only that creates anything.</li>
 <li><b>Redemption creates a grant with the link’s expiry.</b> The grant records <code>via_link_id</code>. Deleting the link deletes every grant made through it, by the foreign key’s cascade; revoking it sets <code>revoked_at</code> and deletes those grants in the same transaction.</li>
 <li><b>The workspace decides.</b> Admins can disable links for the workspace, which also stops existing ones from being redeemed and expires grants made through them.</li>
 <li><b>The owner sees who used it.</b> Each redemption is an audit event and appears on the link’s page, with a one-click revoke.</li>
@@ -388,10 +389,12 @@ WorkSphere app -> PostgreSQL : INSERT share_links (hash) @ INSERT link || The ap
 WorkSphere app --> Dana’s browser : 201 link, shown once @ 201 link || Dana copies the URL into an email to a Globex colleague. The page shows it once, like an API key.
 Link holder -> WorkSphere app : GET /s/… (signed in) @ GET /s/… || The recipient opens the link while signed in to their own WorkSphere account.
 WorkSphere app -> PostgreSQL : SELECT link by hash @ find link || Look up by hash, then check <code>revoked_at</code>, <code>expires_at</code> and the workspace’s link setting together.
+[ok] WorkSphere app --> Link holder : 200 confirm page @ 200 confirm || “Open The Riverside rebrand as a viewer?” Nothing has changed yet. A GET must never change state, or any page on the web could make a signed-in person redeem a link by sending the browser there.
+[ok] Link holder -> WorkSphere app : POST /s/redeem (token, CSRF token) @ POST redeem || The recipient presses the button. The form sends the link’s token in the body, and the usual checks for a state change apply: the CSRF token and the <code>Origin</code> header.
 [ok] WorkSphere app -> PostgreSQL : INSERT guest + viewer grant @ INSERT grant || A guest membership if needed, and a viewer grant expiring with the link, recording <code>via_link_id</code>. ## Link: valid until 28 Oct; Grants via link: Globex colleague (viewer, until 28 Oct)
 [ok] WorkSphere app --> Link holder : 303 /projects/p_31 {ok} @ 303 to project || The redirect removes the token from the address bar. Dana’s link page now lists this redemption.
 [expired] WorkSphere app --> Link holder : 404 link not valid {ok} @ 404 || Ten days later the same URL fails, with the same answer as a token that never existed. ## Link: expired 28 Oct; Grants via link: expired with the link
-[leaked] WorkSphere app -> PostgreSQL : INSERT viewer grant for Eve {err} @ INSERT grant (Eve) || The colleague forwarded the email. Eve, signed in as <code>eve@mallory.example</code>, opens it. The link is valid, so she gets what any holder gets. ## Link: valid until 28 Oct; Grants via link: colleague, Eve
+[leaked] WorkSphere app -> PostgreSQL : INSERT viewer grant for Eve {err} @ INSERT grant (Eve) || The colleague forwarded the email. Eve, signed in as <code>eve@mallory.example</code>, opens it and confirms. The link is valid, so she gets what any holder gets. ## Link: valid until 28 Oct; Grants via link: colleague, Eve
 [leaked] WorkSphere app --> Link holder : 303 /projects/p_31 {err} @ 303 to project || Eve can read one project, view only. This is the designed behavior of a bearer link, which is why it is bounded.
 [leaked] Dana’s browser -> WorkSphere app : POST …/links/revoke @ revoke link || Dana sees an unknown address in the redemption list and revokes the link.
 [leaked] WorkSphere app -> PostgreSQL : UPDATE link, DELETE grants {ok} @ revoke + cascade || Revoking deletes every grant created through the link. Eve’s next request finds no grant and gets 404. ## Link: revoked; Grants via link: none
@@ -399,10 +402,14 @@ WorkSphere app -> PostgreSQL : SELECT link by hash @ find link || Look up by has
 
 <p>The redemption request, with the headers that keep the token out of places it should not go:</p>
 <pre data-lang="http" data-kind="trace" data-title="Redeeming a sharing link (fictional values)">
-GET /s/EXAMPLE-k3Vq9-share-token-NOT-REAL HTTP/1.1
+POST /s/redeem HTTP/1.1
 Host: app.worksphere.example
 Cookie: __Host-ws_sid=EXAMPLE-colleague-session-NOT-REAL
-Sec-Fetch-Site: none
+Origin: https://app.worksphere.example
+Sec-Fetch-Site: same-origin
+Content-Type: application/x-www-form-urlencoded
+
+token=EXAMPLE-k3Vq9-share-token-NOT-REAL&_csrf=EXAMPLE-csrf-NOT-REAL
 
 HTTP/1.1 303 See Other
 Location: /projects/p_31
@@ -410,7 +417,7 @@ Referrer-Policy: no-referrer
 Cache-Control: no-store
 X-Request-Id: req_9a17c2
 </pre>
-<p>The response redirects at once, so the token does not stay in the address bar or in the next page’s <code>Referer</code>. The access log and the error tracker are configured to replace any path under <code>/s/</code> with <code>/s/[redacted]</code>, because a token in a log is a working link for anyone who can read the log. The link’s expiry is enforced at redemption <em>and</em> on every later request, through the grant’s <code>expires_at</code> in the facts query.</p>
+<p>The confirmation page before it is sent with <code>Referrer-Policy: strict-origin</code> and loads nothing from other sites, because its own address contains the token. That policy never sends the path. <code>no-referrer</code> would hide it too, but browsers then send <code>Origin: null</code> with a form post, and the CSRF check’s <code>Origin</code> fallback would refuse the page’s own form. After the POST the response redirects at once, so the token does not stay in the address bar or in the next page’s <code>Referer</code>. The access log and the error tracker are configured to replace any path under <code>/s/</code> with <code>/s/[redacted]</code>, because a token in a log is a working link for anyone who can read the log. The link’s expiry is enforced at redemption <em>and</em> on every later request, through the grant’s <code>expires_at</code> in the facts query.</p>
 <p>Walk through the attack the scene shows, in the book’s standard form:</p>
 <ol>
 <li><b>Vulnerable assumption.</b> “The people I send the link to are the people who will open it.”</li>

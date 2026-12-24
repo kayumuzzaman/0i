@@ -19,6 +19,8 @@ export interface CachedDeliveryResult {
 }
 
 export class LoreGuardrailPipeline {
+  constructor(readonly allowedImageHosts: string[] = []) {}
+
   scrubPii(_input: string): PiiScrubResult {
     // TODO: Scrub emails, API keys, and SSNs
     return { cleanedText: "", piiCount: 0 };
@@ -31,10 +33,14 @@ export class LoreGuardrailPipeline {
 
   deliverAnswerWithCache(
     _tenantId: string,
+    _accessGroups: string[],
     _query: string,
+    _retrievedChunks: string[],
     _generateAnswer: () => string,
   ): CachedDeliveryResult {
-    // TODO: Enforce injection checks, scrub PII, check cache, hold back unsafe answers
+    // TODO: Scan the query and every retrieved chunk. Cache by tenant, sorted
+    // access groups and normalized query. Scrub PII, and hold back answers with
+    // images from hosts outside allowedImageHosts.
     return {
       delivered: false,
       answer: "Not implemented",

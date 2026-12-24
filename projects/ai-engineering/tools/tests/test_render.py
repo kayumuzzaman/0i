@@ -142,7 +142,7 @@ def test_header_drawer_has_five_books_and_booklinks(ctx):
     assert book_links[0].attrs["href"] == "../index.html"
     assert book_links[0].attrs.get("aria-current") == "page"
     assert [n.text() for n in book_links] == [
-        "0iAI Engineering43 chapters · 8 labs", "0iSystem Design108 chapters",
+        "0iAI Engineering43 chapters · 8 projects", "0iSystem Design108 chapters",
         "0iSQL and NoSQL17 chapters", "0iBehind the Login40 chapters",
         "0iURL to Pixels24 stages",
     ]
@@ -254,7 +254,8 @@ def test_footer_brand_and_tagline(ctx):
     assert [p.text() for p in footer.find_all("p", class_="zi-foot-tagline")] == [
         "Every claim cited, every version stamped."]
     facts = footer.find_all("p", class_="zi-foot-facts")[0]
-    assert "Facts last checked November 2026" in facts.text()
+    newest = max(fact.checked for fact in ctx[2].values())
+    assert f"Facts last checked {newest:%B %Y}" in facts.text()
     assert "© Kayumuzzaman Robin" in facts.text()
     assert "Sources and acknowledgements" in facts.text()
     assert footer.find_all("nav") == [] and footer.find_all("a", class_="zi-totop") == []

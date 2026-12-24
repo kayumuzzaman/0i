@@ -90,6 +90,8 @@ Work down `reference/registration.md` §2–§13 and tick each file as edited:
 
 - [ ] `cd projects/<id> && node build.mjs --strict` — zero problems.
 - [ ] `make site` — all projects build; `check-site: … no broken links or stale URLs`.
+- [ ] `make check-labs` — the book is in `BOOKS` in `scripts/labs.mjs` and every
+      chapter has a lab that passes.
 - [ ] `node scripts/search-check.mjs` — PASS lines for catalog and URLs.
 - [ ] `node scripts/a11y.mjs` (set `ZI_PORT` if busy) — no serious/critical
       violations at 1280 and 390 in both themes.

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import random
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -42,10 +45,24 @@ class BatchScheduler:
         cost_per_token: float = 0.000001,
         max_retries: int = 2,
         batch_tier_discount: float = 0.5,
+        *,
+        sleep: Callable[[float], None] = time.sleep,  # takes seconds
+        random_fn: Callable[[], float] = random.random,
+        base_delay_ms: float = 500,
+        max_delay_ms: float = 30_000,
     ) -> None:
         self.cost_per_token = cost_per_token
         self.max_retries = max_retries
         self.batch_tier_discount = batch_tier_discount
+        self.sleep = sleep
+        self.random_fn = random_fn
+        self.base_delay_ms = base_delay_ms
+        self.max_delay_ms = max_delay_ms
+
+    def _wait(self, retry: int) -> None:
+        """Exponential backoff with full jitter: random up to base * 2**retry, capped."""
+        ceiling = min(self.max_delay_ms, self.base_delay_ms * 2**retry)
+        self.sleep(self.random_fn() * ceiling / 1000)
 
     def process_batch(
         self,
@@ -72,18 +89,18 @@ class BatchScheduler:
             if rec.id in completed_set:
                 continue
 
-            attempts = 0
+            retries = 0
             succeeded = False
-            error_quota = (
-                simulate_errors.get(rec.id, 0) if simulate_errors else 0
-            )
+            error_quota = simulate_errors.get(rec.id, 0) if simulate_errors else 0  # 429s
 
-            while attempts <= self.max_retries:
-                if attempts < error_quota:
-                    attempts += 1
-                else:
+            while True:
+                if retries >= error_quota:
                     succeeded = True
                     break
+                if retries >= self.max_retries:
+                    break
+                self._wait(retries)
+                retries += 1
 
             effective_cost = (
                 rec.tokens * self.cost_per_token * self.batch_tier_discount
@@ -98,7 +115,7 @@ class BatchScheduler:
                         id=rec.id,
                         output=f"Processed: {rec.id}",
                         cost_usd=effective_cost,
-                        retries=attempts,
+                        retries=retries,
                         status="COMPLETED",
                     )
                 )
@@ -107,9 +124,9 @@ class BatchScheduler:
                 results.append(
                     BatchResultItem(
                         id=rec.id,
-                        output=f"Failed after {attempts} attempts",
+                        output=f"Failed after {retries + 1} attempts",
                         cost_usd=0.0,
-                        retries=attempts,
+                        retries=retries,
                         status="FAILED",
                     )
                 )

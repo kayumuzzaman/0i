@@ -13,7 +13,7 @@ export class Retriever {
   constructor(articles: readonly Article[]) {
     this.chunks = articles.flatMap(paragraphChunks);
     this.audience = articles.flatMap((a) => paragraphChunks(a).map(() => a.audience ?? "everyone"));
-    const texts = this.chunks.map((c) => indexedText(c, false));
+    const texts = this.chunks.map((c) => indexedText(c, true));
     this.embedder = new StandInEmbedder(texts);
     this.vectors = texts.map((t) => this.embedder.embed(t));
     this.keywords = new Bm25(texts);
@@ -24,7 +24,7 @@ export class Retriever {
     const q = this.embedder.embed(question);
     const byMeaning = this.vectors.map((v, i) => ({ i, s: dot(v, q) })).filter((x) => allowed(x.i)).sort((a, b) => b.s - a.s).map((x) => x.i);
     const byWords = this.keywords.rank(question).filter(allowed);
-    const candidates = fuse([byMeaning.slice(0, 20), byWords.slice(0, 20)]).slice(0, rerankTop);
+    const candidates = fuse([byMeaning.slice(0, 20), byWords.slice(0, 20)]).slice(0, rerankTop > 0 ? rerankTop : k);
     const order = rerankTop > 0 ? rerank(question, candidates.map((i) => ({ id: i, text: (this.chunks[i] as Chunk).text }))) : candidates;
     return order.slice(0, k).map((i) => this.chunks[i] as Chunk);
   }

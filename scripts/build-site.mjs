@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { buildLabs, readLabs } from './labs.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const CONFIG = JSON.parse(fs.readFileSync(path.join(ROOT, 'scripts', 'site.config.json'), 'utf8'));
@@ -153,7 +154,7 @@ function card(project, labs) {
   // Relative, so the home page works locally and in previews, not only on the live host.
   const { count, label } = chapterInfo(project);
   const sticker = label === 'chapters' && project.slug === 'ai-engineering'
-    ? `${count} ${label} · ${labs} labs`
+    ? `${count} ${label} · ${labs} projects`
     : `${count} ${label}`;
   const icon = BOOK_ICONS[project.slug] || BOOK_ICONS['system-design'];
   const titles = BOOK_TITLES[project.slug] || { short: project.title, full: project.title };
@@ -169,7 +170,8 @@ function card(project, labs) {
 }
 
 // Hero numbers are counted from the same sources as the cards, never invented.
-function heroFacts(labs) {
+function heroFacts() {
+  const labs = readLabs().length;
   const counts = PROJECTS.map(chapterInfo);
   const sum = (label) => counts.filter((info) => info.label === label).reduce((n, info) => n + info.count, 0);
   return [
@@ -198,7 +200,7 @@ function buildHome() {
   const labs = labsCount();
   const cards = PROJECTS.map((project) => card(project, labs)).join('\n');
   const html = template.replace('<!-- PROJECT_CARDS -->', cards)
-    .replace('<!-- HERO_FACTS -->', heroFacts(labs));
+    .replace('<!-- HERO_FACTS -->', heroFacts());
   if (html.includes('<!-- PROJECT_CARDS -->') || html.includes('<!-- HERO_FACTS -->')) {
     throw new Error('home/index.html is missing a build marker');
   }
@@ -216,7 +218,7 @@ function writeRootFiles() {
   fs.writeFileSync(path.join(PUBLIC, '.nojekyll'), '');
   fs.writeFileSync(path.join(PUBLIC, 'robots.txt'), `User-agent: *\nAllow: /\nSitemap: ${BASE}/sitemap.xml\n`);
   const books = PROJECTS.filter((p) => p.kind === 'node-book');
-  const entries = books.map((p) => `  <sitemap><loc>${BASE}/${p.slug}/sitemap.xml</loc></sitemap>`).join('\n');
+  const entries = [...books.map((p) => p.slug), 'labs'].map((slug) => `  <sitemap><loc>${BASE}/${slug}/sitemap.xml</loc></sitemap>`).join('\n');
   fs.writeFileSync(path.join(PUBLIC, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>\n<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries}\n</sitemapindex>\n`);
 }
 
@@ -231,6 +233,11 @@ for (const project of PROJECTS) {
   else buildStatic(project);
 }
 buildHome();
+// Lab pages, the labs index and the lab card on each chapter (labs/<book>/<slug>.lab.md).
+{
+  const built = buildLabs({ PUBLIC, base: BASE });
+  console.log(`Built ${built.labs} labs with ${built.tasks} tasks`);
+}
 writeRootFiles();
 
 // NAV3 search index — after every project is built, before check-site.mjs.

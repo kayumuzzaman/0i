@@ -17,6 +17,27 @@ export interface AgentStep {
   finalAnswer?: string;
 }
 
+/** `observation` stays unset while the call runs, or if its outcome was lost. */
+export interface IdempotencyRecord {
+  payloadHash: string;
+  observation?: string;
+}
+
+/** A Map in the tests; a durable table in a real service. */
+export interface IdempotencyStore {
+  get(key: string): IdempotencyRecord | undefined;
+  set(key: string, record: IdempotencyRecord): unknown;
+}
+
+export class IdempotencyError extends Error {
+  constructor(
+    readonly status: 400 | 409 | 422,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 export class AgentToolLoop {
   public status: "IDLE" | "RUNNING" | "WAITING_APPROVAL" | "FINISHED" = "IDLE";
   public pendingApproval: {
@@ -25,6 +46,8 @@ export class AgentToolLoop {
     args: Record<string, unknown>;
   } | null = null;
   public history: AgentStep[] = [];
+
+  constructor(readonly store: IdempotencyStore = new Map()) {}
 
   registerTool(_tool: ToolSpec): void {
     // TODO: Register tool
@@ -44,9 +67,12 @@ export class AgentToolLoop {
   resolveApproval(
     _callId: string,
     _approved: boolean,
-    _idempotencyKey?: string,
+    _idempotencyKey: string,
   ): AgentStep {
-    // TODO: Resolve pending approval and execute idempotently
+    // TODO: Resolve the approval and run the tool at most once per key. Throw
+    // IdempotencyError: 400 without a key, 422 if the key was used with another
+    // tool or arguments (compare a SHA-256 hash), 409 while the first request is
+    // unfinished. Store the claim before you run the tool.
     return { thought: "" };
   }
 }

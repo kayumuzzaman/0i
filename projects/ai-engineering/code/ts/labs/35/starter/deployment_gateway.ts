@@ -67,6 +67,7 @@ export interface ModelRelease {
   endpoint: string;
   costPerToken: number;
   expectedLatencyMs: number;
+  zeroDataRetention: boolean;
 }
 
 export interface ProviderOutput {

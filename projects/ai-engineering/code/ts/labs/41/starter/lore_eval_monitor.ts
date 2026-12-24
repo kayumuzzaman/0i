@@ -12,6 +12,8 @@ export interface TraceRecord {
   query: string;
   response: string;
   claims: string[];
+  /** The passages a correct answer needs, quoted from the source. */
+  requiredEvidence: string[];
   promptContext: string;
   retrievedDocs: Array<{ id: string; similarity: number; text: string }>;
 }
@@ -56,7 +58,8 @@ export class LoreEvalMonitor {
 
   // Checkpoint 2: Root-Cause Diagnostics
   diagnoseFailure(_trace: TraceRecord): DiagnosticResult {
-    // TODO: Diagnose failure into RETRIEVAL_MISS, CONTEXT_EXCISION, or GENERATION_HALLUCINATION
+    // TODO: Diagnose failure into RETRIEVAL_MISS, CONTEXT_EXCISION, or GENERATION_HALLUCINATION,
+    // by whether the required evidence was retrieved and reached the prompt
     return { rootCause: "RETRIEVAL_MISS", explanation: "Not implemented" };
   }
 

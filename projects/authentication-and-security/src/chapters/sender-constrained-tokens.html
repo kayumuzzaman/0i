@@ -355,6 +355,7 @@ import { createHash } from 'node:crypto';
 
 const MAX_AGE_S = 60;                       // acceptance window for iat
 const FUTURE_S = 5;                         // tolerated client clock lead
+const NONCE_LIFE_S = 180;                   // how long the API accepts a nonce it handed out
 const PUBLIC_ORIGIN = 'https://api.worksphere.example';
 
 export async function checkDpop(req: Req, rawToken: string, token: AccessTokenClaims) {
@@ -379,11 +380,12 @@ export async function checkDpop(req: Req, rawToken: string, token: AccessTokenCl
   if (payload.ath !== ath) throw unauthorized('invalid_dpop_proof', 'ath');                    // ✓ one token
 
   const now = Math.floor(Date.now() / 1000), iat = Number(payload.iat);
-  if (!(iat > now - MAX_AGE_S &amp;&amp; iat &lt; now + FUTURE_S)) throw nonceChallenge(req);          // ✓ skew-tolerant retry
+  const useNonce = payload.nonce !== undefined || requiresNonce(req);
+  const inTime = useNonce ? nonces.isCurrent(payload.nonce) : iat > now - MAX_AGE_S &amp;&amp; iat &lt; now + FUTURE_S;
+  if (!inTime) throw nonceChallenge(req);   // ✓ the retry is judged by the server's nonce, not by the phone's clock
   if (typeof payload.jti !== 'string' || payload.jti.length > 64) throw unauthorized('invalid_dpop_proof', 'jti');
-  if (!jtiCache.addIfAbsent(`${htu.href} ${payload.jti}`, MAX_AGE_S + FUTURE_S))
+  if (!jtiCache.addIfAbsent(`${htu.href} ${payload.jti}`, useNonce ? NONCE_LIFE_S : MAX_AGE_S + FUTURE_S))
     throw unauthorized('invalid_dpop_proof', 'replayed');                                      // ✓ one use, per instance
-  if (requiresNonce(req) &amp;&amp; !nonces.isCurrent(payload.nonce)) throw nonceChallenge(req);
 }
 </pre>
 <p><b>Assumptions.</b> The access token has already been validated as in <x-ref to="jwt-jws-jwe"></x-ref>, and the request arrived with <code>Authorization: DPoP</code> (a DPoP-bound token with the <code>Bearer</code> scheme is rejected before this function runs). <b>Configuration.</b> The public origin is configuration, because behind a load balancer the <code>Host</code> header and scheme the app sees may not be the ones the client signed. <code>nonceChallenge</code> answers 401 with <code>WWW-Authenticate: DPoP error="use_dpop_nonce"</code> and a fresh <code>DPoP-Nonce</code>; <code>nonces</code> issues unpredictable values that encode the server’s time, so a proof carrying a recent one is fresh whatever the phone’s clock says. <b>Left out:</b> <code>normalize</code> (RFC 3986 syntax and scheme normalization), the <code>algs</code> parameter on challenges, metrics per failure reason, and the jti cache’s memory bound. <b>How to test:</b> the replay matrix from the lab, as unit tests: same proof twice, other URL, other method, other key, other token, no <code>ath</code>, <code>typ: JWT</code>, <code>alg: HS256</code>, a <code>jwk</code> with a <code>d</code> member, two <code>DPoP</code> headers, a proof dated 10 minutes ahead, and a bound token sent as <code>Bearer</code>. Each must fail with the expected error.</p>
@@ -407,7 +409,7 @@ id.worksphere.example --> Gateway : 200 certificate-bound token @ 200 access_tok
 [ok] note Billing service : hash of peer cert = cnf.x5t#S256 {ok} || Billing reads the peer certificate from its own TLS stack, hashes it and compares. No chain validation is needed for the binding.
 [ok] Billing service --> Gateway : 200 invoice {ok} @ 200 || Then billing’s own authorization runs: audience, scopes, the user’s role in the workspace.
 [copy] note Search service : finds the token in a debug log {err} || A compromised search service obtains the gateway’s token, but not the gateway’s private key.
-[copy] Search service -> Billing service : mTLS (search’s cert) + token {err} @ own cert + token || It connects with its own valid workload certificate, which the service mesh accepts as a legitimate peer.
+[copy] Search service -> Billing service : mTLS (search’s cert) + token {err} @ own cert + token || It connects with its own valid workload certificate, which billing’s TLS layer accepts as a legitimate peer.
 [copy] note Billing service : peer cert hash ≠ cnf.x5t#S256 {ok} || The connection is genuine. The token belongs to a different certificate.
 [copy] Billing service --> Search service : 401 invalid_token {ok} @ 401 invalid_token || Rejected, as RFC 8705 requires. Without the binding, a valid peer with someone else’s token would have been served.
 [lb] note Billing service : TLS ends at a proxy in front {err} || The proxy forwards the client certificate to billing in a header, which RFC 8705 leaves out of scope.
@@ -454,7 +456,7 @@ id.worksphere.example --> Gateway : 200 certificate-bound token @ 200 access_tok
 </div>
 
 <h2 id="costs">Costs and limits in practice</h2>
-<p><b>Key storage on the device.</b> The protection is only as good as the key’s custody. <span class="claim impl">Implementation-specific</span> On iOS, keys created in the Secure Enclave are P-256 and cannot be exported; on Android, the Keystore can create non-exportable EC P-256 keys, in StrongBox hardware where the device has it (checked October 2026). ES256 is the algorithm both platforms support in hardware, which is why WorkSphere uses it for proofs. Devices without secure hardware fall back to software keys in the platform keystore; the app records which kind it has, and the API can treat the two differently for high-risk routes. A key that is lost (app reinstalled, device reset) means new sign-in, because the refresh token is bound to it.</p>
+<p><b>Key storage on the device.</b> The protection is only as good as the key’s custody. <span class="claim impl">Implementation-specific</span> On iOS, the elliptic-curve keys that the Secure Enclave creates are P-256 and cannot be exported (iOS 26 added post-quantum ML-DSA and ML-KEM keys); on Android, the Keystore can create non-exportable EC P-256 keys, in StrongBox hardware where the device has it (checked December 2026). ES256 is the algorithm both platforms support in hardware, which is why WorkSphere uses it for proofs. Devices without secure hardware fall back to software keys in the platform keystore; the app records which kind it has, and the API can treat the two differently for high-risk routes. A key that is lost (app reinstalled, device reset) means new sign-in, because the refresh token is bound to it.</p>
 <p><b>Per-request signing.</b> One ECDSA signature per request on the phone and one extra verification on the server. In WorkSphere’s load tests the server cost was small next to the token verification it already does; on the phone, hardware-backed signing adds a few milliseconds. Measure on your own devices before deciding.</p>
 <p><b>Clock skew.</b> Handled with the nonce retry above, at the cost of an extra round trip for phones with bad clocks.</p>
 <p><b>Proxies and URL rewriting.</b> Any hop that changes the path or host breaks <code>htu</code> matching. The API compares against its public URL from configuration and normalizes both sides.</p>

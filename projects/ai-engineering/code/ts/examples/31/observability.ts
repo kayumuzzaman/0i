@@ -53,9 +53,9 @@ export function aggregateTrace(spans: Span[]): TraceMetrics {
     }
   }
 
-  // Cost model: $3.00/M prompt, $15.00/M completion
+  // Claude Sonnet 5.5: $2 per million input tokens, $10 per million output
   const estimatedCostUsd =
-    (promptTokens / 1_000_000) * 3.0 + (completionTokens / 1_000_000) * 15.0;
+    (promptTokens / 1_000_000) * 2.0 + (completionTokens / 1_000_000) * 10.0;
 
   return {
     totalDurationMs,
@@ -83,42 +83,20 @@ export interface DiagnosticResult {
   summary: string;
 }
 
+/** Stages are checked in pipeline order: the earliest anomaly is blamed. */
 export function diagnoseTrace(spans: Span[]): DiagnosticResult {
   // Check Stage 2: Retrieval
-  const retrievalSpan = spans.find((s) => s.name.startsWith("rag."));
-  if (retrievalSpan) {
-    if (
-      retrievalSpan.attributes.retrievalHits === 0 ||
-      retrievalSpan.status === "ERROR"
-    ) {
-      return {
-        stage: "STAGE_2_RETRIEVAL",
-        culpritSpanId: retrievalSpan.spanId,
-        summary:
-          "Zero documents returned from vector search or retrieval index error.",
-      };
-    }
-  }
-
-  // Check Stage 5: Tool Execution
-  const toolSpan = spans.find((s) => s.name.startsWith("execute_tool"));
-  if (toolSpan && toolSpan.status === "ERROR") {
-    return {
-      stage: "STAGE_5_TOOL_EXECUTION",
-      culpritSpanId: toolSpan.spanId,
-      summary: `Tool '${toolSpan.attributes.toolName || "unknown"}' failed execution: ${toolSpan.attributes.errorType || "unhandled error"}.`,
-    };
-  }
-
-  // Check Stage 4: Model Inference
-  const llmErrorSpan = spans.find(
-    (s) => s.name.startsWith("chat ") && s.status === "ERROR",
+  const retrievalSpan = spans.find(
+    (s) =>
+      s.name.startsWith("rag.") &&
+      (s.attributes.retrievalHits === 0 || s.status === "ERROR"),
   );
-  if (llmErrorSpan) {
+  if (retrievalSpan) {
     return {
-      stage: "STAGE_4_MODEL_INFERENCE",
-      culpritSpanId: llmErrorSpan.spanId,
-      summary: `Model generation failed: ${llmErrorSpan.attributes.errorType || "inference exception"}.`,
+      stage: "STAGE_2_RETRIEVAL",
+      culpritSpanId: retrievalSpan.spanId,
+      summary:
+        "Zero documents returned from vector search or retrieval index error.",
     };
   }
 
@@ -135,6 +113,30 @@ export function diagnoseTrace(spans: Span[]): DiagnosticResult {
       stage: "STAGE_3_PROMPT_CONTEXT",
       culpritSpanId: null,
       summary: `Excessive token budget consumption (${totalTokens} tokens) indicating context thrashing or loop.`,
+    };
+  }
+
+  // Check Stage 4: Model Inference
+  const llmErrorSpan = spans.find(
+    (s) => s.name.startsWith("chat ") && s.status === "ERROR",
+  );
+  if (llmErrorSpan) {
+    return {
+      stage: "STAGE_4_MODEL_INFERENCE",
+      culpritSpanId: llmErrorSpan.spanId,
+      summary: `Model generation failed: ${llmErrorSpan.attributes.errorType || "inference exception"}.`,
+    };
+  }
+
+  // Check Stage 5: Tool Execution
+  const toolSpan = spans.find(
+    (s) => s.name.startsWith("execute_tool") && s.status === "ERROR",
+  );
+  if (toolSpan) {
+    return {
+      stage: "STAGE_5_TOOL_EXECUTION",
+      culpritSpanId: toolSpan.spanId,
+      summary: `Tool '${toolSpan.attributes.toolName || "unknown"}' failed execution: ${toolSpan.attributes.errorType || "unhandled error"}.`,
     };
   }
 

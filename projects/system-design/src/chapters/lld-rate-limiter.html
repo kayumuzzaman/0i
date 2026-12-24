@@ -181,7 +181,7 @@ export const tokenBucket = (limit: number, windowMs: number): Algorithm<{ credit
   },
 });
 </pre>
-<p>The bucket counts in integers. A natural version would add <code>limit ÷ windowMs</code> tokens for every millisecond, which for 3 a second is 0.003 recurring, and fractions that cannot be stored exactly accumulate small errors over millions of updates. Here one token is worth <code>windowMs</code> units of credit, and <code>limit</code> units arrive each millisecond, so every quantity is a whole number. The refusal also says how long to wait: the missing credit divided by the rate at which it returns, rounded up.</p>
+<p>The bucket counts in integers. A natural version would add <code>limit ÷ windowMs</code> tokens for every millisecond, which for 3 a second is 0.003, and binary floating point cannot store such fractions exactly, so small errors accumulate over millions of updates. Here one token is worth <code>windowMs</code> units of credit, and <code>limit</code> units arrive each millisecond, so every quantity is a whole number. The refusal also says how long to wait: the missing credit divided by the rate at which it returns, rounded up.</p>
 <p>The second algorithm is the leaky bucket in its form as a meter, known as the <dfn>generic cell rate algorithm</dfn>, or GCRA. It comes from Asynchronous Transfer Mode (ATM) networks, where it policed the rate of fixed-size cells, and is specified in ITU-T Recommendation I.371. It stores a single number: the time at which the client’s bucket would next be empty if nothing more arrived. Each request pushes that time later by one interval, and a request is allowed if the result is no more than one window ahead of now.</p>
 <pre data-lang="ts" data-title="GCRA: one number for each client">
 // GCRA, the leaky bucket as a meter. It stores one number: the time at which the bucket would next be empty.
@@ -198,7 +198,7 @@ export const gcra = (limit: number, windowMs: number): Algorithm<{ emptyAt: numb
   };
 };
 </pre>
-<p>Written this way, it is the token bucket in disguise. The distance from now to <code>emptyAt</code> is the credit the bucket has used, measured in time instead of tokens. The test confirms it: on three runs of 50,000 requests at random intervals, with limits of 10 a second, 100 a minute and 5 a second, the two returned identical decisions, including the remaining count and the time to wait. GCRA is worth knowing because it stores one number instead of two, which matters when millions of states sit in a shared store.</p>
+<p>Written this way, it is the token bucket in disguise. The distance from now to <code>emptyAt</code> is the credit the bucket has used, measured in time instead of tokens. The test confirms it: on three runs of 50,000 requests at random intervals, with limits of 10 a second, 100 a minute and 5 a second, the two returned identical decisions, including the remaining count and the time to wait. All three limits give a whole number of milliseconds for each request. When <code>windowMs / limit</code> is not whole, floating-point rounding in this listing can refuse the last request of a full burst: at 7 a second, with the time taken from today’s clock, it can allow 6. Counting in a smaller unit, as the bucket does, avoids this. GCRA is worth knowing because it stores one number instead of two, which matters when millions of states sit in a shared store.</p>
 <p>The other three follow the same interface, and are as described in <x-ref to="resilience-patterns#fixed-window"></x-ref> and the sections after it. The state of each is one line of the class diagram: a window start and a count, a list of times, or a window start and two counts.</p>
 
 <h3 id="compared">Five algorithms, one stream of requests</h3>
@@ -626,11 +626,12 @@ export const ruleFor = (rules: readonly Rule[], request: Request): Rule => {
 
 // The decision, in the form of the IETF draft's header fields, and Retry-After when refused.
 export function headersFor(decision: Decision, policy: string, limit: number, windowS: number, resetS: number): Record<string, string> {
+  const wait = decision.allowed ? resetS : Math.ceil(decision.retryAfterMs / 1000);
   const headers: Record<string, string> = {
     "RateLimit-Policy": `"${policy}";q=${limit};w=${windowS}`,
-    "RateLimit": `"${policy}";r=${decision.remaining};t=${resetS}`,
+    "RateLimit": `"${policy}";a=${decision.remaining};w=${wait}`,
   };
-  if (!decision.allowed) headers["Retry-After"] = String(Math.ceil(decision.retryAfterMs / 1000));
+  if (!decision.allowed) headers["Retry-After"] = String(wait);
   return headers;
 }
 
@@ -652,9 +653,9 @@ export function rateLimited(
 <ul>
   <li><b>The key belongs to the rule.</b> The same user has separate allowances for uploads and for everything else, because the keys differ. Login is counted by IP address.</li>
   <li><b>The list ends with a rule that matches everything.</b> Without it a new route would have no limit at all, silently. <code>ruleFor</code> throws if nothing matches, so that the mistake shows up in the first test that touches the route.</li>
-  <li><b>The handler runs only when the request is allowed.</b> In the test, seven login attempts in the same instant got 200 five times and then 429 twice, and the handler ran five times. The refusal carried <code>Retry-After: 12</code>, since a limit of 5 a minute returns one token every 12 seconds, and <code>RateLimit: "login";r=0;t=60</code>: nothing left, and all five back in a minute. At 12 seconds the next attempt succeeded. An attempt from another address was allowed throughout.</li>
+  <li><b>The handler runs only when the request is allowed.</b> In the test, seven login attempts in the same instant got 200 five times and then 429 twice, and the handler ran five times. The refusal carried <code>Retry-After: 12</code>, since a limit of 5 a minute returns one token every 12 seconds, and <code>RateLimit: "login";a=0;w=12</code>: nothing available for the next 12 seconds. At 12 seconds the next attempt succeeded. An attempt from another address was allowed throughout.</li>
 </ul>
-<p>The header fields follow the IETF draft “RateLimit header fields for HTTP”, version 11 of May 2026, still a draft. <code>RateLimit-Policy</code> describes the limit: a quota <code>q</code> in a window of <code>w</code> seconds. <code>RateLimit</code> reports the current position: <code>r</code> remaining, and <code>t</code> seconds until the quota is restored. That second number is why <code>Decision</code> carries <code>resetMs</code> as well as <code>retryAfterMs</code>: the wait for one more request and the wait for the whole allowance are different questions. Status 429 itself is defined in RFC 6585. The rate limiting module of NGINX answers 503 by default unless <code>limit_req_status</code> is set, telling clients the server is unavailable rather than that they should slow down.</p>
+<p>The header fields follow the IETF draft “RateLimit header fields for HTTP”, version 12 of November 2026, still a draft. <code>RateLimit-Policy</code> describes the limit: a quota <code>q</code> in a window of <code>w</code> seconds. <code>RateLimit</code> reports the current position: <code>a</code>, the requests available now, and <code>w</code>, the seconds over which that figure holds. Until version 11 the two were called <code>r</code> and <code>t</code>, and servers written before the change still send those names. For an allowed request the limiter reports the time until the whole allowance is back. A bucket keeps refilling meanwhile, so a client that spends no more than <code>a</code> in that time stays well inside the limit. For a refused one it reports the time until one more request will pass, because the draft says that <code>Retry-After</code> should not point earlier than the end of that window. That is why <code>Decision</code> carries <code>resetMs</code> as well as <code>retryAfterMs</code>: the wait for one more request and the wait for the whole allowance are different questions. Status 429 itself is defined in RFC 6585. The rate limiting module of NGINX answers 503 by default unless <code>limit_req_status</code> is set, telling clients the server is unavailable rather than that they should slow down.</p>
 <div class="note production"><p><span class="label">In production.</span> When several limits apply, the draft allows a server to report only the one closest to running out. That is what <code>allOf</code> does when every limit allows: it returns the decision of the limit with the fewest requests remaining.</p></div>
 
 <h2 id="concurrency">Concurrency</h2>
@@ -771,7 +772,7 @@ export function atomicAcquire<S>(store: StateStore<S>, algorithm: Algorithm<S>, 
   <li><code>allOf</code> asks the upload limiter whether it would allow the request now. It finds Ana’s state, or starts a full bucket, and the algorithm returns “allowed, 7 remaining” and the next state. Nothing is stored.</li>
   <li>It asks the service limiter the same question for the key <code>all</code>. Allowed.</li>
   <li>Both agreed, so both commit their new states.</li>
-  <li>The handler runs, and its response leaves with <code>RateLimit-Policy: "upload";q=20;w=60</code> and <code>RateLimit: "upload";r=7;t=39</code>: seven more uploads now, and the full twenty after 39 seconds, since thirteen tokens are out and one returns every three seconds.</li>
+  <li>The handler runs, and its response leaves with <code>RateLimit-Policy: "upload";q=20;w=60</code> and <code>RateLimit: "upload";a=7;w=39</code>: seven more uploads now, and the full twenty after 39 seconds, since thirteen tokens are out and one returns every three seconds.</li>
   <li>Had either limit refused, nothing would have been stored, the handler would not have run, and the answer would have been 429 with <code>Retry-After</code> set from the longer of the waits.</li>
 </ol>
 
@@ -845,7 +846,7 @@ export function atomicAcquire<S>(store: StateStore<S>, algorithm: Algorithm<S>, 
 <ol>
   <li>Brandur Leach, <a href="https://brandur.org/rate-limiting">Rate Limiting, Cells, and GCRA</a>, 18 September 2015. GCRA and its theoretical arrival time, applied to an API.</li>
   <li><a href="https://en.wikipedia.org/wiki/Generic_cell_rate_algorithm">Generic cell rate algorithm</a>, Wikipedia. Origins in ATM networks, ITU-T I.371, and the two equivalent descriptions.</li>
-  <li>Roberto Polli, Alejandro Martinez Ruiz and Darrel Miller, <a href="https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/">RateLimit header fields for HTTP</a>, Internet-Draft version 11, IETF, 23 May 2026.</li>
+  <li>Roberto Polli, Alejandro Martinez Ruiz and Darrel Miller, <a href="https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/">RateLimit header fields for HTTP</a>, Internet-Draft version 12, IETF, 20 November 2026.</li>
   <li>M. Nottingham and R. Fielding, <a href="https://www.rfc-editor.org/rfc/rfc6585">RFC 6585: Additional HTTP Status Codes</a>, April 2012. Status 429.</li>
   <li>NGINX, <a href="https://nginx.org/en/docs/http/ngx_http_limit_req_module.html">Module ngx_http_limit_req_module</a>. A leaky bucket with <code>burst</code> and <code>nodelay</code>, and 503 as the default status.</li>
   <li>Go, <a href="https://pkg.go.dev/golang.org/x/time/rate">package golang.org/x/time/rate</a>. A token bucket with <code>Allow</code>, <code>Reserve</code> and <code>Wait</code>.</li>

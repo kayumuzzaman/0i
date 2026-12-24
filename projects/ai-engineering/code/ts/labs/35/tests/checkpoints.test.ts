@@ -9,12 +9,14 @@ const baseline: LabModule.ModelRelease = {
   endpoint: "https://api.example.test/v1",
   costPerToken: 0.000005,
   expectedLatencyMs: 400,
+  zeroDataRetention: true,
 };
 const candidate: LabModule.ModelRelease = {
   version: "v1.1.0-rc1",
   endpoint: "https://api.example.test/v2-preview",
   costPerToken: 0.000004,
   expectedLatencyMs: 320,
+  zeroDataRetention: true,
 };
 
 function manager(): LabModule.TenantPolicyManager {
@@ -217,5 +219,33 @@ describe("Lab 35: multi-tenant deployment gateway & canary rollouts", () => {
     const res = gateway.route(request("u", "Hello"));
     expect(res.status).toBe("ERROR_UPSTREAM");
     expect(res.response).not.toContain("Success");
+  });
+
+  it("Checkpoint 1: a ZDR tenant never reaches a release without it", () => {
+    const mgr = new labMod.TenantPolicyManager();
+    mgr.registerTenant({
+      tenantId: "tenant-saas",
+      monthlyTokenQuota: 100_000,
+      tokensConsumed: 0,
+      totalCostUsd: 0,
+      allowedRegions: ["us-east-1"],
+      zeroDataRetention: true,
+    });
+    const provider = new labMod.ScriptedReleaseProvider({
+      Hello: output("CANDIDATE hello"),
+    });
+    const retaining = { ...candidate, zeroDataRetention: false };
+    const gateway = new labMod.DeploymentGateway(
+      baseline,
+      retaining,
+      mgr,
+      config(100),
+      { [retaining.version]: provider },
+    );
+    const res = gateway.route(request("u1", "Hello"));
+    expect(res.status).toBe("REJECTED_COMPLIANCE");
+    expect(res.response).toContain("zero data retention");
+    expect(provider.calls).toBe(0);
+    expect(mgr.getTenant("tenant-saas")?.tokensConsumed).toBe(0);
   });
 });

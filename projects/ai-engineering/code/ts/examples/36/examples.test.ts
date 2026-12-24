@@ -95,6 +95,27 @@ describe("Chapter 36 Example: Building AI Products & Human Handover", () => {
     expect(normal.needsHandoff).toBe(false);
   });
 
+  it("needs a request for a person, not a bare word", () => {
+    const suite = new ProductScopingSuite();
+    const asks = (message: string) =>
+      suite.evaluateTurnHandoff("s", "u", message, 0.95, "draft").needsHandoff;
+    for (const message of [
+      "Can I talk to a person?",
+      "I want to speak to an agent",
+      "agent, please",
+    ]) {
+      expect(asks(message), message).toBe(true);
+    }
+    for (const message of [
+      "The agent crashed again",
+      "Our user agent string is wrong",
+      "Is this agentic workflow safe?",
+      "How many people attend in person?",
+    ]) {
+      expect(asks(message), message).toBe(false);
+    }
+  });
+
   it("produces deterministic output matching snapshot", () => {
     const output = runDemo();
     expect(output).toContain(

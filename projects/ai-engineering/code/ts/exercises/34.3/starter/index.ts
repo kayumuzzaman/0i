@@ -23,19 +23,29 @@ export interface BatchCheckpoint {
   tokensProcessed: number;
 }
 
+export interface Backoff {
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+}
+
 export class BatchScheduler {
   constructor(
     public readonly costPerToken: number = 0.000001,
     public readonly maxRetries: number = 2,
     public readonly batchTierDiscount: number = 0.5,
+    readonly backoff: Backoff = {},
   ) {}
 
-  processBatch(
+  async processBatch(
     _records: BulkRecord[],
     _simulateErrors?: Record<string, number>,
     _existingCheckpoint?: BatchCheckpoint,
-  ): { results: BatchResultItem[]; checkpoint: BatchCheckpoint } {
-    // TODO: Process records with retries, skip completed records from checkpoint, track cost
+  ): Promise<{ results: BatchResultItem[]; checkpoint: BatchCheckpoint }> {
+    // TODO: Process records with retries, skip completed records from checkpoint,
+    // track cost. Before retry n (from 0) await
+    // sleep(random() * min(maxDelayMs, baseDelayMs * 2 ** n)).
     return {
       results: [],
       checkpoint: {

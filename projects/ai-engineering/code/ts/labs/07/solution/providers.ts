@@ -344,6 +344,8 @@ export function openaiTranslator(model: string, dropped: string[]): Translator {
           usage.outputTokens = r.usage.output_tokens;
           usage.cacheReadTokens =
             r.usage.input_tokens_details?.cached_tokens ?? 0;
+          usage.cacheWriteTokens =
+            r.usage.input_tokens_details?.cache_write_tokens ?? 0;
         }
       } else if (data.type === "error") {
         // Responses stream errors carry code and message at the top level.

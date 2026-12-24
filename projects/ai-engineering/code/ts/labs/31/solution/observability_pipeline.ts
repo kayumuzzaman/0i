@@ -79,9 +79,9 @@ export class ObservabilityPipeline {
     }
 
     const totalTokens = promptTokens + completionTokens;
-    // Cost: $3.00/M prompt, $15.00/M completion
+    // Claude Sonnet 5.5: $2 per million input tokens, $10 per million output
     const cost =
-      (promptTokens / 1_000_000) * 3.0 + (completionTokens / 1_000_000) * 15.0;
+      (promptTokens / 1_000_000) * 2.0 + (completionTokens / 1_000_000) * 10.0;
 
     return {
       traceId,
@@ -97,61 +97,23 @@ export class ObservabilityPipeline {
 
   /**
    * Checkpoint 2: 7-Stage Root-Cause Analyzer.
+   * Stages are checked in pipeline order: the earliest anomaly is blamed.
    */
   diagnoseRootCause(spans: OpenTelemetrySpan[]): RootCauseDiagnosis {
-    // Stage 7: Guardrail / Egress Policy check
-    const guardrailSpan = spans.find((s) => s.name.startsWith("guardrail."));
-    if (guardrailSpan && guardrailSpan.status === "ERROR") {
-      return {
-        stage: "STAGE_7_GUARDRAIL_EGRESS",
-        culpritSpanId: guardrailSpan.spanId,
-        summary:
-          "Egress guardrail policy violation or sensitive data leakage blocked.",
-        remediationAdvice:
-          "Inspect filtered output for PII or prohibited instruction patterns.",
-      };
-    }
-
-    // Stage 6: Tool Output Ingestion
-    const toolOutputSpan = spans.find((s) =>
-      s.name.startsWith("tool.parse_output"),
+    // Stage 2: Retrieval
+    const ragSpan = spans.find(
+      (s) =>
+        s.name.startsWith("rag.") &&
+        (s.status === "ERROR" ||
+          Number(s.attributes["retrieval.hit_count"] ?? -1) === 0),
     );
-    if (toolOutputSpan && toolOutputSpan.status === "ERROR") {
+    if (ragSpan) {
       return {
-        stage: "STAGE_6_TOOL_OUTPUT",
-        culpritSpanId: toolOutputSpan.spanId,
-        summary:
-          "Agent failed to parse or deserialize tool output observation.",
+        stage: "STAGE_2_RETRIEVAL",
+        culpritSpanId: ragSpan.spanId,
+        summary: "Vector retrieval returned zero documents or query failed.",
         remediationAdvice:
-          "Verify downstream API JSON contract and truncation limits.",
-      };
-    }
-
-    // Stage 5: Tool Execution
-    const toolExecSpan = spans.find((s) => s.name.startsWith("execute_tool"));
-    if (toolExecSpan && toolExecSpan.status === "ERROR") {
-      const err = String(
-        toolExecSpan.attributes["error.type"] || "ExecutionError",
-      );
-      return {
-        stage: "STAGE_5_TOOL_EXECUTION",
-        culpritSpanId: toolExecSpan.spanId,
-        summary: `Tool execution failed: ${err}.`,
-        remediationAdvice:
-          "Check external system network timeouts, credentials, and error status.",
-      };
-    }
-
-    // Stage 4: Model Inference
-    const llmSpan = spans.find((s) => s.name.startsWith("chat "));
-    if (llmSpan && llmSpan.status === "ERROR") {
-      const err = String(llmSpan.attributes["error.type"] || "InferenceError");
-      return {
-        stage: "STAGE_4_MODEL_INFERENCE",
-        culpritSpanId: llmSpan.spanId,
-        summary: `Model generation failed: ${err}.`,
-        remediationAdvice:
-          "Check provider rate limits, API quotas, or structured decoding grammars.",
+          "Review similarity search thresholds, query expansion, and collection health.",
       };
     }
 
@@ -173,19 +135,66 @@ export class ObservabilityPipeline {
       };
     }
 
-    // Stage 2: Retrieval
-    const ragSpan = spans.find((s) => s.name.startsWith("rag."));
-    if (ragSpan) {
-      const hits = Number(ragSpan.attributes["retrieval.hit_count"] ?? -1);
-      if (hits === 0 || ragSpan.status === "ERROR") {
-        return {
-          stage: "STAGE_2_RETRIEVAL",
-          culpritSpanId: ragSpan.spanId,
-          summary: "Vector retrieval returned zero documents or query failed.",
-          remediationAdvice:
-            "Review similarity search thresholds, query expansion, and collection health.",
-        };
-      }
+    // Stage 4: Model Inference
+    const llmSpan = spans.find(
+      (s) => s.name.startsWith("chat ") && s.status === "ERROR",
+    );
+    if (llmSpan) {
+      const err = String(llmSpan.attributes["error.type"] || "InferenceError");
+      return {
+        stage: "STAGE_4_MODEL_INFERENCE",
+        culpritSpanId: llmSpan.spanId,
+        summary: `Model generation failed: ${err}.`,
+        remediationAdvice:
+          "Check provider rate limits, API quotas, or structured decoding grammars.",
+      };
+    }
+
+    // Stage 5: Tool Execution
+    const toolExecSpan = spans.find(
+      (s) => s.name.startsWith("execute_tool") && s.status === "ERROR",
+    );
+    if (toolExecSpan) {
+      const err = String(
+        toolExecSpan.attributes["error.type"] || "ExecutionError",
+      );
+      return {
+        stage: "STAGE_5_TOOL_EXECUTION",
+        culpritSpanId: toolExecSpan.spanId,
+        summary: `Tool execution failed: ${err}.`,
+        remediationAdvice:
+          "Check external system network timeouts, credentials, and error status.",
+      };
+    }
+
+    // Stage 6: Tool Output Ingestion
+    const toolOutputSpan = spans.find(
+      (s) => s.name.startsWith("tool.parse_output") && s.status === "ERROR",
+    );
+    if (toolOutputSpan) {
+      return {
+        stage: "STAGE_6_TOOL_OUTPUT",
+        culpritSpanId: toolOutputSpan.spanId,
+        summary:
+          "Agent failed to parse or deserialize tool output observation.",
+        remediationAdvice:
+          "Verify downstream API JSON contract and truncation limits.",
+      };
+    }
+
+    // Stage 7: Guardrail / Egress Policy check
+    const guardrailSpan = spans.find(
+      (s) => s.name.startsWith("guardrail.") && s.status === "ERROR",
+    );
+    if (guardrailSpan) {
+      return {
+        stage: "STAGE_7_GUARDRAIL_EGRESS",
+        culpritSpanId: guardrailSpan.spanId,
+        summary:
+          "Egress guardrail policy violation or sensitive data leakage blocked.",
+        remediationAdvice:
+          "Inspect filtered output for PII or prohibited instruction patterns.",
+      };
     }
 
     return {

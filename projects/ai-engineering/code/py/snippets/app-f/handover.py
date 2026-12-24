@@ -4,6 +4,7 @@ The region below is the snippet shown in the book.
 """
 
 # region handover
+import re
 from collections.abc import Sequence
 from typing import Literal, TypedDict
 
@@ -19,11 +20,21 @@ class Decision(TypedDict, total=False):
     reason: Literal["user_requested", "low_confidence", "frustration"]
 
 
-HUMAN_WORDS: tuple[str, ...] = ("human", "agent", "representative", "operator")
+# Match a request for a person. "agent" alone also appears in "user agent".
+HUMAN_REQUEST = re.compile(
+    r"\b(talk|speak|chat) (to|with) ((a|an|the) )?((real|live|human) )?"
+    r"(human|person|agent|representative|operator|someone)\b"
+    r"|\b(transfer|connect) me to ((a|an) )?((real|live|human) )?"
+    r"(human|person|agent|representative|operator)\b"
+    r"|\b(want|need) (a )?((real|live) )?(human|person|representative|operator)\b"
+    r"|\b(real|live) (person|human)\b|\b(human|live) agent\b"
+    r"|^\W*(human|agent|representative|operator)(,? please)?\W*$",
+    re.IGNORECASE,
+)
 
 
 def handover(history: Sequence[Turn], current: Turn, threshold: float = 0.65) -> Decision:
-    if any(word in current["user_query"].lower() for word in HUMAN_WORDS):
+    if HUMAN_REQUEST.search(current["user_query"]):
         return {"escalate": True, "reason": "user_requested"}
     if current["frustrated"]:
         return {"escalate": True, "reason": "frustration"}

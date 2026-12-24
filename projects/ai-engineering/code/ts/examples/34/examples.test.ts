@@ -1,11 +1,11 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   AdaptiveModelRouter,
   CircuitBreaker,
   ExactPromptCache,
-  type ModelTier,
+  runDemo,
 } from "./cost_reliability.ts";
 
 describe("Chapter 34 examples (TypeScript track)", () => {
@@ -15,51 +15,42 @@ describe("Chapter 34 examples (TypeScript track)", () => {
       "utf-8",
     ).trim();
 
-    const cache = new ExactPromptCache(10_000);
-    const primary: ModelTier = {
-      name: "claude-3-5-sonnet",
-      inputCostPer1M: 3.0,
-      outputCostPer1M: 15.0,
-      averageLatencyMs: 650,
-    };
-    const fallback: ModelTier = {
-      name: "claude-3-5-haiku",
-      inputCostPer1M: 0.25,
-      outputCostPer1M: 1.25,
-      averageLatencyMs: 220,
-    };
-    const router = new AdaptiveModelRouter(primary, fallback, cache);
-
     const logs: string[] = [];
-    logs.push("=== Chapter 34: Cost, Latency and Reliability Gateway ===");
-    const r1 = router.route("Explain token bucket rate limiting", false, 1000);
-    logs.push(
-      `Req 1: ${r1.servedBy} | Cache: ${r1.fromCache} | Latency: ${r1.latencyMs}ms | Cost: $${r1.costUsd.toFixed(6)}`,
-    );
-    const r2 = router.route("Explain token bucket rate limiting", false, 1100);
-    logs.push(
-      `Req 2: ${r2.servedBy} | Cache: ${r2.fromCache} | Latency: ${r2.latencyMs}ms | Cost: $${r2.costUsd.toFixed(6)}`,
-    );
-    const r3 = router.route("Analyze database migration deadlock", true, 1200);
-    logs.push(
-      `Req 3 (Primary Err 1): ${r3.servedBy} | Circuit: ${router.primaryBreaker.state}`,
-    );
-    const r4 = router.route("Analyze memory leak in Node.js", true, 1300);
-    logs.push(
-      `Req 4 (Primary Err 2): ${r4.servedBy} | Circuit: ${router.primaryBreaker.state}`,
-    );
-    const r5 = router.route("Summarize release notes", false, 1400);
-    logs.push(
-      `Req 5 (Circuit Open): ${r5.servedBy} | Latency: ${r5.latencyMs}ms | Circuit: ${router.primaryBreaker.state}`,
-    );
-    const r6 = router.route("Generate SQL schema for billing", false, 2500);
-    logs.push(
-      `Req 6 (Probe Recovery): ${r6.servedBy} | Circuit: ${router.primaryBreaker.state}`,
-    );
-    logs.push(`Cache Stats: ${cache.hits} hits, ${cache.misses} misses`);
-    logs.push("=== End Gateway Run ===");
+    const spy = vi
+      .spyOn(console, "log")
+      .mockImplementation((line: string) => void logs.push(line));
+    runDemo();
+    spy.mockRestore();
 
     expect(logs.join("\n").trim()).toBe(recorded);
+  });
+
+  const sonnet = {
+    name: "claude-sonnet-5-5",
+    inputCostPer1M: 2.0,
+    outputCostPer1M: 10.0,
+    averageLatencyMs: 650,
+  };
+
+  it("prices an estimate of tokens (characters / 4), not characters", () => {
+    const router = new AdaptiveModelRouter(
+      sonnet,
+      sonnet,
+      new ExactPromptCache(),
+    );
+    const res = router.route("x".repeat(400), "t1", []);
+    // 100 input and 80 output tokens at $2 and $10 per million.
+    expect(res.costUsd).toBeCloseTo(0.001, 9);
+  });
+
+  it("keys the cache on tenant, access scope and the whole prompt", () => {
+    const cache = new ExactPromptCache(500);
+    cache.set("az", "t1", ["hr", "staff"], "answer", 10, 0.001, 0);
+    expect(cache.get("az", "t1", ["staff", "hr"], 1)?.response).toBe("answer");
+    expect(cache.get("az", "t1", ["staff"], 1)).toBeNull();
+    expect(cache.get("az", "t2", ["hr", "staff"], 1)).toBeNull();
+    // "az" and "b[" collide in a 32-bit multiply-by-31 hash.
+    expect(cache.get("b[", "t1", ["hr", "staff"], 1)).toBeNull();
   });
 
   it("handles circuit breaker state transitions correctly", () => {
@@ -80,8 +71,8 @@ describe("Chapter 34 examples (TypeScript track)", () => {
 
   it("expires cache entries after TTL", () => {
     const cache = new ExactPromptCache(500);
-    cache.set("query1", "ans1", 100, 0.001, 1000);
-    expect(cache.get("query1", 1200)?.response).toBe("ans1");
-    expect(cache.get("query1", 1600)).toBeNull();
+    cache.set("query1", "t1", [], "ans1", 100, 0.001, 1000);
+    expect(cache.get("query1", "t1", [], 1200)?.response).toBe("ans1");
+    expect(cache.get("query1", "t1", [], 1600)).toBeNull();
   });
 });

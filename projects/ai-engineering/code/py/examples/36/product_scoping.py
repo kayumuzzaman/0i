@@ -55,6 +55,26 @@ class TurnHandoffResult:
     envelope: HandoffEnvelope | None = None
 
 
+# A request for a person is a phrase. A bare "agent" also matches "user agent".
+_PERSON = (
+    r"(?:(?:a|an|the|your) )?(?:(?:real|live|actual|human) )?"
+    r"(?:human|person|agent|representative|operator|someone|somebody)\b"
+)
+_HUMAN_REQUEST = re.compile(
+    "|".join(
+        (
+            rf"\b(?:talk|speak|chat)(?:ing)? (?:to|with) {_PERSON}",
+            rf"\b(?:transfer|connect|escalate|put) me (?:to|with|through to) {_PERSON}",
+            r"\bget me (?:a|an) (?:(?:real|live|actual) )?(?:human|person|agent|representative|operator)\b",
+            r"\b(?:want|need) (?:a |an )?(?:(?:real|live|actual) )?(?:human|person|representative|operator)\b",
+            r"\b(?:real|live|actual) (?:person|human)\b|\b(?:human|live) agent\b",
+            r"^\W*(?:human|agent|representative|operator)(?:,? please)?\W*$",
+        )
+    ),
+    re.IGNORECASE,
+)
+
+
 class ProductScopingSuite:
     def calculate_economics(
         self,
@@ -125,7 +145,7 @@ class ProductScopingSuite:
         confidence_threshold: float = 0.75,
     ) -> TurnHandoffResult:
         is_explicit_request = bool(
-            re.search(r"\b(human|agent|operator|representative|person|talk to someone)\b", user_message, re.IGNORECASE)
+            _HUMAN_REQUEST.search(user_message)
         )
 
         if is_explicit_request:

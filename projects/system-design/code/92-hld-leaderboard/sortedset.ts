@@ -72,7 +72,7 @@ export class SortedSet {
     }
     return undefined;
   }
-  // ZREVRANGE start stop: members from the top, both ends included.
+  // ZRANGE start stop REV: members from the top, both ends included.
   revRange(start: number, stop: number): { member: string; score: number }[] {
     const last = Math.min(stop, this.count - 1);
     if (start > last) return [];

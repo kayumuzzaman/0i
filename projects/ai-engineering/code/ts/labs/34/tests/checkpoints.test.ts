@@ -19,17 +19,21 @@ describe("Lab 34: Resilience gateway, caching and circuit breakers", () => {
     const cache = new labMod.PromptCache(1000);
     cache.set(
       "What is semantic caching?",
+      "t1",
+      ["eng"],
       "embeddings answer",
       150,
       0.00001,
       100,
     );
-    const hit = cache.get("What is semantic caching?", 500);
+    const hit = cache.get("What is semantic caching?", "t1", ["eng"], 500);
     expect(hit?.response).toBe("embeddings answer");
     expect(cache.hits).toBe(1);
     expect(cache.totalTokensSaved).toBe(150);
     expect(cache.totalCostSavedUsd).toBeCloseTo(0.0015);
-    expect(cache.get("What is semantic caching?", 1200)).toBeNull();
+    expect(
+      cache.get("What is semantic caching?", "t1", ["eng"], 1200),
+    ).toBeNull();
     expect(cache.misses).toBe(1);
   });
 
@@ -92,6 +96,8 @@ describe("Lab 34: Resilience gateway, caching and circuit breakers", () => {
     const requests = prompts.map((prompt, i) => ({
       id: String(i + 1),
       prompt,
+      tenantId: "t1",
+      accessGroups: ["eng"],
     }));
     const report = labMod.runLoadTest(
       gateway,
@@ -126,9 +132,44 @@ describe("Lab 34: Resilience gateway, caching and circuit breakers", () => {
       "Known prompt": out("recorded fallback", 10, 100),
     });
     const gateway = new labMod.ResilienceGateway(primary, fallback);
-    const result = gateway.route({ id: "x", prompt: "Never recorded" });
+    const result = gateway.route({
+      id: "x",
+      prompt: "Never recorded",
+      tenantId: "t1",
+      accessGroups: ["eng"],
+    });
     expect(result.servedBy).toBe("none");
     expect(result.error).toMatch(/All providers failed/);
     expect(result.response).not.toContain("recorded");
+  });
+
+  it("Checkpoint 1: keys on tenant, access scope and the whole prompt", () => {
+    const cache = new labMod.PromptCache();
+    cache.set("Q4 bonus plan?", "t1", ["hr", "staff"], "HR answer", 10, 0.001);
+    const get = (tenant: string, groups: string[]) =>
+      cache.get(" q4 BONUS plan? ", tenant, groups)?.response;
+    expect(get("t1", ["staff", "hr"])).toBe("HR answer");
+    expect(get("t1", ["staff"])).toBeUndefined();
+    expect(get("t2", ["hr", "staff"])).toBeUndefined();
+    // These two strings collide in a 32-bit multiply-by-31 hash.
+    cache.set("az", "t1", [], "answer for az", 10, 0.001);
+    expect(cache.get("b[", "t1", [])).toBeNull();
+  });
+
+  it("Checkpoint 3: does not serve one scope's cached answer to another", () => {
+    const provider = new labMod.ScriptedProvider("p", 0.001, {
+      "Bonus plan?": out("recorded answer"),
+    });
+    const gateway = new labMod.ResilienceGateway(provider, provider);
+    const ask = (accessGroups: string[]) =>
+      gateway.route({
+        id: "1",
+        prompt: "Bonus plan?",
+        tenantId: "t1",
+        accessGroups,
+      });
+    expect(ask(["hr"]).fromCache).toBe(false);
+    expect(ask(["staff"]).fromCache).toBe(false);
+    expect(ask(["hr"]).fromCache).toBe(true);
   });
 });

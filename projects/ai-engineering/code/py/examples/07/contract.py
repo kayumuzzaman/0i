@@ -87,7 +87,7 @@ class Usage(TypedDict):
     inputTokens: int  # all input tokens, cached or not
     outputTokens: int
     cacheReadTokens: int  # the part of inputTokens read from a prompt cache
-    cacheWriteTokens: int  # the part written to a prompt cache (Claude reports this)
+    cacheWriteTokens: int  # the part written to a prompt cache (Claude, OpenAI)
 
 
 class ChatResult(TypedDict):

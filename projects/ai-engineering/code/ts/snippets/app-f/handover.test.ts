@@ -40,4 +40,29 @@ describe("Appendix F · handover drill", () => {
       escalate: false,
     });
   });
+
+  it("matches requests for a person, not words that contain 'agent'", () => {
+    for (const query of [
+      "Can I talk to a person?",
+      "I want to speak to an agent",
+      "Please transfer me to a representative",
+      "I need a real human",
+      "agent, please",
+      "Let me talk to someone",
+    ]) {
+      expect(handover([], turn(query, 0.9)).reason, query).toBe(
+        "user_requested",
+      );
+    }
+    for (const query of [
+      "The agent crashed again",
+      "Our user agent string is wrong",
+      "Is this agentic workflow safe?",
+      "The operator pattern restarts the pod",
+      "How many people attend in person?",
+      "Humanize the error message",
+    ]) {
+      expect(handover([], turn(query, 0.9)).escalate, query).toBe(false);
+    }
+  });
 });

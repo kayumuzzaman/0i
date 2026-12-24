@@ -19,13 +19,21 @@ export class PromptCache {
 
   constructor(readonly ttlMs: number = 30_000) {}
 
-  get(_prompt: string, _nowMs: number = 0): CacheEntry | null {
-    // TODO: look up the exact prompt, evict expired entries, account for savings.
+  get(
+    _prompt: string,
+    _tenantId: string,
+    _accessGroups: string[],
+    _nowMs: number = 0,
+  ): CacheEntry | null {
+    // TODO: key on a SHA-256 of (normalized prompt, tenant, sorted access
+    // groups), evict expired entries, account for savings.
     return null;
   }
 
   set(
     _prompt: string,
+    _tenantId: string,
+    _accessGroups: string[],
     _response: string,
     _tokens: number,
     _costPerToken: number,
@@ -99,6 +107,8 @@ export class ScriptedProvider implements ModelProvider {
 export interface GatewayRequest {
   id: string;
   prompt: string;
+  tenantId: string;
+  accessGroups: string[];
 }
 
 export interface GatewayResponse {

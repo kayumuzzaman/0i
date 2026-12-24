@@ -93,6 +93,10 @@ assert.equal(shown, 'results for "li"'); // the older, slower answer arrived las
 const latest = latestOnly(search); let shownLatest = "";
 const answers = await Promise.all(["li", "lis"].map(async (q) => { const r = await latest(q); if (r !== undefined) shownLatest = r; return r; }));
 assert.deepEqual(answers, [undefined, 'results for "lis"']); assert.equal(shownLatest, 'results for "lis"');
+const stops = latestOnly((query: string, signal) => new Promise<string>((resolve, reject) => {
+  const t = setTimeout(() => resolve(query), delays[query]); signal.addEventListener("abort", () => { clearTimeout(t); reject(signal.reason); });
+}));
+assert.deepEqual(await Promise.all(["li", "lis"].map(stops)), [undefined, "lis"]); // the older call stops and is not reported as an error
 let stopped = false;
 const slow = (signal: AbortSignal) => new Promise<string>((resolve) => { const t = setTimeout(() => resolve("late"), 500); signal.addEventListener("abort", () => { clearTimeout(t); stopped = true; }); });
 const [timeoutError, timeoutMs] = await timed(() => withTimeout(50, slow).catch((e: Error) => e.name));

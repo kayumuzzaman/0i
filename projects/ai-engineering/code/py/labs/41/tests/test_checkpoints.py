@@ -50,6 +50,7 @@ def test_checkpoint_2_diagnoses_bad_answers() -> None:
         lab.TraceRecord(
             query="How to rotate Redis credentials?",
             response="Unknown service.",
+            required_evidence=["rotate redis"],
             claims=["Unknown service."],
             prompt_context="Empty context.",
             retrieved_docs=[
@@ -69,6 +70,7 @@ def test_checkpoint_2_diagnoses_bad_answers() -> None:
         lab.TraceRecord(
             query="How to rotate Redis credentials?",
             response="Restart the node.",
+            required_evidence=["vault secret write redis/creds"],
             claims=["Restart the node."],
             prompt_context="Kafka broker configuration and cluster topology.",
             retrieved_docs=[
@@ -88,6 +90,7 @@ def test_checkpoint_2_diagnoses_bad_answers() -> None:
         lab.TraceRecord(
             query="What port does Redis run on?",
             response="Redis runs on port 9092 without TLS.",
+            required_evidence=["port 6379"],
             claims=["Redis runs on port 9092 without TLS."],
             prompt_context="Redis cluster runs on port 6379 with TLS encryption enabled.",
             retrieved_docs=[
@@ -122,3 +125,29 @@ def test_checkpoint_3_detects_metric_drift() -> None:
     assert drifted.drift_percentage > 0.2
     assert "[CRITICAL]" in (drifted.alert_message or "")
     assert "drifted 24.2% below baseline" in (drifted.alert_message or "")
+
+def test_checkpoint_2_asks_whether_the_evidence_reached_the_prompt() -> None:
+    monitor = lab.LoreEvalMonitor()
+    head = "Runbook 7: rotating Redis credentials. "
+    step = "Never restart the node during rotation."
+
+    def diagnose(prompt_context: str, docs: list[tuple[float, str]]) -> str:
+        trace = lab.TraceRecord(
+            query="Can I restart during rotation?",
+            response="Yes.",
+            claims=["Yes, restart the node."],
+            required_evidence=[step],
+            prompt_context=prompt_context,
+            retrieved_docs=[
+                lab.RetrievedDoc(id=f"d{i}", similarity=sim, text=text)
+                for i, (sim, text) in enumerate(docs)
+            ],
+        )
+        return str(monitor.diagnose_failure(trace).root_cause)
+
+    # Cut right before the key instruction: the first 30 characters survive.
+    assert diagnose(head, [(0.95, head + step)]) == "CONTEXT_EXCISION"
+    # The top document was dropped, but another one delivered the evidence.
+    assert diagnose(step, [(0.95, head), (0.9, step)]) == "GENERATION_HALLUCINATION"
+    # A high score on the wrong document is still a retrieval miss.
+    assert diagnose(head, [(0.95, head)]) == "RETRIEVAL_MISS"

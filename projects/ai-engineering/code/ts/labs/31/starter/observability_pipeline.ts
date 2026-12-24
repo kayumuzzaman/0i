@@ -53,7 +53,8 @@ export class ObservabilityPipeline {
    * Checkpoint 1: Aggregate OpenTelemetry trace spans.
    */
   aggregateTrace(traceId: string, _spans: OpenTelemetrySpan[]): TraceSummary {
-    // TODO: Calculate total wall duration, token sums, cost estimation, and error count
+    // TODO: Calculate total wall duration, token sums, cost estimation, and error count.
+    // Cost at Claude Sonnet 5.5 rates: $2 per million input tokens, $10 per million output.
     return {
       traceId,
       totalDurationMs: 0,
@@ -70,7 +71,8 @@ export class ObservabilityPipeline {
    * Checkpoint 2: 7-Stage Root-Cause Analyzer.
    */
   diagnoseRootCause(_spans: OpenTelemetrySpan[]): RootCauseDiagnosis {
-    // TODO: Pinpoint failure stage across retrieval, context, inference, tools, and guardrails
+    // TODO: Pinpoint failure stage across retrieval, context, inference, tools, and guardrails.
+    // Check the stages in pipeline order (2 first, 7 last) over every span: blame the earliest.
     return {
       stage: "HEALTHY",
       culpritSpanId: null,

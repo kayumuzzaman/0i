@@ -57,7 +57,7 @@
 <p><span class="claim ctx">Context-dependent</span> WorkSphere chooses <code>id.worksphere.example</code>. If it ever needs the same credentials on another origin (a rebrand, a second sign-in domain), WebAuthn Level 3’s related origin requests allow an RP to list additional origins at <code>https://id.worksphere.example/.well-known/webauthn</code>, which browsers check before allowing a ceremony from a listed origin; support varies by browser and must be checked before relying on it.</p>
 
 <h3 id="register">Registration: the create ceremony</h3>
-<p>Registration binds a new credential to an account that is already authenticated. WorkSphere offers it after sign-in, and requires the session to have authenticated within the last five minutes, because adding an authenticator is itself a sensitive operation: an attacker with a stolen session who could add their own passkey would own the account. Step through it.</p>
+<p>Registration binds a new credential to an account that is already authenticated. WorkSphere offers it after sign-in, and requires the session to have authenticated within the last five minutes, because adding an authenticator is itself a sensitive operation: an attacker with a stolen session who could add their own passkey would own the account. Freshness alone is not enough once a passkey exists: the relay page from Studio North would hold a brand-new password and TOTP session. So an account that already has a passkey can add another only from a <code>phr</code> session, and someone who has lost every passkey goes through account recovery. An account with no passkey yet has nothing stronger to show, so enroll early and announce every addition. Step through it.</p>
 
 <script type="text/x-seq" data-id="fig-webauthn-register" data-title="WebAuthn registration of Dana’s passkey" data-caption="The server checks three bindings in what comes back: its own single-use challenge, the origin the browser reports, and the hash of its RP ID inside the signed authenticator data. A replayed response or a look-alike origin fails one of them." data-scenes="ok=Registration|replay=Replayed response|lookalike=Look-alike origin">
 actors: Authenticator | Dana’s browser | id.worksphere.example | Credentials*
@@ -87,12 +87,14 @@ const ORIGIN = 'https://id.worksphere.example';
 export async function registrationOptions(session: IdpSession) {
   requireRecentAuth(session, 5 * 60);                                  // ✓ adding a factor is itself sensitive
   const user = await users.get(session.userId);
+  const existing = await creds.forUser(user.id);
+  if (existing.length &gt; 0) requireAcr(session, 'phr');            // ✓ a relayed code cannot add a passkey
   const options = await generateRegistrationOptions({
     rpName: 'WorkSphere', rpID: RP_ID,
     userName: user.email, userDisplayName: user.displayName,
     userID: user.webauthnHandle,                                       // ✓ 32 random bytes, not the email or u_42
     attestationType: 'none',                                           // see "Attestation" below
-    excludeCredentials: (await creds.forUser(user.id)).map((c) =&gt; ({ id: c.id, transports: c.transports })),
+    excludeCredentials: existing.map((c) =&gt; ({ id: c.id, transports: c.transports })),
     authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
   });
   await challenges.put(session.id, options.challenge, { ttlSeconds: 300, purpose: 'register' }); // ✓ server-side, single use
@@ -220,13 +222,17 @@ export async function finishAuthentication(txn: LoginTxn, response: Authenticati
   const v = await verifyAuthenticationResponse({
     response, expectedChallenge: expected,
     expectedOrigin: 'https://id.worksphere.example', expectedRPID: 'id.worksphere.example',
-    credential: { id: cred.id, publicKey: cred.publicKey, counter: cred.counter, transports: cred.transports },
+    // The library throws on a counter that did not increase; 0 leaves that decision to the policy below.
+    credential: { id: cred.id, publicKey: cred.publicKey, counter: 0, transports: cred.transports },
     requireUserVerification: true,                                     // ✓ UV clear means refused
   });
   if (!v.verified) throw new AuthFailed();
   const { newCounter, credentialBackedUp, userVerified } = v.authenticationInfo;
-  if (cred.counter &gt; 0 &amp;&amp; newCounter &lt;= cred.counter) await flagPossibleClone(cred); // signal, see below
-  await creds.update(cred.id, { counter: newCounter, backedUp: credentialBackedUp, lastUsedAt: Date.now() });
+  if (cred.counter &gt; 0 &amp;&amp; newCounter &lt;= cred.counter) {         // signal, see below
+    await flagPossibleClone(cred);                                 // log it, tell the user
+    if (cred.deviceType === 'singleDevice') throw new AuthFailed(); // ✓ another factor first
+  }
+  await creds.update(cred.id, { counter: Math.max(cred.counter, newCounter), backedUp: credentialBackedUp, lastUsedAt: Date.now() });
   return { userId: cred.userId, amr: userVerified ? ['pop', 'mfa'] : ['pop'], acr: 'phr', authTime: nowSeconds() };
 }
 </pre>
@@ -300,7 +306,7 @@ export async function finishAuthentication(txn: LoginTxn, response: Authenticati
 <tr><th><code>billing:update</code></th><td>owner</td><td><code>phr</code></td><td><code>mfa</code></td><td>900 s</td></tr>
 <tr><th><code>sso:configure</code></th><td>owner, admin</td><td><code>phr</code></td><td><code>mfa</code></td><td>900 s</td></tr>
 <tr><th><code>member:grant_admin</code></th><td>owner</td><td><code>phr</code></td><td><code>mfa</code></td><td>900 s</td></tr>
-<tr><th>Adding a passkey</th><td>the account holder</td><td>any</td><td>none</td><td>300 s</td></tr>
+<tr><th>Adding a passkey</th><td>the account holder</td><td><code>phr</code> if the account already has a passkey, otherwise any</td><td>none</td><td>300 s</td></tr>
 </tbody>
 </table>
 <p>During a 90-day transition a workspace may also accept <code>urn:worksphere:acr:mfa</code> (password plus TOTP) for users with no passkey enrolled; Acme switched it off on the first day. The transition is a known downgrade path, stated as such.</p>
@@ -547,7 +553,7 @@ X-Request-Id: req_01J1EXAMPLE02
 <details><summary>The web app redirected Priya with <code>acr_values=phr</code> and got back an ID token with <code>acr</code> <code>urn:worksphere:acr:mfa</code>. What should it do, and why might this happen?</summary><p>Refuse the operation and treat the step-up as not done. <code>acr_values</code> requests a voluntary claim, so the IdP may authenticate the user another way, for example when she chose “use another method” or has no passkey. The client must compare the returned <code>acr</code> and <code>auth_time</code> with its policy every time; if it needs a guarantee from the IdP, it can request <code>acr</code> as an essential claim, and the IdP should then return an error rather than a weaker token.</p></details>
 <details><summary>Why can a refreshed access token never satisfy step-up?</summary><p>A refresh is not an authentication event: no user is present, and the IdP copies the original <code>auth_time</code>, <code>acr</code> and <code>amr</code> into the new token. If refreshing updated <code>auth_time</code>, anyone holding a stolen refresh token would pass every freshness rule. That is why the Stage 11 token found in a log could not export data or change SSO settings.</p></details>
 <details><summary>A customer asks whether synced passkeys are “as secure as security keys”. What is a fair answer?</summary><p>Both are phishing-resistant and both leave nothing usable on the server. They differ in where the private key can exist: a synced passkey is copied by the user’s credential provider to their devices, so its security includes that provider’s account protection, and NIST therefore allows it up to AAL2 only. A device-bound key never leaves its authenticator and can reach AAL3, at the cost of hardware and of recovery when it is lost. For most users synced passkeys are a large improvement; for high-risk admins a workspace can require device-bound keys.</p></details>
-<details><summary>Why does adding a passkey require authentication within the last five minutes, and an email to the user?</summary><p>Binding a new authenticator gives whoever holds it permanent access. If a stolen session could add one, a brief session theft would become a lasting takeover that also passes step-up. Requiring recent authentication raises the bar to the strength of the existing factors, and the notification gives the real user a chance to notice and react.</p></details>
+<details><summary>Why does adding a passkey require authentication within the last five minutes, and an email to the user?</summary><p>Binding a new authenticator gives whoever holds it permanent access. If a stolen session could add one, a brief session theft would become a lasting takeover that also passes step-up. Requiring recent authentication, and a <code>phr</code> session once the account already has a passkey, raises the bar to the strength of the existing factors, and the notification gives the real user a chance to notice and react.</p></details>
 <details><summary>What does the signature counter tell you, and why is it a weak signal for synced passkeys?</summary><p>For an authenticator that maintains a counter, a value that fails to increase suggests that two copies of the key exist, which for a device-bound key means cloning. Synced passkeys are copied on purpose across devices and usually report zero, so the counter carries no information for them. WorkSphere records it, flags regressions for credentials with nonzero counters, and does not rely on it as a control.</p></details>
 </section>
 

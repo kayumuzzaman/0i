@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from bookrun.target import load
@@ -13,12 +14,14 @@ BASELINE = lab.ModelRelease(
     endpoint="https://api.example.test/v1",
     cost_per_token=0.000005,
     expected_latency_ms=400,
+    zero_data_retention=True,
 )
 CANDIDATE = lab.ModelRelease(
     version="v1.1.0-rc1",
     endpoint="https://api.example.test/v2-preview",
     cost_per_token=0.000004,
     expected_latency_ms=320,
+    zero_data_retention=True,
 )
 
 
@@ -172,3 +175,25 @@ def test_mutation_missing_provider_fails_closed() -> None:
     res = gateway.route(request("u", "Hello"))
     assert res.status == "ERROR_UPSTREAM"
     assert "Success" not in res.response
+
+
+def test_checkpoint_1_zdr_tenant_never_reaches_a_release_without_it() -> None:
+    mgr = lab.TenantPolicyManager()
+    mgr.register_tenant(
+        lab.TenantDataPolicy(
+            tenant_id="tenant-saas",
+            monthly_token_quota=100_000,
+            allowed_regions=["us-east-1"],
+            zero_data_retention=True,
+        )
+    )
+    provider = lab.ScriptedReleaseProvider({"Hello": output("CANDIDATE hello")})
+    retaining = replace(CANDIDATE, zero_data_retention=False)
+    gateway = lab.DeploymentGateway(
+        BASELINE, retaining, mgr, config(100), {retaining.version: provider}
+    )
+    res = gateway.route(request("u1", "Hello"))
+    assert res.status == "REJECTED_COMPLIANCE"
+    assert "zero data retention" in res.response
+    assert provider.calls == 0
+    assert mgr.get_tenant("tenant-saas").tokens_consumed == 0

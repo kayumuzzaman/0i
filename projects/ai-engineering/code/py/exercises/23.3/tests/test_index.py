@@ -20,3 +20,7 @@ def test_rejects_unauthorized_domains_and_invalid_urls() -> None:
     assert ex.is_allowed_url("https://admin:secret@kestrel.internal/leak", allowed) is False
     assert ex.is_allowed_url("javascript:alert(1)", allowed) is False
     assert ex.is_allowed_url("not-a-valid-url", allowed) is False
+
+
+def test_rejects_plain_http_even_on_an_allowed_domain() -> None:
+    assert ex.is_allowed_url("http://kestrel.internal/login", ["kestrel.internal"]) is False

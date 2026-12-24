@@ -29,4 +29,10 @@ describe("Exercise 23.3: Domain Allowlist Validator", () => {
     expect(exMod.isAllowedUrl("javascript:alert(1)", allowed)).toBe(false);
     expect(exMod.isAllowedUrl("not-a-valid-url", allowed)).toBe(false);
   });
+
+  it("rejects plain http, even on an allowed domain", () => {
+    expect(exMod.isAllowedUrl("http://kestrel.internal/login", allowed)).toBe(
+      false,
+    );
+  });
 });

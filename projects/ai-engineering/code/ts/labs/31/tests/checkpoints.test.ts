@@ -52,7 +52,7 @@ describe("Lab 31: Production Observability Pipeline & Root-Cause Playbook", () =
     expect(summary.totalTokens).toBe(1500);
     expect(summary.promptTokens).toBe(1200);
     expect(summary.completionTokens).toBe(300);
-    expect(summary.estimatedCostUsd).toBe(0.0081);
+    expect(summary.estimatedCostUsd).toBe(0.0054);
     expect(summary.totalDurationMs).toBe(800);
   });
 
@@ -210,5 +210,44 @@ describe("Lab 31: Production Observability Pipeline & Root-Cause Playbook", () =
     const steadyAlerts = stable.monitorWindows(100, 0.2);
     expect(steadyAlerts.length).toBe(1);
     expect(steadyAlerts[0]?.alertTriggered).toBe(false);
+  });
+
+  it("Checkpoint 2: blames the earliest stage, looking at every span", () => {
+    const span = (
+      spanId: string,
+      name: string,
+      status: "OK" | "ERROR",
+      attributes: Record<string, unknown> = {},
+    ): ObsModule.OpenTelemetrySpan => ({
+      spanId,
+      name,
+      service: "s",
+      startTimeMs: 0,
+      durationMs: 1,
+      status,
+      attributes,
+    });
+    const retrieval = span("rag", "rag.search", "OK", {
+      "retrieval.hit_count": 0,
+    });
+    const guard = span("guard", "guardrail.egress", "ERROR");
+    expect(pipeline.diagnoseRootCause([guard, retrieval]).culpritSpanId).toBe(
+      "rag",
+    );
+    // The first span of each kind is fine; the second one failed.
+    for (const name of ["chat m", "execute_tool t"]) {
+      const diag = pipeline.diagnoseRootCause([
+        span("first", name, "OK"),
+        span("second", name, "ERROR"),
+        guard,
+      ]);
+      expect(diag.culpritSpanId).toBe("second");
+    }
+    expect(
+      pipeline.diagnoseRootCause([
+        span("first", "rag.search", "OK", { "retrieval.hit_count": 2 }),
+        retrieval,
+      ]).culpritSpanId,
+    ).toBe("rag");
   });
 });

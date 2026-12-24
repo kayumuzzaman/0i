@@ -70,9 +70,24 @@ def test_chapter41_eval_engine_functionality() -> None:
         claims=["Port 9092"],
         retrieved_docs=[{"id": "doc1", "similarity": 0.95, "text": "Redis runs on port 6379"}],
         prompt_context="Redis runs on port 6379",
+        required_evidence=["port 6379"],
     )
     assert diagnosis.root_cause == "GENERATION_HALLUCINATION"
 
     alert = engine.check_drift("recall", 0.9, [0.7, 0.7, 0.7], 0.15)
     assert alert is not None
     assert alert.severity == "SEVERITY_HIGH"
+
+def test_chapter41_excision_is_about_the_evidence_not_the_opening() -> None:
+    engine = _load_chapter41_module().LoreEvalEngine()
+    head = "The ingestion queue batch size "
+    diagnosis = engine.diagnose_bad_answer(
+        incident_id="INC-2",
+        query="Batch size?",
+        output="500",
+        claims=["500"],
+        retrieved_docs=[{"id": "doc", "similarity": 0.95, "text": head + "is capped at 200."}],
+        prompt_context=head,
+        required_evidence=["capped at 200"],
+    )
+    assert diagnosis.root_cause == "CONTEXT_EXCISION"

@@ -63,6 +63,7 @@ describe("Chapter 41 Example: Lore Continuous Evals, Tracing & Drift Detection",
       ["Port 9092"],
       [{ id: "doc1", similarity: 0.95, text: "Redis runs on port 6379" }],
       "Redis runs on port 6379",
+      ["port 6379"],
     );
     expect(diagnosis.rootCause).toBe("GENERATION_HALLUCINATION");
   });
@@ -80,5 +81,20 @@ describe("Chapter 41 Example: Lore Continuous Evals, Tracing & Drift Detection",
       "=== Lore Chapter 41: Continuous Evals, Tracing & Drift Detection ===",
     );
     expect(out).toContain("Alert Fired: SEVERITY_HIGH");
+  });
+
+  it("calls it excision when the prompt lost the evidence, not the opening", () => {
+    const engine = new LoreEvalEngine();
+    const head = "The ingestion queue batch size ";
+    const diagnosis = engine.diagnoseBadAnswer(
+      "INC-2",
+      "Batch size?",
+      "500",
+      ["500"],
+      [{ id: "doc", similarity: 0.95, text: `${head}is capped at 200.` }],
+      head,
+      ["capped at 200"],
+    );
+    expect(diagnosis.rootCause).toBe("CONTEXT_EXCISION");
   });
 });

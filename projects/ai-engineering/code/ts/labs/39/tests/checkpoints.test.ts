@@ -83,4 +83,99 @@ describe("Lab 39: ReAct Agent Tool Loop with Human Approvals & Idempotency", () 
     expect(step2.observation).toContain("run #1");
     expect(execCount).toBe(1);
   });
+
+  const restart = (
+    execute: () => string,
+    store?: LabModule.IdempotencyStore,
+  ) => {
+    const loop = new labMod.AgentToolLoop(store);
+    loop.registerTool({
+      name: "restart",
+      description: "Restart a service",
+      isDangerous: true,
+      execute,
+    });
+    const plan = (service: string) => {
+      loop.runTurn("Restart", { name: "restart", args: { service } });
+      return loop.pendingApproval?.callId ?? "";
+    };
+    return { loop, plan };
+  };
+  const statusOf = (fn: () => unknown): number | undefined => {
+    try {
+      fn();
+    } catch (err) {
+      return (err as LabModule.IdempotencyError).status;
+    }
+    return undefined;
+  };
+
+  it("Checkpoint 3: requires an idempotency key to run a mutation", () => {
+    let runs = 0;
+    const { loop, plan } = restart(() => `run ${++runs}`);
+    const callId = plan("auth");
+    expect(statusOf(() => loop.resolveApproval(callId, true, ""))).toBe(400);
+    expect(runs).toBe(0);
+  });
+
+  it("Checkpoint 3: answers a retried approval from the store", () => {
+    let runs = 0;
+    const { loop, plan } = restart(() => `run ${++runs}`);
+    const callId = plan("auth");
+    const first = loop.resolveApproval(callId, true, "k1");
+    // The response was lost, so the client sends the same request again.
+    expect(loop.resolveApproval(callId, true, "k1").observation).toBe(
+      first.observation,
+    );
+    expect(runs).toBe(1);
+  });
+
+  it("Checkpoint 3: refuses a reused key with another payload (422)", () => {
+    let runs = 0;
+    const { loop, plan } = restart(() => `run ${++runs}`);
+    loop.resolveApproval(plan("auth"), true, "k1");
+    const other = plan("billing");
+    expect(statusOf(() => loop.resolveApproval(other, true, "k1"))).toBe(422);
+    expect(runs).toBe(1);
+  });
+
+  it("Checkpoint 3: answers 409 while the first request is still running", () => {
+    let runs = 0;
+    let inner: number | undefined;
+    let callId = "";
+    const made = restart(() => {
+      runs++;
+      inner = statusOf(() => made.loop.resolveApproval(callId, true, "k1"));
+      return "ok";
+    });
+    callId = made.plan("auth");
+    made.loop.resolveApproval(callId, true, "k1");
+    expect(inner).toBe(409);
+    expect(runs).toBe(1);
+  });
+
+  it("Checkpoint 3: never reruns an action whose result was not recorded", () => {
+    let runs = 0;
+    const records = new Map<string, LabModule.IdempotencyRecord>();
+    // The process dies after the restart, before the result is saved.
+    const dying: LabModule.IdempotencyStore = {
+      get: (key) => records.get(key),
+      set: (key, record) => {
+        if (record.observation !== undefined) throw new Error("crash");
+        records.set(key, record);
+      },
+    };
+    const before = restart(() => `run ${++runs}`, dying);
+    const callId = before.plan("auth");
+    expect(() => before.loop.resolveApproval(callId, true, "k1")).toThrow(
+      "crash",
+    );
+
+    const after = restart(() => `run ${++runs}`, records);
+    const again = after.plan("auth");
+    expect(statusOf(() => after.loop.resolveApproval(again, true, "k1"))).toBe(
+      409,
+    );
+    expect(runs).toBe(1);
+  });
 });

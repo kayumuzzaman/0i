@@ -212,7 +212,7 @@ boundary: Mobile app
 <li><b>Some roles bypass policies.</b> Superusers and roles with the <code>BYPASSRLS</code> attribute always bypass row security. Table owners normally bypass it too, unless the table is altered with <code>FORCE ROW LEVEL SECURITY</code>.</li>
 <li><b>Integrity checks bypass policies.</b> Unique, primary-key and foreign-key checks always see every row. PostgreSQL’s documentation warns that this can become a covert channel: a uniqueness error can reveal that a row exists in another tenant.</li>
 <li><b>Policies combine.</b> Permissive policies (the default) are combined with OR; restrictive policies with AND. A tenant boundary belongs in a restrictive policy, so that a later permissive policy added for some feature cannot widen it.</li>
-<li><b>USING and WITH CHECK are separate.</b> <code>USING</code> filters the rows a command can see or target; <code>WITH CHECK</code> validates rows being inserted or updated. Without a check expression, an update could move a row into another tenant.</li>
+<li><b>USING and WITH CHECK are separate.</b> <code>USING</code> filters the rows a command can see or target; <code>WITH CHECK</code> validates rows being inserted or updated. For <code>ALL</code> and <code>UPDATE</code> policies with no <code>WITH CHECK</code>, PostgreSQL applies the <code>USING</code> expression to new rows as well; the danger is a check written looser than the <code>USING</code> clause, such as <code>WITH CHECK (true)</code>, which lets an insert put a row into another tenant. (An update with a <code>WHERE</code> clause would still fail, because it also reads the table, so its new row has to pass the <code>USING</code> expression of the policies for reading.)</li>
 <li><b>Backups should fail loudly.</b> Setting <code>row_security = off</code> does not bypass policies; it makes any query that a policy would filter raise an error, so a backup taken with the wrong role fails instead of silently omitting rows.</li>
 </ul>
 
@@ -223,12 +223,12 @@ boundary: Mobile app
 <pre data-lang="sql" data-kind="flawed" data-title="db/rls.sql: first draft">
 ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON projects
-  USING (workspace_id = current_setting('app.workspace_id'));        -- ✗ one tenant per request; Dana has two
+  USING (workspace_id = current_setting('app.workspace_id'))         -- ✗ one tenant per request; Dana has two
+  WITH CHECK (true);                                                 -- ✗ an INSERT can put a project into any workspace
 -- ✗ the app connects as the table owner, so the policy is bypassed anyway
--- ✗ no WITH CHECK: an UPDATE can move a project into another workspace
 -- request code:  SET app.workspace_id = '...';                       -- ✗ session-level: survives on a pooled connection
 </pre>
-<p>Each line fails differently. The single-tenant setting forces the app to pick a “current workspace”, which reintroduces the URL-as-tenant bug from the first draft middleware. The owner connection makes the policy decorative: tests pass because the policy exists, and nothing is filtered. The missing check lets writes cross tenants. And the session-level <code>SET</code> leaks between pooled requests.</p>
+<p>Each line fails differently. The single-tenant setting forces the app to pick a “current workspace”, which reintroduces the URL-as-tenant bug from the first draft middleware. The owner connection makes the policy decorative: tests pass because the policy exists, and nothing is filtered. The open check lets writes cross tenants. And the session-level <code>SET</code> leaks between pooled requests.</p>
 <pre data-lang="sql" data-kind="fixed" data-title="db/rls.sql: principal per transaction, restrictive tenant policy">
 -- Roles: ws_owner owns tables and runs migrations; ws_app serves requests; neither request role bypasses RLS.
 ALTER ROLE ws_app NOBYPASSRLS;
@@ -237,7 +237,7 @@ ALTER ROLE ws_app NOBYPASSRLS;
 -- without a recursive policy on memberships. STABLE: same result for every row of a statement; the
 -- uncorrelated IN (SELECT ...) in the policy is what makes it run once.
 CREATE FUNCTION app_member_workspaces() RETURNS SETOF text
-  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$  -- ✓ pg_temp last: see below
     SELECT workspace_id FROM memberships
     WHERE user_id = NULLIF(current_setting('app.user_id', true), '')         -- ✓ unset means NULL means no rows
 $$;
@@ -252,6 +252,7 @@ CREATE POLICY projects_tenant ON projects AS RESTRICTIVE TO ws_app    -- ✓ lat
 CREATE POLICY projects_base ON projects AS PERMISSIVE TO ws_app USING (true) WITH CHECK (true);
 -- The same pair on tasks, files, comments, project_grants, share_links: every table with workspace_id.
 </pre>
+<p>The last entry of the function’s <code>search_path</code> matters. Unless <code>pg_temp</code> is listed, PostgreSQL searches the session’s temporary tables <em>first</em>, so anyone who can run SQL as <code>ws_app</code> could create a temporary table named <code>memberships</code>, fill it with rows of their choice, and have the function read it with its owner’s rights. Naming <code>pg_temp</code> at the end closes that.</p>
 <p>The permissive <code>projects_base</code> policy is needed because restrictive policies only narrow what some permissive policy allows; with no permissive policy at all, nothing is visible. The restrictive policy is the boundary. The function reads <code>memberships</code> with its owner’s rights. That owner must be a role that row security on <code>memberships</code> does not restrict: if <code>memberships</code> were forced like the other tenant tables, no policy would apply to the owner, PostgreSQL’s default deny would return no rows, and every tenant table would look empty. So <code>memberships</code> is the one tenant table that is enabled but not forced; the request role reads it through its own simple policy (<code>user_id</code> equals the setting), without the tenant policy recursing into it.</p>
 <p>On the application side, one function opens every request transaction, and no other code sets the variable.</p>
 <pre data-lang="ts" data-kind="illustrative" data-title="db/with-principal.ts: the only way request code gets a connection">
@@ -308,7 +309,7 @@ export default [
   },
 ];
 </pre>
-<p><span class="claim trade">Trade-off</span> A lint rule is a guard against accidents, not against intent. Someone can disable it on a line. The CI job therefore fails on any <code>eslint-disable</code> comment that names <code>no-restricted-imports</code> outside an allowlisted file, and that allowlist has a code owner from security.</p>
+<p><span class="claim trade">Trade-off</span> A lint rule is a guard against accidents, not against intent. Someone can disable it on a line. The CI job therefore fails on any <code>eslint-disable</code> comment that names <code>no-restricted-imports</code>, or that names no rule at all (a bare <code>eslint-disable</code> switches off every rule), outside an allowlisted file, and that allowlist has a code owner from security. A configuration comment such as <code>/* eslint no-restricted-imports: off */</code> does the same job without the word <em>disable</em>, so lint request code with <code>linterOptions.noInlineConfig</code> (or <code>--no-inline-config</code>) as well, and such comments stop having any effect.</p>
 <h3 id="guard-registry">2. Every route declares its authorization, or the server does not start</h3>
 <p>The second guard catches a route that has no object check at all. Routes are registered with metadata, and the router refuses to start if a route lacks it.</p>
 <pre data-lang="ts" data-kind="illustrative" data-title="api/routes/define.ts: no declaration, no route">

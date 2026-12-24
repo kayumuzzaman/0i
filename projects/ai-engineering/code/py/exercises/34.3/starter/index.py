@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import random
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -42,10 +45,19 @@ class BatchScheduler:
         cost_per_token: float = 0.000001,
         max_retries: int = 2,
         batch_tier_discount: float = 0.5,
+        *,
+        sleep: Callable[[float], None] = time.sleep,  # takes seconds
+        random_fn: Callable[[], float] = random.random,
+        base_delay_ms: float = 500,
+        max_delay_ms: float = 30_000,
     ) -> None:
         self.cost_per_token = cost_per_token
         self.max_retries = max_retries
         self.batch_tier_discount = batch_tier_discount
+        self.sleep = sleep
+        self.random_fn = random_fn
+        self.base_delay_ms = base_delay_ms
+        self.max_delay_ms = max_delay_ms
 
     def process_batch(
         self,
@@ -53,7 +65,9 @@ class BatchScheduler:
         simulate_errors: dict[str, int] | None = None,
         existing_checkpoint: BatchCheckpoint | None = None,
     ) -> BatchExecutionResult:
-        # TODO: Process records with retries, skip completed records from checkpoint, track cost
+        # TODO: Process records with retries, skip completed records from checkpoint,
+        # track cost. Before retry n (from 0) call
+        # self.sleep(self.random_fn() * min(max_delay_ms, base_delay_ms * 2**n) / 1000).
         return BatchExecutionResult(
             results=[],
             checkpoint=BatchCheckpoint(
