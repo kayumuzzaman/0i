@@ -55,6 +55,9 @@ test('honest text reads exactly as typed', () => {
   assert.ok(m, 'the structure changed');
   assert.deepEqual([decode(m![2]), decode(m![3])], ['Ana & Ben', 'f/2 < f/8 &amp; so on']);
 });
+test('an address with no scheme is not linked, even if it starts with http', () => {
+  assert.equal(commentHtml('Ana', 'hi', 'httpbin.org/get'), '<p>Ana: hi</p>', 'this text is not a URL');
+});
 ```
 
 ```ts solution
@@ -83,6 +86,14 @@ function commentHtml(author: string, text: string, website: string): string {
   const encode = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const name = website.startsWith('javascript:') ? encode(author) : `<a href="${encode(website)}">${encode(author)}</a>`;
   return `<p>${name}: ${encode(text)}</p>`;
+}
+```
+
+```ts wrong | Decides by the first four letters instead of the parsed scheme
+function commentHtml(author: string, text: string, website: string): string {
+  const enc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const body = website.startsWith('http') ? `<a href="${enc(website)}">${enc(author)}</a>` : enc(author);
+  return `<p>${body}: ${enc(text)}</p>`;
 }
 ```
 
@@ -129,6 +140,9 @@ test('nothing is changed by a GET, even from our own pages', () => {
   assert.equal(accept({ method: 'GET', changesState: true, origin: own }), false);
   assert.equal(accept({ method: 'HEAD', changesState: true, origin: own }), false);
 });
+test('a delete from another site is refused too', () => {
+  assert.equal(accept({ method: 'DELETE', changesState: true, origin: 'https://cats.example' }), false, 'the rule covers every method that changes state');
+});
 ```
 
 ```ts solution
@@ -151,6 +165,14 @@ function accept(request: Request): boolean {
 function accept(request: Request): boolean {
   if (request.method === 'GET' || request.method === 'HEAD') return true;
   return !request.changesState || request.origin === 'https://photos.example';
+}
+```
+
+```ts wrong | Checks the origin only on POST
+function accept(request: Request): boolean {
+  if (request.changesState && (request.method === 'GET' || request.method === 'HEAD')) return false;
+  if (request.method === 'POST') return request.origin === 'https://photos.example';
+  return true;
 }
 ```
 

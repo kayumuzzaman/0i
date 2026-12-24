@@ -36,6 +36,10 @@ test('neither can a flag the form never showed', () => {
   assert.equal(update('ana', photo, { legalHold: false, id: '1' })?.legalHold, true);
   assert.equal(update('ana', photo, { id: '1' })?.id, '871');
 });
+test('the stored photo is left as it was: the result is a copy', () => {
+  update('ana', photo, { caption: 'Porto' });
+  assert.equal(photo.caption, 'old');
+});
 ```
 
 ```ts solution
@@ -55,7 +59,15 @@ function update(caller: string, photo: Photo, body: Record<string, unknown>): Ph
   return { ...photo, ...rest } as Photo;
 }
 ```
-
+```ts wrong | writes into the stored photo
+function update(caller: string, photo: Photo, body: Record<string, unknown>): Photo | null {
+  if (photo.ownerId !== caller) return null;
+  const next = photo;
+  if (typeof body.caption === 'string') next.caption = body.caption;
+  if (typeof body.album === 'string') next.album = body.album;
+  return next;
+}
+```
 hint: Name the fields that may be written. Do not list the ones that may not.
 why: A list of exceptions is out of date the day somebody adds a column. An explicit list of writable fields fails closed.
 

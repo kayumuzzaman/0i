@@ -157,6 +157,13 @@ test('a very large user gets ten results without a scan of all their rows', () =
   assert.ok(db.scored <= 1000, `scored ${db.scored} rows: a broad filter should use the index`);
   assert.deepEqual(found, best(new Db(), 'bigco', 10));
 });
+test('it keeps asking until it has enough, however rare the rows are among all of them', () => {
+  class Sparse extends Db {
+    ownerOf(id: number): string { return id % 15 === 0 ? 'mid' : 'bigco'; }
+  }
+  const found = searchFor(new Sparse(), 'mid', 20);
+  assert.deepEqual(found, best(new Sparse(), 'mid', 20));
+});
 ```
 
 ```ts solution
@@ -183,6 +190,14 @@ function searchFor(db: Db, owner: string, k: number): number[] {
 ```ts wrong | Scans every matching row, however many there are
 function searchFor(db: Db, owner: string, k: number): number[] {
   return db.rowsOf(owner).map((id) => ({ id, s: db.score(id) })).sort((a, b) => b.s - a.s).slice(0, k).map((x) => x.id);
+}
+```
+
+```ts wrong | Over-fetches ten times k once and never asks again
+function searchFor(db: Db, owner: string, k: number): number[] {
+  const rows = db.rowsOf(owner);
+  if (rows.length <= 1000) return rows.map((id) => ({ id, s: db.score(id) })).sort((a, b) => b.s - a.s).slice(0, k).map((x) => x.id);
+  return db.search(k * 10).filter((id) => db.ownerOf(id) === owner).slice(0, k);
 }
 ```
 

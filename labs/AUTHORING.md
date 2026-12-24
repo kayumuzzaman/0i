@@ -81,6 +81,10 @@ No `now()`, `random()` or anything else that changes between runs.
     option: An answer || right || why it is right                    (3 or 4 options; every one explains itself)
     option: Another || wrong || the misunderstanding behind it
 
+A `sort` or `order` task needs a line of instructions under its header too, like every other task.
+
+In code tests, the second argument of `assert.throws` and `assert.rejects` is a pattern for the error text; a message for the reader goes third.
+
 For a number, give every input the reader needs in the text, and check your answer by running the arithmetic.
 
 ## Writing

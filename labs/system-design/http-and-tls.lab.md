@@ -418,6 +418,10 @@ test('a chain that somebody made at home is not trusted', () => {
   assert.equal(verify([{ ...site, signedBy: 'key-evil' }, middle], 'www.example.com', now, roots), 'untrusted', 'the issuer is only a claim, the signature counts');
   assert.equal(verify([{ ...site, signedBy: 'key-evil' }, { ...middle, key: 'key-evil', signedBy: 'key-evil' }], 'www.example.com', now, roots), 'untrusted', 'it carries the name of a good root and not its signature');
 });
+test('with two problems, the first in the list is reported', () => {
+  assert.equal(verify([site, middle], 'example.com', day('2026-12-28'), roots), 'wrong name');
+  assert.equal(verify([{ ...site, signedBy: 'key-evil' }, middle], 'www.example.com', day('2026-12-28'), roots), 'expired');
+});
 ```
 
 ```ts solution
@@ -466,7 +470,18 @@ function verify(chain: Cert[], host: string, now: number, roots: Roots): Verdict
   return chain.every((c, i) => c.signedBy === (i + 1 < chain.length ? chain[i + 1].key : roots.get(c.issuer))) ? 'ok' : 'untrusted';
 }
 ```
-
+```ts wrong | checks the dates before the name
+function verify(chain: Cert[], host: string, now: number, roots: Roots): Verdict {
+  const match = (name: string) => name === host || (name.startsWith('*.') && host.split('.').length === name.split('.').length && host.endsWith(name.slice(1)) && host.split('.')[0] !== '');
+  for (const c of chain) { if (now > c.notAfter) return 'expired'; if (now < c.notBefore) return 'not yet valid'; }
+  if (!chain[0].names.some(match)) return 'wrong name';
+  for (let i = 0; i < chain.length; i++) {
+    const key = i + 1 < chain.length ? chain[i + 1].key : roots.get(chain[i].issuer);
+    if (key === undefined || chain[i].signedBy !== key) return 'untrusted';
+  }
+  return 'ok';
+}
+```
 hint: For a star name, cut the first label off the host and compare the rest with the name without its star.
 hint: The key that must have signed certificate `i` is the key of certificate `i + 1`. For the last one it is the key of the root.
 why: Three of these four failures are operational and not attacks: a name nobody added, a renewal nobody automated, an intermediate nobody configured. A browser cannot tell them from an attack, so it shows the same full-page warning. With certificates that last 47 days, every one of them gets eight chances a year.

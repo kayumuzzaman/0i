@@ -59,6 +59,11 @@ test('another client and an expired code are refused', () => {
   assert.equal(exchange(fresh(), { ...good, clientId: 'other' }, 50), false);
   assert.equal(exchange(fresh(), good, 100), false);
 });
+test('a failed attempt does not use the code up', () => {
+  const codes = fresh();
+  assert.equal(exchange(codes, { ...good, verifier: 'guess' }, 50), false);
+  assert.equal(exchange(codes, good, 51), true, 'the real client must still get its token');
+});
 ```
 
 ```ts solution
@@ -90,7 +95,16 @@ function exchange(codes: Map<string, Issued>, request: Request, now: number): bo
   return issued.clientId === request.clientId && issued.redirectUri === request.redirectUri && hash(request.verifier) === issued.challenge;
 }
 ```
-
+```ts wrong | burns the code on a failed attempt, so a thief can block the real client
+function exchange(codes: Map<string, Issued>, request: Request, now: number): boolean {
+  const c = codes.get(request.code);
+  if (!c || c.used) return false;
+  c.used = true;
+  if (now >= c.expiresAt || c.clientId !== request.clientId || c.redirectUri !== request.redirectUri || hash(request.verifier) !== c.challenge) return false;
+  c.used = true;
+  return true;
+}
+```
 hint: Check everything first, and set `used` only as the last step before returning `true`.
 why: The code travels through the browser, which leaks. It is worth nothing to a thief because it is short-lived, works once and needs a secret that never left the client.
 
@@ -126,6 +140,9 @@ test('a longer scope name is a different scope', () => {
 test('owning the photo is not enough without the scope', () => {
   assert.equal(allows(ana, 'photos:delete', 'ana', []), false);
 });
+test('a photo shared with somebody else is not shared with Ana', () => {
+  assert.equal(allows(ana, 'photos:read', 'ben', ['chi']), false);
+});
 ```
 
 ```ts solution
@@ -140,7 +157,11 @@ function allows(claims: Claims, needed: string, ownerId: string, sharedWith: str
   return claims.scope.split(' ').includes(needed);
 }
 ```
-
+```ts wrong | treats a photo shared with anyone as shared with this user
+function allows(claims: Claims, needed: string, ownerId: string, sharedWith: string[]): boolean {
+  return claims.scope.split(' ').includes(needed) && (claims.sub === ownerId || sharedWith.length > 0);
+}
+```
 hint: `'photos:readonly'.includes('photos:read')` is true. Compare whole names.
 why: A scope limits the client. What the user may do is a separate check, and an API that stops after the first one lets every integration read everybody's photos.
 

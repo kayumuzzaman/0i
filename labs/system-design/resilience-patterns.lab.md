@@ -61,6 +61,9 @@ test('an expensive request takes more, and waits for longer', () => {
   assert.ok(bucket.take(0, 5).ok, 'a refused request must not take tokens');
   assert.equal(bucket.take(0, 21).retryAfterMs, Infinity, 'more than the bucket can ever hold');
 });
+test('a cost equal to the capacity passes when the bucket is full', () => {
+  assert.equal(new TokenBucket(5, 20, 0).take(0, 20).ok, true);
+});
 ```
 
 ```ts solution
@@ -111,7 +114,21 @@ class TokenBucket {
   }
 }
 ```
-
+```ts wrong | refuses a request that needs exactly the whole bucket
+class TokenBucket {
+  private tokens: number;
+  private last: number;
+  constructor(private rate: number, private capacity: number, now: number) { this.tokens = capacity; this.last = now; }
+  take(now: number, cost = 1): { ok: boolean; retryAfterMs: number } {
+    this.tokens = Math.min(this.capacity, this.tokens + ((now - this.last) * this.rate) / 1000);
+    this.last = now;
+    if (cost >= this.capacity) return { ok: false, retryAfterMs: Infinity };
+    if (this.tokens < cost) return { ok: false, retryAfterMs: Math.ceil(((cost - this.tokens) * 1000) / this.rate) };
+    this.tokens -= cost;
+    return { ok: true, retryAfterMs: 0 };
+  }
+}
+```
 hint: The refill since the last call is `(now - last) / 1000 * rate`. Add it first, cap it at `capacity`, and only then decide.
 hint: The missing tokens are `cost - tokens`. Divide by `rate` to get seconds.
 why: `retryAfterMs` is what goes into the `Retry-After` header. A client that knows when to come back sends one more request. A client that has to guess sends many, and each of them costs you work.
@@ -201,6 +218,13 @@ test('a slow call from before the outage does not close the breaker', async () =
   finish();
   assert.equal(await slow, 'late', 'the slow call itself still gets its answer');
   assert.equal((await send(10)).reached, 0, 'calls after the late success, with the breaker open');
+});
+test('only failures in a row open the breaker: a success starts the count again', async () => {
+  const { service, send, oneByOne } = lab();
+  await oneByOne(4);
+  service.up = true; await send(1);
+  service.up = false; await oneByOne(4);
+  assert.equal((await send(1)).reached, 1, 'after 4 failures, a success and 4 more failures the breaker is still closed');
 });
 ```
 
@@ -319,6 +343,12 @@ test('ten quiet minutes do not save up retries for the outage', () => {
   const calls = outage(1, 1000, [layer], 600_000 + 10_001);
   assert.ok(calls <= 1100, `the service received ${calls} calls for 1,000 requests`);
 });
+test('retries of an earlier outage are forgotten too', () => {
+  const layer = new RetryBudget(0.1);
+  outage(1, 1000, [layer]);
+  const calls = outage(1, 1000, [layer], 30_000);
+  assert.ok(calls >= 1090 && calls <= 1100, `the second outage caused ${calls} calls, and 100 retries were allowed again`);
+});
 ```
 
 ```ts solution
@@ -371,7 +401,15 @@ class RetryBudget implements Budget {
   }
 }
 ```
-
+```ts wrong | forgets old requests but remembers every retry
+class RetryBudget implements Budget {
+  private reqs: number[] = []; private retries: number[] = [];
+  constructor(private ratio: number) {}
+  private trim(now: number) { this.reqs = this.reqs.filter((t) => now - t < 10_000); }
+  request(now: number): void { this.trim(now); this.reqs.push(now); }
+  mayRetry(now: number): boolean { this.trim(now); if (this.retries.length + 1 > this.ratio * this.reqs.length) return false; this.retries.push(now); return true; }
+}
+```
 hint: Keep two lists of times, one for requests and one for retries, and drop everything older than 10 seconds from the front.
 hint: Count the retry you are about to allow: `retries + 1 <= requests * ratio`.
 why: The budget is invisible on a normal day, when few calls fail, and it is the only thing that matters on a bad one. It holds the extra load at 10% for each layer. Retrying at a single layer is still better: three careful layers add 33%.

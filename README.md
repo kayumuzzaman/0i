@@ -37,7 +37,19 @@ workflow also mirrors `projects/ai-engineering` to
 Chapter 3's `agent-review.yml` remains under `projects/ai-engineering/.github/`
 as lab material; GitHub does not run nested workflows.
 
-## Labs
+## Hands-on labs
+
+Every chapter has a lab at `/labs/<book>/<chapter>.html`: a few tasks that run and check
+themselves in the reader's browser (TypeScript in a worker, SQL in PostgreSQL compiled to
+WebAssembly). Progress is kept in that browser only.
+
+- `labs/<book>/<chapter>.lab.md` is the source. `labs/AUTHORING.md` explains the format.
+- `shared/lab/` is the engine, with its vendored editor, type stripper and Three.js.
+- `scripts/labs.mjs` builds the pages as part of `make site`.
+- `make check-labs` proves each lab: the starter fails, the solution passes, every listed
+  mistake is caught, and no chapter is without a lab. CI runs it before a deploy.
+
+## AI Engineering labs in your own editor
 
 Readers can either fork `kayumuzzaman/ai-engineering-labs` (recommended) or open a
 Codespace directly from this repository using

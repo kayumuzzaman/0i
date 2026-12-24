@@ -209,6 +209,14 @@ test('a repeated early event waits only once', () => {
   receive(s, { id: 'e1', payment: 'p', type: 'authorized' });
   assert.equal(s.waiting.length, 1);
 });
+test('early events in the wrong order do not move the payment back', () => {
+  const state = empty();
+  receive(state, { id: 'e2', payment: 'p9', type: 'captured' });
+  receive(state, { id: 'e1', payment: 'p9', type: 'authorized' });
+  create(state, 'p9');
+  assert.equal(state.payments.get('p9'), 'captured', 'the waiting events follow the same forward-only rule');
+  assert.equal(state.waiting.length, 0);
+});
 ```
 
 ```ts solution
@@ -244,6 +252,24 @@ function create(state: State, id: string): void {
   state.payments.set(id, 'created');
   for (const e of state.waiting.filter((w) => w.payment === id)) state.payments.set(id, e.type);
   state.waiting = state.waiting.filter((w) => w.payment !== id);
+}
+```
+
+```ts wrong | Applies waiting events in arrival order, even backward
+const rank = { created: 0, authorized: 1, captured: 2 } as const;
+
+function receive(state: State, event: Evt): void {
+  if (state.seen.has(event.id)) return;
+  state.seen.add(event.id);
+  const now = state.payments.get(event.payment);
+  if (now === undefined) state.waiting.push(event);
+  else if (rank[event.type] > rank[now]) state.payments.set(event.payment, event.type);
+}
+
+function create(state: State, id: string): void {
+  state.payments.set(id, 'created');
+  for (const event of state.waiting) if (event.payment === id) state.payments.set(id, event.type);
+  state.waiting = state.waiting.filter((event) => event.payment !== id);
 }
 ```
 

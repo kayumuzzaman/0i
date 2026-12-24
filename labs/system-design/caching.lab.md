@@ -234,6 +234,12 @@ test('an entry can be deleted and filled again and again', () => {
   cache.del('k');
   assert.equal(cache.set('k', 'very old', old), false, 'a token from before six deletes');
 });
+test('a second reader who misses does not cancel the first one', () => {
+  const cache = new LeaseCache();
+  const a = miss(cache, 'k');
+  miss(cache, 'k');
+  assert.equal(cache.set('k', 'v', a), true, 'nothing was deleted since A got its token');
+});
 ```
 
 ```ts solution
@@ -291,7 +297,27 @@ class LeaseCache {
   del(key: string): void { this.values.delete(key); this.deletes += 1; }
 }
 ```
-
+```ts wrong | keeps only the newest token, so a second miss cancels the first
+class LeaseCache {
+  private values = new Map<string, string>();
+  private tokens = new Map<string, Set<number>>();
+  private n = 0;
+  get(key: string): { value: string } | { token: number } {
+    const value = this.values.get(key);
+    if (value !== undefined) return { value };
+    const t = ++this.n;
+    let s = this.tokens.get(key); if (!s) { s = new Set(); this.tokens.set(key, s); }
+    s.clear(); s.add(t);
+    return { token: t };
+  }
+  set(key: string, value: string, token: number): boolean {
+    if (!this.tokens.get(key)?.has(token)) return false;
+    this.values.set(key, value);
+    return true;
+  }
+  del(key: string): void { this.values.delete(key); this.tokens.delete(key); }
+}
+```
 hint: The cache has to remember something about a key after the key is gone. What is the smallest thing that tells "before the delete" from "after"?
 hint: Count the deletes of each key. The token is the count at the time of the miss.
 why: Comparing the stored value would not help, because after B's delete there is nothing to compare with. The delete itself has to leave a trace. A real cache keeps that trace for a short time only, so the lifetime of the entry stays as the last safety net.
@@ -395,6 +421,15 @@ test('a failed first load is reported and not remembered', async () => {
   const second = cache.get('photo:871'); await s.settle(); await s.answer('v1');
   assert.equal(await atOnce(second, s.settle), 'v1', 'the next request');
 });
+test('one key does not wait for the load of another', async () => {
+  const s = slowDatabase();
+  const cache = new PopularCache((key) => s.db.load().then((v) => `${v} of ${key}`), fakeClock(0).now);
+  const a = cache.get('a'); const b = cache.get('b');
+  await s.settle();
+  assert.equal(s.db.loads, 2, 'one load for each key');
+  await s.answer('v1');
+  assert.deepEqual(await Promise.all([a, b]), ['v1 of a', 'v1 of b']);
+});
 ```
 
 ```ts solution
@@ -457,7 +492,30 @@ class PopularCache {
   }
 }
 ```
-
+```ts wrong | shares one load between all keys
+class PopularCache {
+  private entries = new Map<string, { value: string; at: number }>();
+  private loading = new Map<string, Promise<string>>();
+  constructor(private load: (key: string) => Promise<string>, private now: () => number) {}
+  private refresh(key: string): Promise<string> {
+    let p = this.loading.values().next().value;
+    if (!p) {
+      p = this.load(key).then((value) => { this.entries.set(key, { value, at: this.now() }); return value; }).finally(() => this.loading.delete(key));
+      this.loading.set(key, p);
+    }
+    return p;
+  }
+  async get(key: string): Promise<string> {
+    const e = this.entries.get(key);
+    if (e) {
+      const age = this.now() - e.at;
+      if (age <= 60) return e.value;
+      if (age <= 360) { this.refresh(key).catch(() => {}); return e.value; }
+    }
+    return this.refresh(key);
+  }
+}
+```
 hint: Start from the chapter's `singleFlight`. It answers the last two rules.
 hint: Put the load into its own method that returns the running promise if there is one. `get` either waits for it or only starts it.
 hint: A promise that nobody waits for still needs a `catch`, or its error has nowhere to go.

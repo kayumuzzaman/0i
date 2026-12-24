@@ -183,6 +183,14 @@ test('two nodes never collide, even in the same millisecond', () => {
   const ids = [...take(new Snowflake(1, clock), 4096), ...take(new Snowflake(2, clock), 4096)];
   assert.equal(new Set(ids).size, 8192, 'different IDs');
 });
+test('a correction of exactly 10 ms is still waited out', () => {
+  const clock = new SlowClock(START);
+  const g = new Snowflake(1, clock);
+  const ids = take(g, 2);
+  clock.tick(-10);
+  ids.push(g.next());
+  rising(ids, 'after the correction');
+});
 ```
 
 ```ts solution
@@ -233,7 +241,26 @@ class Snowflake {
   }
 }
 ```
-
+```ts wrong | refuses a correction of exactly 10 ms
+class Snowflake {
+  private lastMs = -1;
+  private sequence = 0;
+  constructor(private node: number, private clock: SlowClock) {}
+  next(): bigint {
+    let now = this.clock.now();
+    if (now < this.lastMs) {
+      if (this.lastMs - now >= 10) throw new Error('clock went back');
+      while ((now = this.clock.now()) < this.lastMs) this.clock.sleep();
+    }
+    if (now === this.lastMs) {
+      this.sequence = (this.sequence + 1) % 4096;
+      if (this.sequence === 0) while ((now = this.clock.now()) <= this.lastMs) this.clock.sleep();
+    } else this.sequence = 0;
+    this.lastMs = now;
+    return (BigInt(now - EPOCH) << 22n) | (BigInt(this.node) << 12n) | BigInt(this.sequence);
+  }
+}
+```
 hint: There are two bugs. The remainder `% 4096` starts again at 0 inside the same millisecond, and the `else` branch also runs when the clock went back.
 hint: Deal with the clock first. After that you know `now >= lastMs`, and only a full sequence is left to handle.
 hint: `if (now === lastMs && sequence === 4095) sleep()` and then read the clock again.

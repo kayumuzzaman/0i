@@ -114,6 +114,11 @@ test('twenty at once against a limit of ten: exactly ten pass', async () => {
 test('under the limit, a lost race is retried and not refused', async () => {
   assert.deepEqual(await flood(5, 10), { allowed: 5, used: 5 });
 });
+test('it keeps trying however often it loses the race', async () => {
+  const store = new Store();
+  const results = await Promise.all(Array.from({ length: 50 }, () => acquire(store, 'ana', 50)));
+  assert.equal(results.filter(Boolean).length, 50, 'there was room for every one of them');
+});
 ```
 
 ```ts solution
@@ -131,6 +136,17 @@ async function acquire(store: Store, key: string, limit: number): Promise<boolea
   const { value, version } = await store.read(key);
   if (value >= limit) return false;
   return store.compareAndSet(key, version, value + 1);
+}
+```
+
+```ts wrong | Gives up after a fixed number of lost races
+async function acquire(store: Store, key: string, limit: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const { value, version } = await store.read(key);
+    if (value >= limit) return false;
+    if (await store.compareAndSet(key, version, value + 1)) return true;
+  }
+  return false;
 }
 ```
 

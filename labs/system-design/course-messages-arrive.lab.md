@@ -214,6 +214,14 @@ test('a redelivered message is not handled twice', () => {
   assert.equal(calls, 1);
   assert.deepEqual(out.done, ['a']);
 });
+test('a message that was given up on is tried again if it comes back', () => {
+  let down = true;
+  const run = consume([{ id: 'm9', product: 'p07' }, { id: 'm9', product: 'p07' }], () => {
+    if (down) { down = false; throw new BrokenData('no price yet'); }
+  });
+  assert.deepEqual(run.done, ['m9'], 'only a message that was handled successfully may be skipped');
+  assert.equal(run.dead.length, 1);
+});
 ```
 
 ```ts solution
@@ -248,6 +256,31 @@ function consume(queue: Message[], handler: (m: Message) => void): { done: strin
     for (let attempts = 1; ; attempts += 1) {
       try { handler(m); done.push(m.id); break; } catch (e) {
         if (attempts === 5) { dead.push({ id: m.id, attempts, error: (e as Error).message }); break; }
+      }
+    }
+  }
+  return { done, dead };
+}
+```
+
+```ts wrong | Marks a message as handled before it succeeds
+function consume(queue: Message[], handler: (m: Message) => void): { done: string[]; dead: Dead[] } {
+  const done: string[] = [];
+  const dead: Dead[] = [];
+  const seen = new Set<string>();
+  for (const m of queue) {
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        handler(m);
+        done.push(m.id);
+        break;
+      } catch (error) {
+        if (error instanceof BrokenData || attempt === 5) {
+          dead.push({ id: m.id, attempts: attempt, error: (error as Error).message });
+          break;
+        }
       }
     }
   }

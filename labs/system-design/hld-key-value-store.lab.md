@@ -143,6 +143,14 @@ test('a replica that already holds both siblings needs nothing', () => {
   ]);
   assert.deepEqual(r.repair, ['C']);
 });
+test('two concurrent writes of the same value are still two versions', () => {
+  const read = reconcile([
+    { replica: 'A', versions: [{ value: 'tea', vv: { a: 1 } }] },
+    { replica: 'B', versions: [{ value: 'tea', vv: { b: 1 } }] },
+  ]);
+  assert.deepEqual(read.values, ['tea', 'tea'], 'a version is told apart by its vector, not by its value');
+  assert.deepEqual(read.repair, ['A', 'B']);
+});
 ```
 
 ```ts solution
@@ -172,6 +180,22 @@ function reconcile(replies: Reply[]): Read {
   for (const x of all) for (const [w, n] of Object.entries(x.vv)) context[w] = Math.max(context[w] ?? 0, n);
   const repair = replies.filter((r) => !r.versions.some((y) => y.value === best.value)).map((r) => r.replica).sort();
   return { values: [best.value], context, repair };
+}
+```
+
+```ts wrong | Tells versions apart by their value
+function reconcile(replies: Reply[]): Read {
+  const covers = (a: Vector, b: Vector) => Object.entries(b).every(([k, n]) => (a[k] ?? 0) >= n);
+  const all = replies.flatMap((r) => r.versions);
+  const keep: Reply['versions'] = [];
+  for (const v of all) {
+    if (all.some((o) => covers(o.vv, v.vv) && !covers(v.vv, o.vv))) continue;
+    if (!keep.some((k) => k.value === v.value)) keep.push(v);
+  }
+  const context: Vector = {};
+  for (const v of all) for (const [k, n] of Object.entries(v.vv)) context[k] = Math.max(context[k] ?? 0, n);
+  const repair = replies.filter((r) => keep.some((k) => !r.versions.some((v) => v.value === k.value))).map((r) => r.replica).sort();
+  return { values: keep.map((k) => k.value), context, repair };
 }
 ```
 

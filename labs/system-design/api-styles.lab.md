@@ -171,6 +171,9 @@ test('nonsense gets a 400 and does not crash', () => {
   assert.equal(list(photos, { limit: 'ten' }).status, 400);
   for (const after of ['banana', '%%%', btoa('null'), btoa('{"a":1}')]) assert.equal(list(photos, { after }).status, 400, `cursor ${after}`);
 });
+test('a limit that only begins like a number is nonsense too', () => {
+  for (const limit of ['2.5', '10abc']) assert.equal(list([photo(1)], { limit }).status, 400, `limit ${limit}`);
+});
 ```
 
 ```ts solution
@@ -225,7 +228,26 @@ function list(photos: Photo[], query: { limit?: string; after?: string }): Answe
   return { status: 200, items, nextCursor: start + size < sorted.length ? btoa(items[items.length - 1].id) : null };
 }
 ```
-
+```ts wrong | reads as much of the limit as looks like a number
+function list(photos: Photo[], query: { limit?: string; after?: string }): Answer {
+  let size = 20;
+  if (query.limit !== undefined) {
+    const n = parseInt(query.limit, 10); if (Number.isNaN(n)) return { status: 400 };
+    size = Math.max(1, Math.min(100, n));
+  }
+  let cur: [string, string] | null = null;
+  if (query.after !== undefined) {
+    try { const v = JSON.parse(atob(query.after)); if (!Array.isArray(v) || v.length !== 2 || !v.every((x) => typeof x === 'string')) return { status: 400 }; cur = v as [string, string]; }
+    catch { return { status: 400 }; }
+  }
+  const cmp = (a: Photo, b: Photo) => a.createdAt !== b.createdAt ? (a.createdAt < b.createdAt ? 1 : -1) : a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+  let rest = [...photos].sort(cmp);
+  if (cur) { const [createdAt, id] = cur; rest = rest.filter((p) => cmp({ createdAt, id }, p) < 0); }
+  const items = rest.slice(0, size);
+  const last = items[items.length - 1];
+  return { status: 200, items, nextCursor: rest.length > size ? btoa(JSON.stringify([last.createdAt, last.id])) : null };
+}
+```
 hint: A cursor is a position, not a photo. Encode both sort values, `createdAt` and `id`, and later keep every photo that sorts after that pair.
 hint: `btoa` and `atob` turn text into base64 and back. `atob` and `JSON.parse` both throw on nonsense, so one `try` around them covers most broken cursors.
 hint: Something follows if more than `size` photos are left. That is why the chapter's SQL asks for one extra row.
@@ -291,6 +313,12 @@ test('a failure reaches everyone who waits, and is not remembered', async () => 
   db.up = true;
   assert.equal((await users.load('u1'))?.id, 'u1', 'the second attempt');
 });
+test('an id that does not exist is not asked for again', async () => {
+  const db = new Db(); const users = new Loader(db.fetchUsers);
+  assert.equal(await users.load('u404'), null);
+  assert.equal(await users.load('u404'), null);
+  assert.equal(db.queries.length, 1, 'queries');
+});
 ```
 
 ```ts solution
@@ -345,7 +373,28 @@ class Loader<T> {
   }
 }
 ```
-
+```ts wrong | forgets the ids that had no row
+class Loader<T> {
+  private cache = new Map<string, Promise<T | null>>();
+  private queue: { id: string; res: (v: T | null) => void; rej: (e: unknown) => void }[] = [];
+  constructor(private fetchMany: (ids: string[]) => Promise<Map<string, T>>) {}
+  load(id: string): Promise<T | null> {
+    const hit = this.cache.get(id);
+    if (hit) return hit;
+    const p = new Promise<T | null>((res, rej) => {
+      if (!this.queue.length) queueMicrotask(() => this.flush());
+      this.queue.push({ id, res, rej });
+    });
+    this.cache.set(id, p);
+    return p;
+  }
+  private async flush() {
+    const batch = this.queue; this.queue = [];
+    try { const rows = await this.fetchMany(batch.map((b) => b.id)); for (const b of batch) { if (!rows.has(b.id)) this.cache.delete(b.id); b.res(rows.get(b.id) ?? null); } }
+    catch (e) { for (const b of batch) { this.cache.delete(b.id); b.rej(e); } }
+  }
+}
+```
 hint: The first `load` starts a batch and plans the query. The later ones only add their id to it.
 hint: `Promise.resolve().then(…)` runs after the current code has finished, when all 50 calls have been made.
 hint: Keep the promise of each id in a `Map`. The same id then gets the same promise, and nothing is fetched twice.

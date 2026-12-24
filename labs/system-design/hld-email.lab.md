@@ -207,6 +207,15 @@ test('an answer clears the count', () => {
   for (let i = 0; i < 4; i += 1) { s.take(); s.done('slow.example', true); }
   assert.ok(s.take() !== null, 'four timeouts after an answer are not five in a row');
 });
+test('a late answer brings a parked domain back', () => {
+  const s = new Scheduler(10, 6);
+  for (let id = 1; id <= 7; id += 1) s.add({ id, domain: 'big.example' });
+  for (let i = 0; i < 6; i += 1) s.take();
+  for (let i = 0; i < 5; i += 1) s.done('big.example', true);
+  assert.equal(s.take(), null, 'the domain is down');
+  s.done('big.example', false);
+  assert.equal(s.take()?.id, 7, 'an attempt that did not time out brings the domain back');
+});
 ```
 
 ```ts solution
@@ -275,6 +284,36 @@ class Scheduler {
   done(domain: string, timedOut: boolean): void {
     this.open -= 1; this.busy.set(domain, (this.busy.get(domain) ?? 1) - 1);
     this.timeouts.set(domain, timedOut ? (this.timeouts.get(domain) ?? 0) + 1 : 0);
+  }
+}
+```
+
+```ts wrong | Parks a domain for good
+class Scheduler {
+  private queue: Mail[] = [];
+  private open = 0;
+  private busy = new Map<string, number>();
+  private timeouts = new Map<string, number>();
+  private down = new Set<string>();
+  constructor(private total: number, private perDomain: number) {}
+
+  add(mail: Mail): void { this.queue.push(mail); }
+
+  take(): Mail | null {
+    if (this.open >= this.total) return null;
+    const i = this.queue.findIndex((m) => (this.busy.get(m.domain) ?? 0) < this.perDomain && !this.down.has(m.domain));
+    if (i < 0) return null;
+    const [mail] = this.queue.splice(i, 1) as [Mail];
+    this.open += 1;
+    this.busy.set(mail.domain, (this.busy.get(mail.domain) ?? 0) + 1);
+    return mail;
+  }
+
+  done(domain: string, timedOut: boolean): void {
+    this.open -= 1;
+    this.busy.set(domain, (this.busy.get(domain) ?? 1) - 1);
+    this.timeouts.set(domain, timedOut ? (this.timeouts.get(domain) ?? 0) + 1 : 0);
+    if ((this.timeouts.get(domain) ?? 0) >= 5) this.down.add(domain);
   }
 }
 ```

@@ -72,6 +72,11 @@ test('a captured request cannot be replayed an hour later', async () => {
 test('a time far in the future is refused too', async () => {
   assert.equal(await verify(body, await good(), 'whsec', at - 3600), false);
 });
+test('a code that is right except for its last character is refused', async () => {
+  const header = await good();
+  const off = header.slice(0, -1) + (header.endsWith('0') ? '1' : '0');
+  assert.equal(await verify(body, off, 'whsec', at), false, 'compare every character of the code');
+});
 ```
 
 ```ts solution
@@ -108,6 +113,16 @@ async function verify(body: string, header: string, key: string, now: number): P
   const parts = Object.fromEntries(header.split(',').map((p) => p.split('=')));
   if (now - Number(parts.t) > 300) return false;
   return parts.v1 === (await hmacHex(key, `${parts.t}.${body}`));
+}
+```
+
+```ts wrong | Compares only the first half of the code
+async function verify(body: string, header: string, key: string, now: number): Promise<boolean> {
+  const parts = Object.fromEntries(header.split(',').map((p) => p.split('=')));
+  if (!parts.t || !parts.v1) return false;
+  if (Math.abs(now - Number(parts.t)) > 300) return false;
+  const expected = await hmacHex(key, `${parts.t}.${body}`);
+  return expected.slice(0, 32) === parts.v1.slice(0, 32);
 }
 ```
 

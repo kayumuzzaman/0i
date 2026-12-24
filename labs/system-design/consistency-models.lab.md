@@ -306,6 +306,9 @@ test('two writes at once may land in either order, but only in one', () => {
 test('the operations may be listed in any order', () => {
   assert.equal(isLinearizable([read('C', 2, 60, 70), read('B', 1, 30, 40), write('A', 2, 50, 55), write('A', 1, 10, 20)]), true);
 });
+test('operations that only touch count as overlapping', () => {
+  assert.equal(isLinearizable([write('a', 1, 0, 5), read('b', 0, 5, 8)]), true, 'the write had not ended before the read started');
+});
 ```
 
 ```ts solution
@@ -352,7 +355,13 @@ function isLinearizable(history: Op[]): boolean {
   });
 }
 ```
-
+```ts wrong | treats an end equal to a start as earlier
+function isLinearizable(history: Op[]): boolean {
+  const go = (left: Op[], x: number): boolean => left.length === 0 || left.some((op) =>
+    !left.some((o) => o !== op && o.end <= op.start) && (op.kind === 'write' ? go(left.filter((o) => o !== op), op.value) : op.value === x && go(left.filter((o) => o !== op), x)));
+  return go(history, 0);
+}
+```
 hint: Build the order from the front. Which operations may come first? Those for which no other remaining operation ended before they started.
 hint: Write a recursive function with two inputs: the operations still to place and the current value of `x`. Try each operation that may come next.
 hint: A read may be placed only if its value equals `x`. A write may always be placed and changes `x`. If nothing can be placed, this path fails.

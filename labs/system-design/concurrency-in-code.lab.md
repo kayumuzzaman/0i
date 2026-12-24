@@ -79,6 +79,15 @@ test('a failed save gives the space back', async () => {
   fail = false;
   assert.equal(await q.add('ana', 70), true);
 });
+test('one failed save does not wipe another upload', async () => {
+  const q = new Quota(100, async (bytes) => {
+    await pause();
+    if (bytes === 30) throw new Error('disk full');
+  });
+  const results = await Promise.allSettled([q.add('ana', 30), q.add('ana', 40)]);
+  assert.deepEqual(results.map((r) => r.status), ['rejected', 'fulfilled']);
+  assert.equal(q.used('ana'), 40, 'only the failed upload gives its space back');
+});
 ```
 
 ```ts solution
@@ -128,6 +137,30 @@ class Quota {
     await this.save(bytes);
     if (this.used(user) + bytes > this.limit) return false;
     this.totals.set(user, this.used(user) + bytes);
+    return true;
+  }
+}
+```
+
+```ts wrong | Puts the old total back after a failed save
+class Quota {
+  private totals = new Map<string, number>();
+  constructor(private readonly limit: number, private readonly save: (bytes: number) => Promise<void>) {}
+
+  used(user: string): number {
+    return this.totals.get(user) ?? 0;
+  }
+
+  async add(user: string, bytes: number): Promise<boolean> {
+    const before = this.used(user);
+    if (before + bytes > this.limit) return false;
+    this.totals.set(user, before + bytes);
+    try {
+      await this.save(bytes);
+    } catch (error) {
+      this.totals.set(user, before);
+      throw error;
+    }
     return true;
   }
 }

@@ -10,7 +10,7 @@ A test that fails tells you after which step the crash happened.
 ## order | steps | Put the checkout in a safe order
 see: sagas
 
-These are the steps of one print order. Steps that are easy to undo come first, and nothing that cannot be undone may come before a step that can still fail.
+These are the steps of one print order. Everything that follows is recorded against the order, so it has to exist first. Steps that are easy to undo come first, and nothing that cannot be undone may come before a step that can still fail.
 
 step: Save the order with the status "pending"
 step: Place a ten-minute hold on the print
@@ -266,6 +266,29 @@ test('after a crash anywhere, both ended the same way', () => {
     assert.equal(ends.size, 1, `${where}: ${states.join(', ')}`);
   }
 });
+test('a crash during the recovery changes nothing: it runs again and ends the same way', () => {
+  for (let first = 1; first <= 14; first += 1) {
+    for (let second = 1; second <= 8; second += 1) {
+      const machine = new Machine(first);
+      const participants = [new Participant('orders', true, machine), new Participant('payments', true, machine)];
+      const log = new DecisionLog(machine);
+      const survive = (work: () => void) => {
+        try { work(); return true; } catch (e) {
+          if (!(e instanceof Crash)) throw e;
+          return false;
+        }
+      };
+      if (survive(() => commitAll(participants, log))) continue;
+      machine.crashAt = machine.step + second;
+      survive(() => recover(participants, log));
+      machine.crashAt = 0;
+      recover(participants, log);
+      const states = participants.map((p) => p.state);
+      const ends = new Set(states.map((s) => (s === 'working' ? 'aborted' : s)));
+      assert.ok(ends.size === 1 && !states.includes('in doubt'), `crashes at steps ${first} and ${first + second}: ${states.join(', ')}`);
+    }
+  }
+});
 ```
 
 ```ts solution
@@ -307,7 +330,20 @@ function recover(participants: Participant[], log: DecisionLog) {
   for (const p of participants) { if (decision === 'commit') p.commit(); else p.abort(); }
 }
 ```
-
+```ts wrong | decides again from who is in doubt and does not write that decision down
+function commitAll(participants: Participant[], log: DecisionLog) {
+  let ok = true;
+  for (const p of participants) if (!p.prepare()) { ok = false; break; }
+  const d = ok ? 'commit' : 'abort';
+  log.write(d);
+  for (const p of participants) d === 'commit' ? p.commit() : p.abort();
+}
+function recover(participants: Participant[], log: DecisionLog) {
+  let d = log.read();
+  if (d === null) { d = participants.every((p) => p.state === 'in doubt') ? 'commit' : 'abort'; }
+  for (const p of participants) d === 'commit' ? p.commit() : p.abort();
+}
+```
 hint: Nobody may hear "commit" before the decision is in the log. If the coordinator dies in between, the log is all that its successor knows.
 hint: If no decision was written, nobody can have been told to commit. So aborting is safe.
 why: One line in the log separates "we may still abort" from "we must commit". Between a yes vote and that line reaching them, the participants can only wait. In this lab the coordinator restarts at once. In production it may take an hour, and the locks are held for all of it.

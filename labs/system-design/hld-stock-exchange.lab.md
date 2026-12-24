@@ -173,6 +173,12 @@ test('duplicates and overlaps are applied once', () => {
   s.packet(2, ['b', 'c']);
   assert.deepEqual(s.applied, ['a', 'b', 'c']);
 });
+test('a second gap asks only for what is newly missing', () => {
+  const s = new Subscriber();
+  s.packet(1, ['a', 'b']);
+  s.packet(5, ['e', 'f']);
+  assert.deepEqual(s.packet(9, ['i']), { from: 7, count: 2 }, 'messages 5 and 6 are already held');
+});
 ```
 
 ```ts solution
@@ -207,6 +213,28 @@ class Subscriber {
     if (first > next) return { from: next, count: first - next };
     this.applied.push(...messages.slice(next - first));
     return null;
+  }
+}
+```
+
+```ts wrong | Asks again for messages it is already holding
+class Subscriber {
+  applied: string[] = [];
+  private next = 1;
+  private highest = 0;
+  private held = new Map<number, string>();
+
+  packet(first: number, messages: string[]): { from: number; count: number } | null {
+    const gap = first > Math.max(this.highest + 1, this.next);
+    const request = gap ? { from: this.next, count: first - this.next } : null;
+    messages.forEach((m, i) => { if (first + i >= this.next) this.held.set(first + i, m); });
+    this.highest = Math.max(this.highest, first + messages.length - 1);
+    while (this.held.has(this.next)) {
+      this.applied.push(this.held.get(this.next) as string);
+      this.held.delete(this.next);
+      this.next += 1;
+    }
+    return request;
   }
 }
 ```

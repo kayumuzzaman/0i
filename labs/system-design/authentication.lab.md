@@ -113,6 +113,9 @@ test('a token for another service or from another issuer is refused', () => {
 test('an expired token is refused', () => {
   assert.equal(verify(token(good), 2000), null);
 });
+test('the audience must match exactly, not only contain the name', () => {
+  assert.equal(verify(token({ ...good, aud: 'photos-api-admin' }), 1000), null);
+});
 ```
 
 ```ts solution
@@ -144,7 +147,19 @@ function verify(token: string, now: number): Claims | null {
   return claims.exp > now ? claims : null;
 }
 ```
-
+```ts wrong | accepts any audience that contains its own name
+function verify(token: string, now: number): Claims | null {
+  try {
+    const [head, body, signature] = token.split('.');
+    const header = decode<{ alg: string }>(head);
+    if (header.alg !== 'HS256' || signature !== mac(`${head}.${body}`)) return null;
+    const c = decode<Claims>(body);
+    if (c.iss !== 'https://id.photos.example' || !c.aud.includes('photos-api')) return null;
+    if (!(now < c.exp)) return null;
+    return c;
+  } catch { return null; }
+}
+```
 hint: The verifier holds an allow-list of one algorithm. The token's header gets no say.
 hint: Signature first, then issuer, audience and expiry.
 why: Every byte of a token is the caller's until it has been verified with a key and an algorithm that you chose. Most well-known token vulnerabilities break that sentence.

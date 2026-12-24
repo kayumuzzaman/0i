@@ -430,6 +430,8 @@ INSERT INTO bookings (id, room_id, starts_at) VALUES (4, 5, '2026-12-01 11:00+00
 INSERT INTO bookings (id, room_id, starts_at) VALUES (5, 6, '2026-12-01 10:00+00') RETURNING id;
 -- Two cancelled bookings of one slot are fine
 INSERT INTO bookings (id, room_id, starts_at, status) VALUES (6, 5, '2026-12-01 11:00+00', 'cancelled') RETURNING id;
+-- A booking that is still pending holds its slot too
+INSERT INTO bookings (id, room_id, starts_at, status) VALUES (7, 5, '2026-12-01 10:00+00', 'pending') RETURNING id;
 ```
 
 ```sql wrong | Counts cancelled bookings too, so a freed slot can never be sold again
@@ -441,7 +443,10 @@ ALTER TABLE bookings ADD CONSTRAINT one_booking_per_slot UNIQUE (room_id, starts
 ALTER TABLE accounts ADD CONSTRAINT balance_not_negative CHECK (balance > 0) NOT VALID;
 CREATE UNIQUE INDEX one_booking_per_slot ON bookings (room_id, starts_at) WHERE status <> 'cancelled';
 ```
-
+```sql wrong | protects only confirmed bookings, not every one that is not cancelled
+ALTER TABLE accounts ADD CONSTRAINT balance_not_negative CHECK (balance >= 0);
+CREATE UNIQUE INDEX one_live_booking ON bookings (room_id, starts_at) WHERE status = 'confirmed';
+```
 hint: `CHECK (condition)` is tested on every insert and update.
 hint: A unique index can have a `WHERE`. Rows that do not match it are not in the index, so they cannot collide.
 why: The second request now gets an error instead of a room, however the two were interleaved, and also when a colleague inserts by hand. Bookings of free length that may overlap need PostgreSQL's exclusion constraint from the chapter, which is the same idea for ranges.

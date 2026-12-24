@@ -184,6 +184,10 @@ test('it stops after the given number of runs', () => {
   findFailure((c, n) => { calls += 1; return fair(c, n); }, 50, seeded(5));
   assert.equal(calls, 50);
 });
+test('a share that is not a whole number of cents is caught', () => {
+  const halves: Split = (c, n) => (n === 2 ? [c / 2, c / 2] : fair(c, n));
+  assert.ok(findFailure(halves, 1000, seeded(6)), 'half a cent is not a share');
+});
 ```
 
 ```ts solution
@@ -209,6 +213,19 @@ function findFailure(split: Split, runs: number, random: () => number): { cents:
     const cents = Math.floor(random() * 100001);
     const ways = 1 + Math.floor(random() * 12);
     if (split(cents, ways).reduce((a, b) => a + b, 0) !== cents) return { cents, ways };
+  }
+  return null;
+}
+```
+
+```ts wrong | Never checks that each share is a whole number
+function findFailure(split: Split, runs: number, random: () => number): { cents: number; ways: number } | null {
+  for (let run = 0; run < runs; run += 1) {
+    const cents = Math.floor(random() * 100001);
+    const ways = 1 + Math.floor(random() * 12);
+    const shares = split(cents, ways);
+    const sum = shares.reduce((a, b) => a + b, 0);
+    if (shares.length !== ways || sum !== cents || Math.max(...shares) - Math.min(...shares) > 1) return { cents, ways };
   }
   return null;
 }

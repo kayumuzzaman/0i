@@ -437,6 +437,7 @@ lines of each output in the DONE file.
 |---|---|---|
 | Template | `cd templates/book && node build.mjs --strict` | Minimal book builds; links, anchors and ids resolve; figures converted. |
 | Site | `make site` | All projects build and `check-site.mjs` finds no broken links or stale URLs. |
+| Labs | `make check-labs` | Every chapter has a lab in `labs/<book>/` (format: `labs/AUTHORING.md`), and each one is solvable and catches its listed mistakes. Add the book to `BOOKS` in `scripts/labs.mjs` first. |
 | Search | `node scripts/search-check.mjs` | Catalog, scopes, links and first-payload sizes. |
 | A11y | `node scripts/a11y.mjs` | axe-core: no serious/critical violation at 1280 and 390 in both themes. |
 | Anchors | `node scripts/anchors.mjs` | In-page links land below the sticky bar. |
