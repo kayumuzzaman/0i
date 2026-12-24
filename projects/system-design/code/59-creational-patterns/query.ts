@@ -10,7 +10,8 @@ export type PhotoQuery = Readonly<{
 function checked(query: PhotoQuery): PhotoQuery {
   if (query.from && query.to && query.from > query.to) throw new Error("the start date is after the end date");
   if (query.limit < 1 || query.limit > 200) throw new Error("the limit must be between 1 and 200");
-  return Object.freeze({ ...query, tags: Object.freeze([...query.tags]) });
+  const copy = (date: Date | null) => (date ? new Date(date) : null); // a Date cannot be frozen, so do not share it
+  return Object.freeze({ ...query, from: copy(query.from), to: copy(query.to), tags: Object.freeze([...query.tags]) });
 }
 
 // The builder: collects choices one call at a time, and checks them together at the end.

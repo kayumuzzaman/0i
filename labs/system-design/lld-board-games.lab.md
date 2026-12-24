@@ -29,6 +29,9 @@ const win = (rows: string[], r: number, c: number) => wins(board(rows), rows[0].
 test('five across, completed in the middle', () => {
   assert.equal(win(['.......', '.XXXXX.', '.......'], 1, 3), true);
 });
+test('a run longer than five wins too', () => {
+  assert.equal(win(['XXXXXX.'], 0, 3), true);
+});
 test('five down and along both diagonals', () => {
   assert.equal(win(['O....', 'O....', 'O....', 'O....', 'O....'], 4, 0), true);
   assert.equal(win(['X....', '.X...', '..X..', '...X.', '....X'], 2, 2), true);
@@ -85,6 +88,25 @@ function wins(board: Cell[], width: number, square: number, need: number): boole
   });
 }
 ```
+```ts wrong | Demands exactly five, so a longer run does not count
+function wins(board: Cell[], width: number, square: number, need: number): boolean {
+  const mark = board[square];
+  if (!mark) return false;
+  const height = board.length / width, r0 = Math.floor(square / width), c0 = square % width;
+  for (const [dr, dc] of [[0, 1], [1, 0], [1, 1], [1, -1]]) {
+    let n = 1;
+    for (const s of [1, -1]) {
+      for (let k = 1; k < need; k++) {
+        const r = r0 + s * k * dr, c = c0 + s * k * dc;
+        if (r < 0 || c < 0 || r >= height || c >= width || board[r * width + c] !== mark) break;
+        n++;
+      }
+    }
+    if (n === need) return true;
+  }
+  return false;
+}
+```
 
 hint: Four directions. Walk each one both ways from the new mark while the marks match, and add the two walks together.
 hint: Work in rows and columns and check the bounds. A single array index cannot tell that it has left the row.
@@ -136,6 +158,14 @@ test('nothing wraps round the side of the board', () => {
   assert.equal(isAttacked({ h1: 'k' }, 'a2', 'black'), false);
   assert.equal(isAttacked({ h2: 'r' }, 'a3', 'black'), false);
 });
+test('every direction counts, from a target in the middle', () => {
+  const each = (piece: string, squares: string[]) => {
+    for (const square of squares) assert.equal(isAttacked({ [square]: piece }, 'd4', 'black'), true, `${piece} on ${square} attacks d4`);
+  };
+  each('r', ['d8', 'd1', 'a4', 'h4']);
+  each('b', ['g7', 'a7', 'g1', 'a1']);
+  each('n', ['e6', 'f5', 'f3', 'e2', 'c2', 'b3', 'b5', 'c6']);
+});
 ```
 
 ```ts solution
@@ -174,6 +204,23 @@ function isAttacked(pieces: Pieces, target: string, by: Color): boolean {
     const straight = df === 0 || dr === 0;
     return (straight && 'rq'.includes(k)) || (df === dr && 'bq'.includes(k));
   });
+}
+```
+```ts wrong | Lists only half of the knight's eight jumps
+function isAttacked(pieces: Pieces, target: string, by: Color): boolean {
+  const f0 = 'abcdefgh'.indexOf(target[0]), r0 = Number(target[1]) - 1;
+  const straight = [[1,0],[-1,0],[0,1],[0,-1]], diag = [[1,1],[1,-1],[-1,1],[-1,-1]];
+  const knight = [[1,2],[2,1],[-1,2],[-2,1]];
+  const look = (dirs: number[][], kinds: string, slide: boolean) => dirs.some(([df, dr]) => {
+    for (let k = 1; k <= (slide ? 7 : 1); k++) {
+      const f = f0 + df * k, r = r0 + dr * k;
+      if (!onBoard(f, r)) return false;
+      const p = pieces[at(f, r)];
+      if (p) return (p === p.toUpperCase()) === (by === 'white') && kinds.includes(p.toLowerCase());
+    }
+    return false;
+  });
+  return look(straight, 'rq', true) || look(diag, 'bq', true) || look(knight, 'n', false) || look([...straight, ...diag], 'k', false);
 }
 ```
 

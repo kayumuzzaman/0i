@@ -43,6 +43,9 @@ test('a tie wraps round from the starting position', () => {
 test('a larger fraction still beats the starting position', () => {
   assert.deepEqual(allocate(10, [1, 2], 0), [3, 7]);
 });
+test('equal fractions tie even when the parts differ in size', () => {
+  assert.deepEqual(allocate(100, [1, 4, 1], 2), [17, 66, 17]);
+});
 ```
 
 ```ts solution
@@ -75,6 +78,17 @@ function allocate(cents: number, weights: number[], start: number): number[] {
   const parts = weights.map((w, i) => (cents * w - rests[i]) / total);
   const order = weights.map((_, i) => i).sort((a, b) => rests[b] - rests[a] || a - b);
   for (const i of order.slice(0, cents - parts.reduce((a, b) => a + b, 0))) parts[i] += 1;
+  return parts;
+}
+```
+```ts wrong | Compares the lost fractions as floating point numbers, so equal fractions differ
+function allocate(cents: number, weights: number[], start: number): number[] {
+  const n = weights.length, total = weights.reduce((a, b) => a + b, 0);
+  const exact = weights.map((w) => (cents * w) / total);
+  const parts = exact.map(Math.floor);
+  const left = cents - parts.reduce((a, b) => a + b, 0);
+  const order = weights.map((_, i) => i).sort((a, b) => (exact[b] - parts[b]) - (exact[a] - parts[a]) || ((a - start + n) % n) - ((b - start + n) % n));
+  for (const i of order.slice(0, left)) parts[i] += 1;
   return parts;
 }
 ```
@@ -116,6 +130,9 @@ const taxi: Entry = { id: 'e2', paid: { chloe: 4200 }, shares: { ana: 1050, dev:
 test('each payer gains what they paid', () => {
   assert.deepEqual(balances([hotel]), { ana: 11000, ben: 7000, chloe: -9000, dev: -9000 });
 });
+test('balances carry over from one expense to the next', () => {
+  assert.deepEqual(balances([hotel, taxi]), { ana: 9950, ben: 7000, chloe: -4800, dev: -12150 });
+});
 test('a reversal cancels its expense and nothing else', () => {
   const entries: Entry[] = [hotel, taxi, { reverses: 'e1' }];
   const copy = JSON.stringify(entries);
@@ -126,6 +143,10 @@ test('a reversal cancels its expense and nothing else', () => {
 test('a bill that does not account for every cent is refused', () => {
   assert.throws(() => balances([{ id: 'x', paid: { ana: 1000 }, shares: { ana: 500, ben: 499 } }]));
   assert.throws(() => balances([{ id: 'x', paid: { ana: 600, ben: 500 }, shares: { ana: 1000 } }]));
+  assert.throws(() => balances([
+    { id: 'y', paid: { ana: 1000 }, shares: { ben: 999 } },
+    { id: 'z', paid: { ana: 1000 }, shares: { ben: 1001 } },
+  ]), undefined, 'each expense must add up by itself, not only the whole list');
 });
 ```
 
@@ -152,6 +173,35 @@ function balances(entries: Entry[]): Amounts {
     if ('reverses' in e || reversed.has(e.id)) continue;
     for (const [who, cents] of Object.entries(e.paid)) net[who] = (net[who] ?? 0) + cents;
     for (const [who, cents] of Object.entries(e.shares)) net[who] = (net[who] ?? 0) - cents;
+  }
+  return net;
+}
+```
+```ts wrong | Checks only that the whole list adds up to zero
+function balances(entries: Entry[]): Amounts {
+  const gone = new Set(entries.flatMap((e) => 'reverses' in e ? [e.reverses] : []));
+  const net: Amounts = {};
+  const sum = (a: Amounts) => Object.values(a).reduce((x, y) => x + y, 0);
+  for (const e of entries) {
+    if ('reverses' in e || gone.has(e.id)) continue;
+    
+    for (const [w, c] of Object.entries(e.paid)) net[w] = (net[w] ?? 0) + c;
+    for (const [w, c] of Object.entries(e.shares)) net[w] = (net[w] ?? 0) - c;
+  }
+  if (sum(net) !== 0) throw new Error("x");
+  return net;
+}
+```
+```ts wrong | Replaces a person's balance with each new amount paid
+function balances(entries: Entry[]): Amounts {
+  const gone = new Set(entries.flatMap((e) => 'reverses' in e ? [e.reverses] : []));
+  const net: Amounts = {};
+  const sum = (a: Amounts) => Object.values(a).reduce((x, y) => x + y, 0);
+  for (const e of entries) {
+    if ('reverses' in e || gone.has(e.id)) continue;
+    if (sum(e.paid) !== sum(e.shares)) throw new Error('unbalanced');
+    for (const [w, c] of Object.entries(e.paid)) net[w] = c;
+    for (const [w, c] of Object.entries(e.shares)) net[w] = (net[w] ?? 0) - c;
   }
   return net;
 }
@@ -191,6 +241,10 @@ const settles = (net: Record<string, number>) => {
 test('the weekend away takes three payments to Ana', () => {
   const plan = settles({ ana: 22312, ben: -4587, chloe: -9075, dev: -8650 });
   assert.deepEqual(plan.map((p) => `${p.from} ${p.cents}`), ['chloe 9075', 'dev 8650', 'ben 4587']);
+});
+test('after each payment, the largest debt and credit are found again', () => {
+  const plan = settles({ ana: 100, ben: 90, chloe: -80, dev: -75, eve: -35 });
+  assert.deepEqual(plan.map((p) => `${p.from}>${p.to} ${p.cents}`), ['chloe>ana 80', 'dev>ben 75', 'eve>ana 20', 'eve>ben 15']);
 });
 test('random groups settle in at most n − 1 payments', () => {
   const random = seeded(11);
@@ -238,6 +292,18 @@ function settle(net: Record<string, number>): Payment[] {
   return plan;
 }
 ```
+```ts wrong | Sorts once and walks down both lists
+function settle(net: Record<string, number>): Payment[] {
+  const d = Object.entries(net).filter(([, c]) => c < 0).map(([n, c]) => ({ n, c: -c })).sort((a, b) => b.c - a.c);
+  const cr = Object.entries(net).filter(([, c]) => c > 0).map(([n, c]) => ({ n, c })).sort((a, b) => b.c - a.c);
+  const out: Payment[] = []; let i = 0, j = 0;
+  while (i < d.length && j < cr.length) {
+    const x = Math.min(d[i].c, cr[j].c); out.push({ from: d[i].n, to: cr[j].n, cents: x });
+    d[i].c -= x; cr[j].c -= x; if (!d[i].c) i++; if (!cr[j].c) j++;
+  }
+  return out;
+}
+```
 
 hint: Each payment is the smaller of the debt and the credit, so at least one person reaches zero.
 why: Each payment removes at least one person and the last removes two, which is the whole proof of the n − 1 bound.
@@ -267,6 +333,7 @@ test('settled people do not count', () => {
 test('the first zero-sum group you find is not always the best one to take', () => {
   assert.equal(fewestPayments([6, 4, -10, 3, 3, -6]), 4);
   assert.equal(fewestPayments([5, 5, -10, 7, 3, -4, -6]), 5);
+  assert.equal(fewestPayments([9, -7, -3, -2, -1, 5, -3, -6, 8]), 6);
 });
 test('twelve people in six pairs', () => {
   assert.equal(fewestPayments([1, 2, 4, 8, 16, 32, -32, -16, -8, -4, -2, -1]), 6);
@@ -304,6 +371,20 @@ function fewestPayments(values: number[]): number {
     }
   }
   return values.filter((y) => y !== 0).length - pairs;
+}
+```
+```ts wrong | Takes the smallest zero-sum group first, again and again
+function fewestPayments(values: number[]): number {
+  let v = values.filter((x) => x !== 0); const n = v.length; let groups = 0;
+  while (v.length) {
+    let pick = 0, size = 99;
+    for (let m = 1; m < 1 << v.length; m++) {
+      let s = 0, c = 0; for (let i = 0; i < v.length; i++) if (m & (1 << i)) { s += v[i]; c++; }
+      if (s === 0 && c < size) { pick = m; size = c; }
+    }
+    v = v.filter((_, i) => !(pick & (1 << i))); groups++;
+  }
+  return n - groups;
 }
 ```
 

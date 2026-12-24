@@ -13,7 +13,7 @@ Write the `UPDATE` that gives hold `H9` the seats C5, C6 and C7 of show `S1` unt
 ```sql before
 CREATE TABLE show_seats (show_id text, seat_id text, status text NOT NULL, hold_id text, held_until time, PRIMARY KEY (show_id, seat_id));
 INSERT INTO show_seats VALUES
- ('S1','C4','available',NULL,NULL), ('S1','C5','available',NULL,NULL), ('S1','C6','held','H1','17:10'), ('S1','C7','held','H2','17:15'),
+ ('S1','C3','held','H0','17:00'), ('S1','C4','available',NULL,NULL), ('S1','C5','available',NULL,NULL), ('S1','C6','held','H1','17:10'), ('S1','C7','held','H2','17:15'),
  ('S2','C5','available',NULL,NULL), ('S2','C6','available',NULL,NULL), ('S2','C7','available',NULL,NULL);
 ```
 
@@ -41,6 +41,11 @@ UPDATE show_seats SET status = 'held', hold_id = 'H9', held_until = '17:20'
 WHERE show_id = 'S1' AND seat_id IN ('C5', 'C6', 'C7') AND status = 'available';
 ```
 
+```sql wrong | Leaves out the brackets, so every lapsed hold is taken too
+UPDATE show_seats SET status = 'held', hold_id = 'H9', held_until = '17:20'
+WHERE show_id = 'S1' AND seat_id IN ('C5', 'C6', 'C7')
+  AND status = 'available' OR status = 'held' AND held_until <= '17:10';
+```
 ```sql wrong | Writes without checking, so it takes seats other customers hold
 UPDATE show_seats SET status = 'held', hold_id = 'H9', held_until = '17:20'
 WHERE show_id = 'S1' AND seat_id IN ('C5', 'C6', 'C7');
@@ -92,6 +97,13 @@ test('three clicks while the payment runs make one call', async () => {
   assert.equal(await checkout('k1'), 'approved');
   assert.deepEqual(p.keys, ['k1']);
 });
+test('each key is its own checkout', async () => {
+  const p = provider(['approved', 'declined']);
+  const checkout = makeCheckout(p.charge);
+  assert.equal(await checkout('k1'), 'approved');
+  assert.equal(await checkout('k2'), 'declined');
+  assert.deepEqual(p.keys, ['k1', 'k2']);
+});
 test('a declined answer is an answer: it is kept', async () => {
   const p = provider(['declined']);
   const checkout = makeCheckout(p.charge);
@@ -141,6 +153,18 @@ function makeCheckout(charge: Charge): Charge {
     const answer = await charge(key);
     done.set(key, answer);
     return answer;
+  };
+}
+```
+```ts wrong | Remembers one attempt for everyone, whatever the key
+function makeCheckout(charge: Charge): Charge {
+  let attempt: ReturnType<Charge> | undefined;
+  return (key) => {
+    attempt ??= charge(key).catch((error: unknown) => {
+      attempt = undefined;
+      throw error;
+    });
+    return attempt;
   };
 }
 ```

@@ -37,6 +37,15 @@ test('a rejection is caught and reported, and the promise waits for slow handler
   assert.equal(done, true, 'resolved before the slow handler finished');
   assert.equal(errors.length, 1);
 });
+test('it waits for every async handler, whatever order they finish in', async () => {
+  let done = false;
+  const errors: unknown[] = [];
+  const slow: Handler = async () => { for (let i = 0; i < 20; i += 1) await null; done = true; };
+  const bad: Handler = async () => { throw new Error('c'); };
+  await publish([slow, bad, bad], 'hi', (e) => errors.push(e));
+  assert.equal(done, true, 'resolved before the slow handler finished');
+  assert.equal(errors.length, 2, 'each failure is reported');
+});
 test('nothing to wait for gives undefined', () => {
   assert.equal(publish([() => {}], 'hi', () => {}), undefined);
 });
@@ -91,6 +100,18 @@ function publish(handlers: Handler[], message: string, onError: (error: unknown)
     }
   }
   return waits.length > 0 ? Promise.all(waits).then(() => undefined) : undefined;
+}
+```
+```ts wrong | Waits only for the last async handler
+function publish(handlers: Handler[], message: string, onError: (error: unknown) => void): Promise<void> | undefined {
+  let last: Promise<void> | undefined;
+  for (const h of [...handlers]) {
+    try {
+      const r = h(message);
+      if (r) last = r.catch(onError);
+    } catch (e) { onError(e); }
+  }
+  return last;
 }
 ```
 
@@ -210,6 +231,8 @@ test('skip waits for the next due time', () => {
 });
 test('exactly one period late, the earlier run is missed', () => {
   assert.deepEqual(onWake(20, 30, 10, 'once'), { run: [30], next: 40 });
+  assert.deepEqual(onWake(20, 30, 10, 'catch-up'), { run: [20, 30], next: 40 });
+  assert.deepEqual(onWake(20, 30, 10, 'skip'), { run: [], next: 40 });
 });
 ```
 
@@ -241,6 +264,18 @@ function onWake(due: number, now: number, every: number, missed: Missed): { run:
   const run: number[] = [];
   for (let t = due; t <= latest; t += every) run.push(t);
   return { run: missed === 'skip' && now > due ? [] : missed === 'once' ? [latest] : run, next: latest + every };
+}
+```
+```ts wrong | Leaves out a run that is due at this very moment
+function onWake(due: number, now: number, every: number, missed: Missed): { run: number[]; next: number } {
+  const latest = due + Math.floor((now - due) / every) * every;
+  const next = latest + every;
+  if (latest === due) return { run: [due], next };
+  if (missed === 'skip') return { run: [], next };
+  if (missed === 'once') return { run: [latest], next };
+  const run: number[] = [];
+  for (let t = due; t < now; t += every) run.push(t);
+  return { run, next };
 }
 ```
 
