@@ -394,6 +394,13 @@ test('the row is marked, then revoked at Orbit, then deleted', async () => {
   await removeMember('u_42', 'w_acme');
   assert.deepEqual(log, ['mark g_2', 'revoke rt-g_2', 'delete g_2']);
 });
+test('the token that is revoked is the one in the row now, not the one you listed', async () => {
+  reset();
+  const mark = grants.markRevoking;
+  grants.markRevoking = (id) => { rows.get(id)!.refresh = 'rt-rotated'; return mark(id); }; // a sync job refreshed in between
+  try { await removeMember('u_42', 'w_acme'); } finally { grants.markRevoking = mark; }
+  assert.deepEqual(log, ['mark g_2', 'revoke rt-rotated', 'delete g_2'], 'the old refresh token was already used up, so the live one would survive at Orbit');
+});
 test('while Orbit is unreachable the only key that can revoke the grant is kept', async () => {
   reset();
   orbitUp = false;
@@ -419,6 +426,16 @@ async function removeMember(userId: string, workspaceId: string): Promise<void> 
     if (g.userId !== userId || g.workspaceId !== workspaceId) continue;
     await orbit.revoke(grants.markRevoking(g.id).refresh);
     grants.delete(g.id);
+  }
+}
+```
+
+```ts wrong | Revokes the refresh token it read before marking, which a sync job may have replaced
+async function removeMember(userId: string, workspaceId: string): Promise<void> {
+  for (const g of grants.list()) {
+    if (g.userId !== userId || g.workspaceId !== workspaceId) continue;
+    grants.markRevoking(g.id);
+    if (await orbit.revoke(g.refresh)) grants.delete(g.id);
   }
 }
 ```

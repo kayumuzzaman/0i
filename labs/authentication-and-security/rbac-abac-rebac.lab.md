@@ -99,6 +99,11 @@ test('groups inside groups work, and a circle of groups ends', () => {
   assert.equal(ask('project:p_31', 'viewer', 'user:ines', rows), true);
   assert.equal(ask('project:p_31', 'viewer', 'user:eve', rows), false, 'every path was tried once');
 });
+test('a long chain of groups is still a path', () => {
+  const chain = Array.from({ length: 12 }, (_, i) => `group:g${i}#member@group:g${i + 1}#member`);
+  const rows = parse(['project:p_31#viewer@group:g0#member', ...chain, 'group:g12#member@user:ines'].join('\n'));
+  assert.equal(ask('project:p_31', 'viewer', 'user:ines', rows), true, 'twelve groups inside each other');
+});
 ```
 
 ```ts solution
@@ -130,6 +135,18 @@ function check(tuples: Tuple[], object: string, relation: string, user: string):
   return (INCLUDES[`${object.split(':')[0]}#${relation}`] ?? []).some((step) => {
     const [via, up] = step.split('>');
     return up ? subjects(via).some((p) => check(tuples, p, up, user)) : check(tuples, object, step, user);
+  });
+}
+```
+
+```ts wrong | Ends circles by giving up after a few steps, and loses people in nested groups
+function check(tuples: Tuple[], object: string, relation: string, user: string, depth = 0): boolean {
+  if (depth > 4) return false;
+  const subjects = (rel: string) => tuples.filter((t) => t.object === object && t.relation === rel).map((t) => t.subject);
+  if (subjects(relation).some((s) => s === user || (s.includes('#') && check(tuples, s.split('#')[0], s.split('#')[1], user, depth + 1)))) return true;
+  return (INCLUDES[`${object.split(':')[0]}#${relation}`] ?? []).some((step) => {
+    const [via, up] = step.split('>');
+    return up ? subjects(via).some((p) => check(tuples, p, up, user, depth + 1)) : check(tuples, object, step, user, depth + 1);
   });
 }
 ```

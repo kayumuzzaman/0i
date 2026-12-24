@@ -141,7 +141,7 @@ Write `Api.check(req, now)`. The access token itself is already validated, and `
 3. `invalid_token`: the thumbprint of the proof's key is not `req.jkt`.
 4. `invalid_dpop_proof`: `htm`, `htu` or `ath` does not fit this request. `req.url` is the public URL. Ignore query and fragment on both sides, and compare the normalized forms that `new URL(…).href` gives.
 5. `use_dpop_nonce`: when the proof carries a `nonce` or `req.highRisk` is true, the nonce must equal `this.nonce`. In every other case `iat` must be at most 60 seconds old and at most 5 seconds in the future.
-6. `invalid_dpop_proof`: this `jti` was accepted before.
+6. `invalid_dpop_proof`: there is no `jti`, or this `jti` was accepted before.
 
 ```ts setup
 interface Incoming { method: string; url: string; scheme: string; token: string; jkt?: string; proofs: string[]; highRisk?: boolean }
@@ -235,6 +235,7 @@ test('things that are not a proof', async () => {
   assert.equal(await ask({ proofs: [await proof(), await proof()] }), 'invalid_dpop_proof', 'two proofs');
   assert.equal(await ask({ proofs: [await proof(phone, {}, { typ: 'JWT' })] }), 'invalid_dpop_proof', 'a JWT that the key signed for another purpose');
   assert.equal(await ask({ proofs: [await proof(phone, {}, { jwk: { ...(await pub(phone)), d: 'EXAMPLE-private' } })] }), 'invalid_dpop_proof', 'a client that publishes its private key');
+  assert.equal(await ask({ proofs: [await proof(phone, { jti: undefined })] }), 'invalid_dpop_proof', 'without a jti nobody can tell a replay from a new proof');
 });
 ```
 
@@ -298,6 +299,31 @@ class Api {
     if ((c.nonce !== undefined || req.highRisk) && c.nonce !== this.nonce) return 'use_dpop_nonce';
     if (this.seen.has(c.jti!)) return 'invalid_dpop_proof';
     this.seen.add(c.jti!);
+    return 'ok';
+  }
+}
+```
+
+```ts wrong | Remembers a jti when there is one, and lets a proof without one be replayed
+const plain = (address: string) => { const u = new URL(address); u.search = ''; u.hash = ''; return u.href; };
+
+class Api {
+  nonce = 'n-c3e9';
+  private seen = new Set<string>();
+
+  async check(req: Incoming, now: number): Promise<Verdict> {
+    if (!req.jkt || req.scheme !== 'DPoP') return 'invalid_token';
+    const proof = req.proofs.length === 1 ? await open(req.proofs[0]) : null;
+    if (!proof || proof.header.typ !== 'dpop+jwt' || !proof.header.jwk || 'd' in proof.header.jwk) return 'invalid_dpop_proof';
+    if (await thumbprint(proof.header.jwk) !== req.jkt) return 'invalid_token';
+    const { jti, htm, htu, iat, ath, nonce } = proof.claims;
+    if (htm !== req.method || !htu || plain(htu) !== plain(req.url) || ath !== await sha256(req.token)) return 'invalid_dpop_proof';
+    const fresh = nonce !== undefined || req.highRisk
+      ? nonce === this.nonce
+      : iat !== undefined && now - iat <= 60 && iat - now <= 5;
+    if (!fresh) return 'use_dpop_nonce';
+    if (jti && this.seen.has(jti)) return 'invalid_dpop_proof';
+    if (jti) this.seen.add(jti);
     return 'ok';
   }
 }

@@ -300,6 +300,12 @@ test('hours later the token is seconds old, and that does not help', () => {
   assert.equal(claims.auth_time, T0, 'nobody typed a password since: auth_time is the time of the original authentication');
   assert.equal(mayExport(claims, claims.iat + 30), 'reauthenticate');
 });
+test('connecting the app is not authenticating', () => {
+  const later = { ...grant(), createdAt: T0 + 40 * MINUTE, lastRefresh: T0 + 40 * MINUTE }; // the app used a browser session from 40 minutes ago
+  const claims = refresh(later, T0 + 41 * MINUTE);
+  assert.equal(claims.auth_time, T0, 'the grant is a minute old, and the password was typed 41 minutes ago');
+  assert.equal(mayExport(claims, T0 + 41 * MINUTE), 'reauthenticate');
+});
 test('the limit is 15 minutes, counted from the authentication', () => {
   assert.equal(mayExport(refresh(grant(), T0 + 14 * MINUTE), T0 + 15 * MINUTE), 'ok');
   assert.equal(mayExport(refresh(grant(), T0 + 14 * MINUTE), T0 + 15 * MINUTE + 1), 'reauthenticate');
@@ -343,6 +349,20 @@ function refresh(grant: Grant, now: number, scope?: string): Claims {
 function mayExport(claims: Claims, now: number): 'ok' | 'reauthenticate' | 'forbidden' {
   if (!claims.scope.split(' ').includes('projects:read')) return 'forbidden';
   return now - claims.iat <= 15 * MINUTE ? 'ok' : 'reauthenticate';
+}
+```
+
+```ts wrong | Takes the time the grant was created for the time of the login
+function refresh(grant: Grant, now: number, scope?: string): Claims {
+  const granted = grant.scope.split(' ');
+  const wanted = scope?.split(' ') ?? granted;
+  if (!wanted.every((s) => granted.includes(s))) throw new Error('invalid_scope');
+  return { sub: grant.sub, scope: wanted.join(' '), iat: now, exp: now + 5 * MINUTE, auth_time: grant.createdAt };
+}
+function mayExport(claims: Claims, now: number): 'ok' | 'reauthenticate' | 'forbidden' {
+  if (!claims.scope.split(' ').includes('projects:read')) return 'forbidden';
+  if (claims.auth_time === undefined || now - claims.auth_time > 15 * MINUTE) return 'reauthenticate';
+  return 'ok';
 }
 ```
 

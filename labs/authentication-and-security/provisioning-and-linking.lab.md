@@ -404,7 +404,7 @@ why: A leaver's access is closed in two systems, and there is no transaction acr
 ## number | minutes | State the delay in minutes
 see: timeline
 
-Acme's contract says that access ends within one hour after an account is disabled at Acme. Its provisioning service sends changes on a fixed cycle, so a change can wait up to 40 minutes. WorkSphere revokes sessions and refresh token families when the message arrives, and its access tokens live 15 minutes and are validated locally.
+Acme's contract says that access ends within one hour after an account is disabled at Acme. Its provisioning service sends changes on a fixed cycle, so a change can wait up to 40 minutes. WorkSphere revokes sessions and refresh token families when the message arrives, and its access tokens live 15 minutes and are validated locally. Leave the API's clock tolerance out of it.
 
 field: Worst case until Acme's workspace data is closed to a leaver || 40 || 0 || minutes
 field: Worst case until the last access token stops working || 55 || 0 || minutes

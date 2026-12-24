@@ -345,7 +345,7 @@ see: logging
 
 Omar's delete request was refused, and this is what the first version wrote. Two things in it could be used by whoever reads the log, and the facts an investigator needs are missing. Rewrite the line as one JSON object.
 
-Keep `ts` and `requestId`. Add `evt` (`authz.decision`), `subject`, `action`, `resource`, `workspace`, `outcome`, `rule` and `policyVersion`. The subject is `user:u_88`, the action `project:delete` on `project:p_31` in workspace `w_studio`, the rule was `no-rule-allows`, and the policy version is `2026-10-21.2`.
+Keep `ts` and `requestId`. Add `evt` (`authz.decision`), `subject`, `action`, `resource`, `workspace`, `outcome` (`allow`, `deny` or `indeterminate`), `rule` and `policyVersion`. The subject is `user:u_88`, the action `project:delete` on `project:p_31` in workspace `w_studio`, the rule was `no-rule-allows`, and the policy version is `2026-10-21.2`.
 
 ```json starter
 {

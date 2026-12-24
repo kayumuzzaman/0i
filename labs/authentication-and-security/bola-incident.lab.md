@@ -53,6 +53,11 @@ test('another tenant’s project looks like one that does not exist', () => {
 test('membership alone does not open a private project', () => {
   assert.deepEqual(exportProject('u_42', 'p_12'), { status: 404 });
 });
+test('a project’s owner who has left the workspace is out', () => {
+  const at = memberships.findIndex((m) => m.userId === 'u_42' && m.workspaceId === 'w_acme');
+  const [left] = memberships.splice(at, 1); // Acme removes Dana, and p_14 still names her as its owner
+  try { assert.deepEqual(exportProject('u_42', 'p_14'), { status: 404 }); } finally { memberships.splice(at, 0, left); }
+});
 test('an admin of the workspace may export it', () => {
   assert.equal(exportProject('u_7', 'p_14').status, 200);
   assert.equal(exportProject('u_7', 'p_12').status, 200);
@@ -88,6 +93,18 @@ function exportProject(userId: string, projectId: string): Result {
   const membership = membershipsOf(userId).find((m) => m.workspaceId === project.workspaceId);
   if (!membership) return { status: 403 };
   const mayRead = project.visibility === 'workspace' || project.ownerId === userId || membership.role === 'admin';
+  return mayRead ? { status: 200, files: zipOf(project) } : { status: 404 };
+}
+```
+
+```ts wrong | Lets the project's owner in before it asks about membership
+function exportProject(userId: string, projectId: string): Result {
+  const project = findById(projectId);
+  if (!project) return { status: 404 };
+  if (project.ownerId === userId) return { status: 200, files: zipOf(project) };
+  const membership = membershipsOf(userId).find((m) => m.workspaceId === project.workspaceId);
+  if (!membership) return { status: 404 };
+  const mayRead = project.visibility === 'workspace' || membership.role === 'admin';
   return mayRead ? { status: 200, files: zipOf(project) } : { status: 404 };
 }
 ```

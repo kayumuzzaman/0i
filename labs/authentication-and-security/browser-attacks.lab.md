@@ -172,7 +172,7 @@ Write `accept(req, sessionToken)` for a route that changes state. The app's orig
 
 - The method on the wire is `POST`. A `_method` field in the body is never honored.
 - The request is same-origin: `Sec-Fetch-Site` is `same-origin`. Only when that header is absent, `Origin` must equal the app's origin exactly.
-- `body.csrf` equals the token bound to this session, which is not empty.
+- `body._csrf` equals the token bound to this session, which is not empty.
 
 Header names arrive in lower case.
 
@@ -180,7 +180,7 @@ Header names arrive in lower case.
 interface Req { method: string; headers: Record<string, string | undefined>; body: Record<string, string | undefined> }
 const APP = 'https://app.worksphere.example';
 function req(headers: Record<string, string>, csrf?: string, method = 'POST', extra: Record<string, string> = {}): Req {
-  return { method, headers, body: { csrf, ...extra } };
+  return { method, headers, body: { _csrf: csrf, ...extra } };
 }
 ```
 
@@ -203,6 +203,7 @@ test('a sibling subdomain is refused although it is the same site', () => {
   assert.equal(accept(req({ 'sec-fetch-site': 'same-site', origin: 'https://status.worksphere.example' }, 't1'), 't1'), false);
 });
 test('the Origin fallback is an exact match, and no header at all proves nothing', () => {
+  assert.equal(accept(req({ 'sec-fetch-site': 'same-site', origin: APP }, 't1'), 't1'), false, 'when Sec-Fetch-Site has said no, Origin is not asked again');
   assert.equal(accept(req({ origin: APP + '.evil.example' }, 't1'), 't1'), false);
   assert.equal(accept(req({ origin: 'null' }, 't1'), 't1'), false);
   assert.equal(accept(req({}, 't1'), 't1'), false);
@@ -223,7 +224,7 @@ function accept(req: Req, sessionToken: string): boolean {
   if (req.method !== 'POST') return false;
   const site = req.headers['sec-fetch-site'];
   const sameOrigin = site === undefined ? req.headers['origin'] === APP : site === 'same-origin';
-  return sameOrigin && sessionToken !== '' && req.body['csrf'] === sessionToken;
+  return sameOrigin && sessionToken !== '' && req.body['_csrf'] === sessionToken;
 }
 ```
 
@@ -232,7 +233,16 @@ function accept(req: Req, sessionToken: string): boolean {
   if (req.method !== 'POST') return false;
   const site = req.headers['sec-fetch-site'];
   const ok = site === undefined ? req.headers['origin'] === APP : site !== 'cross-site';
-  return ok && sessionToken !== '' && req.body['csrf'] === sessionToken;
+  return ok && sessionToken !== '' && req.body['_csrf'] === sessionToken;
+}
+```
+
+```ts wrong | Gives Origin a second chance after Sec-Fetch-Site has refused
+function accept(req: Req, sessionToken: string): boolean {
+  if (req.method !== 'POST') return false;
+  const site = req.headers['sec-fetch-site'];
+  const sameOrigin = site === 'same-origin' || req.headers['origin'] === APP;
+  return sameOrigin && sessionToken !== '' && req.body['_csrf'] === sessionToken;
 }
 ```
 
@@ -249,7 +259,7 @@ function accept(req: Req, sessionToken: string): boolean {
   if ((req.body['_method'] ?? req.method) !== 'POST') return false;
   const site = req.headers['sec-fetch-site'];
   const sameOrigin = site === undefined ? req.headers['origin'] === APP : site === 'same-origin';
-  return sameOrigin && sessionToken !== '' && req.body['csrf'] === sessionToken;
+  return sameOrigin && sessionToken !== '' && req.body['_csrf'] === sessionToken;
 }
 ```
 

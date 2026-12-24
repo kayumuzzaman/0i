@@ -145,6 +145,13 @@ test('a read-only token cannot write, and the client learns which scope it needs
   assert.match(r.challenge, /error="insufficient_scope"/);
   assert.match(r.challenge, /scope="projects:write"/);
 });
+test('a token without the scope learns nothing about which projects exist', () => {
+  for (const id of ['p_31', 'p_999']) {
+    const r = respond('PATCH', id, bearer('u_88', 'projects:read'), NOW);
+    assert.equal(r.status, 403, `${id}: the scope is checked before the project is looked up`);
+    assert.match(r.challenge, /error="insufficient_scope"/);
+  }
+});
 test('the right scope does not open somebody else\'s project', () => {
   assert.deepEqual(respond('PATCH', 'p_12', bearer('u_88', both), NOW), { status: 404 }, 'Omar has no access to p_12 at Acme');
   assert.deepEqual(respond('GET', 'p_999', bearer('u_88', both), NOW), { status: 404 }, 'a project that does not exist looks the same');
@@ -185,6 +192,19 @@ function respond(method: Method, projectId: string, authorization: string | unde
   const needed = method === 'GET' ? 'projects:read' : 'projects:write';
   if (!token.scope.split(' ').includes(needed)) return { status: 403, challenge: `${realm}, error="insufficient_scope", scope="${needed}"` };
   return { status: 200 };
+}
+```
+
+```ts wrong | Looks the project up before the scope, so any token can probe for project IDs
+function respond(method: Method, projectId: string, authorization: string | undefined, now: number): Reply {
+  const token = readToken(authorization, now);
+  if (token === 'missing') return { status: 401, challenge: 'Bearer realm="api"' };
+  if (token === 'invalid') return { status: 401, challenge: 'Bearer realm="api", error="invalid_token"' };
+  const needed = method === 'GET' ? 'projects:read' : 'projects:write';
+  const level = access(token.sub, projectId);
+  if (!level) return { status: 404 };
+  if (!token.scope.split(' ').includes(needed)) return { status: 403, challenge: `Bearer realm="api", error="insufficient_scope", scope="${needed}"` };
+  return { status: method === 'PATCH' && level === 'view' ? 403 : 200 };
 }
 ```
 

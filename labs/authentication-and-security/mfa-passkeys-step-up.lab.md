@@ -86,6 +86,7 @@ test('an old or different challenge is refused', async () => {
 test('a signature made for another site is refused', async () => {
   assert.equal((await attempt({ origin: 'https://worksphere-signin.example' })).ok, false, 'look-alike origin');
   assert.equal((await attempt({ origin: 'https://id.worksphere.example.evil.example' })).ok, false, 'an origin that only starts the same way');
+  assert.equal((await attempt({ origin: 'https://old-demo.id.worksphere.example' })).ok, false, 'a forgotten subdomain may use the same RP ID, and it is still another origin');
   assert.equal((await attempt({ rpId: 'worksphere-signin.example' })).ok, false, 'another RP ID hash');
   assert.equal((await attempt({ type: 'webauthn.create' })).ok, false, 'a registration is not a sign-in');
 });
@@ -106,7 +107,8 @@ test('only the registered key counts', async () => {
 });
 test('a counter that goes back means a copy, on a device-bound key', async () => {
   assert.equal((await attempt({ counter: 7 }, { counter: 7, deviceBound: true })).ok, false, 'the counter did not increase');
-  assert.equal((await attempt({ counter: 3 }, { counter: 7, deviceBound: false })).ok, true, 'a synced passkey is not refused for this');
+  const synced = await attempt({ counter: 3 }, { counter: 7, deviceBound: false });
+  assert.deepEqual([synced.ok, synced.stored.counter], [true, 7], 'a synced passkey is not refused for this, and the larger value stays');
   assert.equal((await attempt({ counter: 0 }, { counter: 0, deviceBound: true })).ok, true, 'a key that never counts is fine');
   const good = await attempt({ counter: 8 }, { counter: 7, deviceBound: true });
   assert.deepEqual([good.ok, good.stored.counter], [true, 8], 'store the new counter');
@@ -154,6 +156,31 @@ async function finish(txn: string, a: Assertion, cred: Credential, now: number):
   if (cred.counter > 0 && counter <= cred.counter && cred.deviceBound) return false;
   cred.counter = Math.max(cred.counter, counter);
   challenges.delete(txn);
+  return true;
+}
+```
+
+```ts wrong | Accepts any origin that ends with the RP ID
+async function finish(txn: string, a: Assertion, cred: Credential, now: number): Promise<boolean> {
+  const challenge = challenges.get(txn);
+  challenges.delete(txn);
+  if (!challenge || challenge.expiresAt < now) return false;
+
+  const client = JSON.parse(new TextDecoder().decode(a.clientDataJSON));
+  if (client.type !== 'webauthn.get' || client.challenge !== challenge.value || !String(client.origin).endsWith(RP_ID)) return false;
+
+  const rpHash = await sha256(utf8(RP_ID));
+  if (!rpHash.every((byte, i) => a.authenticatorData[i] === byte)) return false;
+  const flags = a.authenticatorData[32];
+  if ((flags & 0x05) !== 0x05) return false;
+  if (flags & 0x10 && !(flags & 0x08)) return false;
+
+  const signed = new Uint8Array([...a.authenticatorData, ...(await sha256(a.clientDataJSON))]);
+  if (!(await crypto.subtle.verify(P256, cred.publicKey, a.signature, signed))) return false;
+
+  const counter = new DataView(a.authenticatorData.buffer, a.authenticatorData.byteOffset).getUint32(33);
+  if (cred.counter > 0 && counter <= cred.counter && cred.deviceBound) return false;
+  cred.counter = Math.max(cred.counter, counter);
   return true;
 }
 ```
@@ -286,7 +313,8 @@ Content-Type: application/json
 const lines = answer.trim().split(/\r?\n/);
 const header = lines.find((l) => /^www-authenticate:/i.test(l)) ?? '';
 const value = header.slice(header.indexOf(':') + 1).trim();
-const param = (name: string) => new RegExp(`(?:^|[\\s,])${name}="([^"]*)"`).exec(value)?.[1];
+// A value may stand in quotes or, when it has no spaces, without them.
+const param = (name: string) => { const m = new RegExp(`(?:^|[\\s,])${name}=(?:"([^"]*)"|([^\\s,"]+))`).exec(value); return m?.[1] ?? m?.[2]; };
 test('the status says the authentication is the problem', () => {
   assert.match(lines[0], /^HTTP\/(1\.1|2|3) 401\b/, '403 gives the client nothing to act on; RFC 9470 uses 401');
 });

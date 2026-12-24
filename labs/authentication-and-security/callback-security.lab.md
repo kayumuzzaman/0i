@@ -217,10 +217,14 @@ test('a forged callback in Dana\'s browser is refused before any code is sent', 
   assert.equal(site.exchanges, 0, 'calls to the token endpoint');
 });
 test('an answer from another server is refused before its content is read', async () => {
-  const { site, go } = world();
+  const { site, url, go } = world();
   assert.equal((await go('dana', { iss: 'https://cal.mallory.example' })).reason, 'issuer_mismatch');
   assert.equal((await go('eve', { state: 'EXAMPLE-state-E', iss: 'https://cal.mallory.example', error: 'access_denied' })).reason, 'issuer_mismatch', 'also when it is an error');
   assert.equal(site.exchanges, 0, 'calls to the token endpoint');
+  const silent = world();
+  const bare = new URL(url({}));
+  bare.searchParams.delete('iss');
+  assert.equal((await callback({ cookie: 'dana', url: bare.href }, silent.site)).reason, 'issuer_mismatch', 'this server always sends iss, so an answer without it is not from this server');
 });
 test('Eve puts Dana\'s stolen code into her own login', async () => {
   const strict = world();
@@ -274,6 +278,24 @@ async function callback(req: Req, site: Site): Promise<Res> {
   if (q.has('error') || !q.get('code')) return fail('authorization_error');
   let tokens: Tokens;
   try { tokens = await site.exchange(q.get('code')!, txn.verifier, txn.redirectUri); } catch { return fail('exchange_failed'); }
+  if (tokens.nonce !== txn.nonce) return fail('nonce_mismatch');
+  site.store(tokens);
+  return { status: 303, location: txn.returnTo, user: tokens.user };
+}
+```
+
+```ts wrong | Checks iss only when it is there, so Mallory leaves it out
+async function callback(req: Req, site: Site): Promise<Res> {
+  const fail = (reason: string): Res => { site.log.push(reason); return { status: 400, reason }; };
+  const q = new URL(req.url).searchParams;
+  const txn = site.take(req.cookie);
+  if (!txn) return fail('no_transaction');
+  if (q.get('state') !== txn.state) return fail('state_mismatch');
+  if (q.has('iss') && q.get('iss') !== txn.issuer) return fail('issuer_mismatch');
+  const code = q.get('code');
+  if (q.has('error') || !code) return fail('authorization_error');
+  let tokens: Tokens;
+  try { tokens = await site.exchange(code, txn.verifier, txn.redirectUri); } catch { return fail('exchange_failed'); }
   if (tokens.nonce !== txn.nonce) return fail('nonce_mismatch');
   site.store(tokens);
   return { status: 303, location: txn.returnTo, user: tokens.user };

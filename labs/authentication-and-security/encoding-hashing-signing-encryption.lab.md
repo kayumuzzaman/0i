@@ -361,6 +361,12 @@ test('the second delivery of the same webhook is a repeat', async () => {
   assert.equal(await accept(hook, await secret, seen, NOW), 'ok');
   assert.equal(await accept(hook, await secret, seen, NOW + 5), 'repeat');
 });
+test('a webhook that came too early can still be delivered later', async () => {
+  const seen = new Set<string>();
+  const early = await send('evt_9', NOW + 400); // the sender's clock runs ahead
+  assert.equal(await accept(early, await secret, seen, NOW), 'too old');
+  assert.equal(await accept(early, await secret, seen, NOW + 200), 'ok', 'a refused webhook must leave no trace in seen');
+});
 test('Eve cannot use up an id with a forged webhook', async () => {
   const seen = new Set<string>();
   const real = await send('evt_7', NOW);
@@ -386,6 +392,17 @@ async function accept(hook: Hook, key: CryptoKey, seen: Set<string>, now: number
   seen.add(hook.id);
   const signed = utf8(`${hook.id}.${hook.timestamp}.${hook.body}`);
   if (!(await crypto.subtle.verify('HMAC', key, hook.tag, signed))) return 'bad tag';
+  if (Math.abs(now - Number(hook.timestamp)) > 300) return 'too old';
+  return known ? 'repeat' : 'ok';
+}
+```
+
+```ts wrong | Records the id before the time check, so a refused webhook blocks its own retry
+async function accept(hook: Hook, key: CryptoKey, seen: Set<string>, now: number): Promise<Verdict> {
+  const signed = utf8(`${hook.id}.${hook.timestamp}.${hook.body}`);
+  if (!(await crypto.subtle.verify('HMAC', key, hook.tag, signed))) return 'bad tag';
+  const known = seen.has(hook.id);
+  seen.add(hook.id);
   if (Math.abs(now - Number(hook.timestamp)) > 300) return 'too old';
   return known ? 'repeat' : 'ok';
 }

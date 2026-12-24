@@ -204,6 +204,11 @@ test('a forgery cannot use up the real worker’s jti', async () => {
   await send(await assertion(eve, { jti: 'nightly-1' }));
   assert.equal((await send(await assertion(exportsPair, { jti: 'nightly-1' }))).status, 200, 'record a jti only after everything else passed');
 });
+test('two clients may use the same jti', async () => {
+  const { exportsPair, cleanupPair } = await world;
+  assert.equal((await send(await assertion(cleanupPair, { iss: 'ws-cleanup', sub: 'ws-cleanup', jti: 'run-1' }))).status, 200);
+  assert.equal((await send(await assertion(exportsPair, { jti: 'run-1' }))).status, 200, 'an id is used up for the client that used it, or one worker could block another');
+});
 test('a client is never given more than its list', async () => {
   const { exportsPair } = await world;
   assert.deepEqual(await send(await assertion(exportsPair), { scope: '*' }), { status: 400, error: 'invalid_scope' });
@@ -244,6 +249,26 @@ async function token(form: Form, now: number): Promise<Answer> {
   if (jwt.header.typ !== 'client-authentication+jwt' || sub !== iss) return no;
   if (form.client_id !== undefined && form.client_id !== iss) return no;
   if (aud !== ISSUER || typeof exp !== 'number' || exp <= now || exp > now + 65) return no;
+  usedIds.add(id);
+  const wanted = form.scope === undefined ? client.scopes : form.scope.split(' ');
+  if (!wanted.every((s) => client.scopes.includes(s))) return { status: 400, error: 'invalid_scope' };
+  return { status: 200, sub: iss, scope: wanted.join(' ') };
+}
+```
+
+```ts wrong | Remembers the ids of all clients in one heap
+async function token(form: Form, now: number): Promise<Answer> {
+  const no: Answer = { status: 401, error: 'invalid_client' };
+  const jwt = decode(form.client_assertion);
+  if (!jwt) return no;
+  const { iss, sub, aud, exp, jti } = jwt.claims;
+  const client = clients.get(iss ?? '');
+  if (!iss || !client || !(await verify(form.client_assertion, client.key))) return no;
+  if (jwt.header.typ !== 'client-authentication+jwt' || sub !== iss) return no;
+  if (form.client_id !== undefined && form.client_id !== iss) return no;
+  if (aud !== ISSUER || typeof exp !== 'number' || exp <= now || exp > now + 65) return no;
+  const id = String(jti);
+  if (typeof jti !== 'string' || !jti || usedIds.has(id)) return no;
   usedIds.add(id);
   const wanted = form.scope === undefined ? client.scopes : form.scope.split(' ');
   if (!wanted.every((s) => client.scopes.includes(s))) return { status: 400, error: 'invalid_scope' };

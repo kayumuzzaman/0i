@@ -3,6 +3,7 @@
 //
 //   node scripts/check-labs.mjs                      every lab
 //   node scripts/check-labs.mjs system-design/dns    one lab or a list of labs
+//   node scripts/check-labs.mjs system-design        every lab of a book
 //   node scripts/check-labs.mjs --coverage           also fail if a chapter has no lab
 //   node scripts/check-labs.mjs --types=<tsc>        also type-check code tasks with this tsc
 //   node scripts/check-labs.mjs --answer <lab> <task-id> <file>   run one answer the way the page does
@@ -179,7 +180,8 @@ async function main() {
   }
   const all = BOOKS.flatMap((b) => chaptersOf(b.slug).map((c) => `${b.slug}/${c.slug}`));
   const exists = (id) => fs.existsSync(path.join(ROOT, `labs/${id}.lab.md`));
-  const picked = args.filter((a) => !a.startsWith('--')).map((a) => a.replace(/^labs\//, '').replace(/\.lab\.md$/, ''));
+  const picked = args.filter((a) => !a.startsWith('--')).map((a) => a.replace(/^labs\//, '').replace(/\.lab\.md$/, '').replace(/\/$/, ''))
+    .flatMap((a) => (a.includes('/') ? [a] : fs.readdirSync(path.join(ROOT, 'labs', a)).filter((f) => f.endsWith('.lab.md')).map((f) => `${a}/${f.slice(0, -7)}`)));
   const ids = picked.length ? picked : all.filter(exists);
   const typeJobs = [];
   let failed = 0; const total = { tasks: 0, runs: 0, wrongs: 0 };
