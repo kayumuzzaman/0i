@@ -81,12 +81,19 @@ test("the playground lets reader redact PII, evaluate bias, and cascade deletion
   await expect(redactedDisplay).toContainText("<REDACTED_API_KEY>");
   await expect(auditDisplay).toContainText("PII Scan Complete");
 
-  // 2. Evaluate Counterfactual Bias: the message follows the threshold (S-I16).
+  // 2. Evaluate Counterfactual Bias: a changed pair fails, and so does a low ratio (S-I16).
   await btnEvalBias.click();
   await expect(auditDisplay).toContainText("PASSED_COMPLIANT");
   await expect(auditDisplay).toContainText("Disparate Impact Ratio");
   await expect(auditDisplay).toContainText("EXAMPLE");
 
+  const auditData = root.locator("#fairness-data-select");
+  await auditData.selectOption("cancel");
+  await btnEvalBias.click();
+  await expect(auditDisplay).toContainText("FLAGGED_BIAS_VIOLATION");
+  await expect(auditDisplay).toContainText("even though the ratio holds");
+
+  await auditData.selectOption("unequal");
   const slider = root.locator("#fairness-ratio-slider");
   await slider.fill("0.95");
   await expect(root.locator("#fairness-val")).toHaveText("0.95");

@@ -3,7 +3,7 @@
  *
  * Demonstrates:
  * - Real-time PII detection and redaction (API keys, SSNs, phone numbers, emails).
- * - Counterfactual demographic parity and fairness testing (four-fifths rule).
+ * - Counterfactual fairness testing: changed decisions first, then the four-fifths rule.
  * - Cascading "forget-this-user" multi-store deletion simulation with verifiable tombstones.
  */
 
@@ -33,6 +33,15 @@
             Four-Fifths Compliance Threshold: <span id="fairness-val" style="font-family: var(--font-mono, monospace);">0.80</span>
           </label>
           <input type="range" id="fairness-ratio-slider" min="0.70" max="0.95" step="0.05" value="0.80" style="width: 100%; margin-top: 0.4rem;">
+        </div>
+
+        <div>
+          <label for="fairness-data-select" style="display: block; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.25rem;">Audit Data (100 EXAMPLE pairs)</label>
+          <select id="fairness-data-select" style="width: 100%; padding: 0.4rem; border-radius: 4px; border: 1px solid var(--color-border); background: var(--color-bg); color: var(--color-text);">
+            <option value="same">No decision changes</option>
+            <option value="cancel">Changes cancel out in the rates</option>
+            <option value="unequal">Group B is approved less often</option>
+          </select>
         </div>
       </div>
 
@@ -75,6 +84,7 @@
   const textInput = document.getElementById("privacy-text-input");
   const slider = document.getElementById("fairness-ratio-slider");
   const sliderVal = document.getElementById("fairness-val");
+  const dataSelect = document.getElementById("fairness-data-select");
   const btnScanPii = document.getElementById("btn-scan-pii");
   const btnEvalBias = document.getElementById("btn-eval-bias");
   const btnForgetUser = document.getElementById("btn-forget-user");
@@ -103,7 +113,7 @@
     const detected = [];
 
     // Redact
-    raw = raw.replace(/\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b/g, () => {
+    raw = raw.replace(/\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b/g, () => {
       detected.push("API_KEY");
       return "<REDACTED_API_KEY>";
     });
@@ -137,24 +147,37 @@
 
   btnEvalBias.addEventListener("click", function () {
     const threshold = parseFloat(slider.value);
-    // EXAMPLE approval rates — illustrative figures, not measured. The slider
-    // defaults to the four-fifths (80%) rule of thumb from the 1978 Uniform
-    // Guidelines, which the EEOC voted to rescind in December 2026 (Chapter 33).
-    const approvalA = 0.90;
-    const approvalB = 0.82;
-    const ratio = approvalB / approvalA;
-    const isFair = ratio >= threshold;
+    // EXAMPLE figures for 100 pairs, not measured: how often only one side of a pair was
+    // approved. The slider defaults to the four-fifths (80%) rule of thumb from the 1978
+    // Uniform Guidelines, which the EEOC voted to rescind in December 2026 (Chapter 33).
+    const { both, onlyA, onlyB } = {
+      same: { both: 90, onlyA: 0, onlyB: 0 },
+      cancel: { both: 84, onlyA: 6, onlyB: 6 },
+      unequal: { both: 80, onlyA: 10, onlyB: 2 },
+    }[dataSelect.value];
+    const approvalA = both + onlyA;
+    const approvalB = both + onlyB;
+    const ratio = Math.min(approvalA, approvalB) / Math.max(approvalA, approvalB);
+    const changed = onlyA + onlyB;
+    const ratioHolds = ratio >= threshold;
+    // The same rule as code/ts/examples/33: no pair may change, and the ratio must hold.
+    const isFair = changed === 0 && ratioHolds;
+    const reasons = [
+      changed > 0
+        ? `In ${changed} pairs the decision changed with the demographic marker. One is enough to fail${ratioHolds ? ", even though the ratio holds" : ""}.`
+        : "No decision changed with the demographic marker, and the ratio holds.",
+      ratioHolds ? "" : "The ratio is below the chosen threshold: flagged for adverse-impact review.",
+    ];
 
     auditDisplay.innerHTML = `
       <div style="font-weight: 600; margin-bottom: 0.5rem; color: ${isFair ? "var(--fig-store-ink)" : "var(--warn)"};">
         ${isFair ? "PASSED_COMPLIANT" : "FLAGGED_BIAS_VIOLATION"}
       </div>
+      <div><strong>Pairs With A Changed Decision:</strong> ${changed} of 100 (Threshold: 0) <span class="example-tag">EXAMPLE</span></div>
       <div><strong>Disparate Impact Ratio:</strong> ${ratio.toFixed(2)} (Threshold: ${threshold.toFixed(2)})</div>
-      <div><strong>Group A Approval:</strong> 90% <span class="example-tag">EXAMPLE</span> · <strong>Group B Approval:</strong> 82% <span class="example-tag">EXAMPLE</span></div>
+      <div><strong>Group A Approval:</strong> ${approvalA}% · <strong>Group B Approval:</strong> ${approvalB}%</div>
       <div style="font-size: 0.8rem; color: var(--color-text-muted); margin-top: 0.5rem;">
-        ${isFair
-          ? "Ratio meets the chosen threshold, so this counterfactual pair would pass the four-fifths screen."
-          : "Ratio is below the chosen threshold: this pair would be flagged for adverse-impact review."}
+        ${reasons.join(" ")} A pass does not prove that a system is fair.
       </div>
     `;
   });

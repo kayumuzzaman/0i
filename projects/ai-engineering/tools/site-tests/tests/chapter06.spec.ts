@@ -164,12 +164,15 @@ test.describe("cost calculator", () => {
     await expect(page.locator("#cc-status")).toContainText("Standard rates apply");
   });
 
-  test("a threshold the provider does not define is marked as an assumption", async ({ page }) => {
+  test("OpenAI reprices the full request above its threshold, as its pricing page now says", async ({ page }) => {
     await page.goto(CHAPTER);
     await page.locator("#cc-model").selectOption("gpt-6.2-sol");
     await page.locator("#cc-input-tokens").fill("300000");
     await page.locator("#cc-cached-input").fill("0");
-    await expect(page.locator("#cc-status")).toContainText("Assumption");
+    await page.locator("#cc-output-tokens").fill("0");
+    await expect(page.locator("#cc-total")).toHaveText("$1.20"); // all 300,000 x $4 per million, not only the last 28,000
+    await expect(page.locator("#cc-status")).toContainText("long-context rates apply");
+    await expect(page.locator("#cc-status")).not.toContainText("Assumption");
   });
 
   test("thinking tokens are billed as output", async ({ page }) => {

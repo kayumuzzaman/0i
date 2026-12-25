@@ -52,6 +52,8 @@
             },
           },
           instructions: "Query incidents through search_incidents.",
+          ttlMs: 300000,
+          cacheScope: "public",
         },
       },
       note:
@@ -97,10 +99,12 @@
               },
             },
           ],
+          ttlMs: 300000,
+          cacheScope: "public",
         },
       },
       note:
-        "Tool schemas come from tools/list on every request, so pin their fingerprints and re-check them before invocation to block rug pulls.",
+        "ttlMs and cacheScope say how long the client may keep the list and whether users may share it. Tool schemas come from tools/list, which can return a different list later, so pin their fingerprints and re-check them before invocation to block rug pulls.",
       label: "EXAMPLE · SIMULATED",
     },
     {

@@ -138,7 +138,7 @@
         <div><strong>Claim Generator / Issuer:</strong> ${doc.c2pa.issuer}</div>
         <div><strong>Signature Algorithm:</strong> ${doc.c2pa.algorithm}</div>
         <div><strong>Timestamp:</strong> <code>${doc.c2pa.timestamp}</code></div>
-        <div><strong>Cryptographic Integrity:</strong> 100% VALID (tamper-free)</div>
+        <div><strong>SIMULATED:</strong> this is fixed sample text. No signature was checked. A real check reads the manifest from the file and verifies its signature and certificate, and it can fail.</div>
       `
     );
   }

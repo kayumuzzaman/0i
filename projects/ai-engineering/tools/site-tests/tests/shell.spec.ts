@@ -107,7 +107,7 @@ for (const path of pages()) {
     await expect(bar).not.toHaveAttribute("id", "top");
     const footer = page.locator("footer.zi-foot");
     await expect(footer.locator(".zi-foot-brand")).toHaveText(/0i \/ AI Engineering/);
-    await expect(footer.locator(".zi-foot-tagline")).toHaveText("Every claim cited, every version stamped.");
+    await expect(footer.locator(".zi-foot-tagline")).toHaveText("Sources listed, versions stamped.");
     await expect(footer.locator(".zi-foot-facts")).toContainText("Facts last checked");
     await expect(footer.locator(".foot-nav, a.zi-totop")).toHaveCount(0);
     await expect(page.locator("button.zi-totop")).toHaveCount(1);

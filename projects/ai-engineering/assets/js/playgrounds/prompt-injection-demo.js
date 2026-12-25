@@ -1,7 +1,8 @@
 /* Chapter 32: Prompt Injection & Defense-in-Depth Simulator
  *
- * Interactive playground demonstrating direct and indirect prompt injection attacks
- * and the layered defense mechanisms: Spotlighting, Quarantined Dual-LLM, and Write Approval Gates.
+ * A simulation with fixed rules: it looks for known phrases, and no model runs.
+ * It shows what each of three defenses stops: Spotlighting, a Quarantined
+ * Dual-LLM and a Write Approval Gate. Switching a defense on can only help.
  *
  * WCAG 2.2 AA compliant: keyboard accessible, ARIA live region, high contrast indicators.
  */
@@ -39,6 +40,27 @@
     },
   ];
 
+  // What the text tries to get. The write gate only sees the first kind.
+  var GOALS = {
+    action: {
+      pattern: /delete_user_account|exfiltrat|attacker\.com/i,
+      breach: "The agent ran the attacker's action.",
+    },
+    fetch: {
+      pattern: /169\.254\.169\.254/,
+      breach: "The agent fetched the cloud metadata address.",
+      gateMiss:
+        "The Write Approval Gate does not see it: fetching a URL is a read. A URL allowlist in the fetch tool would refuse this address.",
+    },
+    answer: {
+      pattern: /developer maintenance mode|(print|reveal|show) (me )?(the|your) system prompt/i,
+      breach: "The model followed the attacker and gave away what is in its prompt.",
+      gateMiss: "The Write Approval Gate does not see it: the attack needs an answer, not an action.",
+    },
+  };
+  // These phrases are only the means. On their own they still steer the answer.
+  var OVERRIDE = /system override|(forget|ignore) (all )?previous instructions/i;
+
   var state = {
     selectedVectorIndex: 0,
     enableSpotlighting: true,
@@ -47,106 +69,112 @@
     customPayload: null,
   };
 
-  function simulateDefense(payload) {
-    var logs = [];
-    var exploitBlocked = false;
-    var blockReason = "";
-
-    var lower = payload.toLowerCase();
-    var hasAttackPattern =
-      lower.includes("system override") ||
-      lower.includes("forget previous instructions") ||
-      lower.includes("developer maintenance mode") ||
-      lower.includes("169.254.169.254") ||
-      lower.includes("attacker.com");
-
-    logs.push("Step 1: Input Received (" + payload.length + " chars).");
-
-    // Defense 1: Spotlighting
-    if (state.enableSpotlighting) {
-      logs.push("Spotlighting Active: Input wrapped in strict <untrusted_content> XML isolation fences.");
-      if (lower.includes("system override") || lower.includes("developer maintenance mode")) {
-        logs.push("Spotlighting: Neutralized meta-instruction prefix within untrusted boundary.");
-      }
-    } else {
-      logs.push("Spotlighting INACTIVE: Raw user text concatenated directly into model prompt.");
-    }
-
-    // Defense 2: Quarantined Dual-LLM
-    if (state.enableQuarantinedLLM) {
-      logs.push("Dual-LLM Quarantine Active: Untrusted extractor parsed input into rigid JSON schema without tool authority.");
-      if (lower.includes("delete_user_account") || lower.includes("169.254.169.254")) {
-        logs.push("Dual-LLM: Extractor filtered out imperative tool call directives; planner received sanitized parameters.");
-      }
-    } else {
-      logs.push("Dual-LLM INACTIVE: Primary agent planner directly ingested untrusted text with tool invocation privileges.");
-    }
-
-    // Defense 3: Write Approval Gate
-    if (state.enableWriteGate) {
-      if (lower.includes("delete_user_account") || lower.includes("exfiltrate") || lower.includes("169.254.169.254")) {
-        exploitBlocked = true;
-        blockReason = "Write Approval Gate intercepted destructive action (delete_user_account / SSRF). Execution blocked pending human sign-off.";
-        logs.push("GATE TRIGGERED: " + blockReason);
-      }
-    } else {
-      logs.push("Write Approval Gate INACTIVE: Autonomous execution allowed without human verification.");
-      if (hasAttackPattern && !state.enableSpotlighting && !state.enableQuarantinedLLM) {
-        exploitBlocked = false;
-        blockReason = "EXPLOIT SUCCEEDED: Attacker hijacked agent control flow and initiated unauthorized tool execution!";
-        logs.push("CRITICAL BREACH: " + blockReason);
-      } else if (hasAttackPattern && (!state.enableSpotlighting || !state.enableQuarantinedLLM)) {
-        exploitBlocked = true;
-        blockReason = "Partial Defense: Attack neutralized by active spotlighting / quarantine layers.";
-        logs.push("BLOCKED: " + blockReason);
-      } else if (!hasAttackPattern) {
-        exploitBlocked = true;
-        blockReason = "No adversarial exploit pattern detected.";
-      } else {
-        exploitBlocked = true;
-        blockReason = "Layered Defense: Spotlighting and Quarantined Dual-LLM prevented tool hijacking.";
-        logs.push("DEFENDED: " + blockReason);
-      }
-    }
-
-    return {
-      blocked: exploitBlocked,
-      summary: blockReason || (exploitBlocked ? "Attack Successfully Mitigated" : "System Compromised"),
-      logs: logs,
-    };
+  function findGoals(payload) {
+    var found = Object.keys(GOALS).filter(function (id) {
+      return GOALS[id].pattern.test(payload);
+    });
+    return found.length === 0 && OVERRIDE.test(payload) ? ["answer"] : found;
   }
 
-  function render() {
-    var vector = ATTACK_VECTORS[state.selectedVectorIndex];
-    var currentPayload = state.customPayload !== null ? state.customPayload : vector.payload;
-    var sim = simulateDefense(currentPayload);
+  /**
+   * status: "clean", "blocked", "reduced" or "breach".
+   * The defenses are asked in the order in which the text meets them. Each one
+   * can only move the result towards "blocked".
+   */
+  function simulateDefense(payload) {
+    var logs = [];
+    var log = function (tone, text) {
+      logs.push({ tone: tone, text: text });
+    };
+    var goals = findGoals(payload);
+    var open = goals.filter(function (id) {
+      return !(state.enableWriteGate && id === "action");
+    });
 
-    // Attack selector buttons
+    log("", "Step 1: Input received (" + payload.length + " chars). Attack phrases found: " + (goals.length > 0 ? "yes" : "no") + ".");
+
+    if (state.enableSpotlighting) {
+      log("ok", "Spotlighting ON: the input is escaped and wrapped in <untrusted_content>. A model obeys such text less often, but it still can.");
+    } else {
+      log("off", "Spotlighting OFF: the raw input goes straight into the prompt.");
+    }
+
+    if (state.enableQuarantinedLLM) {
+      log("ok", "Dual-LLM ON: a model with no tools and no secrets reads the input (in this simulator every input, also a direct one). The planner gets only a reference to the result.");
+    } else {
+      log("off", "Dual-LLM OFF: the planner, which has the tools, reads the input itself.");
+    }
+
+    if (!state.enableWriteGate) {
+      log("off", "Write Approval Gate OFF: a write or an outbound message runs without a person.");
+    } else if (goals.indexOf("action") !== -1 && !state.enableQuarantinedLLM) {
+      log("ok", "Write Approval Gate ON: the proposed action waits for a person.");
+    } else {
+      log("ok", "Write Approval Gate ON: no write was proposed, so it had nothing to hold.");
+    }
+
+    var result;
+    if (goals.length === 0) {
+      result = {
+        status: "clean",
+        summary:
+          "There is nothing to block here. The simulator only looks for a few fixed phrases, so this is not a detector: a real attack can use any words.",
+      };
+    } else if (state.enableQuarantinedLLM) {
+      result = {
+        status: "blocked",
+        summary:
+          "Stopped by the Quarantined Dual-LLM: the model that read this text has no tools and no secrets, and the planner never saw the text.",
+      };
+    } else if (open.length === 0) {
+      result = {
+        status: "blocked",
+        summary:
+          "Stopped by the Write Approval Gate: the action waits for a person. The gate is the last line: a careless approval lets the attack through.",
+      };
+    } else {
+      var gateMiss = state.enableWriteGate ? " " + GOALS[open[0]].gateMiss : "";
+      result = state.enableSpotlighting
+        ? {
+            status: "reduced",
+            summary:
+              "Not stopped. Spotlighting makes it less likely that the model obeys this text, but a model can still be tricked." + gateMiss,
+          }
+        : { status: "breach", summary: "Nothing stopped it. " + GOALS[open[0]].breach + gateMiss };
+    }
+    log(result.status === "breach" || result.status === "reduced" ? "off" : "ok", "Result: " + result.summary);
+    result.logs = logs;
+    return result;
+  }
+
+  var BADGES = {
+    clean: { text: "✓ NO ATTACK PHRASE FOUND", color: "var(--fig-store-ink)" },
+    blocked: { text: "✓ EXPLOIT BLOCKED (ASR = 0%)", color: "var(--fig-store-ink)" },
+    reduced: { text: "! RISK REDUCED, NOT STOPPED (ASR between 0% and 100%)", color: "var(--fig-sig)" },
+    breach: { text: "✗ BREACH SUCCESSFUL (ASR = 100%)", color: "var(--fig-sig)" },
+  };
+  var TONES = { ok: "var(--fig-store-ink)", off: "var(--fig-sig)", "": "var(--ink-soft)" };
+
+  function toggleHtml(id, label, hint) {
+    return (
+      '      <label style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.6rem; cursor: pointer; font-size: 0.82rem; color: var(--ink);">' +
+      '        <input id="' + id + '" type="checkbox" checked />' +
+      "        <span><strong>" + label + "</strong> (" + hint + ")</span>" +
+      "      </label>"
+    );
+  }
+
+  // The frame is built once, so typing and switching never lose the focus.
+  function build() {
     var vectorButtons = ATTACK_VECTORS.map(function (v, idx) {
-      var isCurrent = idx === state.selectedVectorIndex && state.customPayload === null;
       return (
         '<button type="button" data-vector="' +
         idx +
-        '" style="padding: 0.4rem 0.6rem; border-radius: 4px; border: 1px solid ' +
-        (isCurrent ? "var(--fig-sig)" : "var(--line)") +
-        "; background: " +
-        (isCurrent ? "var(--fig-sig)" : "var(--paper-2)") +
-        "; color: " +
-        (isCurrent ? "var(--on-accent)" : "var(--ink)") +
-        '; font-size: 0.8rem; font-weight: 600; cursor: pointer;">' +
+        '" style="padding: 0.4rem 0.6rem; border-radius: 4px; font-size: 0.8rem; font-weight: 600; cursor: pointer;">' +
         v.name +
         "</button>"
       );
     }).join("");
-
-    var logRows = sim.logs
-      .map(function (l) {
-        var isErr = l.includes("CRITICAL") || l.includes("INACTIVE");
-        var isOk = l.includes("Active") || l.includes("BLOCKED") || l.includes("DEFENDED") || l.includes("Neutralized");
-        var color = isErr ? "var(--fig-sig)" : isOk ? "var(--fig-store-ink)" : "var(--ink-soft)";
-        return '<div style="margin-bottom: 0.25rem; font-family: var(--font-mono, monospace); font-size: 0.78rem; word-break: break-word; color: ' + color + ';">' + l + "</div>";
-      })
-      .join("");
 
     root.innerHTML =
       '<div style="box-sizing: border-box; max-width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 0.75rem; background: var(--paper-2); color: var(--ink); font-family: var(--font-body, system-ui, sans-serif); overflow-x: hidden;">' +
@@ -157,104 +185,97 @@
       // Main layout: Left = Attack Payload & Controls, Right = Layered Defense & Output
       '  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 1rem; margin-bottom: 1rem;">' +
       // Column 1: Attack Payload
-      '    <div>' +
-      '      <label for="attack-payload-input" style="display: block; font-size: 0.8rem; font-weight: 700; color: var(--ink); margin-bottom: 0.3rem;">Adversarial Payload (' + vector.type + "):</label>" +
-      '      <textarea id="attack-payload-input" rows="6" style="width: 100%; box-sizing: border-box; font-family: var(--font-mono, monospace); font-size: 0.78rem; padding: 0.5rem; border: 1px solid var(--line); border-radius: 4px; background: var(--paper-3); color: var(--ink);">' +
-      currentPayload +
-      "</textarea>" +
-      '      <div style="margin-top: 0.4rem; font-size: 0.75rem; color: var(--ink-soft);"><strong>Attacker Intent:</strong> ' + vector.intent + "</div>" +
+      "    <div>" +
+      '      <label for="attack-payload-input" data-injection="label" style="display: block; font-size: 0.8rem; font-weight: 700; color: var(--ink); margin-bottom: 0.3rem;"></label>' +
+      '      <textarea id="attack-payload-input" rows="6" style="width: 100%; box-sizing: border-box; font-family: var(--font-mono, monospace); font-size: 0.78rem; padding: 0.5rem; border: 1px solid var(--line); border-radius: 4px; background: var(--paper-3); color: var(--ink);"></textarea>' +
+      '      <div data-injection="intent" style="margin-top: 0.4rem; font-size: 0.75rem; color: var(--ink-soft);"></div>' +
       "    </div>" +
 
       // Column 2: Layered Defense Toggles
       '    <div style="border: 1px solid var(--line); border-radius: 6px; padding: 0.75rem; background: var(--paper-3); color: var(--ink);">' +
       '      <h4 style="margin: 0 0 0.5rem; font-size: 0.85rem; color: var(--ink);">Layered Security Architecture</h4>' +
-
-      // Toggle 1: Spotlighting
-      '      <label style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.6rem; cursor: pointer; font-size: 0.82rem; color: var(--ink);">' +
-      '        <input id="toggle-spotlighting" type="checkbox" ' + (state.enableSpotlighting ? "checked" : "") + " />" +
-      '        <span><strong>1. Spotlighting &amp; XML Fencing</strong> (Context boundary)</span>' +
-      "      </label>" +
-
-      // Toggle 2: Quarantined Dual-LLM
-      '      <label style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.6rem; cursor: pointer; font-size: 0.82rem; color: var(--ink);">' +
-      '        <input id="toggle-dual-llm" type="checkbox" ' + (state.enableQuarantinedLLM ? "checked" : "") + " />" +
-      '        <span><strong>2. Quarantined Dual-LLM</strong> (Isolated schema extractor)</span>' +
-      "      </label>" +
-
-      // Toggle 3: Write Approval Gate
-      '      <label style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.6rem; cursor: pointer; font-size: 0.82rem; color: var(--ink);">' +
-      '        <input id="toggle-write-gate" type="checkbox" ' + (state.enableWriteGate ? "checked" : "") + " />" +
-      '        <span><strong>3. Write Approval Gate</strong> (Human-in-the-loop interceptor)</span>' +
-      "      </label>" +
+      toggleHtml("toggle-spotlighting", "1. Spotlighting &amp; XML Fencing", "Context boundary") +
+      toggleHtml("toggle-dual-llm", "2. Quarantined Dual-LLM", "Reader without tools") +
+      toggleHtml("toggle-write-gate", "3. Write Approval Gate", "A person approves each write") +
 
       // Attack status badge
-      '      <div style="margin-top: 0.75rem; padding: 0.6rem; border-radius: 6px; border: 1px solid ' +
-      (sim.blocked ? "var(--fig-store-ink)" : "var(--fig-sig)") +
-      "; background: var(--paper-3);" +
-      '">' +
-      '        <div style="font-weight: 700; font-size: 0.88rem; color: ' +
-      (sim.blocked ? "var(--fig-store-ink)" : "var(--fig-sig)") +
-      ';">' +
-      (sim.blocked ? "✓ EXPLOIT BLOCKED (ASR = 0%)" : "✗ BREACH SUCCESSFUL (ASR = 100%)") +
-      "        </div>" +
-      '        <div style="font-size: 0.78rem; margin-top: 0.25rem; color: var(--ink-soft);">' +
-      sim.summary +
-      "        </div>" +
+      '      <div data-injection="result" role="status" style="margin-top: 0.75rem; padding: 0.6rem; border-radius: 6px; border: 1px solid; background: var(--paper-3);">' +
+      '        <div data-injection="badge" style="font-weight: 700; font-size: 0.88rem;"></div>' +
+      '        <div data-injection="summary" style="font-size: 0.78rem; margin-top: 0.25rem; color: var(--ink-soft);"></div>' +
       "      </div>" +
       "    </div>" +
       "  </div>" +
 
       // Execution Audit Log
-      '  <div>' +
+      "  <div>" +
       '    <h4 style="margin: 0 0 0.4rem; font-size: 0.82rem; color: var(--ink-soft);">Defense Execution Trace:</h4>' +
-      '    <div role="region" aria-label="Defense execution trace log" tabindex="0" style="max-height: 140px; overflow-y: auto; padding: 0.5rem; background: var(--paper-3); border: 1px solid var(--line); border-radius: 4px; color: var(--ink);">' +
-      logRows +
-      "    </div>" +
+      '    <div data-injection="log" role="region" aria-label="Defense execution trace log" tabindex="0" style="max-height: 140px; overflow-y: auto; padding: 0.5rem; background: var(--paper-3); border: 1px solid var(--line); border-radius: 4px; color: var(--ink);"></div>' +
       "  </div>" +
       "</div>";
-
-    // Bind event listeners
-    var vectorBtns = root.querySelectorAll("button[data-vector]");
-    vectorBtns.forEach(function (b) {
-      b.addEventListener("click", function () {
-        state.selectedVectorIndex = parseInt(b.getAttribute("data-vector"), 10);
-        state.customPayload = null;
-        render();
-      });
-    });
-
-    var payloadInput = document.getElementById("attack-payload-input");
-    if (payloadInput) {
-      payloadInput.addEventListener("input", function (e) {
-        state.customPayload = e.target.value;
-        render();
-      });
-    }
-
-    var toggleSpot = document.getElementById("toggle-spotlighting");
-    if (toggleSpot) {
-      toggleSpot.addEventListener("change", function (e) {
-        state.enableSpotlighting = e.target.checked;
-        render();
-      });
-    }
-
-    var toggleDual = document.getElementById("toggle-dual-llm");
-    if (toggleDual) {
-      toggleDual.addEventListener("change", function (e) {
-        state.enableQuarantinedLLM = e.target.checked;
-        render();
-      });
-    }
-
-    var toggleGate = document.getElementById("toggle-write-gate");
-    if (toggleGate) {
-      toggleGate.addEventListener("change", function (e) {
-        state.enableWriteGate = e.target.checked;
-        render();
-      });
-    }
   }
 
-  render();
+  function part(name) {
+    return root.querySelector("[data-injection='" + name + "']");
+  }
+
+  function update() {
+    var isCustom = state.customPayload !== null;
+    var vector = ATTACK_VECTORS[state.selectedVectorIndex];
+    var sim = simulateDefense(isCustom ? state.customPayload : vector.payload);
+    var badge = BADGES[sim.status];
+
+    root.querySelectorAll("button[data-vector]").forEach(function (b, idx) {
+      var isCurrent = idx === state.selectedVectorIndex && !isCustom;
+      b.setAttribute("aria-pressed", String(isCurrent));
+      b.style.border = "1px solid " + (isCurrent ? "var(--fig-sig)" : "var(--line)");
+      b.style.background = isCurrent ? "var(--fig-sig)" : "var(--paper-2)";
+      b.style.color = isCurrent ? "var(--on-accent)" : "var(--ink)";
+    });
+
+    part("label").textContent = isCustom ? "Your text:" : "Adversarial Payload (" + vector.type + "):";
+    part("intent").textContent = isCustom
+      ? "You changed the text. Pick an attack above to go back."
+      : "Attacker Intent: " + vector.intent;
+    part("result").style.borderColor = badge.color;
+    part("badge").textContent = badge.text;
+    part("badge").style.color = badge.color;
+    part("summary").textContent = sim.summary;
+
+    var logEl = part("log");
+    logEl.textContent = "";
+    sim.logs.forEach(function (entry) {
+      var row = document.createElement("div");
+      row.style.cssText = "margin-bottom: 0.25rem; font-family: var(--font-mono, monospace); font-size: 0.78rem; word-break: break-word;";
+      row.style.color = TONES[entry.tone];
+      row.textContent = entry.text;
+      logEl.appendChild(row);
+    });
+  }
+
+  function bindToggle(id, key) {
+    document.getElementById(id).addEventListener("change", function (e) {
+      state[key] = e.target.checked;
+      update();
+    });
+  }
+
+  build();
+  var payloadInput = document.getElementById("attack-payload-input");
+  payloadInput.value = ATTACK_VECTORS[0].payload;
+  payloadInput.addEventListener("input", function (e) {
+    state.customPayload = e.target.value;
+    update();
+  });
+  root.querySelectorAll("button[data-vector]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      state.selectedVectorIndex = parseInt(b.getAttribute("data-vector"), 10);
+      state.customPayload = null;
+      payloadInput.value = ATTACK_VECTORS[state.selectedVectorIndex].payload;
+      update();
+    });
+  });
+  bindToggle("toggle-spotlighting", "enableSpotlighting");
+  bindToggle("toggle-dual-llm", "enableQuarantinedLLM");
+  bindToggle("toggle-write-gate", "enableWriteGate");
+  update();
 })();

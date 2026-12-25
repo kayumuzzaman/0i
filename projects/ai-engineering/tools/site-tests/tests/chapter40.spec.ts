@@ -86,8 +86,17 @@ test("the playground lets reader dispatch JSON-RPC messages and test scope permi
   // 3. tools/call unauthorized for cursor client (lacks tools:execute)
   await actionSelect.selectOption("restart_pods");
   await sendBtn.click();
-  await expect(resDisplay).toContainText("-32003");
-  await expect(resDisplay).toContainText("Forbidden");
+  await expect(resDisplay).toContainText("HTTP 403");
+  await expect(resDisplay).toContainText('error="insufficient_scope", scope="tools:execute"');
+
+  // 4. an expired token is an HTTP status too, and an unknown tool is a JSON-RPC error
+  await clientSelect.selectOption("expired");
+  await sendBtn.click();
+  await expect(resDisplay).toContainText("HTTP 401");
+  await clientSelect.selectOption("slackbot");
+  await actionSelect.selectOption("unknown_tool");
+  await sendBtn.click();
+  await expect(resDisplay).toContainText("-32602");
 });
 
 test("accessibility: axe scan reveals no critical violations", async ({
