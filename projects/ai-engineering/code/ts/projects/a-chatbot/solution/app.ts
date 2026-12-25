@@ -32,8 +32,8 @@ export const WEB_ROOT = fileURLToPath(
 );
 
 /**
- * 8 MiB: room for the largest history the page can send back (MAX_TURNS turns of
- * MAX_MESSAGE characters, at most 4 bytes each in UTF-8: 6.4 MB) plus the JSON around it.
+ * 8 MiB: room for a history of MAX_TURNS turns of MAX_MESSAGE characters each (at most 4
+ * bytes a character in UTF-8: 6.4 MB) plus the JSON around it.
  */
 export const MAX_BODY_BYTES = 8 * 1024 * 1024;
 

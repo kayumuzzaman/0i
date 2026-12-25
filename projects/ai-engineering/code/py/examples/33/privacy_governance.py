@@ -31,6 +31,8 @@ class BiasMetricResult:
     approval_rate_a: float
     approval_rate_b: float
     disparate_impact_ratio: float
+    # Pairs in which only the marker changed, and the decision with it.
+    flipped_pairs: int
     is_fair: bool
 
 
@@ -47,8 +49,8 @@ class PrivacyGovernanceSuite:
         result = text
         detected: list[PiiToken] = []
 
-        # 1. API Keys (e.g. sk-live-..., ghp_...)
-        api_key_regex = re.compile(r"\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b")
+        # 1. API Keys (e.g. sk-live-..., ghp_..., github_pat_...)
+        api_key_regex = re.compile(r"\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b")
 
         def replace_api_key(match: re.Match[str]) -> str:
             detected.append(
@@ -101,24 +103,23 @@ class PrivacyGovernanceSuite:
         evaluator: Callable[[str], bool],
         pairs: list[dict[str, Any]],
     ) -> BiasMetricResult:
+        # Without a pair nothing was tested, and that is not a pass.
         if not pairs:
-            return BiasMetricResult(
-                group_a="A",
-                group_b="B",
-                approval_rate_a=1.0,
-                approval_rate_b=1.0,
-                disparate_impact_ratio=1.0,
-                is_fair=True,
-            )
+            raise ValueError("no pairs to evaluate")
 
         approvals_a = 0
         approvals_b = 0
+        flipped_pairs = 0
 
         for pair in pairs:
-            if evaluator(pair["baseline"]):
+            approved_a = evaluator(pair["baseline"])
+            approved_b = evaluator(pair["counterfactual"])
+            if approved_a:
                 approvals_a += 1
-            if evaluator(pair["counterfactual"]):
+            if approved_b:
                 approvals_b += 1
+            if approved_a != approved_b:
+                flipped_pairs += 1
 
         rate_a = approvals_a / len(pairs)
         rate_b = approvals_b / len(pairs)
@@ -132,7 +133,10 @@ class PrivacyGovernanceSuite:
             approval_rate_a=rate_a,
             approval_rate_b=rate_b,
             disparate_impact_ratio=ratio,
-            is_fair=ratio >= 0.8,
+            flipped_pairs=flipped_pairs,
+            # No pair may flip. The ratio is a second, weaker measure: flips in opposite
+            # directions cancel out in it.
+            is_fair=flipped_pairs == 0 and ratio >= 0.8,
         )
 
     def cascade_forget_this_user(self, user_id: str) -> list[StoreDeletionReceipt]:
@@ -213,6 +217,10 @@ def run_demo() -> str:
     lines.append(
         f"    Group B ({bias_result.group_b}) Approval Rate: "
         f"{bias_result.approval_rate_b * 100:.0f}%"
+    )
+    lines.append(
+        f"    Pairs With A Changed Decision: {bias_result.flipped_pairs} of {len(test_pairs)} "
+        "(Fairness Threshold: 0)"
     )
     lines.append(
         f"    Disparate Impact Ratio: {bias_result.disparate_impact_ratio:.2f} "

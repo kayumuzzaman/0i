@@ -126,6 +126,33 @@ def test_checkpoint_3_detects_metric_drift() -> None:
     assert "[CRITICAL]" in (drifted.alert_message or "")
     assert "drifted 24.2% below baseline" in (drifted.alert_message or "")
 
+
+def test_checkpoint_3_does_not_report_an_improvement_as_drift() -> None:
+    monitor = lab.LoreEvalMonitor()
+    for _ in range(30):
+        monitor.record_metric("recall", 0.95)
+    report = monitor.check_metric_drift("recall", 0.8)
+    assert report.current_mean == pytest.approx(0.95)
+    assert report.has_drift is False
+    assert report.alert_message is None
+
+
+def test_checkpoint_3_a_long_good_history_does_not_hide_a_new_problem() -> None:
+    monitor = lab.LoreEvalMonitor()
+    for _ in range(1000):
+        monitor.record_metric("recall", 0.92)
+    for _ in range(50):
+        monitor.record_metric("recall", 0.1)
+    report = monitor.check_metric_drift("recall", 0.92)
+    assert report.has_drift is True
+    assert report.current_mean == pytest.approx(0.1)
+
+    small = lab.LoreEvalMonitor(3)
+    for value in (0.1, 0.9, 0.9, 0.9):
+        small.record_metric("recall", value)
+    assert small.check_metric_drift("recall", 0.9).current_mean == pytest.approx(0.9)
+
+
 def test_checkpoint_2_asks_whether_the_evidence_reached_the_prompt() -> None:
     monitor = lab.LoreEvalMonitor()
     head = "Runbook 7: rotating Redis credentials. "

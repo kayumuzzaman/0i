@@ -124,10 +124,10 @@ describe("Lab 28: Batched Inference Scheduler", () => {
     // t=30: Decode iteration 1
     scheduler.step(30);
 
-    // t=40: Decode iteration 2 (req_beta finishes: firstToken=20, completion=40, decodeTokens=2 -> TPOT = (40-20)/(2-1) = 20ms)
+    // t=40: Decode iteration 2 (req_beta finishes: tokens at 20, 30 and 40 -> 2 gaps, TPOT = (40-20)/2 = 10ms)
     scheduler.step(40);
 
-    // t=50: Decode iteration 3 (req_alpha finishes: firstToken=20, completion=50, decodeTokens=3 -> TPOT = (50-20)/(3-1) = 15ms)
+    // t=50: Decode iteration 3 (req_alpha finishes: tokens at 20, 30, 40 and 50 -> 3 gaps, TPOT = (50-20)/3 = 10ms)
     scheduler.step(50);
 
     const completed = scheduler.getCompletedRequests();
@@ -136,16 +136,16 @@ describe("Lab 28: Batched Inference Scheduler", () => {
     const alphaRecord = completed.find((r) => r.id === "req_alpha");
     if (!alphaRecord) throw new Error("req_alpha is missing from completions");
     expect(alphaRecord.ttft).toBe(20);
-    expect(alphaRecord.tpot).toBe(15);
+    expect(alphaRecord.tpot).toBe(10);
 
     const betaRecord = completed.find((r) => r.id === "req_beta");
     if (!betaRecord) throw new Error("req_beta is missing from completions");
     expect(betaRecord.ttft).toBe(10);
-    expect(betaRecord.tpot).toBe(20);
+    expect(betaRecord.tpot).toBe(10);
 
     const metrics = scheduler.getEngineMetrics();
     expect(metrics.meanTtft).toBe(15);
-    expect(metrics.meanTpot).toBe(17.5);
+    expect(metrics.meanTpot).toBe(10);
     expect(metrics.throughput).toBeGreaterThan(0);
   });
 

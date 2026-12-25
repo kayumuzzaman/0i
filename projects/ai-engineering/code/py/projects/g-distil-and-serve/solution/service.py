@@ -494,10 +494,6 @@ class DistilAndServeService:
 
         # 2. Decode iteration across all admitted requests
         for req in self.running_queue:
-            is_first_token = len(req.generated_tokens) == 0
-            if is_first_token:
-                req.first_token_time = time.perf_counter() * 1000.0
-
             total_tokens = len(req.prompt_tokens) + len(req.generated_tokens) + 1
             block_ok = self.block_manager.append_token(req.id, total_tokens)
             if not block_ok:
@@ -521,6 +517,9 @@ class DistilAndServeService:
             seq = req.prompt_tokens + req.generated_tokens
             next_token = self._predict_next_token(seq)
             req.generated_tokens.append(next_token)
+            # Read the clock after the first token exists: TTFT is the wait plus its computation.
+            if req.first_token_time is None:
+                req.first_token_time = time.perf_counter() * 1000.0
             req.decode_steps += 1
 
             if len(req.generated_tokens) >= req.max_tokens:
@@ -528,8 +527,7 @@ class DistilAndServeService:
                 self.block_manager.free_request(req.id)
 
                 completion_time = time.perf_counter() * 1000.0
-                first_t = req.first_token_time if req.first_token_time is not None else completion_time
-                ttft_ms = max(0.1, first_t - req.arrival_time)
+                ttft_ms = max(0.1, req.first_token_time - req.arrival_time)
                 total_latency_ms = max(ttft_ms, completion_time - req.arrival_time)
                 decode_time_ms = max(0.01, total_latency_ms - ttft_ms)
                 tpot_ms = (

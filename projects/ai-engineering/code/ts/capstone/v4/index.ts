@@ -21,6 +21,7 @@ import {
 } from "../../shared/sandbox/index.ts";
 import {
   ACCESS,
+  AccessDeniedError,
   type AppOptions,
   createApp as createV3App,
   createService as createV3Service,
@@ -129,6 +130,7 @@ export class LoreMultimodalProcessor {
   constructor(private readonly service: LoreService) {}
 
   async transcribeAudio(
+    tenantId: string,
     audioBase64: string,
     language = "en",
   ): Promise<AudioTranscriptResult> {
@@ -137,7 +139,7 @@ export class LoreMultimodalProcessor {
     const response = await this.service.complete({
       purpose: "transcription",
       model: "recorded-stt",
-      tenantId: "media",
+      tenantId,
       messages: [{ role: "user", content: `${language}:${bytes}` }],
     });
     return {
@@ -148,6 +150,7 @@ export class LoreMultimodalProcessor {
   }
 
   async describeImage(
+    tenantId: string,
     imageBase64: string,
     prompt: string,
   ): Promise<VisionDescriptionResult> {
@@ -156,7 +159,7 @@ export class LoreMultimodalProcessor {
     const response = await this.service.complete({
       purpose: "vision",
       model: "recorded-vlm",
-      tenantId: "media",
+      tenantId,
       messages: [{ role: "user", content: `${prompt}:${bytes}` }],
     });
     return {
@@ -177,9 +180,15 @@ export class LoreAmbientService {
     idempotencyKey: string,
     userGroups: string[],
   ): Promise<AmbientDigestResult> {
-    if (this.digests.has(idempotencyKey)) {
-      return this.digests.get(idempotencyKey) as AmbientDigestResult;
-    }
+    // Every tenant may use the same key for the same hour, and users with other groups
+    // see other events: a stored digest belongs to the tenant, the groups and the key.
+    const lookup = JSON.stringify([
+      tenantId,
+      [...new Set(userGroups)].sort(),
+      idempotencyKey,
+    ]);
+    const stored = this.digests.get(lookup);
+    if (stored) return stored;
     // Ambient jobs are not part of a user's session: filter through the same
     // deny-by-default boundary before an event may reach a recording.
     const candidates: ScoredId[] = events.map((e, i) => ({
@@ -205,7 +214,7 @@ export class LoreAmbientService {
     });
     const digest: AmbientDigestResult = {
       digestId: `digest_${tenantId}_${createHash("sha256")
-        .update(`${tenantId}:${idempotencyKey}`)
+        .update(lookup)
         .digest("hex")
         .slice(0, 12)}`,
       tenantId,
@@ -213,7 +222,7 @@ export class LoreAmbientService {
       sourcesCount: visible.length,
       status: "DRAFT_READY",
     };
-    this.digests.set(idempotencyKey, digest);
+    this.digests.set(lookup, digest);
     return digest;
   }
 }
@@ -258,7 +267,7 @@ export function createApp(
           { argv: body.argv.map(String) },
           body.input ?? "",
         );
-        svc.stream.emit("sandbox", {
+        svc.stream.emit(session, "sandbox", {
           exitCode: result.exitCode,
           enforcement: result.enforcement,
         });
@@ -273,17 +282,21 @@ export function createApp(
             audioBase64?: string;
             language?: string;
           }>();
-          if (!body.audioBase64)
+          // Text that is not base64 decodes to nothing.
+          const { audioBase64 = "", language } = body;
+          if (Buffer.from(audioBase64, "base64").length === 0)
             return c.json({ error: "audioBase64 is required" }, 400);
           try {
             return c.json(
               await mediaOf(svc).transcribeAudio(
-                body.audioBase64,
-                body.language,
+                c.get("session").tenantId,
+                audioBase64,
+                language,
               ),
             );
           } catch (error) {
-            return c.json({ error: (error as Error).message }, 400);
+            if (error instanceof AccessDeniedError) throw error;
+            return c.json({ error: "upstream provider unavailable" }, 502);
           }
         },
       );
@@ -310,14 +323,19 @@ export function createApp(
           } catch (error) {
             return c.json({ error: (error as Error).message }, 403);
           }
-          return c.json(
-            await ambientOf(svc).runAmbientDigest(
-              tenantId,
-              body.events,
-              key,
-              session.accessGroups,
-            ),
-          );
+          try {
+            return c.json(
+              await ambientOf(svc).runAmbientDigest(
+                tenantId,
+                body.events,
+                key,
+                session.accessGroups,
+              ),
+            );
+          } catch (error) {
+            if (error instanceof AccessDeniedError) throw error;
+            return c.json({ error: "upstream provider unavailable" }, 502);
+          }
         },
       );
 

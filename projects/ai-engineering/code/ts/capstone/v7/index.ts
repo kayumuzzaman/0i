@@ -1,19 +1,26 @@
 /**
  * Lore Capstone v7 = v6 + operation of the cumulative service.
  *
- * Adds tenant quotas and data policy enforcement, canary routing with a breaker,
- * eval-gated migration, SLO checks, a feedback loop, shadow mode, flags and a
- * zero-retention receipt whose value is derived from routing and from the erasure
- * stores rather than asserted.
+ * Before every provider call the service checks the tenant's provider policy and its
+ * token quota, and sends a share of the users to a canary model with a breaker. It also
+ * adds an eval gate for migrations, SLO checks, feedback, stored settings for flags and
+ * shadow mode, and a retention receipt that is measured, not asserted.
+ *
+ * `ops:admin` is a scope for the people who run the service, not for a tenant's
+ * administrator: its routes change every tenant.
  */
 import { createHash } from "node:crypto";
 import {
   ACCESS,
+  AccessDeniedError,
   type AppOptions,
   createApp as createV6App,
   createService as createV6Service,
   hardenedOf,
   type LoreService,
+  type LoreSession,
+  ownerKey,
+  type ProviderRequest,
   requireScope,
   type ServiceOptions,
 } from "../v6/index.ts";
@@ -35,6 +42,14 @@ export interface TenantQuotaConfig {
   allowedProviders: string[];
   requireLocalInference: boolean;
   zeroRetention: boolean;
+}
+
+/** What the operator knows about a provider. Its name proves nothing. */
+export interface ProviderFacts {
+  /** Runs on our own machines, so no text leaves them. */
+  local: boolean;
+  /** Keeps prompts or trains on them. */
+  retainsData: boolean;
 }
 
 export interface UsageRecord {
@@ -80,7 +95,26 @@ export interface RetentionReceipt {
   verifiedZeroCopies: boolean;
 }
 
+/** A rough count before the call; the provider reports the real one after it. */
+const estimateTokens = (request: ProviderRequest): number =>
+  Math.ceil(request.messages.reduce((sum, m) => sum + m.content.length, 0) / 4);
+
+/** The same user always gets the same number, so a user does not switch models. */
+const bucketOf = (session: LoreSession): number =>
+  Number.parseInt(
+    createHash("sha256")
+      .update(ownerKey(session.tenantId, session.userId))
+      .digest("hex")
+      .slice(0, 8),
+    16,
+  );
+
 export class LoreOperatingCore {
+  readonly providers = new Map<string, ProviderFacts>([
+    ["ollama_local", { local: true, retainsData: false }],
+  ]);
+  /** The provider that this service calls. */
+  provider = "ollama_local";
   readonly tenantConfigs = new Map<string, TenantQuotaConfig>();
   readonly tenantTokens = new Map<string, number>();
   readonly feedback: Array<{
@@ -124,11 +158,13 @@ export class LoreOperatingCore {
     };
   }
 
-  validateRouting(
-    tenantId: string,
-    provider: string,
-    providerRetainsData = false,
-  ): RoutingValidation {
+  /** Put the real count in place of the estimate, or take the estimate back. */
+  settleUsage(tenantId: string, difference: number): void {
+    const used = this.tenantTokens.get(tenantId) ?? 0;
+    this.tenantTokens.set(tenantId, used + difference);
+  }
+
+  validateRouting(tenantId: string, provider: string): RoutingValidation {
     const config = this.tenantConfigs.get(tenantId);
     if (!config)
       return { routeApproved: false, reason: `Unknown tenant: ${tenantId}` };
@@ -138,13 +174,16 @@ export class LoreOperatingCore {
         reason: `Provider ${provider} not in tenant allowed whitelist [${config.allowedProviders.join(", ")}]`,
       };
     }
-    if (config.requireLocalInference && provider.includes("cloud")) {
+    const facts = this.providers.get(provider);
+    if (!facts)
+      return { routeApproved: false, reason: `Unknown provider: ${provider}` };
+    if (config.requireLocalInference && !facts.local) {
       return {
         routeApproved: false,
-        reason: `Tenant requires local/on-prem inference; cloud provider ${provider} rejected`,
+        reason: `Tenant requires local/on-prem inference; hosted provider ${provider} rejected`,
       };
     }
-    if (config.zeroRetention && providerRetainsData) {
+    if (config.zeroRetention && facts.retainsData) {
       return {
         routeApproved: false,
         reason: `Tenant requires zero data retention (no training use); provider ${provider} retains data`,
@@ -267,6 +306,21 @@ export class LoreOperatingCore {
   }
 }
 
+const isTenantConfig = (
+  body: Partial<TenantQuotaConfig>,
+): body is TenantQuotaConfig =>
+  Boolean(body.tenantId) &&
+  typeof body.monthlyTokenQuota === "number" &&
+  typeof body.tokenRatePer1kUsd === "number" &&
+  Array.isArray(body.allowedProviders) &&
+  typeof body.requireLocalInference === "boolean" &&
+  typeof body.zeroRetention === "boolean";
+
+const isCanaryConfig = (body: Partial<CanaryConfig>): body is CanaryConfig =>
+  Boolean(body.primaryModel && body.canaryModel) &&
+  typeof body.canaryWeightPercent === "number" &&
+  typeof body.maxConsecutiveErrors === "number";
+
 export const opsOf = (service: LoreService): LoreOperatingCore =>
   service.state.ops as LoreOperatingCore;
 
@@ -274,7 +328,43 @@ export function createService(options: ServiceOptions = {}): LoreService {
   const service = createV6Service(options);
   service.capabilities.push(...V7_CAPABILITIES);
   service.scopes.push("ops:read", "ops:admin");
-  service.state.ops = new LoreOperatingCore();
+  const ops = new LoreOperatingCore();
+  service.state.ops = ops;
+
+  const complete = service.complete.bind(service);
+  service.complete = async (request, caller) => {
+    const { tenantId } = request;
+    const policy = ops.validateRouting(tenantId, ops.provider);
+    if (!policy.routeApproved) {
+      throw new AccessDeniedError(403, policy.reason ?? "provider refused");
+    }
+    // Reserve before the call: two calls at once must not both take the last tokens.
+    const estimate = estimateTokens(request);
+    if (!ops.recordUsage(tenantId, estimate).allowed) {
+      throw new AccessDeniedError(429, "monthly token quota exceeded");
+    }
+    // The canary takes a share of the calls that ask for the primary model.
+    const canary = ops.canaryConfig;
+    const model =
+      caller && canary?.primaryModel === request.model
+        ? ops.routeModel(bucketOf(caller))
+        : request.model;
+    const onCanary = model !== request.model;
+    try {
+      const response = await complete({ ...request, model }, caller);
+      const { inputTokens, outputTokens } = response.usage;
+      ops.settleUsage(tenantId, inputTokens + outputTokens - estimate);
+      if (onCanary) ops.recordCanaryResult(true);
+      return response;
+    } catch (error) {
+      ops.settleUsage(tenantId, -estimate);
+      // A refused text says nothing about the canary model.
+      if (onCanary && !(error instanceof AccessDeniedError)) {
+        ops.recordCanaryResult(false);
+      }
+      throw error;
+    }
+  };
   return service;
 }
 
@@ -285,9 +375,9 @@ export function createApp(
     service: options.service,
     extend(app, svc) {
       app.post("/ops/tenant", requireScope(svc, "ops:admin"), async (c) => {
-        const config = await c.req.json<TenantQuotaConfig>();
-        if (!config.tenantId)
-          return c.json({ error: "tenantId is required" }, 400);
+        const config = await c.req.json<Partial<TenantQuotaConfig>>();
+        if (!isTenantConfig(config))
+          return c.json({ error: "incomplete tenant configuration" }, 400);
         opsOf(svc).configureTenant(config);
         return c.json({ configured: config.tenantId }, 201);
       });
@@ -301,14 +391,23 @@ export function createApp(
         } catch (error) {
           return c.json({ error: (error as Error).message }, 403);
         }
-        return c.json(opsOf(svc).recordUsage(tenantId, body.tokens ?? 0));
+        const tokens = body.tokens ?? 0;
+        // A negative number would hand the tenant its quota back.
+        if (!Number.isInteger(tokens) || tokens < 0) {
+          return c.json(
+            { error: "tokens must be a whole number, 0 or more" },
+            400,
+          );
+        }
+        if (!opsOf(svc).tenantConfigs.has(tenantId))
+          return c.json({ error: `Unknown tenant: ${tenantId}` }, 404);
+        return c.json(opsOf(svc).recordUsage(tenantId, tokens));
       });
 
       app.post("/ops/route", requireScope(svc, "ops:read"), async (c) => {
         const body = await c.req.json<{
           tenantId?: string;
           provider?: string;
-          retained?: boolean;
         }>();
         const session = c.get("session");
         const tenantId = body.tenantId ?? session.tenantId;
@@ -318,11 +417,7 @@ export function createApp(
           return c.json({ error: (error as Error).message }, 403);
         }
         return c.json(
-          opsOf(svc).validateRouting(
-            tenantId,
-            body.provider ?? "",
-            body.retained ?? false,
-          ),
+          opsOf(svc).validateRouting(tenantId, body.provider ?? ""),
         );
       });
 
@@ -332,23 +427,19 @@ export function createApp(
         async (c) => {
           const session = c.get("session");
           const tenantId = c.req.query("tenantId") ?? session.tenantId;
-          const provider = c.req.query("provider") ?? "ollama_local";
           if (tenantId !== session.tenantId) {
             return c.json({ error: ACCESS.denied }, 403);
           }
           const ops = opsOf(svc);
-          const retained = c.req.query("retained") === "true";
-          const validation = ops.validateRouting(tenantId, provider, retained);
+          const provider = c.req.query("provider") ?? ops.provider;
+          const validation = ops.validateRouting(tenantId, provider);
+          const retained = ops.providers.get(provider)?.retainsData ?? true;
           // A receipt is only truthful if the erasure stores also hold no copy of the
           // user's data and no shadow/feedback path keeps a raw copy.
-          const core = hardenedOf(svc);
-          const userCopies =
-            core.appCache.copiesForUser(session.userId) +
-            core.gatewayCache.copiesForUser(session.userId) +
-            (core.postgresUsers.has(session.userId) ? 1 : 0) +
-            [...core.vectorChunks.values()].filter(
-              (x) => x.ownerId === session.userId,
-            ).length;
+          const owner = ownerKey(session.tenantId, session.userId);
+          const userCopies = Object.values(
+            hardenedOf(svc).copiesOf(owner),
+          ).reduce((sum, n) => sum + n, 0);
           return c.json({
             tenantId,
             provider,
@@ -371,7 +462,9 @@ export function createApp(
       );
 
       app.post("/ops/canary", requireScope(svc, "ops:admin"), async (c) => {
-        const config = await c.req.json<CanaryConfig>();
+        const config = await c.req.json<Partial<CanaryConfig>>();
+        if (!isCanaryConfig(config))
+          return c.json({ error: "incomplete canary configuration" }, 400);
         opsOf(svc).configureCanary(config);
         return c.json({ circuitBreakerTripped: false });
       });
@@ -437,7 +530,10 @@ export function createApp(
           body.caseId,
           body.rating,
         );
-        return c.json({ rawStored, entries: opsOf(svc).feedback.length });
+        const own = opsOf(svc).feedback.filter(
+          (f) => f.tenantId === session.tenantId,
+        );
+        return c.json({ rawStored, entries: own.length });
       });
 
       app.post("/ops/shadow", requireScope(svc, "ops:admin"), async (c) => {

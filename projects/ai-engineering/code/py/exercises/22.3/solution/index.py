@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
-import time
-from dataclasses import dataclass
+import secrets
+from dataclasses import dataclass, replace
 from typing import Literal
 
 Role = Literal["read_only", "read_write"]
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 @dataclass
@@ -25,17 +30,17 @@ class QueryValidationResult:
 
 class EphemeralCredentialManager:
     def __init__(self) -> None:
+        # Keyed by the SHA-256 of the token: a leaked store holds no usable token.
         self.tokens: dict[str, CredentialScope] = {}
-        self._next_id = 1
 
     def issue_token(self, scope: CredentialScope) -> str:
-        token = f"eph_tok_{self._next_id}_{int(time.time() * 1000)}"
-        self._next_id += 1
-        self.tokens[token] = scope
+        # 32 random bytes. A counter and a clock can be guessed.
+        token = f"eph_tok_{secrets.token_urlsafe(32)}"
+        self.tokens[_sha256(token)] = replace(scope)
         return token
 
     def validate_query(self, token: str, query: str, now_ms: int) -> QueryValidationResult:
-        scope = self.tokens.get(token)
+        scope = self.tokens.get(_sha256(token))
         if not scope:
             return QueryValidationResult(allowed=False, reason="Invalid token")
 

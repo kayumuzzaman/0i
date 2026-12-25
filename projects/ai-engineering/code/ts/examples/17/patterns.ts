@@ -2,9 +2,10 @@
  * Chapter 17 example: workflow patterns driven by recorded model calls.
  *
  * Each pattern sends a real request to a typed provider seam
- * (`shared/agents.MockAgentProvider`) and parses the recorded response. There
- * are no keyword rules in the control flow: an unrecorded request fails
- * closed. The fixtures stand in for a model, so nothing goes online.
+ * (`shared/agents.MockAgentProvider`) and parses the next recorded response.
+ * There are no keyword rules in the control flow. The recording is played in
+ * order and does not look at the request, so another request gets the same
+ * answer. The fixtures stand in for a model, so nothing goes online.
  *
  * Run it with `pnpm exec tsx examples/17/patterns.ts`. The output is recorded in
  * `patterns.txt`, matching the Python twin byte for byte.

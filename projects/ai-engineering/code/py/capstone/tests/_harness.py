@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 NOW = 1_000_000
 TENANT = "team_sre"
 USER = "usr_alice"
+# The probe signs the session and the service checks it, so both need this key.
+SECRET_KEY = "test-signing-key"
 ALL_SCOPES = [
     "chat:read",
     "events:read",
@@ -75,7 +77,7 @@ def prepare(
     setup: Any = None,
 ) -> Prepared:
     tenant = tenant_id or TENANT
-    probe = mod.create_service(clock=lambda: NOW)
+    probe = mod.create_service(secret_key=SECRET_KEY, clock=lambda: NOW)
     if setup:
         setup(probe)
     token = probe.auth.create_session_token(
@@ -101,12 +103,31 @@ def prepare(
     for req, resp in extra or []:
         fixtures[mod.provider_key(req)] = resp
     service = mod.create_service(
-        clock=lambda: NOW, provider=mod.RecordedProvider(fixtures)
+        secret_key=SECRET_KEY,
+        clock=lambda: NOW,
+        provider=mod.RecordedProvider(fixtures),
     )
     if setup:
         setup(service)
     app = mod.create_app(service)
     return Prepared(service, app, TestClient(app), token, request, key, session)
+
+
+def session_for(
+    prepared: Prepared,
+    user_id: str = USER,
+    tenant_id: str = TENANT,
+    access_groups: list[str] | None = None,
+) -> str:
+    """Another person's credential, to check what one user can see of another."""
+    return prepared.service.auth.create_session_token(
+        user_id,
+        tenant_id,
+        access_groups=access_groups or ["tenant", "sre"],
+        scopes=ALL_SCOPES,
+        ttl_seconds=3600,
+        now_seconds=NOW,
+    )
 
 
 def auth(token: str) -> dict[str, str]:

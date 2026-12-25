@@ -1,6 +1,7 @@
 /**
  * Project H Starter: Taking the Chatbot to Production
  */
+import { recordedConnections } from "../../a-chatbot/solution/registry.ts";
 
 export interface TenantPolicy {
   tenantId: string;
@@ -15,6 +16,10 @@ export interface ChatRequest {
   provider: string;
   model: string;
   userId?: string;
+  /** Continues this user's conversation. Without it (or a userId) a request stands alone. */
+  conversationId?: string;
+  /** The reader's groups: a cached answer is only for readers with the same ones. */
+  accessGroups?: string[];
   simulatedConfidence?: number;
   providerRetainsData?: boolean;
 }
@@ -46,6 +51,9 @@ export interface TraceSpan {
 }
 
 export class ProductionChatbotService {
+  /** The tests pass connections that fail; the default replays the recordings. */
+  constructor(protected readonly connections = recordedConnections()) {}
+
   setTenantPolicy(_policy: TenantPolicy): void {
     // TODO: Register tenant policy
   }
@@ -79,7 +87,9 @@ export class ProductionChatbotService {
   }
 
   async chat(_req: ChatRequest): Promise<ChatResponse> {
-    // TODO: Implement gateway policies, quotas, prompt injection checks, PII redaction, caching, and tracing
+    // TODO: Implement gateway policies, quotas, prompt injection checks, PII redaction, caching, and tracing.
+    // Every model turn goes through Project A's ChatService. It keeps one conversation and
+    // resends it, so create one per tenant, user and conversation.
     return {
       reply: "Not implemented",
       cached: false,

@@ -12,6 +12,8 @@ import type {
 export const NOW = 1_000_000;
 export const TENANT = "team_sre";
 export const USER = "usr_alice";
+/** The probe signs the session and the service checks it, so both need this key. */
+const SECRET_KEY = "test-signing-key";
 export const ALL_SCOPES = [
   "chat:read",
   "events:read",
@@ -93,7 +95,7 @@ export async function prepare(
   },
 ): Promise<Prepared> {
   const tenantId = options.tenantId ?? TENANT;
-  const probe = mod.createService({ clock: () => NOW });
+  const probe = mod.createService({ secretKey: SECRET_KEY, clock: () => NOW });
   options.setup?.(probe);
   const session = probe.auth.createSessionToken(
     {
@@ -123,6 +125,7 @@ export async function prepare(
     fixtures[mod.providerKey(extra.request)] = extra.response;
   }
   const service = mod.createService({
+    secretKey: SECRET_KEY,
     clock: () => NOW,
     provider: new mod.RecordedProvider(fixtures),
   });
@@ -135,6 +138,24 @@ export async function prepare(
     key,
     session: decoded,
   };
+}
+
+/** Another person's credential, to check what one user can see of another. */
+export function sessionFor(
+  prepared: Pick<Prepared, "service">,
+  user: { userId?: string; tenantId?: string; accessGroups?: string[] },
+): string {
+  return prepared.service.auth.createSessionToken(
+    {
+      userId: USER,
+      tenantId: TENANT,
+      accessGroups: ["tenant", "sre"],
+      scopes: ALL_SCOPES,
+      ...user,
+    },
+    3600,
+    NOW,
+  );
 }
 
 export function authHeader(token: string): Record<string, string> {

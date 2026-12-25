@@ -75,6 +75,14 @@ describe("Project F Acceptance: voice assistant over typed provider seams", () =
     const interrupt = service.handleRealtimeEvent({ type: "interrupt" });
     expect(interrupt.playbackActive).toBe(false);
     expect(interrupt.state).toBe("interrupted");
+
+    // The microphone sends chunks all the time. They must not stop the assistant.
+    service.startPlayback();
+    const chunk = { type: "audio_chunk", data: new Float32Array(480) } as const;
+    expect(service.handleRealtimeEvent(chunk)).toEqual({
+      state: "speaking",
+      playbackActive: true,
+    });
   });
 
   it("executes voice tools with spoken summaries", () => {
@@ -112,6 +120,13 @@ describe("Project F Acceptance: voice assistant over typed provider seams", () =
     expect(valid.valid).toBe(true);
     expect(valid.clientId).toBe("browser_client_42");
     expect(valid.scope).toBe("realtime");
+    // The token opens one session: a copy of it is worth nothing.
+    expect(service.validateEphemeralToken(session.token, now)).toEqual({
+      valid: false,
+      error: "Token already used",
+    });
+    const next = service.mintEphemeralToken("browser_client_42", ttl);
+    expect(service.validateEphemeralToken(next.token, now).valid).toBe(true);
 
     const expired = service.validateEphemeralToken(
       session.token,
@@ -131,6 +146,10 @@ describe("Project F Acceptance: voice assistant over typed provider seams", () =
     expect(service.validateEphemeralToken("not-a-token", now).valid).toBe(
       false,
     );
+    // "a" is not valid base64: refused like any other wrong signature.
+    expect(service.validateEphemeralToken(`${body}.a`, now).error).toMatch(
+      /signature/i,
+    );
 
     const other = new serviceMod.VoiceAssistantService({
       secret: "server-secret-b",
@@ -138,5 +157,14 @@ describe("Project F Acceptance: voice assistant over typed provider seams", () =
     expect(other.validateEphemeralToken(session.token, now).error).toMatch(
       /signature/i,
     );
+
+    // No secret given: every service makes its own, so nobody can know it.
+    const first = new serviceMod.VoiceAssistantService();
+    const second = new serviceMod.VoiceAssistantService();
+    const { token } = first.mintEphemeralToken("browser_client_42", ttl);
+    expect(second.validateEphemeralToken(token, now).error).toMatch(
+      /signature/i,
+    );
+    expect(first.validateEphemeralToken(token, now).valid).toBe(true);
   });
 });

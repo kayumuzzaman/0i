@@ -1,44 +1,82 @@
 /**
  * Chapter 39 Example: Lore ReAct Agent & Idempotent Actions
- * Demonstrates tool execution loop, human approval gating, dry runs, and idempotency store.
+ * Demonstrates tool calls, dry runs, an approval gate and an idempotency store.
+ *
+ * A tool with requiresApproval runs only after approve() was called for the same
+ * tool and the same arguments, and one approval allows one run. Lab 39 adds what a
+ * service needs: call ids, a rejection, and a claim on the key before the action.
  */
 
 export interface ToolDefinition {
   name: string;
   description: string;
   requiresApproval: boolean;
+  /** A dry run needs no approval, so with isDryRun it must change nothing. */
   execute: (args: Record<string, unknown>, isDryRun?: boolean) => string;
+}
+
+/** The tool and its arguments as one string; the order of the keys is ignored. */
+function payloadOf(toolName: string, args: Record<string, unknown>): string {
+  const sortKeys = (_: string, value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort())
+      : value;
+  return JSON.stringify([toolName, args], sortKeys);
 }
 
 export class LoreAgent {
   private tools = new Map<string, ToolDefinition>();
-  private idempotencyStore = new Map<string, string>();
+  private approvals = new Set<string>();
+  private idempotencyStore = new Map<
+    string,
+    { payload: string; result: string }
+  >();
 
   registerTool(tool: ToolDefinition): void {
     this.tools.set(tool.name, tool);
   }
 
+  /** For the operator's side of the service. Never offer it to the model as a tool. */
+  approve(toolName: string, args: Record<string, unknown>): void {
+    this.approvals.add(payloadOf(toolName, args));
+  }
+
+  /** `executed` is false for a dry run and for a refused call. */
   executeAction(
     toolName: string,
     args: Record<string, unknown>,
     idempotencyKey?: string,
     dryRun = false,
   ): { executed: boolean; result: string; fromCache: boolean } {
-    const cached = idempotencyKey
-      ? this.idempotencyStore.get(idempotencyKey)
-      : undefined;
-    if (cached !== undefined) {
-      return { executed: true, result: cached, fromCache: true };
-    }
-
     const tool = this.tools.get(toolName);
     if (!tool) {
       throw new Error(`Tool not found: ${toolName}`);
     }
+    if (dryRun) {
+      const preview = tool.execute(args, true);
+      return { executed: false, result: preview, fromCache: false };
+    }
 
-    const result = tool.execute(args, dryRun);
-    if (idempotencyKey && !dryRun) {
-      this.idempotencyStore.set(idempotencyKey, result);
+    const payload = payloadOf(toolName, args);
+    const stored = idempotencyKey
+      ? this.idempotencyStore.get(idempotencyKey)
+      : undefined;
+    if (stored) {
+      if (stored.payload !== payload) {
+        throw new Error("Idempotency key was used with a different payload");
+      }
+      return { executed: true, result: stored.result, fromCache: true };
+    }
+
+    // delete() is false when nobody approved this payload. It also uses the approval up.
+    if (tool.requiresApproval && !this.approvals.delete(payload)) {
+      const refusal = `[REFUSED] ${toolName} needs an operator's approval for these arguments`;
+      return { executed: false, result: refusal, fromCache: false };
+    }
+
+    const result = tool.execute(args, false);
+    if (idempotencyKey) {
+      this.idempotencyStore.set(idempotencyKey, { payload, result });
     }
 
     return { executed: true, result, fromCache: false };
@@ -98,10 +136,8 @@ export function runDemo(): void {
   );
   console.log(`         Observation: ${step2.result}\n`);
 
-  // Step 3: Approved execution with idempotency key
-  console.log(
-    "[Step 3] Thought: Operator approved execution. Running with idempotency key.",
-  );
+  // Step 3: The real call is refused, because nobody has approved it
+  console.log("[Step 3] Thought: The dry run looks right. Restarting now.");
   const key = "req_restart_auth_20261123";
   const step3 = agent.executeAction(
     "restart_service",
@@ -113,13 +149,12 @@ export function runDemo(): void {
     `         Action: restart_service(deployment='auth-deployment', key='${key}')`,
   );
   console.log(
-    `         Observation: ${step3.result} (Cached: ${step3.fromCache})\n`,
+    `         Observation: ${step3.result} (Executed: ${step3.executed})\n`,
   );
 
-  // Step 4: Retried request with same idempotency key
-  console.log(
-    "[Step 4] Thought: Network glitch triggered client retry with same key.",
-  );
+  // Step 4: The operator approves this exact call, and the agent runs it
+  console.log("[Step 4] Thought: Operator approved the call. Running it.");
+  agent.approve("restart_service", { deployment: "auth-deployment" });
   const step4 = agent.executeAction(
     "restart_service",
     { deployment: "auth-deployment" },
@@ -131,6 +166,23 @@ export function runDemo(): void {
   );
   console.log(
     `         Observation: ${step4.result} (Cached: ${step4.fromCache})\n`,
+  );
+
+  // Step 5: Retried request with same idempotency key
+  console.log(
+    "[Step 5] Thought: Network glitch triggered client retry with same key.",
+  );
+  const step5 = agent.executeAction(
+    "restart_service",
+    { deployment: "auth-deployment" },
+    key,
+    false,
+  );
+  console.log(
+    `         Action: restart_service(deployment='auth-deployment', key='${key}')`,
+  );
+  console.log(
+    `         Observation: ${step5.result} (Cached: ${step5.fromCache})\n`,
   );
 
   console.log(

@@ -3,8 +3,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
+from fastapi.testclient import TestClient
+
 from bookrun.target import load
-from capstone.tests._harness import TENANT, USER, auth, capabilities, prepare
+from capstone.tests._harness import (
+    ALL_SCOPES,
+    NOW,
+    TENANT,
+    USER,
+    auth,
+    capabilities,
+    prepare,
+    response,
+)
 
 v7 = load("index")
 
@@ -12,7 +26,7 @@ TENANT_CONFIG = {
     "tenantId": TENANT,
     "monthlyTokenQuota": 1000,
     "tokenRatePer1kUsd": 0.002,
-    "allowedProviders": ["ollama_local"],
+    "allowedProviders": ["ollama_local", "openai", "cloud_in_our_rack"],
     "requireLocalInference": True,
     "zeroRetention": True,
 }
@@ -26,6 +40,10 @@ def setup(zero: bool = True):
             "/ops/tenant", headers=auth(prepared.token), json=config
         ).status_code
         == 201
+    )
+    # A hosted provider that keeps prompts, whatever its name suggests.
+    v7.ops_of(prepared.service).providers["openai"] = v7.ProviderFacts(
+        local=False, retains_data=True
     )
     return prepared
 
@@ -53,15 +71,8 @@ def test_quotas_policy_canary_and_slo() -> None:
         ]
         is False
     )
-    route = client.post(
-        "/ops/route",
-        headers=auth(token),
-        json={
-            "provider": "ollama_local",
-            "retained": True,
-        },
-    ).json()
-    assert route["routeApproved"] is False
+    negative = client.post("/ops/usage", headers=auth(token), json={"tokens": -600})
+    assert negative.status_code == 400
     client.post(
         "/ops/canary",
         headers=auth(token),
@@ -108,26 +119,137 @@ def test_retention_receipt_tracks_stores_and_routing() -> None:
     prepared = setup()
     client, token = prepared.client, prepared.token
     blocked = client.get(
-        "/ops/retention-receipt?provider=ollama_local&retained=true",
+        "/ops/retention-receipt?provider=openai",
         headers=auth(token),
     ).json()
     assert blocked["routeApproved"] is False
     assert blocked["verifiedZeroCopies"] is False
     clean = client.get(
-        "/ops/retention-receipt?provider=ollama_local&retained=false",
+        "/ops/retention-receipt?provider=ollama_local",
         headers=auth(token),
     ).json()
     assert clean["verifiedZeroCopies"] is True
     assert clean["userCopies"] == 0
     core = v7.hardened_of(prepared.service)
-    core.gateway_cache.set("gw:survivor", "raw prompt", USER)
+    owner = v7.owner_key(TENANT, USER)
+    core.gateway_cache.set("gw:survivor", "raw prompt", owner)
     dirty = client.get(
-        "/ops/retention-receipt?provider=ollama_local&retained=false",
+        "/ops/retention-receipt?provider=ollama_local",
         headers=auth(token),
     ).json()
     assert dirty["userCopies"] > 0
     assert dirty["verifiedZeroCopies"] is False
-    core.gateway_cache.delete_user(USER)
+    core.gateway_cache.delete_owner(owner)
+
+
+def test_a_provider_is_judged_by_its_stored_facts_not_by_its_name() -> None:
+    ops = v7.ops_of(setup().service)
+    ops.providers["cloud_in_our_rack"] = v7.ProviderFacts(
+        local=True, retains_data=False
+    )
+
+    def approved(provider: str) -> bool:
+        return ops.validate_routing(TENANT, provider)["routeApproved"]
+
+    assert approved("ollama_local") is True
+    assert approved("cloud_in_our_rack") is True
+    assert approved("openai") is False
+    unknown = {**TENANT_CONFIG, "allowedProviders": ["not_registered"]}
+    ops.configure_tenant(v7.TenantQuotaConfig.from_json(unknown))
+    assert approved("not_registered") is False
+
+
+class Operated:
+    """A tenant's service with a provider that notes the models it is asked for."""
+
+    def __init__(
+        self, config: dict[str, Any], reply: Callable[[str], Any] | None = None
+    ) -> None:
+        self.models: list[str] = []
+        self.reply = reply or self.answer
+        self.service = v7.create_service(clock=lambda: NOW, provider=self)
+        self.ops = v7.ops_of(self.service)
+        self.ops.configure_tenant(
+            v7.TenantQuotaConfig.from_json({**TENANT_CONFIG, **config})
+        )
+        self.client = TestClient(
+            v7.create_app(self.service), raise_server_exceptions=False
+        )
+
+    @staticmethod
+    def answer(model: str) -> Any:
+        usage = {"inputTokens": 60, "outputTokens": 40}
+        return response(["ok"], model=model, usage=usage)
+
+    def complete(self, request: Any) -> Any:
+        self.models.append(request.model)
+        return self.reply(request.model)
+
+    def post(
+        self, path: str, prompt: str, user_id: str = USER, tenant_id: str = TENANT
+    ) -> int:
+        credential = self.service.auth.create_session_token(
+            user_id, tenant_id, scopes=ALL_SCOPES, ttl_seconds=3600, now_seconds=NOW
+        )
+        return self.client.post(
+            path, headers=auth(credential), json={"prompt": prompt}
+        ).status_code
+
+
+def test_a_chat_or_an_agent_turn_is_refused_before_the_provider_is_called() -> None:
+    quota = Operated({"monthlyTokenQuota": 150})
+    assert quota.post("/chat", "first question") == 200
+    # The real count replaced the estimate: 60 + 40 of 150 tokens are used.
+    assert quota.ops.tenant_tokens[TENANT] == 100
+    long = "x" * 4 * 51
+    assert quota.post("/chat", long) == 429
+    assert quota.post("/agent/turn", long) == 429
+    assert quota.ops.tenant_tokens[TENANT] == 100
+    assert len(quota.models) == 1
+
+    policy = Operated({"allowedProviders": ["openai"]})
+    assert policy.post("/chat", "question") == 403
+    assert policy.post("/agent/turn", "question") == 403
+    assert policy.post("/chat", "question", tenant_id="not_configured") == 403
+    assert policy.models == []
+
+
+def test_a_failed_call_gives_its_tokens_back() -> None:
+    def down(_model: str) -> Any:
+        raise RuntimeError("provider down")
+
+    failing = Operated({}, down)
+    assert failing.post("/chat", "question") == 502
+    assert failing.ops.tenant_tokens[TENANT] == 0
+
+
+def test_a_share_of_the_users_gets_the_canary_until_its_breaker_trips() -> None:
+    broken: list[bool] = []
+
+    def reply(model: str) -> Any:
+        if broken and model == "lore-canary":
+            raise RuntimeError("canary down")
+        return response(["ok"], model=model)
+
+    operated = Operated({"monthlyTokenQuota": 1_000_000}, reply)
+    operated.ops.configure_canary(v7.CanaryConfig("lore-local", "lore-canary", 25, 2))
+    users = [f"u{i}" for i in range(200)]
+    # Each user asks something else, or the cache of v6 would answer.
+    for user in users:
+        operated.post("/chat", f"for {user}", user)
+    assert 30 < operated.models.count("lore-canary") < 70
+
+    # The same user stays on the same model.
+    first = users[operated.models.index("lore-canary")]
+    operated.post("/chat", "another question", first)
+    assert operated.models[-1] == "lore-canary"
+
+    broken.append(True)
+    assert operated.post("/chat", "third question", first) == 502
+    assert operated.post("/chat", "fourth question", first) == 502
+    assert operated.ops.is_circuit_breaker_tripped is True
+    assert operated.post("/chat", "fifth question", first) == 200
+    assert operated.models[-1] == "lore-local"
 
 
 def test_feedback_is_pseudonymous_and_flags_shadow_work() -> None:

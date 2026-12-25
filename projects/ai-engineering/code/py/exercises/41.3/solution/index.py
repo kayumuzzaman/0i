@@ -15,12 +15,15 @@ class DriftStatus:
 
 
 class MetricDriftDetector:
-    def __init__(self, baseline: float) -> None:
+    def __init__(self, baseline: float, window_size: int = 50) -> None:
         self.baseline = baseline
+        # How many of the latest values count.
+        self.window_size = window_size
         self.values: list[float] = []
 
     def record(self, value: float) -> None:
-        self.values.append(value)
+        # Keep the window only: old good values would hide a new problem.
+        self.values = [*self.values, value][-self.window_size :]
 
     def evaluate_drift(self, threshold_percent: float = 15.0) -> DriftStatus:
         if not self.values:
@@ -33,8 +36,10 @@ class MetricDriftDetector:
             )
 
         current_mean = sum(self.values) / len(self.values)
+        # Higher is better, so only a fall is drift. The sign stays: a metric that
+        # got better has a negative drift.
         delta = self.baseline - current_mean
-        drift_percent = (abs(delta) / self.baseline) * 100.0 if self.baseline > 0 else 0.0
+        drift_percent = (delta / self.baseline) * 100.0 if self.baseline > 0 else 0.0
         has_drift = drift_percent >= threshold_percent
 
         severity = "NONE"

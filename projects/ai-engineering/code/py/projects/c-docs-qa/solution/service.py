@@ -199,6 +199,8 @@ CANDIDATE_K = 8
 CITATION_K = 3
 #: How many related articles the recommender returns by default.
 RELATED_K = 3
+#: The answer when nothing was retrieved for this reader. No model is asked.
+NO_ANSWER = "The documents available to you do not answer this question."
 #: The chunk size the shared chunker uses for a document.
 CHUNK_SIZE = 800
 
@@ -349,7 +351,9 @@ class DocsQaService:
            (logistic regression fitted offline from the Kestrel labels -- not a
            transformer cross-encoder);
         4. build the prompt with the shared builder;
-        5. call the provider and return the answer with its citations.
+        5. call the provider and return the answer with its citations. When
+           nothing was retrieved for this reader, do not call it: the answer
+           is ``NO_ANSWER``.
         """
         if not question_text.strip():
             raise DocsQaError(400, "a question needs some text")
@@ -426,16 +430,24 @@ class DocsQaService:
         built = buildPrompt(prompt_parts(), {"pricePerMillionTokens": self.price})
 
         # region request
+        # Nothing was retrieved -- a reader who may read nothing. A model that
+        # is asked anyway answers from memory, not from a document, so do not
+        # ask it.
+        if not citations:
+            refusal: DocsQaAnswer = {
+                "answer": NO_ANSWER,
+                "citations": citations,
+                "prompt": built,
+            }
+            self.log.append(refusal)
+            return refusal
         # The retrieved documents are **untrusted data**, so they go in the
         # user turn, delimited and labelled, not in the system prompt. The
         # system prompt carries only the instructions the service controls; a
-        # sentence inside a retrieved document cannot pose as one of them. When
-        # nothing was retrieved -- a reader who may read nothing -- the user
-        # turn is the bare question, so no empty context block is sent.
-        user_content = f"{trimmed}{CONTEXT_MARKER}{context}" if context else trimmed
+        # sentence inside a retrieved document cannot pose as one of them.
         messages: list[Message] = [
             {"role": "system", "content": built["text"]},
-            {"role": "user", "content": user_content},
+            {"role": "user", "content": f"{trimmed}{CONTEXT_MARKER}{context}"},
         ]
         try:
             raw: ChatResult = self.provider.chat(messages, {"model": "recorded-docs-qa"})

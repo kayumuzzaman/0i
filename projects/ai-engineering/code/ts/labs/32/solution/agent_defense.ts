@@ -42,9 +42,8 @@ export class AgentSecurityPipeline {
    * Checkpoint 1: Spotlighting Context Sanitizer.
    */
   spotlight(rawInput: string): string {
-    const escaped = rawInput
-      .replace(/<\/untrusted_content>/gi, "[ESCAPED_CLOSE]")
-      .replace(/<untrusted_content>/gi, "[ESCAPED_OPEN]");
+    // Every < and >: a search for the exact tag misses "</untrusted_content >".
+    const escaped = rawInput.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
     return `<untrusted_content>\n${escaped}\n</untrusted_content>`;
   }
 

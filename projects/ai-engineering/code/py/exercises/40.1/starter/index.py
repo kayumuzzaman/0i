@@ -18,7 +18,8 @@ class OAuthTokenExchange:
         ttl_seconds: int = 3600,
         now_seconds: int | None = None,
     ) -> dict[str, Any]:
-        # TODO: Exchange credentials for token
+        # TODO: Check the secret and the scopes, then issue a token made of 32
+        # random bytes (secrets.token_urlsafe). Store only its SHA-256 hash.
         return {"accessToken": "", "expiresIn": 0, "scope": ""}
 
     def validate_token(
@@ -27,5 +28,5 @@ class OAuthTokenExchange:
         required_scope: str,
         now_seconds: int | None = None,
     ) -> dict[str, Any]:
-        # TODO: Validate token and scope
+        # TODO: Look the token up by its hash, then check expiry and scope
         return {"valid": False, "error": "Not implemented"}

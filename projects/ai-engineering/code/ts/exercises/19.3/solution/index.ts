@@ -3,8 +3,10 @@
  *
  * Both strategies are genuinely executed: grep scans the caller's documents;
  * vector search embeds the query and each document with the shared retrieval
- * layer and ranks by cosine similarity. The comparison reports measured recall
- * against the labelled target, not a keyword rule.
+ * layer and ranks by cosine similarity. The report says whether each strategy
+ * found the labelled target: grep among the documents that match, vector search
+ * in its top k. A vector search has a score for every document, so without a k
+ * it would always "find" the target.
  */
 
 import { Annotation, createGraph, END } from "../../../shared/graph/index.ts";
@@ -18,6 +20,7 @@ export interface SearchMatch {
   id: string;
   score: number;
 }
+/** One document is labelled, so each recall is 1 (found) or 0 (missed). */
 export interface ComparisonReport {
   grepRecall: number;
   vectorRecall: number;
@@ -84,6 +87,7 @@ export function indexFreeGrepSearch(
 export function vectorSearch(
   query: string,
   documents: readonly DocumentRecord[],
+  k = 1,
 ): SearchMatch[] {
   const queryVector = embed(query);
   return documents
@@ -91,16 +95,18 @@ export function vectorSearch(
       id: doc.id,
       score: cosineSimilarity(queryVector, embed(`${doc.id} ${doc.text}`)),
     }))
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => b.score - a.score)
+    .slice(0, k);
 }
 
 export function compareSearchStrategies(
   query: string,
   documents: readonly DocumentRecord[],
   targetId: string,
+  k = 1,
 ): ComparisonReport {
   const grepMatches = indexFreeGrepSearch(query, documents);
-  const vectorMatches = vectorSearch(query, documents);
+  const vectorMatches = vectorSearch(query, documents, k);
   const foundGrep = grepMatches.some((m) => m.id === targetId);
   const foundVector = vectorMatches.some((m) => m.id === targetId);
   const exactIdQuery = /^[A-Z]{3}-[A-Z0-9-]+$/i.test(query.trim());

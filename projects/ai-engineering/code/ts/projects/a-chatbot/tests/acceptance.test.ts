@@ -654,7 +654,7 @@ describe("Project A acceptance", () => {
 });
 
 describe("Project A server hygiene", () => {
-  it("a request body over MAX_BODY_BYTES is refused with 413, and the largest valid history fits", async () => {
+  it("a request body over MAX_BODY_BYTES is refused with 413, and a full history fits", async () => {
     const { app, log } = setup();
     const big = "x".repeat(MAX_BODY_BYTES);
     for (const path of ["/api/chat", "/api/history", "/api/providers/select"]) {
@@ -663,12 +663,12 @@ describe("Project A server hygiene", () => {
       expect(typeof (await json(response)).error).toBe("string");
     }
     expect(log).toHaveLength(0);
-    const largest = Array.from({ length: MAX_TURNS }, (_, i) => ({
+    const full = Array.from({ length: MAX_TURNS }, (_, i) => ({
       role: i % 2 === 0 ? "user" : "assistant",
       content: "é".repeat(8000),
     }));
     await expectStatus(
-      await post(app, "/api/history", { messages: largest }),
+      await post(app, "/api/history", { messages: full }),
       200,
     );
   });
@@ -693,7 +693,7 @@ describe("Project A server hygiene", () => {
     });
     expect(log).toHaveLength(1);
 
-    // The same limit applies to a restored history message.
+    // The same limit applies to a user turn in a restored history.
     const history = await post(app, "/api/history", {
       messages: [{ role: "user", content: "x".repeat(MAX_MESSAGE + 1) }],
     });
@@ -705,6 +705,14 @@ describe("Project A server hygiene", () => {
       }),
       200,
     );
+    // A model's reply has no such limit, so a conversation with a long one comes back.
+    const longReply = [
+      { role: "user", content: "Explain it in detail" },
+      { role: "assistant", content: "x".repeat(MAX_MESSAGE + 1) },
+    ];
+    const restored = await post(app, "/api/history", { messages: longReply });
+    await expectStatus(restored, 200);
+    expect((await json(restored)).messages).toEqual(longReply);
   });
 
   it("MAX_MESSAGE counts characters, not UTF-16 code units: an emoji is one character", async () => {

@@ -2,7 +2,9 @@
  * Lab 24: MCP 2026-07-28 server and client (starter).
  *
  * Fill in: `_meta` validation, `server/discover`, `tools/list`, `tools/call`,
- * `resultType`, `isError`, and the -32602 / -32022 / -32601 error codes.
+ * `resultType`, `isError`, and the -32602 / -32022 / -32601 error codes. The results
+ * of `server/discover` and `tools/list` also carry the caching hints `ttlMs`
+ * (milliseconds, 0 or more) and `cacheScope` ("public" or "private").
  * There is no initialize handshake in this revision.
  */
 

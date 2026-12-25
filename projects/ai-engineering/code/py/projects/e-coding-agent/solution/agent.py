@@ -68,7 +68,10 @@ class MiniCodingAgent:
         self.sandbox = sandbox
         self.provider = provider
         self.allowed_packages = set(
-            allowed_packages or ["vitest", "typescript", "zod", "pytest", "ruff"]
+            # Not "or": an empty list means that every package is forbidden.
+            ["vitest", "typescript", "zod", "pytest", "ruff"]
+            if allowed_packages is None
+            else allowed_packages
         )
         self.on_approval = on_approval
         self.audit_trail: list[str] = []

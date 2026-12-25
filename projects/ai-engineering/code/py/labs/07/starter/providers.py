@@ -113,6 +113,8 @@ def done(
 
 # ---------------------------------------------------------------- Claude Messages
 
+# The Messages API keeps no conversation: name previousResponseId in dropped when the
+# caller gives one, as compatible_request does below.
 
 def anthropic_request(messages: list[Message], options: ChatOptions) -> Built:
     raise todo("step 2: anthropic_request")
@@ -182,7 +184,10 @@ def compatible_request(messages: list[Message], options: ChatOptions, model: str
         body["temperature"] = settings["temperature"]
     if "topP" in settings:
         body["top_p"] = settings["topP"]
-    return Built(body, model, settings["dropped"])
+    # Neither is sent: Chat Completions takes the whole history each time, and not every
+    # compatible server knows a cache key.
+    unsent = [name for name in ("promptCacheKey", "previousResponseId") if options.get(name)]
+    return Built(body, model, [*settings["dropped"], *unsent])
 
 
 class CompatibleTranslator:
@@ -376,12 +381,14 @@ class LangChainProvider:
         self, messages: list[Message], options: ChatOptions | None = None
     ) -> Iterator[ChatChunk]:
         refuse("langchain", options or {}, schema=False, tools=False)
-        return self._stream(messages)
+        return self._stream(messages, options or {})
 
-    def _stream(self, messages: list[Message]) -> Iterator[ChatChunk]:
+    def _stream(self, messages: list[Message], options: ChatOptions) -> Iterator[ChatChunk]:
         """Step 6: pass role/content dicts to self.model.stream(...), yield each
         chunk's text, map response_metadata stop_reason/finish_reason with
-        LANGCHAIN_STOPS (lower-cased), and add up usage_metadata."""
+        LANGCHAIN_STOPS (lower-cased), and add up usage_metadata. Name every setting
+        that the caller gave in droppedSettings: the built model has its own. A model
+        that is "default" or self.model_id is not dropped."""
         raise todo("step 6: LangChainProvider")
 
     def chat(self, messages: list[Message], options: ChatOptions | None = None) -> ChatResult:

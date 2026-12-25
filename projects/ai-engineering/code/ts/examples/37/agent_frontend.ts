@@ -3,7 +3,7 @@
  *
  * Demonstrates:
  * 1. SSE streaming protocol for agent turns (deltas, tool calls, approval gates).
- * 2. Inbound Slack/Teams webhook channel translation.
+ * 2. Inbound Slack message translation (Teams is Exercise 37.3).
  * 3. Resumable event buffer with cursor tracking.
  */
 

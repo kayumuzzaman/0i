@@ -9,7 +9,6 @@ type Req = { id: string; prompt: string | number[]; maxTokens: number };
 type RunningReq = Req & {
   promptTokens: number[];
   generatedTokens: number[];
-  arrivalTime: number;
 };
 
 class BlockManager {
@@ -87,7 +86,6 @@ export class DistilAndServeService extends ServiceSupport {
           ...nextReq,
           promptTokens,
           generatedTokens: [],
-          arrivalTime: performance.now(),
         });
       } else {
         break; // Await block release from active requests
@@ -95,6 +93,7 @@ export class DistilAndServeService extends ServiceSupport {
     }
     // 2. Decode iteration across all admitted requests
     for (const req of this.runningQueue) {
+      // The full solution preempts a request here when no block is free.
       this.blockManager.appendToken(
         req.id,
         req.promptTokens.length + req.generatedTokens.length + 1,
@@ -107,6 +106,10 @@ export class DistilAndServeService extends ServiceSupport {
         this.completedRequests.push(this.formatCompleted(req));
       }
     }
+    // 3. Finished requests leave the batch, so their places are free in the next step
+    this.runningQueue = this.runningQueue.filter(
+      (req) => req.generatedTokens.length < req.maxTokens,
+    );
     return this.runningQueue.length > 0 || this.waitingQueue.length > 0;
   }
 }

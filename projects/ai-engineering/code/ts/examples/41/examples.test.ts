@@ -75,6 +75,22 @@ describe("Chapter 41 Example: Lore Continuous Evals, Tracing & Drift Detection",
     expect(alert?.severity).toBe("SEVERITY_HIGH");
   });
 
+  it("does not report an improvement as drift", () => {
+    const engine = new LoreEvalEngine();
+    expect(engine.checkDrift("recall", 0.8, [0.95])).toBeNull();
+  });
+
+  it("looks at the last 50 values, so a long good history hides nothing", () => {
+    const engine = new LoreEvalEngine();
+    const values = [...Array(1000).fill(0.92), ...Array(50).fill(0.1)];
+    const alert = engine.checkDrift("recall", 0.92, values);
+    expect(alert?.currentMean).toBeCloseTo(0.1, 5);
+    expect(alert?.driftPercentage).toBeCloseTo(0.891, 3);
+    // Bad values that have left the window do not count any more.
+    const recovered = [...Array(50).fill(0.1), ...Array(50).fill(0.92)];
+    expect(engine.checkDrift("recall", 0.92, recovered)).toBeNull();
+  });
+
   it("generates deterministic demo output", () => {
     const out = runDemo();
     expect(out).toContain(

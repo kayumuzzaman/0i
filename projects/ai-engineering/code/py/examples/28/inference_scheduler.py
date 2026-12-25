@@ -1,13 +1,18 @@
 """Chapter 28 Example: Serving and Inference Engineering.
 
 Demonstrates continuous-batch scheduling, paged KV-block allocation and
-TTFT/TPOT/throughput metrics. Every latency/token value is computed from the
-request data and a virtual step clock — no canned "[TTFT: x ms]" strings.
+TTFT/TPOT/throughput metrics. Blocks are computed from the request data. The
+clock is two fixed numbers, so the metrics show the formulas; they measure
+nothing, and no model runs.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+# The virtual clock: assumptions, not measurements.
+PREFILL_END_MS = 20
+DECODE_STEP_MS = 10
 
 
 @dataclass
@@ -24,6 +29,7 @@ class ActiveRequest:
     blocks: int
     first_token_time: int
     arrival_time: int
+    # Tokens sent so far, the first one (from the prefill) included.
     decoded: int = 0
 
 
@@ -45,6 +51,12 @@ class InferenceScheduler:
             h = (h * 31 + ord(ch)) & 0xFFFFFFFF
         return (h + step * 7919) % 100000
 
+    @staticmethod
+    def tpot(request: ActiveRequest, last_token_time: int) -> float:
+        """Average gap between two tokens of one reply: n tokens have n - 1 gaps."""
+        gaps = max(1, request.decoded - 1)
+        return (last_token_time - request.first_token_time) / gaps
+
     def run(self) -> list[str]:
         logs: list[str] = []
 
@@ -58,26 +70,27 @@ class InferenceScheduler:
             RequestSpec("req_001", 32, 4),
             RequestSpec("req_002", 16, 2),
         ]
-        prefill_time = 20
         for spec in specs:
             blocks = self.allocate((spec.prompt_tokens + self.block_size - 1) // self.block_size)
             self.active.append(
-                ActiveRequest(spec.id, spec.max_decode, len(blocks), prefill_time, 0)
+                ActiveRequest(spec.id, spec.max_decode, len(blocks), PREFILL_END_MS, 0)
             )
             log(f"[BatchScheduler] Ingesting Request {spec.id} (prompt: {spec.prompt_tokens} tokens, max_decode: {spec.max_decode})")
             plural = "" if len(blocks) == 1 else "s"
             log(f"[PagedAttention] Allocated {len(blocks)} physical block{plural} [{', '.join(f'block_{b}' for b in blocks)}] for {spec.id} (prefill phase)")
 
-        decode_time = 30
-        log(f"[BatchScheduler] Continuous batch decode iteration 1: {len(self.active)} active sequences (total tokens: {sum(s.prompt_tokens for s in specs)})")
+        # The prefill also produces the first token of each reply.
         for req in self.active:
             req.decoded += 1
             ttft = req.first_token_time - req.arrival_time
-            log(f"[BatchScheduler] Decode output {req.id} -> token_id {self.token_id(req, req.decoded)} [TTFT: {ttft}ms]")
+            log(f"[BatchScheduler] Prefill output {req.id} -> token_id {self.token_id(req, req.decoded)} [TTFT: {ttft}ms]")
+
+        # One decode step later, each active sequence gets its next token.
+        now = PREFILL_END_MS + DECODE_STEP_MS
+        log(f"[BatchScheduler] Continuous batch decode iteration 1: {len(self.active)} active sequences (prompt tokens: {sum(s.prompt_tokens for s in specs)})")
         for req in self.active:
             req.decoded += 1
-            tpot = (decode_time + 10 - req.first_token_time) / (req.decoded - 1)
-            log(f"[BatchScheduler] Decode output {req.id} -> token_id {self.token_id(req, req.decoded)} [TPOT: {tpot:.1f}ms]")
+            log(f"[BatchScheduler] Decode output {req.id} -> token_id {self.token_id(req, req.decoded)} [TPOT: {self.tpot(req, now):.1f}ms]")
 
         finished = next(r for r in self.active if r.decoded >= r.max_decode)
         released = finished.blocks
@@ -86,13 +99,11 @@ class InferenceScheduler:
         self.completed.append(finished)
         log(f"[PagedAttention] Request {finished.id} completed. Released {released} physical block(s)")
 
-        tpots = [
-            (decode_time - r.first_token_time) / max(1, r.decoded - 1) or (decode_time - r.first_token_time)
-            for r in self.completed
-        ]
+        # Mean TPOT of the finished requests, and the tokens of all requests per second.
+        tpots = [self.tpot(r, now) for r in self.completed]
         mean_tpot = sum(tpots) / max(1, len(tpots))
-        elapsed = max(0.001, decode_time / 1000.0)
-        throughput = (sum(r.decoded for r in self.completed) + len(self.active)) / elapsed
+        tokens = sum(r.decoded for r in [*self.completed, *self.active])
+        throughput = tokens / (now / 1000)
         log(f"[Metrics] Engine stats: active_requests={len(self.active)}, free_blocks={len(self.free_blocks)}/{self.gpu_blocks}, mean_tpot={mean_tpot:.1f}ms, throughput={throughput:.1f} tok/s")
 
         return logs

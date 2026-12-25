@@ -169,18 +169,23 @@ export class LoreEvalEngine {
     return { incidentId, query, output, rootCause: "UNKNOWN", details };
   }
 
+  /**
+   * For a metric where higher is better. Only the last `windowSize` values count,
+   * or old good values would hide a new problem. The drop keeps its sign: a metric
+   * that got better has a negative drift and fires no alert.
+   */
   checkDrift(
     metric: string,
     baselineMean: number,
-    recentValues: number[],
+    values: number[],
     thresholdPercent = 0.15,
+    windowSize = 50,
   ): DriftAlert | null {
-    if (recentValues.length === 0) return null;
-    const currentMean =
-      recentValues.reduce((a, b) => a + b, 0) / recentValues.length;
+    if (values.length === 0) return null;
+    const window = values.slice(-windowSize);
+    const currentMean = window.reduce((a, b) => a + b, 0) / window.length;
     const delta = baselineMean - currentMean;
-    const driftPercentage =
-      baselineMean > 0 ? Math.abs(delta) / baselineMean : 0;
+    const driftPercentage = baselineMean > 0 ? delta / baselineMean : 0;
 
     if (driftPercentage >= thresholdPercent) {
       const severity =
@@ -292,11 +297,12 @@ export function runDemo(): string {
   lines.push("");
 
   // 4. Metric Drift Detection & Alerting
-  const recentRecallScores = Array(50).fill(0.74);
+  // 200 good queries, then 50 bad ones: the mean of all 250 would hide the drop.
+  const recallScores = [...Array(200).fill(0.92), ...Array(50).fill(0.74)];
   const alert = engine.checkDrift(
     "retrieval_recall_at_3",
     0.92,
-    recentRecallScores,
+    recallScores,
     0.15,
   );
 

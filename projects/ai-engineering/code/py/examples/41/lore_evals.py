@@ -139,15 +139,21 @@ class LoreEvalEngine:
         self,
         metric: str,
         baseline_mean: float,
-        recent_values: list[float],
+        values: list[float],
         threshold_percent: float = 0.15,
+        window_size: int = 50,
     ) -> DriftAlert | None:
-        if not recent_values:
+        """For a metric where higher is better. Only the last ``window_size`` values count,
+        or old good values would hide a new problem. The drop keeps its sign: a metric
+        that got better has a negative drift and fires no alert.
+        """
+        if not values:
             return None
 
-        current_mean = sum(recent_values) / len(recent_values)
+        window = values[-window_size:]
+        current_mean = sum(window) / len(window)
         delta = baseline_mean - current_mean
-        drift_percentage = abs(delta) / baseline_mean if baseline_mean > 0 else 0.0
+        drift_percentage = delta / baseline_mean if baseline_mean > 0 else 0.0
 
         if drift_percentage >= threshold_percent:
             severity = "SEVERITY_HIGH" if drift_percentage > 0.18 else "SEVERITY_MEDIUM"
@@ -240,8 +246,9 @@ def run_demo() -> str:
     lines.append("")
 
     # 4. Metric Drift Detection & Alerting
-    recent_recall_scores = [0.74] * 50
-    alert = engine.check_drift("retrieval_recall_at_3", 0.92, recent_recall_scores, 0.15)
+    # 200 good queries, then 50 bad ones: the mean of all 250 would hide the drop.
+    recall_scores = [0.92] * 200 + [0.74] * 50
+    alert = engine.check_drift("retrieval_recall_at_3", 0.92, recall_scores, 0.15)
 
     lines.append("[4] Metric Drift Detection & Alerting:")
     lines.append("    Metric: retrieval_recall_at_3")

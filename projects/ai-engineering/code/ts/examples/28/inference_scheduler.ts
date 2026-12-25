@@ -2,10 +2,14 @@
  * Chapter 28 Example: Serving and Inference Engineering.
  *
  * Demonstrates continuous-batch scheduling, paged KV-block allocation and
- * TTFT/TPOT/throughput metrics. Every latency/token value below is computed by
- * the scheduler from a virtual step clock and the request data — no canned
- * "[TTFT: x ms]" strings and no hosted model.
+ * TTFT/TPOT/throughput metrics. Blocks are computed from the request data. The
+ * clock is two fixed numbers, so the metrics show the formulas; they measure
+ * nothing, and no model runs.
  */
+
+/** The virtual clock: assumptions, not measurements. */
+const PREFILL_END_MS = 20;
+const DECODE_STEP_MS = 10;
 
 export interface RequestSpec {
   id: string;
@@ -19,6 +23,7 @@ interface ActiveRequest {
   blocks: number;
   firstTokenTime: number;
   arrivalTime: number;
+  /** Tokens sent so far, the first one (from the prefill) included. */
   decoded: number;
 }
 
@@ -54,6 +59,12 @@ export class InferenceScheduler {
     return (hash + step * 7919) % 100000;
   }
 
+  /** Average gap between two tokens of one reply: n tokens have n - 1 gaps. */
+  private tpot(request: ActiveRequest, lastTokenTime: number): number {
+    const gaps = Math.max(1, request.decoded - 1);
+    return (lastTokenTime - request.firstTokenTime) / gaps;
+  }
+
   run(): string[] {
     const logs: string[] = [];
     const log = (msg: string) => {
@@ -71,7 +82,6 @@ export class InferenceScheduler {
     ];
 
     // Prefill both requests. All arrival timestamps are t=0.
-    const prefillTime = 20;
     for (const spec of specs) {
       const blocksNeeded = Math.ceil(spec.promptTokens / this.blockSize);
       const blocks = this.allocate(blocksNeeded);
@@ -79,7 +89,7 @@ export class InferenceScheduler {
         id: spec.id,
         maxDecode: spec.maxDecode,
         blocks: blocks.length,
-        firstTokenTime: prefillTime,
+        firstTokenTime: PREFILL_END_MS,
         arrivalTime: 0,
         decoded: 0,
       });
@@ -91,23 +101,24 @@ export class InferenceScheduler {
       );
     }
 
-    // Continuous-batch decode iterations from a virtual clock.
-    const decodeTime = 30;
-    log(
-      `[BatchScheduler] Continuous batch decode iteration 1: ${this.active.length} active sequences (total tokens: ${specs.reduce((s, r) => s + r.promptTokens, 0)})`,
-    );
+    // The prefill also produces the first token of each reply.
     for (const req of this.active) {
       req.decoded += 1;
       const ttft = req.firstTokenTime - req.arrivalTime;
       log(
-        `[BatchScheduler] Decode output ${req.id} -> token_id ${this.tokenId(req, req.decoded)} [TTFT: ${ttft}ms]`,
+        `[BatchScheduler] Prefill output ${req.id} -> token_id ${this.tokenId(req, req.decoded)} [TTFT: ${ttft}ms]`,
       );
     }
+
+    // One decode step later, each active sequence gets its next token.
+    const now = PREFILL_END_MS + DECODE_STEP_MS;
+    log(
+      `[BatchScheduler] Continuous batch decode iteration 1: ${this.active.length} active sequences (prompt tokens: ${specs.reduce((s, r) => s + r.promptTokens, 0)})`,
+    );
     for (const req of this.active) {
       req.decoded += 1;
-      const tpot = (decodeTime + 10 - req.firstTokenTime) / (req.decoded - 1);
       log(
-        `[BatchScheduler] Decode output ${req.id} -> token_id ${this.tokenId(req, req.decoded)} [TPOT: ${tpot.toFixed(1)}ms]`,
+        `[BatchScheduler] Decode output ${req.id} -> token_id ${this.tokenId(req, req.decoded)} [TPOT: ${this.tpot(req, now).toFixed(1)}ms]`,
       );
     }
 
@@ -123,18 +134,15 @@ export class InferenceScheduler {
       `[PagedAttention] Request ${finished.id} completed. Released ${released} physical block(s)`,
     );
 
-    // Compute metrics from the recorded decode timings.
-    const tpots = this.completed.map(
-      (r) =>
-        (decodeTime - r.firstTokenTime) / Math.max(1, r.decoded - 1) ||
-        decodeTime - r.firstTokenTime,
-    );
+    // Mean TPOT of the finished requests, and the tokens of all requests per second.
+    const tpots = this.completed.map((r) => this.tpot(r, now));
     const meanTpot =
       tpots.reduce((a, b) => a + b, 0) / Math.max(1, tpots.length);
-    const elapsedSec = Math.max(0.001, (decodeTime - 0) / 1000);
-    const throughput =
-      (this.completed.reduce((s, r) => s + r.decoded, 0) + this.active.length) /
-      elapsedSec;
+    const tokens = [...this.completed, ...this.active].reduce(
+      (s, r) => s + r.decoded,
+      0,
+    );
+    const throughput = tokens / (now / 1000);
     log(
       `[Metrics] Engine stats: active_requests=${this.active.length}, free_blocks=${this.freeBlocks.length}/${this.gpuBlocks}, mean_tpot=${meanTpot.toFixed(1)}ms, throughput=${throughput.toFixed(1)} tok/s`,
     );

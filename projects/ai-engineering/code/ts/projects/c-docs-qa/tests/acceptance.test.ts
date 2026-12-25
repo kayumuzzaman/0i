@@ -50,7 +50,7 @@ const {
   PDF_DOCUMENT_IDS,
 } = documentsModule;
 const { RecordedProvider, RECORDINGS } = providerModule;
-const { DocsQaService, DocsQaError } = serviceModule;
+const { DocsQaService, DocsQaError, NO_ANSWER } = serviceModule;
 
 /** A user of the Kestrel fixture, by id. */
 function userNamed(id: string): DocumentsModule.KestrelUser {
@@ -147,24 +147,22 @@ describe("Project C acceptance", () => {
 
     // Nothing is cited, because nothing may be read.
     expect(result.citations).toEqual([]);
-    // And, the point of the test: the denied document never reached the
-    // request. It was not retrieved and then hidden.
-    expect(provider.requests.length).toBeGreaterThan(0);
-    for (const request of provider.requests) {
-      const body = JSON.stringify(request.messages);
-      expect(body).not.toContain("KES-DOC-001");
-      expect(body).not.toContain("Relay delivers webhooks");
-    }
+    // Nothing was retrieved, so there is nothing to answer from. The service
+    // says so and does not ask the model, which could answer from memory.
+    expect(result.answer).toBe(NO_ANSWER);
+    expect(provider.requests).toHaveLength(0);
 
     // The stronger case: a reader of the platform tenant may not read a
-    // security document, and asking a question whose answer lives there
-    // must not put that document in the request either.
+    // security document, and asking a question whose answer lives there must
+    // not put that document in the request. It is not retrieved and then
+    // hidden: the request itself is checked.
     const reader = userNamed("kestrel-platform-reader");
     const securityQuestion = questionNamed("KES-QUESTION-067");
     const securityResult = await service.answer(securityQuestion.text, reader);
     expect(
       securityResult.citations.map((citation) => citation.documentId),
     ).not.toContain("KES-DOC-035");
+    expect(provider.requests).toHaveLength(1);
     for (const request of provider.requests) {
       const body = JSON.stringify(request.messages);
       expect(body).not.toContain("KES-DOC-035");

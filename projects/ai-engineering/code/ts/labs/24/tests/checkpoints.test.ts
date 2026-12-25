@@ -23,6 +23,11 @@ describe("Lab 24: MCP 2026-07-28 server and client", () => {
     );
 
     const list = await client.sendRequest("tools/list");
+    for (const cacheable of [discovery.result, list.result]) {
+      const hints = cacheable as { ttlMs: number; cacheScope: string };
+      expect(hints.ttlMs).toBeGreaterThanOrEqual(0);
+      expect(["public", "private"]).toContain(hints.cacheScope);
+    }
     const tools = (list.result as { tools: { name: string }[] }).tools;
     expect(tools.map((t) => t.name)).toEqual([
       "kestrel_get_incident",

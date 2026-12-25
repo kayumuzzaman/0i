@@ -53,13 +53,37 @@ describe("Chapter 42 Example: Lore Safe (Capstone v6 Hardening)", () => {
     expect(suite.getAppCache("t2", ["ops"], "status?")).toBeNull();
   });
 
+  it("partitions the gateway cache by tenant and access groups", () => {
+    const suite = new LoreSafetySuite();
+    suite.setGatewayCache("t1", ["ops"], "m", "Our Q4 plan?", "T1 plan");
+    expect(suite.getGatewayCache("t1", ["ops"], "m", "Our Q4 plan?")).toBe(
+      "T1 plan",
+    );
+    expect(
+      suite.getGatewayCache("t2", ["ops"], "m", "Our Q4 plan?"),
+    ).toBeNull();
+    expect(suite.getGatewayCache("t1", ["hr"], "m", "Our Q4 plan?")).toBeNull();
+  });
+
+  it("redacts classic and fine-grained GitHub tokens", () => {
+    const suite = new LoreSafetySuite();
+    for (const token of [
+      `ghp_${"a1".repeat(18)}`,
+      `github_pat_${"A1".repeat(11)}_${"b2".repeat(29)}`,
+    ]) {
+      expect(suite.redactPii(`key ${token}.`).redactedText).toBe(
+        "key <REDACTED_API_KEY>.",
+      );
+    }
+  });
+
   it("produces deterministic output matching snapshot", () => {
     const output = runDemo();
     expect(output).toContain(
       "=== Chapter 42: Lore Safe (Capstone v6 Hardening) ===",
     );
     expect(output).toContain(
-      "Status: In-flight redaction, injection defense, dual caching, and deletion cascade verified.",
+      "Status: Redaction, injection check and both caches ran; the receipts are example values.",
     );
   });
 });

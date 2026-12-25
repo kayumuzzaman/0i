@@ -17,8 +17,9 @@
  * That is not a consolation prize. It is the shape you have to understand
  * before any of those libraries makes sense: a component takes something and
  * returns something, a pipeline says what runs after what, and a run is one
- * pass through the pipeline with one state. Haystack's `DocumentStore`,
- * `Retriever` and `PromptBuilder` are components. `@mastra/rag`'s chunking,
+ * pass through the pipeline with one state. Haystack's `Retriever` and
+ * `PromptBuilder` are components; there a pipeline can also branch and loop,
+ * and the `DocumentStore` is what the retriever reads. `@mastra/rag`'s chunking,
  * vector query and generate are components. LangGraph's `StateGraph` is the
  * same idea with a branch in it, and Exercise 14.3 builds that one.
  *

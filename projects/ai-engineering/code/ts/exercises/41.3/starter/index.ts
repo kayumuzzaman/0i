@@ -11,16 +11,19 @@ export interface DriftStatus {
 }
 
 export class MetricDriftDetector {
-  constructor(baseline: number) {
+  /** `windowSize`: how many of the latest values count. */
+  constructor(baseline: number, windowSize = 50) {
     void baseline; // Part of the exercise API; drift math is a TODO.
+    void windowSize;
   }
 
   record(_value: number): void {
-    // TODO: Record observation
+    // TODO: Record observation, and keep only the last windowSize values
   }
 
   evaluateDrift(_thresholdPercent = 15.0): DriftStatus {
-    // TODO: Calculate current mean, drift percentage relative to baseline, and severity
+    // TODO: Calculate the mean of the window, the drop below the baseline in percent (with
+    // its sign: an improvement is no drift), and the severity (CRITICAL from 20%)
     return {
       hasDrift: false,
       baseline: 0,

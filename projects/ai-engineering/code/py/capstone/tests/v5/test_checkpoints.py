@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from bookrun.target import load
-from capstone.tests._harness import auth, capabilities, prepare
+from capstone.tests._harness import auth, capabilities, prepare, session_for
 from shared.metrics import recallAtKFromLists
 
 v5 = load("index")
@@ -54,6 +56,53 @@ def test_chat_produces_a_genai_span() -> None:
     assert spans[0]["attributes"]["gen_ai.operation.name"] == "chat"
     assert spans[0]["attributes"]["gen_ai.usage.output_tokens"] == 2
     assert spans[0]["durationMs"] >= 0
+
+
+def test_every_call_leaves_a_span_and_a_tenant_sees_its_own() -> None:
+    prepared = prepare(v5, prompt="status", tokens=["ok"])
+
+    def chat(prompt: str) -> int:
+        return prepared.client.post(
+            "/chat", headers=auth(prepared.token), json={"prompt": prompt}
+        ).status_code
+
+    # There is no recording for the third prompt, so the provider raises.
+    assert [chat(p) for p in ("status", "status", "no recording")] == [200, 200, 502]
+
+    def spans_of(credential: str) -> list[dict[str, Any]]:
+        return prepared.client.get("/telemetry", headers=auth(credential)).json()[
+            "spans"
+        ]
+
+    spans = spans_of(prepared.token)
+    assert [s["traceId"] for s in spans] == ["tr_0", "tr_1", "tr_2"]
+    assert [s["attributes"].get("error.type") for s in spans] == [
+        None,
+        None,
+        "ProviderFixtureMissingError",
+    ]
+    assert spans_of(session_for(prepared, tenant_id="team_other")) == []
+
+
+def test_a_claim_with_a_wrong_number_is_not_grounded() -> None:
+    context = (
+        "The ingestion queue batch size is capped at 200 records per worker thread."
+    )
+    wrong = "The batch size is 500 records."
+    right = "The batch size is 200 records."
+    result = v5.LoreEvalSuite().faithfulness([wrong, right], context)
+    assert result.score == 0.5
+    assert result.ungrounded_claims == [wrong]
+
+
+def test_a_drop_is_drift_and_an_improvement_is_a_negative_one() -> None:
+    telemetry = v5.LoreTelemetryCollector()
+    drop = telemetry.drift(0.8, [0.6, 0.6])
+    assert drop["hasDrift"] is True
+    assert abs(drop["driftPercentage"] - 0.25) < 1e-9
+    better = telemetry.drift(0.8, [0.95])
+    assert better["hasDrift"] is False
+    assert abs(better["driftPercentage"] + 0.1875) < 1e-9
 
 
 def test_drift_and_scope_denial() -> None:

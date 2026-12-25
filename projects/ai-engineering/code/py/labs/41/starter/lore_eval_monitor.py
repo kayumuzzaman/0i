@@ -48,6 +48,10 @@ class MetricDriftReport:
 
 
 class LoreEvalMonitor:
+    def __init__(self, window_size: int = 50) -> None:
+        # How many of the latest values of a metric count for drift.
+        self.window_size = window_size
+
     # Checkpoint 1: Evals
     def compute_recall_at_k(
         self,
@@ -74,7 +78,7 @@ class LoreEvalMonitor:
 
     # Checkpoint 3: Metric Drift & Alerting
     def record_metric(self, _name: str, _value: float) -> None:
-        # TODO: Record observation in metric history
+        # TODO: Record observation in metric history, and keep only the last window_size values
         pass
 
     def check_metric_drift(
@@ -83,5 +87,6 @@ class LoreEvalMonitor:
         _baseline_mean: float,
         _threshold_percent: float = 0.15,
     ) -> MetricDriftReport:
-        # TODO: Calculate current mean, delta, and alert if drift exceeds threshold
+        # TODO: Calculate the mean of the window, the drop below the baseline (with its sign:
+        # an improvement is no drift), and an alert if the drop reaches the threshold
         return MetricDriftReport()

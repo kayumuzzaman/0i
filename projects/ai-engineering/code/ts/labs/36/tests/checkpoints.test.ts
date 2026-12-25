@@ -12,6 +12,11 @@ describe("Lab 36: product handover, feedback eval sets and A/B testing", () => {
     expect(roi.monthlySavings).toBeGreaterThan(0);
     expect(roi.paybackMonths).toBeGreaterThan(0);
 
+    // A feature that costs more than the work it replaces never pays back.
+    const loss = pipeline.calculateRoi(1000, 0.01, 10, 1200, 350);
+    expect(loss.monthlySavings).toBeCloseTo(1.67 - 256.5, 2);
+    expect(loss.paybackMonths).toBe(Number.POSITIVE_INFINITY);
+
     const doc: LabModule.DesignDoc = {
       featureName: "Support copilot",
       targetEvalScore: 0.9,
@@ -154,6 +159,7 @@ describe("Lab 36: product handover, feedback eval sets and A/B testing", () => {
       "Is this agentic workflow safe?",
       "The operator pattern restarts the pod",
       "How many people attend in person?",
+      "Do I need an operator for Kafka?",
       "Humanize the error message",
     ]) {
       expect(asks(message), message).toBe(false);

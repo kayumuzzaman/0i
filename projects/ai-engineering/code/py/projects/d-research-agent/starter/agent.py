@@ -18,6 +18,7 @@ from provider import RecordedResearchProvider
 from tools import create_research_tool_registry
 
 from shared.agents import ToolRegistry
+from shared.retrieval import RetrievalUser
 
 
 class DeepResearchAgent:
@@ -25,6 +26,8 @@ class DeepResearchAgent:
 
     def __init__(
         self,
+        # Who asks. The tools show this reader only the documents that they may read.
+        reader: RetrievalUser,
         provider: ResearchProvider | None = None,
         tool_registry: ToolRegistry | None = None,
         max_iterations: int = 3,
@@ -35,7 +38,7 @@ class DeepResearchAgent:
             provider or RecordedResearchProvider()
         )
         self.tools: ToolRegistry = (
-            tool_registry or create_research_tool_registry()
+            tool_registry or create_research_tool_registry(reader)
         )
         self.max_iterations = max_iterations
         self.search_limit = search_limit

@@ -12,6 +12,7 @@ import base64
 import hashlib
 import hmac
 import json
+import secrets
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -40,9 +41,20 @@ class UserSession:
     expires_at: int
 
 
+def owner_key(tenant_id: str, user_id: str) -> str:
+    """Whose data this is. A user id is only unique inside its tenant."""
+    return json.dumps([tenant_id, user_id], separators=(",", ":"), ensure_ascii=False)
+
+
 class LoreAuthManager:
-    def __init__(self, secret_key: str = "kestrel-secret-key-2026") -> None:
-        self.secret_key = secret_key
+    """Signed, scoped credential.
+
+    Without a configured key each process makes its own: a default written in the source
+    would let every reader of the source sign a session.
+    """
+
+    def __init__(self, secret_key: str | None = None) -> None:
+        self.secret_key = secret_key or secrets.token_hex(32)
 
     def _sign(self, encoded: str) -> str:
         return hmac.new(
@@ -113,32 +125,39 @@ class StreamEvent:
 
 
 class LoreStreamingChat:
-    def __init__(self) -> None:
-        self._events: list[StreamEvent] = []
-        self._next_id = 1
+    """One append-only SSE buffer per user.
 
-    def emit(self, event: str, payload: dict[str, Any]) -> StreamEvent:
+    A replay can only return the caller's own events. Later versions add their own
+    event names.
+    """
+
+    def __init__(self) -> None:
+        self._buffers: dict[str, list[StreamEvent]] = {}
+
+    def emit(
+        self, owner: UserSession, event: str, payload: dict[str, Any]
+    ) -> StreamEvent:
+        key = owner_key(owner.tenant_id, owner.user_id)
+        buffer = self._buffers.setdefault(key, [])
         record = StreamEvent(
-            self._next_id, event, json.dumps(payload, separators=(",", ":"))
+            len(buffer) + 1, event, json.dumps(payload, separators=(",", ":"))
         )
-        self._next_id += 1
-        self._events.append(record)
+        buffer.append(record)
         return record
+
+    def delete_owner(self, owner: str) -> None:
+        """v6 erases a user and then counts what is left; `owner` is an `owner_key`."""
+        self._buffers.pop(owner, None)
+
+    def copies_of(self, owner: str) -> int:
+        return len(self._buffers.get(owner, []))
 
     def frame(self, record: StreamEvent) -> str:
         return f"id: {record.id}\nevent: {record.event}\ndata: {record.data}\n\n"
 
-    def stream_token(self, token: str) -> str:
-        return self.frame(self.emit("token", {"token": token}))
-
-    def finish_stream(self, reason: str = "stop") -> str:
-        return self.frame(self.emit("finish", {"reason": reason}))
-
-    def get_events_since(self, cursor: int) -> list[StreamEvent]:
-        return [e for e in self._events if e.id > cursor]
-
-    def frames_since(self, cursor: int) -> list[str]:
-        return [self.frame(e) for e in self.get_events_since(cursor)]
+    def get_events_since(self, owner: UserSession, cursor: int) -> list[StreamEvent]:
+        buffer = self._buffers.get(owner_key(owner.tenant_id, owner.user_id), [])
+        return [e for e in buffer if e.id > cursor]
 
 
 @dataclass
@@ -222,14 +241,21 @@ class LoreService:
         secret_key: str | None = None,
         provider: RecordedProvider | None = None,
         clock: Callable[[], int] | None = None,
+        allow_dev_sessions: bool = False,
     ) -> None:
+        """`allow_dev_sessions` opens POST /auth/session.
+
+        That route gives anyone a session for any tenant and scope. It is for local
+        development only: in production an identity provider signs people in.
+        """
         self.options: dict[str, Any] = {
             "secret_key": secret_key,
             "provider": provider,
             "clock": clock,
+            "allow_dev_sessions": allow_dev_sessions,
         }
         self.clock = clock
-        self.auth = LoreAuthManager(secret_key) if secret_key else LoreAuthManager()
+        self.auth = LoreAuthManager(secret_key)
         self.provider = provider or RecordedProvider()
         self.stream = LoreStreamingChat()
         self.capabilities = list(BASE_CAPABILITIES)
@@ -268,7 +294,14 @@ class LoreService:
             contextual=bool(context),
         )
 
-    def complete(self, request: ProviderRequest) -> ProviderResponse:
+    def complete(
+        self, request: ProviderRequest, caller: UserSession | None = None
+    ) -> ProviderResponse:
+        """The one way to a model.
+
+        v5 traces it, v6 guards it and v7 checks quota and policy, so no route calls the
+        provider itself. `caller` is the user who waits for the answer.
+        """
         response = self.provider.complete(request)
         self.usage["input_tokens"] += response.usage["inputTokens"]
         self.usage["output_tokens"] += response.usage["outputTokens"]
@@ -352,6 +385,11 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI()
 
+    # A refusal from any layer below a route: injection, provider policy, quota.
+    @app.exception_handler(AccessDeniedError)
+    async def refused(_request: Request, error: AccessDeniedError) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+        return JSONResponse({"error": str(error)}, error.status)
+
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "version": VERSION}
@@ -367,6 +405,8 @@ def create_app(
 
     @app.post("/auth/session")
     async def session(request: Request):
+        if not service.options["allow_dev_sessions"]:
+            return JSONResponse({"error": "development sessions are switched off"}, 403)
         body = await _json(request)
         if not body.get("userId") or not body.get("tenantId"):
             return JSONResponse({"error": "userId and tenantId are required"}, 400)
@@ -403,7 +443,11 @@ def create_app(
         except AccessDeniedError as error:
             return _deny(error)
         hook = ChatContextInput(prompt=prompt, tenant_id=tenant_id, session=session)
-        service.state["currentUserId"] = session.user_id
+
+        def emit(event: str, payload: dict[str, Any]) -> str:
+            """Store an event under this user and return it as an SSE frame."""
+            return service.stream.frame(service.stream.emit(session, event, payload))
+
         try:
             context = service.chat_context(hook)
             violation = service.guard_context(context)
@@ -411,15 +455,13 @@ def create_app(
                 return StreamingResponse(
                     iter(
                         [
-                            service.stream.frame(
-                                service.stream.emit(
-                                    "held_back",
-                                    {
-                                        "reason": f"untrusted retrieved content blocked: {violation}"
-                                    },
-                                )
+                            emit(
+                                "held_back",
+                                {
+                                    "reason": f"untrusted retrieved content blocked: {violation}"
+                                },
                             ),
-                            service.stream.finish_stream("held_back"),
+                            emit("finish", {"reason": "held_back"}),
                         ]
                     ),
                     media_type="text/event-stream",
@@ -432,22 +474,18 @@ def create_app(
         if cached is not None:
 
             def cached_frames() -> Iterator[str]:
-                yield service.stream.frame(
-                    service.stream.emit(
-                        "meta",
-                        {
-                            "version": VERSION,
-                            "capabilities": service.capabilities,
-                            "cached": True,
-                        },
-                    )
+                yield emit(
+                    "meta",
+                    {
+                        "version": VERSION,
+                        "capabilities": service.capabilities,
+                        "cached": True,
+                    },
                 )
                 for citation in context.citations:
-                    yield service.stream.frame(
-                        service.stream.emit("citation", citation)
-                    )
-                yield service.stream.stream_token(cached)
-                yield service.stream.finish_stream("cache")
+                    yield emit("citation", citation)
+                yield emit("token", {"token": cached})
+                yield emit("finish", {"reason": "cache"})
 
             return StreamingResponse(cached_frames(), media_type="text/event-stream")
 
@@ -458,43 +496,40 @@ def create_app(
             context=context.context,
         )
         try:
-            response = service.complete(provider_request)
-        except ProviderFixtureMissingError:
+            response = service.complete(provider_request, session)
+        except AccessDeniedError:
+            raise
+        except Exception:  # noqa: BLE001
+            # Do not leak fixture keys to callers; tests assert the typed seam directly.
             return JSONResponse({"error": "upstream provider unavailable"}, 502)
         prepared = service.prepare_answer(response, provider_request)
 
         def frames() -> Iterator[str]:
-            yield service.stream.frame(
-                service.stream.emit(
-                    "meta",
-                    {
-                        "version": VERSION,
-                        "capabilities": service.capabilities,
-                        "requestKey": provider_key(provider_request),
-                    },
-                )
+            yield emit(
+                "meta",
+                {
+                    "version": VERSION,
+                    "capabilities": service.capabilities,
+                    "requestKey": provider_key(provider_request),
+                },
             )
             for citation in context.citations:
-                yield service.stream.frame(service.stream.emit("citation", citation))
+                yield emit("citation", citation)
             if prepared.violation:
-                yield service.stream.frame(
-                    service.stream.emit("held_back", {"reason": prepared.violation})
-                )
+                yield emit("held_back", {"reason": prepared.violation})
             else:
                 service.remember_answer(hook, prepared.tokens)
                 for token in prepared.tokens:
-                    yield service.stream.stream_token(token)
-                yield service.stream.frame(
-                    service.stream.emit(
-                        "usage",
-                        {
-                            "inputTokens": response.usage["inputTokens"],
-                            "outputTokens": response.usage["outputTokens"],
-                        },
-                    )
+                    yield emit("token", {"token": token})
+                yield emit(
+                    "usage",
+                    {
+                        "inputTokens": response.usage["inputTokens"],
+                        "outputTokens": response.usage["outputTokens"],
+                    },
                 )
-            yield service.stream.finish_stream(
-                "held_back" if prepared.violation else "stop"
+            yield emit(
+                "finish", {"reason": "held_back" if prepared.violation else "stop"}
             )
 
         return StreamingResponse(frames(), media_type="text/event-stream")
@@ -512,7 +547,7 @@ def create_app(
             service.assert_tenant(session, tenant)
         except AccessDeniedError as error:
             return _deny(error)
-        return {"tenantId": tenant, "events": service.stream.get_events_since(cursor)}
+        return {"tenantId": tenant, "events": service.stream.get_events_since(session, cursor)}
 
     if extend:
         extend(app, service)

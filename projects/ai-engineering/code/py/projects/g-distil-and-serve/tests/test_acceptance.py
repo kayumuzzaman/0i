@@ -111,6 +111,12 @@ def test_tracks_ttft_and_throughput() -> None:
         assert req["tpot_ms"] > 0
         assert req["tokens_generated"] == 5
 
+    # TTFT includes the computation of the first token. With one token that is nearly the
+    # whole latency, also for a model that is slow because it is large.
+    large = service_mod.DistilAndServeService(vocab_size=2000, hidden_dim=100)
+    single = large.serve_request("one", 1)
+    assert single["ttft_ms"] > single["total_latency_ms"] / 2
+
 
 def test_training_tracking_and_recorded_provider() -> None:
     import pytest

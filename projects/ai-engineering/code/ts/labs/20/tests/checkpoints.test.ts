@@ -5,17 +5,19 @@ import type * as LabModule from "../solution/multi_agent_supervisor.ts";
 const labMod = await load<typeof LabModule>("multi_agent_supervisor");
 
 describe("Lab 20: Multi-Agent Supervisor", () => {
-  it("Checkpoint 1: registers worker roles and routes tasks", () => {
+  it("Checkpoint 1: registers worker roles and routes tasks", async () => {
     const supervisor = new labMod.MultiAgentSupervisor();
     supervisor.registerWorker("echo", (prompt) => `ECHO: ${prompt}`);
 
-    const res = supervisor.routeTask("echo", "Hello agent");
+    const res = await supervisor.routeTask("echo", "Hello agent");
     expect(res).toBe("ECHO: Hello agent");
 
-    expect(() => supervisor.routeTask("unknown", "test")).toThrow();
+    await expect(supervisor.routeTask("unknown", "test")).rejects.toThrow(
+      /unknown/,
+    );
   });
 
-  it("Checkpoint 2: shares context between workers across steps", () => {
+  it("Checkpoint 2: shares context between workers across steps", async () => {
     const supervisor = new labMod.MultiAgentSupervisor();
     supervisor.setSharedContext("project_name", "Kestrel Lore");
 
@@ -23,7 +25,7 @@ describe("Lab 20: Multi-Agent Supervisor", () => {
       return `Found docs for ${ctx.project_name}`;
     });
 
-    const res = supervisor.routeTask("researcher", "find docs");
+    const res = await supervisor.routeTask("researcher", "find docs");
     expect(res).toBe("Found docs for Kestrel Lore");
   });
 
@@ -99,6 +101,48 @@ describe("Lab 20: real LangGraph supervisor runtime", () => {
     expect(result.results.one).toBe("BETA:first");
     expect(result.results.two).toBe("ALPHA:second");
     expect(provider.calls).toHaveLength(2);
+  });
+
+  it("uses the provider given to the constructor, and that of the run before it", async () => {
+    const own = labMod.recordedRoutingProvider([
+      route("beta", "c1"),
+      route("alpha", "c2"),
+    ]);
+    const supervisor = new labMod.MultiAgentSupervisor(own);
+    supervisor.registerWorker("alpha", (prompt) => `ALPHA:${prompt}`);
+    supervisor.registerWorker("beta", (prompt) => `BETA:${prompt}`);
+    const { steps } = setup();
+
+    const result = await supervisor.runWorkflow(steps);
+    expect(result.order).toEqual(["beta", "alpha"]);
+    expect(own.calls).toHaveLength(2);
+
+    const other = await supervisor.runWorkflow(steps, {
+      threadId: "other-run",
+      routingProvider: labMod.recordedRoutingProvider([
+        route("alpha", "o1"),
+        route("alpha", "o2"),
+      ]),
+    });
+    expect(other.order).toEqual(["alpha", "alpha"]);
+    expect(own.calls).toHaveLength(2);
+  });
+
+  it("runs a routed task inside the graph, so its output is in a checkpoint", async () => {
+    const { supervisor } = setup();
+    await supervisor.routeTask("alpha", "one task");
+    const saved: string[] = [];
+    for await (const tuple of supervisor.getCheckpointer().list({})) {
+      saved.push(JSON.stringify(tuple.checkpoint.channel_values));
+    }
+    expect(saved.join("\n")).toContain("ALPHA:one task");
+
+    supervisor.registerWorker("broken", () => {
+      throw new Error("worker failed");
+    });
+    await expect(supervisor.routeTask("broken", "x")).rejects.toThrow(
+      "worker failed",
+    );
   });
 
   it("persists graph state in a real checkpointer", async () => {

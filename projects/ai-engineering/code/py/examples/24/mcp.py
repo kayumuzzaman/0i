@@ -14,6 +14,8 @@ from typing import Any, cast
 
 MCP_VERSION = "2026-07-28"
 SUPPORTED_VERSIONS = (MCP_VERSION,)
+# How long a client may reuse a list, and whether a shared cache may serve it to others.
+CACHE_HINTS = {"ttlMs": 300_000, "cacheScope": "public"}
 
 
 @dataclass
@@ -79,6 +81,7 @@ class McpServer:
                     "capabilities": {"tools": {"listChanged": False}},
                     "_meta": {"io.modelcontextprotocol/serverInfo": self.server_info},
                     "instructions": "Query incidents through search_incidents.",
+                    **CACHE_HINTS,
                 },
             )
 
@@ -86,7 +89,7 @@ class McpServer:
             return JsonRpcResponse(
                 jsonrpc="2.0",
                 id=req.id,
-                result={"resultType": "complete", "tools": self.tools},
+                result={"resultType": "complete", "tools": self.tools, **CACHE_HINTS},
             )
 
         if req.method == "tools/call":

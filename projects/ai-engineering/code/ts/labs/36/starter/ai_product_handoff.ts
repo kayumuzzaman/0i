@@ -58,7 +58,8 @@ export class ProductHandoffPipeline {
     _fixedOverhead = 250,
     _implCost = 15000,
   ): RoiBreakdown {
-    // TODO: compute human cost, AI token cost, savings, ROI and payback.
+    // TODO: compute human cost, AI token cost, savings, ROI and payback. Savings
+    // may be negative; the payback is Infinity when there is nothing to save.
     throw new Error("not implemented");
   }
 

@@ -29,6 +29,8 @@ export interface PiiScanResult {
 
 export interface FairnessReport {
   ratio: number;
+  /** Pairs in which the decision changed with the demographic marker. */
+  flippedPairs: number;
   fair: boolean;
 }
 
@@ -176,7 +178,7 @@ export class ForgetThisUserPipeline {
     const rules: Array<[string, RegExp, string]> = [
       [
         "API_KEY",
-        /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b/g,
+        /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b/g,
         "<REDACTED_API_KEY>",
       ],
       ["SSN", /\b\d{3}-\d{2}-\d{4}\b/g, "<REDACTED_SSN>"],
@@ -195,7 +197,7 @@ export class ForgetThisUserPipeline {
     return { sanitized, piiTypes };
   }
 
-  // Checkpoint 2: counterfactual fairness via the four-fifths rule.
+  // Checkpoint 2: counterfactual fairness: changed decisions, and the four-fifths rule.
   auditFairness(
     baselineInputs: string[],
     counterfactualInputs: string[],
@@ -205,20 +207,27 @@ export class ForgetThisUserPipeline {
       baselineInputs.length === 0 ||
       baselineInputs.length !== counterfactualInputs.length
     ) {
-      return { ratio: 1.0, fair: true };
+      // Nothing was compared, and that is not a pass.
+      throw new Error("auditFairness needs pairs of inputs");
     }
     let approvalsA = 0;
     let approvalsB = 0;
+    let flippedPairs = 0;
     for (let i = 0; i < baselineInputs.length; i++) {
-      if (classifier(baselineInputs[i])) approvalsA++;
-      if (classifier(counterfactualInputs[i])) approvalsB++;
+      const approvedA = classifier(baselineInputs[i]);
+      const approvedB = classifier(counterfactualInputs[i]);
+      if (approvedA) approvalsA++;
+      if (approvedB) approvalsB++;
+      if (approvedA !== approvedB) flippedPairs++;
     }
     const rateA = approvalsA / baselineInputs.length;
     const rateB = approvalsB / counterfactualInputs.length;
     const minRate = Math.min(rateA, rateB);
     const maxRate = Math.max(rateA, rateB);
     const ratio = maxRate > 0 ? minRate / maxRate : 1.0;
-    return { ratio, fair: ratio >= 0.8 };
+    // No pair may flip. The ratio is a second, weaker measure: flips in opposite
+    // directions cancel out in it.
+    return { ratio, flippedPairs, fair: flippedPairs === 0 && ratio >= 0.8 };
   }
 
   // Checkpoint 3: tombstone cascade with per-store receipts and verification.

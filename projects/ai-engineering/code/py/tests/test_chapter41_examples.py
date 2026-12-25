@@ -78,6 +78,22 @@ def test_chapter41_eval_engine_functionality() -> None:
     assert alert is not None
     assert alert.severity == "SEVERITY_HIGH"
 
+
+def test_chapter41_does_not_report_an_improvement_as_drift() -> None:
+    engine = _load_chapter41_module().LoreEvalEngine()
+    assert engine.check_drift("recall", 0.8, [0.95]) is None
+
+
+def test_chapter41_looks_at_the_last_50_values() -> None:
+    engine = _load_chapter41_module().LoreEvalEngine()
+    alert = engine.check_drift("recall", 0.92, [0.92] * 1000 + [0.1] * 50)
+    assert alert is not None
+    assert abs(alert.current_mean - 0.1) < 1e-5
+    assert abs(alert.drift_percentage - 0.891) < 1e-3
+    # Bad values that have left the window do not count any more.
+    assert engine.check_drift("recall", 0.92, [0.1] * 50 + [0.92] * 50) is None
+
+
 def test_chapter41_excision_is_about_the_evidence_not_the_opening() -> None:
     engine = _load_chapter41_module().LoreEvalEngine()
     head = "The ingestion queue batch size "

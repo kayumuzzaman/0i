@@ -12,8 +12,14 @@ export interface TenantQuota {
 }
 
 export class LoreOperationsExample {
+  /** Whether a provider runs on our own machines. Its name proves nothing. */
+  private localFlags = new Map<string, boolean>();
   private quotas = new Map<string, TenantQuota>();
   private usage = new Map<string, number>();
+
+  registerProvider(name: string, local: boolean): void {
+    this.localFlags.set(name, local);
+  }
 
   configureTenant(q: TenantQuota): void {
     this.quotas.set(q.tenantId, q);
@@ -53,9 +59,9 @@ export class LoreOperationsExample {
       return false;
     }
 
-    if (q.requireLocal && provider.includes("cloud")) {
+    if (q.requireLocal && !this.localFlags.get(provider)) {
       console.log(
-        `[Policy] ${tenantId} -> ${provider}: approved=false (cloud rejected)`,
+        `[Policy] ${tenantId} -> ${provider}: approved=false (not a local provider)`,
       );
       return false;
     }
@@ -69,6 +75,9 @@ export function runDemo(): string {
   const lines: string[] = [];
 
   const ops = new LoreOperationsExample();
+  ops.registerProvider("ollama_local", true);
+  ops.registerProvider("mistral_eu", false);
+  ops.registerProvider("public_cloud_us", false);
 
   // 1. Quota & Cost Attribution
   ops.configureTenant({
@@ -99,17 +108,20 @@ export function runDemo(): string {
 
   ops.checkPolicy("tenant_eu_gov", "ollama_local");
   ops.checkPolicy("tenant_eu_gov", "public_cloud_us");
+  ops.checkPolicy("tenant_finance", "mistral_eu");
 
   console.log = origLog;
 
   // 3. Canary & Circuit Breaker
-  let tripped = false;
+  let errors = 0;
+  const maxErrors = 3;
+  const tripped = () => errors >= maxErrors;
   const canaryWeight = 20;
   const primaryModel = "llama-3.1-8b";
   const canaryModel = "llama-3.2-canary";
 
   function route(hash: number): string {
-    if (tripped) return primaryModel;
+    if (tripped()) return primaryModel;
     return hash % 100 < canaryWeight ? canaryModel : primaryModel;
   }
 
@@ -121,21 +133,23 @@ export function runDemo(): string {
   log(`[Canary Route] hash=15 -> model=${route(15)}`);
   log(`[Canary Route] hash=60 -> model=${route(60)}`);
 
-  log("[Circuit Breaker] Error 1 recorded. Tripped: false");
-  log("[Circuit Breaker] Error 2 recorded. Tripped: false");
-  tripped = true;
-  log(
-    `[Circuit Breaker] Error 3 recorded. Tripped: true (rolled back to ${primaryModel})`,
-  );
+  while (!tripped()) {
+    errors++;
+    const rollback = tripped() ? ` (rolled back to ${primaryModel})` : "";
+    log(
+      `[Circuit Breaker] Error ${errors} recorded. Tripped: ${tripped()}${rollback}`,
+    );
+  }
 
   log(`[Canary Route] hash=15 -> model=${route(15)}`);
 
   // 4. Model Migration Eval Gate
   const baselineAvg = 0.83;
   const candidateAvg = 0.89;
+  const minDelta = 0.05;
   const delta = candidateAvg - baselineAvg;
   log(
-    `[Migration Gate] baseline=${baselineAvg.toFixed(4)} candidate=${candidateAvg.toFixed(4)} delta=+${delta.toFixed(4)} approved=true`,
+    `[Migration Gate] baseline=${baselineAvg.toFixed(4)} candidate=${candidateAvg.toFixed(4)} delta=${delta < 0 ? "" : "+"}${delta.toFixed(4)} approved=${delta >= minDelta}`,
   );
 
   return lines.join("\n");

@@ -20,6 +20,8 @@ export interface BiasMetricResult {
   approvalRateA: number;
   approvalRateB: number;
   disparateImpactRatio: number;
+  /** Pairs in which only the marker changed, and the decision with it. */
+  flippedPairs: number;
   isFair: boolean;
 }
 
@@ -35,8 +37,9 @@ export class PrivacyGovernanceSuite {
     let result = text;
     const detected: PiiToken[] = [];
 
-    // 1. API Keys (e.g. sk-live-..., ghp_...)
-    const apiKeyRegex = /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b/g;
+    // 1. API Keys (e.g. sk-live-..., ghp_..., github_pat_...)
+    const apiKeyRegex =
+      /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b/g;
     result = result.replace(apiKeyRegex, (match) => {
       detected.push({
         type: "API_KEY",
@@ -80,23 +83,19 @@ export class PrivacyGovernanceSuite {
       groupB: string;
     }>,
   ): BiasMetricResult {
-    if (pairs.length === 0) {
-      return {
-        groupA: "A",
-        groupB: "B",
-        approvalRateA: 1,
-        approvalRateB: 1,
-        disparateImpactRatio: 1,
-        isFair: true,
-      };
-    }
+    // Without a pair nothing was tested, and that is not a pass.
+    if (pairs.length === 0) throw new Error("no pairs to evaluate");
 
     let approvalsA = 0;
     let approvalsB = 0;
+    let flippedPairs = 0;
 
     for (const pair of pairs) {
-      if (evaluator(pair.baseline)) approvalsA++;
-      if (evaluator(pair.counterfactual)) approvalsB++;
+      const approvedA = evaluator(pair.baseline);
+      const approvedB = evaluator(pair.counterfactual);
+      if (approvedA) approvalsA++;
+      if (approvedB) approvalsB++;
+      if (approvedA !== approvedB) flippedPairs++;
     }
 
     const rateA = approvalsA / pairs.length;
@@ -105,14 +104,16 @@ export class PrivacyGovernanceSuite {
     const maxRate = Math.max(rateA, rateB);
     const ratio = maxRate > 0 ? minRate / maxRate : 1.0;
 
-    // 80% four-fifths rule threshold
     return {
       groupA: pairs[0].groupA,
       groupB: pairs[0].groupB,
       approvalRateA: rateA,
       approvalRateB: rateB,
       disparateImpactRatio: ratio,
-      isFair: ratio >= 0.8,
+      flippedPairs,
+      // No pair may flip. The ratio is a second, weaker measure: flips in opposite
+      // directions cancel out in it.
+      isFair: flippedPairs === 0 && ratio >= 0.8,
     };
   }
 
@@ -196,6 +197,9 @@ export function runDemo(): string {
   );
   lines.push(
     `    Group B (${biasResult.groupB}) Approval Rate: ${(biasResult.approvalRateB * 100).toFixed(0)}%`,
+  );
+  lines.push(
+    `    Pairs With A Changed Decision: ${biasResult.flippedPairs} of ${testPairs.length} (Fairness Threshold: 0)`,
   );
   lines.push(
     `    Disparate Impact Ratio: ${biasResult.disparateImpactRatio.toFixed(2)} (Fairness Threshold >= 0.80)`,

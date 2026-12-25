@@ -31,15 +31,31 @@ def test_grep_scan_finds_document() -> None:
 
 
 def test_vector_search_embeds_and_ranks() -> None:
-    results = ex.vector_search("webhook retry", CORPUS)
+    results = ex.vector_search("webhook retry", CORPUS, 3)
     assert len(results) == 3
     assert results[0]["id"] == "KES-DOC-002"
+    # k is 1 unless the caller asks for more.
+    assert ex.vector_search("webhook retry", CORPUS) == [results[0]]
+
+
+def test_reports_a_miss_when_the_target_is_not_in_the_top_k_of_the_vector_search() -> None:
+    doc_id = "KES-DOC-002"
+    # An embedding does not see an identifier as one: another document is nearer.
+    assert ex.vector_search(doc_id, CORPUS)[0]["id"] != doc_id
+    report = ex.compare_search_strategies(doc_id, CORPUS, doc_id)
+    assert report["vectorRecall"] == 0.0
+    assert report["grepRecall"] == 1.0
+    assert report["recommendedApproach"] == "grep"
+    # With k as large as the corpus, no search can miss.
+    wide = ex.compare_search_strategies(doc_id, CORPUS, doc_id, len(CORPUS))
+    assert wide["vectorRecall"] == 1.0
 
 
 def test_exact_identifier_prefers_grep() -> None:
     report = ex.run_comparison("KES-DOC-002", CORPUS, "KES-DOC-002")
     assert report["exactIdentifierFound"] is True
     assert report["grepRecall"] == 1.0
+    assert report["vectorRecall"] == 0.0
     assert report["recommendedApproach"] == "grep"
 
 

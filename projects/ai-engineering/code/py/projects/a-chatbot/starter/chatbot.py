@@ -103,7 +103,7 @@ class ChatService:
     def replace_history(self, messages: Any) -> list[Turn]:
         """Step 3. Replace the conversation (an empty list clears it). 400 unless it is a
         list of at most MAX_TURNS turns, each with role user or assistant and string
-        content of at most MAX_MESSAGE characters."""
+        content. A user turn has at most MAX_MESSAGE characters; a reply may be longer."""
         raise RequestError(501, "TODO step 3: replace the history")
 
     def chat(self, message: Any, think_harder: Any = False) -> Iterator[ChatEvent]:

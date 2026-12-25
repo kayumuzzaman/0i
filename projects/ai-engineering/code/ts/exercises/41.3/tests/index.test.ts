@@ -26,4 +26,26 @@ describe("Exercise 41.3: Metric Drift Detector & Alerting", () => {
     expect(degraded.driftPercent).toBeCloseTo(22.22, 1);
     expect(degraded.severity).toBe("CRITICAL");
   });
+
+  it("does not report an improvement as drift", () => {
+    const detector = new exMod.MetricDriftDetector(0.8);
+    for (let i = 0; i < 30; i++) detector.record(0.95);
+    const better = detector.evaluateDrift();
+    expect(better.currentMean).toBeCloseTo(0.95, 5);
+    expect(better.hasDrift).toBe(false);
+    expect(better.severity).toBe("NONE");
+  });
+
+  it("evaluates a window, so a long good history hides nothing", () => {
+    const detector = new exMod.MetricDriftDetector(0.92);
+    for (let i = 0; i < 1000; i++) detector.record(0.92);
+    for (let i = 0; i < 50; i++) detector.record(0.1);
+    const status = detector.evaluateDrift();
+    expect(status.currentMean).toBeCloseTo(0.1, 5);
+    expect(status.severity).toBe("CRITICAL");
+
+    const small = new exMod.MetricDriftDetector(0.9, 3);
+    for (const v of [0.1, 0.9, 0.9, 0.9]) small.record(v);
+    expect(small.evaluateDrift().currentMean).toBeCloseTo(0.9, 5);
+  });
 });

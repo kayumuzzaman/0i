@@ -1,7 +1,13 @@
 /**
  * Lab 40 Solution: Model Context Protocol (MCP) Server with OAuth & Ambient Gateway
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+
+const sha256 = (text: string): string =>
+  createHash("sha256").update(text).digest("hex");
+
+const CHALLENGE =
+  'resource_metadata="https://lore.example/.well-known/oauth-protected-resource"';
 
 export interface McpToolDeclaration {
   name: string;
@@ -17,11 +23,25 @@ export interface AmbientIncidentEvent {
   message: string;
 }
 
+/** What goes back over HTTP. A refused token is a status with a WWW-Authenticate
+ *  challenge; everything after that is a JSON-RPC body. */
+export interface McpGatewayResponse {
+  status: 200 | 400 | 401 | 403 | 404;
+  wwwAuthenticate?: string;
+  body?: {
+    jsonrpc: "2.0";
+    id: number | string;
+    result?: unknown;
+    error?: { code: number; message: string };
+  };
+}
+
 export class McpAmbientGateway {
   private clients = new Map<
     string,
     { secretHash: string; allowedScopes: string[] }
   >();
+  /** Keyed by the SHA-256 of the token: a leaked store holds no usable token. */
   private activeTokens = new Map<
     string,
     { clientId: string; scopes: string[]; expiresAt: number }
@@ -37,8 +57,10 @@ export class McpAmbientGateway {
     clientSecret: string,
     allowedScopes: string[],
   ): void {
-    const secretHash = createHash("sha256").update(clientSecret).digest("hex");
-    this.clients.set(clientId, { secretHash, allowedScopes });
+    this.clients.set(clientId, {
+      secretHash: sha256(clientSecret),
+      allowedScopes,
+    });
   }
 
   issueToken(
@@ -51,8 +73,7 @@ export class McpAmbientGateway {
     const client = this.clients.get(clientId);
     if (!client) throw new Error("Unknown client");
 
-    const secretHash = createHash("sha256").update(clientSecret).digest("hex");
-    if (secretHash !== client.secretHash)
+    if (sha256(clientSecret) !== client.secretHash)
       throw new Error("Invalid credentials");
 
     const scopes = requestedScope.split(" ").filter(Boolean);
@@ -60,12 +81,9 @@ export class McpAmbientGateway {
       throw new Error(`Unauthorized scope request: ${requestedScope}`);
     }
 
-    const token = `mcp_access_${clientId}_${createHash("sha256")
-      .update(`${clientId}:${nowSeconds}:${requestedScope}`)
-      .digest("hex")
-      .slice(0, 16)}`;
-
-    this.activeTokens.set(token, {
+    // 32 random bytes. A hash of the client id and the time can be guessed.
+    const token = `mcp_access_${randomBytes(32).toString("base64url")}`;
+    this.activeTokens.set(sha256(token), {
       clientId,
       scopes,
       expiresAt: nowSeconds + ttlSeconds,
@@ -79,93 +97,87 @@ export class McpAmbientGateway {
 
   handleJsonRpc(
     request: {
-      jsonrpc: "2.0";
+      jsonrpc: string;
       id: number | string;
       method: string;
       params?: Record<string, unknown>;
     },
     bearerToken?: string,
     nowSeconds = Math.floor(Date.now() / 1000),
-  ): {
-    jsonrpc: "2.0";
-    id: number | string;
-    result?: unknown;
-    error?: { code: number; message: string };
-  } {
+  ): McpGatewayResponse {
+    // The transport checks the token before anyone reads the message.
+    if (!bearerToken) {
+      return { status: 401, wwwAuthenticate: `Bearer ${CHALLENGE}` };
+    }
+    const record = this.activeTokens.get(sha256(bearerToken));
+    if (!record || nowSeconds >= record.expiresAt) {
+      return {
+        status: 401,
+        wwwAuthenticate: `Bearer error="invalid_token", ${CHALLENGE}`,
+      };
+    }
+
+    const ok = (result: Record<string, unknown>): McpGatewayResponse => ({
+      status: 200,
+      body: {
+        jsonrpc: "2.0",
+        id: request.id,
+        result: { resultType: "complete", ...result },
+      },
+    });
+    const fail = (
+      status: McpGatewayResponse["status"],
+      code: number,
+      message: string,
+    ): McpGatewayResponse => ({
+      status,
+      body: { jsonrpc: "2.0", id: request.id, error: { code, message } },
+    });
+
+    if (request.jsonrpc !== "2.0" || typeof request.method !== "string") {
+      return fail(400, -32600, "Invalid JSON-RPC request");
+    }
+
     if (request.method === "tools/list") {
-      const toolSummaries = Array.from(this.tools.values()).map((t) => ({
+      const tools = Array.from(this.tools.values()).map((t) => ({
         name: t.name,
         description: t.description,
         inputSchema: t.inputSchema,
       }));
-      return {
-        jsonrpc: "2.0",
-        id: request.id,
-        result: { tools: toolSummaries },
-      };
+      return ok({ tools, ttlMs: 300_000, cacheScope: "private" });
     }
 
     if (request.method === "tools/call") {
-      const toolName = request.params?.name as string;
+      const toolName = String(request.params?.name ?? "");
       const tool = this.tools.get(toolName);
-      if (!tool) {
+      if (!tool) return fail(200, -32602, `Unknown tool: ${toolName}`);
+
+      if (tool.requiredScope && !record.scopes.includes(tool.requiredScope)) {
         return {
-          jsonrpc: "2.0",
-          id: request.id,
-          error: { code: -32601, message: `Tool not found: ${toolName}` },
+          status: 403,
+          wwwAuthenticate: `Bearer error="insufficient_scope", scope="${tool.requiredScope}", ${CHALLENGE}`,
         };
       }
 
-      if (tool.requiredScope) {
-        const record = bearerToken
-          ? this.activeTokens.get(bearerToken)
-          : undefined;
-        if (!record) {
-          return {
-            jsonrpc: "2.0",
-            id: request.id,
-            error: { code: -32001, message: "Missing or invalid Bearer token" },
-          };
-        }
-        if (nowSeconds >= record.expiresAt) {
-          return {
-            jsonrpc: "2.0",
-            id: request.id,
-            error: { code: -32001, message: "Token expired" },
-          };
-        }
-        if (!record.scopes.includes(tool.requiredScope)) {
-          return {
-            jsonrpc: "2.0",
-            id: request.id,
-            error: {
-              code: -32003,
-              message: `Forbidden: requires scope ${tool.requiredScope}`,
-            },
-          };
-        }
-      }
-
       const args = (request.params?.arguments as Record<string, unknown>) ?? {};
-      const output = tool.handler(args);
-      return {
-        jsonrpc: "2.0",
-        id: request.id,
-        result: { content: [{ type: "text", text: output }] },
-      };
+      try {
+        const text = tool.handler(args);
+        return ok({ content: [{ type: "text", text }], isError: false });
+      } catch (error) {
+        // The tool ran and failed: a result the model can act on, not an error.
+        const text = `Tool failed: ${(error as Error).message}`;
+        return ok({ content: [{ type: "text", text }], isError: true });
+      }
     }
 
-    return {
-      jsonrpc: "2.0",
-      id: request.id,
-      error: { code: -32601, message: `Unsupported method: ${request.method}` },
-    };
+    return fail(404, -32601, `Method not found: ${request.method}`);
   }
 
   transcribeVoiceAudio(audioBase64: string): {
     text: string;
     confidence: number;
   } {
+    // A stand-in for a speech model: any audio gives the same recorded sentence.
     if (!audioBase64) throw new Error("Empty audio buffer");
     return {
       text: "Cluster auth-service P99 latency degraded following canary rollout.",
@@ -178,7 +190,9 @@ export class McpAmbientGateway {
     events: AmbientIncidentEvent[],
     idempotencyKey: string,
   ): { digestId: string; summary: string; isCached: boolean } {
-    const cached = this.ambientStore.get(idempotencyKey);
+    // Every team may use the same key for the same hour, so the team is part of it.
+    const lookup = JSON.stringify([teamId, idempotencyKey]);
+    const cached = this.ambientStore.get(lookup);
     if (cached) {
       return {
         digestId: cached.digestId,
@@ -187,13 +201,13 @@ export class McpAmbientGateway {
       };
     }
 
-    const digestId = `digest_${teamId}_${createHash("sha256").update(idempotencyKey).digest("hex").slice(0, 10)}`;
+    const digestId = `digest_${teamId}_${sha256(lookup).slice(0, 10)}`;
     const highSev = events.filter(
       (e) => e.severity === "HIGH" || e.severity === "CRITICAL",
     );
     const summary = `Team ${teamId} Ambient Digest: ${events.length} events processed, ${highSev.length} critical issues noted.`;
 
-    this.ambientStore.set(idempotencyKey, { digestId, summary });
+    this.ambientStore.set(lookup, { digestId, summary });
     return { digestId, summary, isCached: false };
   }
 }

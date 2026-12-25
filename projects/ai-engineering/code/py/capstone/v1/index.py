@@ -41,6 +41,7 @@ BASE_CAPABILITIES = _P.BASE_CAPABILITIES
 BASE_SCOPES = _P.BASE_SCOPES
 ACCESS = _P.ACCESS
 provider_key = _P.provider_key
+owner_key = _P.owner_key
 require_scope = _P.require_scope
 start_server = _P.start_server
 

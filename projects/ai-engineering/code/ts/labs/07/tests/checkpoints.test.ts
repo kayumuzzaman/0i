@@ -205,6 +205,23 @@ describe("checkpoint 1: streaming chat with all providers, by hand", () => {
     expect(c.requests[0]?.body.temperature).toBe(0.2);
   });
 
+  it("reports server-side state and a cache key that the API has no field for", async () => {
+    const options = { promptCacheKey: "handbook", previousResponseId: "r_1" };
+    const a = await build
+      .anthropic(recordedTransport("anthropic"))
+      .chat(ASK, options);
+    // The key turned caching on (see checkpoint 3), so only the earlier response is lost.
+    expect(a.droppedSettings).toEqual(["previousResponseId"]);
+    const c = await build
+      .compatible(recordedTransport("compatible"))
+      .chat(ASK, options);
+    expect(c.droppedSettings).toEqual(["promptCacheKey", "previousResponseId"]);
+    const o = await build
+      .openai(recordedTransport("openai"))
+      .chat(ASK, options);
+    expect(o.droppedSettings).toEqual([]);
+  });
+
   it("app aliases resolve to pinned IDs and unknown names fail", () => {
     const provider = build.anthropic(recordedTransport("anthropic"));
     expect(provider.getModelId("small")).toBe("claude-haiku-5-5");
@@ -528,6 +545,36 @@ describe("checkpoint 5: LangChain wrapper", () => {
     const text = chunks.map((c) => (c.type === "text" ? c.text : "")).join("");
     expect(text).toBe(direct.text);
     expect(stream.mock.calls[0]?.[0]).toEqual(ASK);
+  });
+
+  it("names every setting that it does not pass on to the model", async () => {
+    const model = new FakeListChatModel({ responses: [REPLY] });
+    const stream = vi.spyOn(model, "stream");
+    const provider = new LangChainProvider(model, "langchain", "my-model");
+    const { signal } = new AbortController();
+    const settings = {
+      temperature: 0.1,
+      topP: 0.9,
+      maxTokens: 5,
+      reasoningEffort: "low",
+      promptCacheKey: "k",
+      previousResponseId: "r",
+    } as const;
+    const { droppedSettings } = await provider.chat(ASK, {
+      ...settings,
+      signal,
+    });
+    expect([...droppedSettings].sort()).toEqual(Object.keys(settings).sort());
+    // The signal is the one setting that reaches the model.
+    expect(stream.mock.calls[0]?.[1]).toEqual({ signal });
+
+    const droppedFor = async (options: Kit.ChatOptions) =>
+      (await provider.chat(ASK, options)).droppedSettings;
+    expect(await droppedFor({})).toEqual([]);
+    expect(await droppedFor({ temperature: undefined })).toEqual([]);
+    expect(await droppedFor({ model: "default" })).toEqual([]);
+    expect(await droppedFor({ model: "my-model" })).toEqual([]);
+    expect(await droppedFor({ model: "small" })).toEqual(["model"]);
   });
 
   it("maps reported stop reasons case-insensitively, including Gemini's", async () => {

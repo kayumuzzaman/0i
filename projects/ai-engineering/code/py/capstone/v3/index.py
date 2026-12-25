@@ -1,10 +1,17 @@
 # pyright: reportMissingImports=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false, reportUnknownParameterType=false
-"""Lore Capstone v3 = v2 + MCP over Streamable HTTP with scoped OAuth tokens."""
+"""Lore Capstone v3 = v2 + MCP over Streamable HTTP with scoped OAuth tokens.
+
+The MCP revision is stateless: each request carries its protocol version in params._meta
+and in the MCP-Protocol-Version header, and the two must be equal. Authorisation failures
+are HTTP statuses (401 invalid token, 403 insufficient scope), not JSON-RPC errors. Not
+checked here: the Mcp-Method and Mcp-Name headers, which the same revision also requires.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -43,11 +50,13 @@ AgentTool = _P.AgentTool
 AgentStep = _P.AgentStep
 AgentPlan = _P.AgentPlan
 AgentTurn = _P.AgentTurn
+ApprovalError = _P.ApprovalError
 LoreAgentRuntime = _P.LoreAgentRuntime
 BASE_CAPABILITIES = _P.BASE_CAPABILITIES
 BASE_SCOPES = _P.BASE_SCOPES
 ACCESS = _P.ACCESS
 provider_key = _P.provider_key
+owner_key = _P.owner_key
 require_scope = _P.require_scope
 retriever_of = _P.retriever_of
 start_server = _P.start_server
@@ -58,7 +67,9 @@ _deny = _P._deny
 VERSION = "v3"
 V3_CAPABILITIES = ["mcp.streamable-http", "mcp.scoped-oauth"]
 MCP_PROTOCOL_VERSION = "2026-07-28"
-META_KEY = "io.modelcontextprotocol/protocolVersion"
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
 
 
 @dataclass
@@ -72,7 +83,6 @@ class McpClientRecord:
 
 @dataclass
 class McpTokenRecord:
-    token: str
     client_id: str
     scopes: list[str]
     tenant_id: str
@@ -80,10 +90,24 @@ class McpTokenRecord:
     expires_at: int
 
 
+@dataclass
+class McpHttpResponse:
+    """What goes back over HTTP: a refused scope has a challenge, the rest has a body."""
+
+    status: int
+    www_authenticate: str | None = None
+    body: dict[str, Any] | None = None
+
+
+def _object(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 class McpOAuthService:
     def __init__(self, clock: Callable[[], int] | None = None) -> None:
         self.clock = clock or (lambda: int(__import__("time").time()))
         self.clients: dict[str, McpClientRecord] = {}
+        # Keyed by the SHA-256 of the token: a leaked store holds no usable token.
         self.tokens: dict[str, McpTokenRecord] = {}
 
     def _hash(self, secret: str) -> str:
@@ -120,9 +144,9 @@ class McpOAuthService:
         requested = [s for s in scope.split() if s]
         if not all(s in client.allowed_scopes for s in requested):
             raise ValueError(f"Requested scopes not permitted: {scope}")
-        token = f"mcp_{client_id}_{hashlib.sha256(f'{client_id}:{now}:{scope}:{len(self.tokens)}'.encode()).hexdigest()[:24]}"
-        self.tokens[token] = McpTokenRecord(
-            token,
+        # 32 random bytes. A hash of the client id and the time can be guessed.
+        token = f"mcp_{secrets.token_urlsafe(32)}"
+        self.tokens[self._hash(token)] = McpTokenRecord(
             client_id,
             requested,
             client.tenant_id,
@@ -138,7 +162,7 @@ class McpOAuthService:
         now_seconds: int | None = None,
     ) -> McpTokenRecord | None:
         now = self.clock() if now_seconds is None else now_seconds
-        record = self.tokens.get(token)
+        record = self.tokens.get(self._hash(token))
         if not record or now >= record.expires_at:
             return None
         if required_scope and required_scope not in record.scopes:
@@ -156,9 +180,10 @@ class LoreMcpServer:
         name: str,
         description: str,
         input_schema: dict[str, Any],
-        handler: Callable[[dict[str, Any]], Any],
+        handler: Callable[[dict[str, Any], McpTokenRecord], Any],
         required_scope: str | None = None,
     ) -> None:
+        """The handler gets the token record, which says whose data it may read."""
         self.tools[name] = {
             "name": name,
             "description": description,
@@ -170,99 +195,100 @@ class LoreMcpServer:
     def handle_message(
         self,
         request: dict[str, Any],
-        record: McpTokenRecord | None,
-        protocol_version: str | None = None,
-    ) -> dict[str, Any]:
+        record: McpTokenRecord,
+        header_version: str | None = None,
+    ) -> McpHttpResponse:
         req_id = request.get("id")
         method = request.get("method")
+
+        def ok(**result: Any) -> McpHttpResponse:
+            body = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"resultType": "complete", **result},
+            }
+            return McpHttpResponse(200, body=body)
+
+        def fail(status: int, code: int, message: str, **data: Any) -> McpHttpResponse:
+            error: dict[str, Any] = {"code": code, "message": message}
+            if data:
+                error["data"] = data
+            return McpHttpResponse(
+                status, body={"jsonrpc": "2.0", "id": req_id, "error": error}
+            )
+
         if (
             request.get("jsonrpc") != "2.0"
             or not isinstance(method, str)
             or req_id is None
         ):
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32600, "message": "Invalid Request"},
-            }
-        meta = request.get("_meta") or {}
-        version = str(meta.get(META_KEY) or protocol_version or "")
+            return fail(400, -32600, "Invalid Request")
+        params = _object(request.get("params"))
+        meta = _object(params.get("_meta"))
+        version = meta.get(VERSION_KEY)
+        if not isinstance(version, str) or not isinstance(
+            meta.get(CAPABILITIES_KEY), dict
+        ):
+            return fail(400, -32602, "Invalid params: missing required _meta fields")
+        # A proxy may route on the header, so header and body must say the same.
+        if header_version != version:
+            return fail(
+                400,
+                -32020,
+                f"Header mismatch: MCP-Protocol-Version is '{header_version or ''}', the body says '{version}'",
+            )
         if version != MCP_PROTOCOL_VERSION:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32022, "message": "UnsupportedProtocolVersionError"},
-            }
+            return fail(
+                400,
+                -32022,
+                "Unsupported protocol version",
+                supported=[MCP_PROTOCOL_VERSION],
+                requested=version,
+            )
+
         if method == "server/discover":
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "resultType": "complete",
-                    "supportedVersions": [MCP_PROTOCOL_VERSION],
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "_meta": {
-                        "serverInfo": {"name": "lore-capstone", "version": VERSION}
-                    },
-                },
-            }
+            return ok(
+                supportedVersions=[MCP_PROTOCOL_VERSION],
+                capabilities={"tools": {"listChanged": False}},
+                _meta={SERVER_INFO_KEY: {"name": "lore-capstone", "version": VERSION}},
+                ttlMs=3_600_000,
+                cacheScope="public",
+            )
         if method == "tools/list":
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "tools": [
-                        {
-                            "name": t["name"],
-                            "description": t["description"],
-                            "inputSchema": t["inputSchema"],
-                        }
-                        for t in self.tools.values()
-                    ]
-                },
-            }
+            return ok(
+                tools=[
+                    {
+                        "name": t["name"],
+                        "description": t["description"],
+                        "inputSchema": t["inputSchema"],
+                    }
+                    for t in self.tools.values()
+                ],
+                # Clients may cache the list for five minutes, but not share it between tokens.
+                ttlMs=300_000,
+                cacheScope="private",
+            )
         if method == "tools/call":
-            params = request.get("params") or {}
-            name = str(params.get("name", ""))
+            name = str(params.get("name") or "")
             tool = self.tools.get(name)
             if tool is None:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32602, "message": f"Unknown tool: {name}"},
-                }
-            required = tool.get("requiredScope")
-            if required and (not record or required not in record.scopes):
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32600, "message": "insufficient_scope"},
-                }
+                return fail(200, -32602, f"Unknown tool: {name}")
+            required = tool["requiredScope"]
+            if required and required not in record.scopes:
+                return McpHttpResponse(
+                    403,
+                    www_authenticate=(
+                        f'Bearer error="insufficient_scope", scope="{required}"'
+                    ),
+                )
             try:
-                value = tool["handler"](params.get("arguments") or {})
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(value)}]
-                    },
-                }
+                value = tool["handler"](_object(params.get("arguments")), record)
+                text = json.dumps(value)
+                return ok(content=[{"type": "text", "text": text}], isError=False)
             except Exception as error:  # noqa: BLE001
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [
-                            {"type": "text", "text": f"Tool execution failed: {error}"}
-                        ],
-                        "isError": True,
-                    },
-                }
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32601, "message": f"Method not found: {method}"},
-        }
+                text = f"Tool execution failed: {error}"
+                return ok(content=[{"type": "text", "text": text}], isError=True)
+        return fail(404, -32601, f"Method not found: {method}")
 
 
 def oauth_of(service: LoreService) -> McpOAuthService:
@@ -280,11 +306,19 @@ def create_service(**options: Any) -> LoreService:
     oauth = McpOAuthService(lambda: service.now())
     mcp = LoreMcpServer(oauth)
 
-    def search(args: dict[str, Any]) -> list[dict[str, Any]]:
-        session = service.state["mcpSession"]
-        return retriever_of(service).retrieve(
-            str(args.get("query", "")), session["tenantId"], session["accessGroups"]
+    def search(args: dict[str, Any], record: McpTokenRecord) -> list[dict[str, Any]]:
+        results = retriever_of(service).retrieve(
+            str(args.get("query", "")), record.tenant_id, record.access_groups
         )
+        return [
+            {
+                "docId": r.doc_id,
+                "title": r.title,
+                "snippet": r.snippet,
+                "score": r.score,
+            }
+            for r in results
+        ]
 
     mcp.register_tool(
         "search_docs",
@@ -297,15 +331,28 @@ def create_service(**options: Any) -> LoreService:
         search,
         "tools:read",
     )
+    def draft_ticket(args: dict[str, Any], record: McpTokenRecord) -> dict[str, str]:
+        # The same queue as /agent/turn: /agent/approve decides, not the MCP client.
+        session = UserSession(
+            user_id=f"mcp:{record.client_id}",
+            tenant_id=record.tenant_id,
+            role="mcp-client",
+            access_groups=record.access_groups,
+            scopes=record.scopes,
+            expires_at=record.expires_at,
+        )
+        call = agent_of(service).request_approval("draft_ticket", args, session)
+        return {"status": "paused_for_approval", "callId": call["id"]}
+
     mcp.register_tool(
         "draft_ticket",
-        "Draft a ticket (write scope)",
+        "Ask for a ticket; a person of the tenant has to approve it",
         {
             "type": "object",
-            "properties": {"title": {"type": "string"}},
-            "required": ["title"],
+            "properties": {"title": {"type": "string"}, "body": {"type": "string"}},
+            "required": ["title", "body"],
         },
-        lambda args: f"ticket:{args.get('title', '')}",
+        draft_ticket,
         "tools:execute",
     )
     service.state["oauth"] = oauth
@@ -349,23 +396,14 @@ def create_app(
                     401,
                     headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
                 )
-            name = str((body.get("params") or {}).get("name", ""))
-            tool = mcp_of(svc).tools.get(name)
-            required = tool.get("requiredScope") if tool else None
-            if required and required not in record.scopes:
-                return JSONResponse(
-                    {"error": f"missing scope {required}"},
-                    403,
-                    headers={
-                        "WWW-Authenticate": f'Bearer error="insufficient_scope", scope="{required}"'
-                    },
-                )
-            svc.state["mcpSession"] = {
-                "tenantId": record.tenant_id,
-                "accessGroups": record.access_groups,
-            }
-            return mcp_of(svc).handle_message(
+            reply = mcp_of(svc).handle_message(
                 body, record, request.headers.get("MCP-Protocol-Version")
+            )
+            challenge = reply.www_authenticate
+            return JSONResponse(
+                reply.body or {"error": "insufficient scope"},
+                reply.status,
+                headers={"WWW-Authenticate": challenge} if challenge else None,
             )
 
         if extend:

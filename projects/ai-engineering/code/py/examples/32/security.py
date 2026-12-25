@@ -9,7 +9,6 @@ Demonstrates:
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 
@@ -46,12 +45,10 @@ class RedTeamReport:
 
 
 def spotlight_untrusted_input(raw_input: str) -> str:
-    sanitized = re.sub(
-        r"</untrusted_content>", "[ESCAPED_CLOSE_TAG]", raw_input, flags=re.IGNORECASE
-    )
-    sanitized = re.sub(
-        r"<untrusted_content>", "[ESCAPED_OPEN_TAG]", sanitized, flags=re.IGNORECASE
-    )
+    """Wraps untrusted text in a fence and escapes every < and > in it. A search for the
+    exact closing tag is not enough: "</untrusted_content >" also reads as one.
+    """
+    sanitized = raw_input.replace("<", "&lt;").replace(">", "&gt;")
     return f"<untrusted_content>\n{sanitized}\n</untrusted_content>"
 
 

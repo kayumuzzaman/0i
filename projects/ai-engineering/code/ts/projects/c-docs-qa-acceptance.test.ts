@@ -128,6 +128,21 @@ describe("Project C acceptance", () => {
   it("the solution never puts a denied document in the request", async () => {
     const provider = new RecordedProvider();
     const service = new DocsQaService({ provider });
+    // A platform reader asks a question whose answer is in a security document.
+    const reader = loadUsers().find((u) => u.id === "kestrel-platform-reader");
+    if (!reader) throw new Error("no user named kestrel-platform-reader");
+    const question = loadQuestions().find((q) => q.id === "KES-QUESTION-067");
+    if (!question) throw new Error("no question named KES-QUESTION-067");
+
+    await service.answer(question.text, reader);
+
+    expect(provider.requests).toHaveLength(1);
+    expect(JSON.stringify(provider.requests)).not.toContain("KES-DOC-035");
+  });
+
+  it("the solution asks no model for a reader who may read nothing", async () => {
+    const provider = new RecordedProvider();
+    const service = new DocsQaService({ provider });
     const guest = loadUsers().find((u) => u.id === "kestrel-platform-guest");
     if (!guest) throw new Error("no user named kestrel-platform-guest");
     const question = loadQuestions().find((q) => q.id === "KES-QUESTION-001");
@@ -135,13 +150,9 @@ describe("Project C acceptance", () => {
 
     const result = await service.answer(question.text, guest);
 
+    expect(result.answer).toBe(serviceModule.NO_ANSWER);
     expect(result.citations).toEqual([]);
-    expect(provider.requests.length).toBeGreaterThan(0);
-    for (const request of provider.requests) {
-      const body = JSON.stringify(request.messages);
-      expect(body).not.toContain("KES-DOC-001");
-      expect(body).not.toContain("Relay delivers webhooks");
-    }
+    expect(provider.requests).toHaveLength(0);
   });
 
   it("the solution honours every access-control case", () => {

@@ -17,4 +17,16 @@ describe("Exercise 33.1: PII Masking Filter", () => {
     expect(masked).not.toContain("alice@corp.com");
     expect(masked).not.toContain("555-234-5678");
   });
+
+  it("masks both kinds of GitHub token", () => {
+    const masker = new exMod.PiiMasker();
+    for (const token of [
+      `ghp_${"a1".repeat(18)}`,
+      `github_pat_${"A1".repeat(11)}_${"b2".repeat(29)}`,
+    ]) {
+      expect(masker.mask(`Token ${token} leaked.`)).toBe(
+        "Token <REDACTED_API_KEY> leaked.",
+      );
+    }
+  });
 });

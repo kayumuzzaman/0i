@@ -19,8 +19,13 @@ class TenantQuota:
 
 class LoreOperationsExample:
     def __init__(self) -> None:
+        # Whether a provider runs on our own machines. Its name proves nothing.
+        self.local_flags: dict[str, bool] = {}
         self.quotas: dict[str, TenantQuota] = {}
         self.usage: dict[str, int] = {}
+
+    def register_provider(self, name: str, local: bool) -> None:
+        self.local_flags[name] = local
 
     def configure_tenant(self, q: TenantQuota) -> None:
         self.quotas[q.tenant_id] = q
@@ -42,24 +47,28 @@ class LoreOperationsExample:
         print(f"[Quota] {tenant_id}: used={updated} remaining={remaining} cost=${cost} allowed=true")
         return True
 
-    def check_policy(self, tenant_id: str, provider: str) -> None:
+    def check_policy(self, tenant_id: str, provider: str) -> bool:
         q = self.quotas.get(tenant_id)
         if not q:
-            return
+            return False
 
         if provider not in q.allowed_providers:
             print(f"[Policy] {tenant_id} -> {provider}: approved=false (unlisted provider)")
-            return
+            return False
 
-        if q.require_local and "cloud" in provider:
-            print(f"[Policy] {tenant_id} -> {provider}: approved=false (cloud rejected)")
-            return
+        if q.require_local and not self.local_flags.get(provider):
+            print(f"[Policy] {tenant_id} -> {provider}: approved=false (not a local provider)")
+            return False
 
         print(f"[Policy] {tenant_id} -> {provider}: approved=true")
+        return True
 
 
 def main() -> None:
     ops = LoreOperationsExample()
+    ops.register_provider("ollama_local", True)
+    ops.register_provider("mistral_eu", False)
+    ops.register_provider("public_cloud_us", False)
 
     # 1. Quota & Cost Attribution
     ops.configure_tenant(
@@ -88,34 +97,39 @@ def main() -> None:
 
     ops.check_policy("tenant_eu_gov", "ollama_local")
     ops.check_policy("tenant_eu_gov", "public_cloud_us")
+    ops.check_policy("tenant_finance", "mistral_eu")
 
     # 3. Canary & Circuit Breaker
-    tripped = False
+    errors = 0
+    max_errors = 3
     canary_weight = 20
     primary_model = "llama-3.1-8b"
     canary_model = "llama-3.2-canary"
 
     def route(h: int) -> str:
-        if tripped:
+        if errors >= max_errors:
             return primary_model
         return canary_model if (h % 100) < canary_weight else primary_model
 
     print(f"[Canary Route] hash=15 -> model={route(15)}")
     print(f"[Canary Route] hash=60 -> model={route(60)}")
 
-    print("[Circuit Breaker] Error 1 recorded. Tripped: false")
-    print("[Circuit Breaker] Error 2 recorded. Tripped: false")
-    tripped = True
-    print(f"[Circuit Breaker] Error 3 recorded. Tripped: true (rolled back to {primary_model})")
+    while errors < max_errors:
+        errors += 1
+        tripped = errors >= max_errors
+        rollback = f" (rolled back to {primary_model})" if tripped else ""
+        print(f"[Circuit Breaker] Error {errors} recorded. Tripped: {str(tripped).lower()}{rollback}")
 
     print(f"[Canary Route] hash=15 -> model={route(15)}")
 
     # 4. Model Migration Eval Gate
     baseline_avg = 0.83
     candidate_avg = 0.89
+    min_delta = 0.05
     delta = candidate_avg - baseline_avg
     print(
-        f"[Migration Gate] baseline={baseline_avg:.4f} candidate={candidate_avg:.4f} delta=+{delta:.4f} approved=true"
+        f"[Migration Gate] baseline={baseline_avg:.4f} candidate={candidate_avg:.4f} "
+        f"delta={delta:+.4f} approved={str(delta >= min_delta).lower()}"
     )
 
 

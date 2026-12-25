@@ -42,7 +42,7 @@ export class AgentSecurityPipeline {
    * Checkpoint 1: Spotlighting Context Sanitizer.
    */
   spotlight(rawInput: string): string {
-    // TODO: Enclose input in XML tags and escape boundary tokens
+    // TODO: Enclose input in <untrusted_content> tags and escape every < and > in it
     return rawInput;
   }
 

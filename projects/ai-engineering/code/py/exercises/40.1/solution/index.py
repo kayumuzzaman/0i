@@ -1,22 +1,27 @@
 """Exercise 40.1 Solution: OAuth Scoped Token Exchange & Validation."""
 
 import hashlib
+import secrets
 import time
 from typing import Any
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 class OAuthTokenExchange:
     def __init__(self) -> None:
         self._clients: dict[str, dict[str, Any]] = {}
+        # Keyed by the SHA-256 of the token: a leaked store holds no usable token.
         self._tokens: dict[str, dict[str, Any]] = {}
 
     def register_client(
         self, client_id: str, client_secret: str, allowed_scopes: list[str]
     ) -> None:
-        sec_hash = hashlib.sha256(client_secret.encode("utf-8")).hexdigest()
         self._clients[client_id] = {
             "clientId": client_id,
-            "secretHash": sec_hash,
+            "secretHash": _sha256(client_secret),
             "allowedScopes": set(allowed_scopes),
         }
 
@@ -35,20 +40,16 @@ class OAuthTokenExchange:
         if not client:
             raise KeyError("Client not found")
 
-        sec_hash = hashlib.sha256(client_secret.encode("utf-8")).hexdigest()
-        if sec_hash != client["secretHash"]:
+        if _sha256(client_secret) != client["secretHash"]:
             raise ValueError("Invalid client secret")
 
         req_scopes = requested_scope.split()
         if not all(s in client["allowedScopes"] for s in req_scopes):
             raise PermissionError("Forbidden: requested scope exceeds allowed scopes")
 
-        h = hashlib.sha256(
-            f"{client_id}:{now_seconds}:{requested_scope}".encode()
-        ).hexdigest()[:16]
-        token = f"mcp_oauth_{client_id}_{h}"
-
-        self._tokens[token] = {
+        # 32 random bytes. A hash of the client id and the time can be guessed.
+        token = f"mcp_oauth_{secrets.token_urlsafe(32)}"
+        self._tokens[_sha256(token)] = {
             "clientId": client_id,
             "scopes": set(req_scopes),
             "expiresAt": now_seconds + ttl_seconds,
@@ -68,7 +69,7 @@ class OAuthTokenExchange:
         if now_seconds is None:
             now_seconds = int(time.time())
 
-        record = self._tokens.get(token)
+        record = self._tokens.get(_sha256(token))
         if not record:
             return {"valid": False, "error": "Invalid token"}
         if now_seconds >= record["expiresAt"]:

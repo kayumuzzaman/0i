@@ -48,6 +48,7 @@ from shared.graph import (
     last_value,
     thread_config,
 )
+from shared.retrieval import RetrievalUser
 
 
 class ResearchState(TypedDict, total=False):
@@ -66,6 +67,8 @@ class DeepResearchAgent:
 
     def __init__(
         self,
+        # Who asks. The tools show this reader only the documents that they may read.
+        reader: RetrievalUser,
         provider: ResearchProvider | None = None,
         tool_registry: ToolRegistry | None = None,
         max_iterations: int = 3,
@@ -73,7 +76,7 @@ class DeepResearchAgent:
         on_step: Callable[[StepEvent], None] | None = None,
     ) -> None:
         self.provider: ResearchProvider = provider or RecordedResearchProvider()
-        self.tools: ToolRegistry = tool_registry or create_research_tool_registry()
+        self.tools: ToolRegistry = tool_registry or create_research_tool_registry(reader)
         self.max_iterations = max_iterations
         self.search_limit = search_limit
         self.on_step = on_step

@@ -121,6 +121,8 @@ class VoiceAssistantService:
         secret: str | None = None,
         **_kwargs: Any,
     ) -> None:
+        # TODO: keep the secret. Without one, make a random secret: a fixed default is a
+        # secret that everybody knows.
         self.playback_active = False
         self.state = "idle"
 
@@ -136,6 +138,7 @@ class VoiceAssistantService:
     processPipelineTurn = process_pipeline_turn
 
     def handle_realtime_event(self, event: dict[str, Any]) -> RealtimeEventResult:
+        # TODO: barge-in and interrupt state machine. An audio_chunk never stops playback.
         raise NotImplementedError
 
     handleRealtimeEvent = handle_realtime_event
@@ -155,6 +158,7 @@ class VoiceAssistantService:
     def validate_ephemeral_token(
         self, token: str, now_seconds: float | None = None
     ) -> TokenValidationResult:
+        # TODO: verify signature and expiry before accepting claims. Accept each jti once.
         raise NotImplementedError
 
     validateEphemeralToken = validate_ephemeral_token

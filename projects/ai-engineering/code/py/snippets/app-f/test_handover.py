@@ -32,12 +32,16 @@ def test_frustration_precedes_confidence():
     }
 
 
-def test_two_recent_low_confidence_turns():
-    history: list[Turn] = [turn("maybe", 0.4), turn("not sure", 0.5)]
-    assert handover(history, turn("thanks", 0.9)) == {
+def test_two_low_confidence_turns_in_a_row_the_current_one_included():
+    assert handover([turn("maybe", 0.4)], turn("not sure", 0.5)) == {
         "escalate": True,
         "reason": "low_confidence",
     }
+    # A sure answer now ends the row.
+    history: list[Turn] = [turn("maybe", 0.4), turn("not sure", 0.5)]
+    assert handover(history, turn("thanks", 0.9)) == {"escalate": False}
+    # One low turn is not two.
+    assert handover([], turn("maybe", 0.4)) == {"escalate": False}
 
 
 def test_stays_with_the_agent_otherwise():

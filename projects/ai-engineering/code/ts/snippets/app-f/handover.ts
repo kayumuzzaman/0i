@@ -18,7 +18,8 @@ function handover(history: Turn[], current: Turn, threshold = 0.65): Decision {
     return { escalate: true, reason: "user_requested" };
   }
   if (current.frustrated) return { escalate: true, reason: "frustration" };
-  const recent = history.slice(-2);
+  // The current turn counts too: otherwise the handover comes one turn late.
+  const recent = [...history, current].slice(-2);
   if (
     recent.length === 2 &&
     recent.every((turn) => turn.confidence < threshold)

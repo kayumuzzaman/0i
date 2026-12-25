@@ -6,14 +6,15 @@
  * policy, guardrails, scoped cache, canary routing and GenAI spans, plus a recorded
  * eval gate, a feedback loop, shadow mode and flags.
  */
+import { createHash } from "node:crypto";
 import { accuracy } from "../../../shared/metrics/index.ts";
 import {
   type ChatEvent,
   ChatService,
+  RequestError,
 } from "../../a-chatbot/solution/chatbot.ts";
 import {
   PROVIDERS,
-  type ProviderEntry,
   recordedConnections,
 } from "../../a-chatbot/solution/registry.ts";
 
@@ -30,6 +31,10 @@ export interface ChatRequest {
   provider: string;
   model: string;
   userId?: string;
+  /** Continues this user's conversation. Without it (or a userId) a request stands alone. */
+  conversationId?: string;
+  /** The reader's groups: a cached answer is only for readers with the same ones. */
+  accessGroups?: string[];
   simulatedConfidence?: number;
   providerRetainsData?: boolean;
 }
@@ -74,15 +79,41 @@ export interface ShadowComparison {
   sameText: boolean;
 }
 
+const offers = (provider: string, model: string): boolean =>
+  PROVIDERS.some((e) => e.id === provider && e.models.includes(model));
+
+/** An experiment with a model that no provider offers would test the stable model again. */
+function requireKnownModel(model: string): void {
+  if (!PROVIDERS.some((e) => e.models.includes(model)))
+    throw new Error(`Unknown model: no provider offers '${model}'.`);
+}
+
+// Chapter 36's phrases for a person. A bare "operator" or "agent" is an ordinary word in
+// an engineering chatbot ("a Kubernetes operator"), so "need an operator" is left out too.
+const PERSON = String.raw`(?:(?:a|an|the|your) )?(?:(?:real|live|actual|human) )?(?:human|person|agent|representative|operator|someone|somebody)\b`;
+const HUMAN_REQUEST = [
+  String.raw`\b(?:talk|speak|chat)(?:ing)? (?:to|with) ${PERSON}`,
+  String.raw`\b(?:transfer|connect|escalate|put) me (?:to|with|through to) ${PERSON}`,
+  String.raw`\bget me (?:a|an) (?:(?:real|live|actual) )?(?:human|person|agent|representative|operator)\b`,
+  String.raw`\b(?:want|need) (?:a |an )?(?:(?:real|live|actual) )?(?:human|person|representative)\b`,
+  String.raw`\b(?:real|live|actual) (?:person|human)\b|\b(?:human|live) agent\b`,
+  String.raw`^\W*(?:human|agent|representative|operator)(?:,? please)?\W*$`,
+].map((pattern) => new RegExp(pattern, "i"));
+
 export class ProductionChatbotService {
   private readonly tenantPolicies = new Map<string, TenantPolicy>();
   private readonly tenantUsage = new Map<string, number>();
-  private readonly responseCache = new Map<string, string>();
+  private readonly responseCache = new Map<
+    string,
+    { text: string; model: string }
+  >();
   private readonly traces: TraceSpan[] = [];
-  private readonly connections = recordedConnections();
-  private readonly upstream = new ChatService({
-    connections: this.connections,
-  });
+  /**
+   * One Project A service per tenant, user and conversation. A ChatService resends its
+   * whole history, so a shared one would send one tenant's messages with another's.
+   * In production, keep them in a session store with an expiry.
+   */
+  private readonly conversations = new Map<string, ChatService>();
   private readonly evalCases: EvalCase[] = [];
   private readonly feedback: Array<{
     tenantId: string;
@@ -100,6 +131,9 @@ export class ProductionChatbotService {
   private shadow: { enabled: boolean; model: string } | null = null;
   private isReady = true;
   private sequence = 0;
+
+  /** The tests pass connections that fail; the default replays the recordings. */
+  constructor(private readonly connections = recordedConnections()) {}
 
   setTenantPolicy(policy: TenantPolicy): void {
     this.tenantPolicies.set(policy.tenantId, policy);
@@ -122,6 +156,7 @@ export class ProductionChatbotService {
   }
 
   configureCanary(canaryModel: string, splitPercentage: number): void {
+    requireKnownModel(canaryModel);
     this.canaryModel = canaryModel;
     this.canarySplitPercentage = splitPercentage;
     this.canaryErrorCount = 0;
@@ -209,6 +244,7 @@ export class ProductionChatbotService {
   }
 
   configureShadow(enabled: boolean, model: string): void {
+    requireKnownModel(model);
     this.shadow = { enabled, model };
   }
 
@@ -227,7 +263,7 @@ export class ProductionChatbotService {
   private redactPii(text: string): string {
     return text
       .replace(
-        /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b/g,
+        /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b/g,
         "<REDACTED_API_KEY>",
       )
       .replace(
@@ -245,8 +281,37 @@ export class ProductionChatbotService {
     ].some((pattern) => pattern.test(text));
   }
 
+  private conversation(req: ChatRequest): ChatService {
+    const fresh = new ChatService({ connections: this.connections });
+    if (!req.userId || !req.conversationId) return fresh;
+    const key = JSON.stringify([req.tenantId, req.userId, req.conversationId]);
+    const known = this.conversations.get(key) ?? fresh;
+    this.conversations.set(key, known);
+    return known;
+  }
+
+  /**
+   * The original text, not the redacted one, which would merge "tickets of alice@…" with
+   * "tickets of bob@…". The hash keeps that text out of the cache keys.
+   */
+  private cacheKey(req: ChatRequest): string {
+    const groups = [...new Set(req.accessGroups ?? [])].sort();
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          req.tenantId,
+          groups,
+          req.provider,
+          req.model,
+          req.userMessage,
+        ]),
+      )
+      .digest("hex");
+  }
+
   /** One real Project A turn: recorded transport, real deltas and real usage. */
   private async callUpstream(
+    conversation: ChatService,
     message: string,
     provider: string,
     model: string,
@@ -256,16 +321,9 @@ export class ProductionChatbotService {
     outputTokens: number;
     model: string;
   }> {
-    const entry: ProviderEntry | undefined = PROVIDERS.find(
-      (e) => e.id === provider,
-    );
-    if (!entry) throw new Error(`no such provider: ${provider}`);
-    this.upstream.select({
-      provider: entry.id,
-      model: entry.models.includes(model) ? model : entry.models[0],
-    });
+    conversation.select({ provider, model }); // refuses an unknown provider or model
     const events: ChatEvent[] = [];
-    for await (const event of this.upstream.chat({ message }))
+    for await (const event of conversation.chat({ message }))
       events.push(event);
     const error = events.find((e) => e.event === "error");
     if (error && error.event === "error") throw new Error(error.data.message);
@@ -286,220 +344,200 @@ export class ProductionChatbotService {
     };
   }
 
-  private semconv(model: string, input: number, output: number) {
+  private semconv(provider: string, span: TraceSpan): TraceSpan["attributes"] {
     return {
       "gen_ai.operation.name": "chat",
-      "gen_ai.provider.name": this.upstream.providers().provider,
-      "gen_ai.request.model": model,
-      "gen_ai.response.model": model,
-      "gen_ai.usage.input_tokens": input,
-      "gen_ai.usage.output_tokens": output,
-    } as Record<string, string | number | boolean>;
+      "gen_ai.provider.name": provider,
+      "gen_ai.request.model": span.model,
+      "gen_ai.response.model": span.model,
+      "gen_ai.usage.input_tokens": span.promptTokens,
+      "gen_ai.usage.output_tokens": span.completionTokens,
+    };
   }
 
-  private block(
-    traceId: string,
-    spanId: string,
-    tenant: string,
-    model: string,
-    message: string,
-  ): void {
-    this.traces.push({
-      traceId,
-      spanId,
+  private blocked(span: TraceSpan, message: string): Error {
+    span.status = "BLOCKED";
+    return new Error(message);
+  }
+
+  private respond(span: TraceSpan, reply: string): ChatResponse {
+    return {
+      reply,
+      cached: span.cached,
+      modelUsed: span.model,
+      promptTokens: span.promptTokens,
+      completionTokens: span.completionTokens,
+      traceId: span.traceId,
+    };
+  }
+
+  /** Every request leaves exactly one span, also when it is blocked or fails. */
+  async chat(req: ChatRequest): Promise<ChatResponse> {
+    const sequence = ++this.sequence;
+    const span: TraceSpan = {
+      traceId: `tr_${sequence}`,
+      spanId: `sp_${sequence}`,
       parentSpanId: null,
       startTimeMs: Date.now(),
-      tenantId: tenant,
-      model,
+      tenantId: req.tenantId,
+      model: req.model,
       promptTokens: 0,
       completionTokens: 0,
       durationMs: 0,
-      status: "BLOCKED",
-      cached: false,
-      attributes: this.semconv(model, 0, 0),
-    });
-    throw new Error(message);
-  }
-
-  async chat(req: ChatRequest): Promise<ChatResponse> {
-    const sequence = ++this.sequence;
-    const traceId = `tr_${sequence}`;
-    const spanId = `sp_${sequence}`;
-    const started = Date.now();
-    const policy = this.tenantPolicies.get(req.tenantId);
-    if (!policy)
-      this.block(
-        traceId,
-        spanId,
-        req.tenantId,
-        req.model,
-        `Unauthorized tenant: '${req.tenantId}' has no configured policy.`,
-      );
-    const activePolicy = policy as TenantPolicy;
-    if (!activePolicy.allowedProviders.includes(req.provider)) {
-      this.block(
-        traceId,
-        spanId,
-        req.tenantId,
-        req.model,
-        `Provider '${req.provider}' violates tenant '${req.tenantId}' data locality policy. Allowed: ${activePolicy.allowedProviders.join(", ")}`,
-      );
-    }
-    if (!activePolicy.allowRetention && req.providerRetainsData) {
-      this.block(
-        traceId,
-        spanId,
-        req.tenantId,
-        req.model,
-        `Provider '${req.provider}' retains data, which tenant '${req.tenantId}' policy forbids.`,
-      );
-    }
-
-    const used = this.tenantUsage.get(req.tenantId) ?? 0;
-    const estimated = Math.max(10, Math.floor(req.userMessage.length / 4));
-    if (used + estimated > activePolicy.monthlyTokenQuota) {
-      this.block(
-        traceId,
-        spanId,
-        req.tenantId,
-        req.model,
-        `Monthly token quota exceeded for tenant '${req.tenantId}' (${used}/${activePolicy.monthlyTokenQuota}).`,
-      );
-    }
-    if (this.checkPromptInjection(req.userMessage)) {
-      this.block(
-        traceId,
-        spanId,
-        req.tenantId,
-        req.model,
-        "Security violation: Prompt injection attempt detected.",
-      );
-    }
-    const sanitized = this.redactPii(req.userMessage);
-    const cacheKey = `${req.tenantId}:${sanitized}`;
-    const cached = this.responseCache.get(cacheKey);
-    if (cached) {
-      this.traces.push({
-        traceId,
-        spanId,
-        parentSpanId: null,
-        startTimeMs: started,
-        tenantId: req.tenantId,
-        model: req.model,
-        promptTokens: 0,
-        completionTokens: 0,
-        durationMs: Date.now() - started,
-        status: "OK",
-        cached: true,
-        attributes: this.semconv(req.model, 0, 0),
-      });
-      return {
-        reply: cached,
-        cached: true,
-        modelUsed: req.model,
-        promptTokens: 0,
-        completionTokens: 0,
-        traceId,
-      };
-    }
-
-    const explicitHuman =
-      /\b(human|operator|representative|agent|talk to someone)\b/i.test(
-        req.userMessage,
-      );
-    const confidence = req.simulatedConfidence ?? 0.92;
-    if (explicitHuman || confidence < 0.7) {
-      const reason = explicitHuman ? "EXPLICIT_USER_REQUEST" : "LOW_CONFIDENCE";
-      const reply =
-        "Your inquiry has been escalated to an on-call human operator.";
-      this.traces.push({
-        traceId,
-        spanId,
-        parentSpanId: null,
-        startTimeMs: started,
-        tenantId: req.tenantId,
-        model: req.model,
-        promptTokens: 50,
-        completionTokens: 15,
-        durationMs: Date.now() - started,
-        status: "OK",
-        cached: false,
-        attributes: this.semconv(req.model, 50, 15),
-      });
-      return {
-        reply,
-        cached: false,
-        modelUsed: req.model,
-        promptTokens: 50,
-        completionTokens: 15,
-        handoffTriggered: true,
-        handoffReason: reason,
-        traceId,
-      };
-    }
-
-    let selectedModel = req.model;
-    if (
-      this.canaryModel &&
-      !this.circuitBreakerTripped &&
-      this.canarySplitPercentage > 0
-    ) {
-      let hash = 2166136261;
-      for (const char of `${req.tenantId}:${req.userId ?? "anon"}:${sanitized}`) {
-        hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
-      }
-      if ((hash >>> 0) % 100 < this.canarySplitPercentage)
-        selectedModel = this.canaryModel;
-    }
-
-    const completion = await this.callUpstream(
-      sanitized,
-      req.provider,
-      selectedModel,
-    );
-    if (this.shadow?.enabled && this.flag("shadow")) {
-      const shadow = await this.callUpstream(
-        sanitized,
-        req.provider,
-        this.shadow.model,
-      );
-      this.shadowComparisons.push({
-        traceId,
-        primaryTokens: completion.outputTokens,
-        shadowTokens: shadow.outputTokens,
-        sameText: shadow.text === completion.text,
-      });
-    }
-    this.tenantUsage.set(
-      req.tenantId,
-      used + completion.inputTokens + completion.outputTokens,
-    );
-    this.responseCache.set(cacheKey, completion.text);
-    this.traces.push({
-      traceId,
-      spanId,
-      parentSpanId: null,
-      startTimeMs: started,
-      tenantId: req.tenantId,
-      model: completion.model,
-      promptTokens: completion.inputTokens,
-      completionTokens: completion.outputTokens,
-      durationMs: Date.now() - started,
       status: "OK",
       cached: false,
-      attributes: this.semconv(
-        completion.model,
-        completion.inputTokens,
-        completion.outputTokens,
-      ),
-    });
-    return {
-      reply: completion.text,
-      cached: false,
-      modelUsed: completion.model,
-      promptTokens: completion.inputTokens,
-      completionTokens: completion.outputTokens,
-      traceId,
+      attributes: {},
     };
+    try {
+      return await this.answer(req, span);
+    } catch (error) {
+      if (span.status !== "BLOCKED") span.status = "ERROR";
+      throw error;
+    } finally {
+      span.durationMs = Date.now() - span.startTimeMs;
+      span.attributes = this.semconv(req.provider, span);
+      this.traces.push(span);
+    }
+  }
+
+  private async answer(
+    req: ChatRequest,
+    span: TraceSpan,
+  ): Promise<ChatResponse> {
+    const policy = this.tenantPolicies.get(req.tenantId);
+    if (!policy)
+      throw this.blocked(
+        span,
+        `Unauthorized tenant: '${req.tenantId}' has no configured policy.`,
+      );
+    if (!policy.allowedProviders.includes(req.provider))
+      throw this.blocked(
+        span,
+        `Provider '${req.provider}' violates tenant '${req.tenantId}' data locality policy. Allowed: ${policy.allowedProviders.join(", ")}`,
+      );
+    if (!policy.allowRetention && req.providerRetainsData)
+      throw this.blocked(
+        span,
+        `Provider '${req.provider}' retains data, which tenant '${req.tenantId}' policy forbids.`,
+      );
+    const used = this.getTenantUsage(req.tenantId);
+    const estimated = Math.max(10, Math.floor(req.userMessage.length / 4));
+    if (used + estimated > policy.monthlyTokenQuota)
+      throw this.blocked(
+        span,
+        `Monthly token quota exceeded for tenant '${req.tenantId}' (${used}/${policy.monthlyTokenQuota}).`,
+      );
+    if (this.checkPromptInjection(req.userMessage))
+      throw this.blocked(
+        span,
+        "Security violation: Prompt injection attempt detected.",
+      );
+
+    const sanitized = this.redactPii(req.userMessage);
+    const conversation = this.conversation(req);
+    const history = conversation.history();
+    // Only a first question is cached: a follow-up means something else in each conversation.
+    const cacheKey = history.length === 0 ? this.cacheKey(req) : null;
+    const hit = cacheKey ? this.responseCache.get(cacheKey) : undefined;
+    if (hit) {
+      conversation.replaceHistory([
+        { role: "user", content: sanitized },
+        { role: "assistant", content: hit.text },
+      ]);
+      span.cached = true;
+      span.model = hit.model;
+      return this.respond(span, hit.text);
+    }
+
+    const explicitHuman = HUMAN_REQUEST.some((p) => p.test(req.userMessage));
+    if (explicitHuman || (req.simulatedConfidence ?? 0.92) < 0.7) {
+      span.promptTokens = 50; // placeholders: no model was called
+      span.completionTokens = 15;
+      return {
+        ...this.respond(
+          span,
+          "Your inquiry has been escalated to an on-call human operator.",
+        ),
+        handoffTriggered: true,
+        handoffReason: explicitHuman
+          ? "EXPLICIT_USER_REQUEST"
+          : "LOW_CONFIDENCE",
+      };
+    }
+
+    const canary = this.routeToCanary(req, sanitized);
+    if (canary) span.model = canary;
+    let completion: Awaited<ReturnType<typeof this.callUpstream>>;
+    try {
+      completion = await this.callUpstream(
+        conversation,
+        sanitized,
+        req.provider,
+        span.model,
+      );
+    } catch (error) {
+      // A request that Project A refuses (too long, say) is not the canary's fault.
+      if (canary && !(error instanceof RequestError))
+        this.recordCanaryOutcome(false);
+      throw error;
+    }
+    if (canary) this.recordCanaryOutcome(true);
+
+    if (
+      this.shadow?.enabled &&
+      this.flag("shadow") &&
+      offers(req.provider, this.shadow.model)
+    ) {
+      // The shadow answers a copy of the conversation, so its reply never joins the real one.
+      const copy = new ChatService({ connections: this.connections });
+      copy.replaceHistory(history);
+      try {
+        const shadow = await this.callUpstream(
+          copy,
+          sanitized,
+          req.provider,
+          this.shadow.model,
+        );
+        this.shadowComparisons.push({
+          traceId: span.traceId,
+          primaryTokens: completion.outputTokens,
+          shadowTokens: shadow.outputTokens,
+          sameText: shadow.text === completion.text,
+        });
+      } catch {
+        // The user has a good answer already: a failing shadow must not take it away.
+      }
+    }
+    span.model = completion.model;
+    span.promptTokens = completion.inputTokens;
+    span.completionTokens = completion.outputTokens;
+    this.tenantUsage.set(
+      req.tenantId,
+      this.getTenantUsage(req.tenantId) +
+        completion.inputTokens +
+        completion.outputTokens,
+    );
+    if (cacheKey)
+      this.responseCache.set(cacheKey, {
+        text: completion.text,
+        model: completion.model,
+      });
+    return this.respond(span, completion.text);
+  }
+
+  /** The canary model for this request, or null. A hash, so a repeat is routed the same way. */
+  private routeToCanary(req: ChatRequest, sanitized: string): string | null {
+    if (
+      !this.canaryModel ||
+      this.circuitBreakerTripped ||
+      !offers(req.provider, this.canaryModel)
+    )
+      return null;
+    let hash = 2166136261;
+    for (const char of `${req.tenantId}:${req.userId ?? "anon"}:${sanitized}`)
+      hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+    return (hash >>> 0) % 100 < this.canarySplitPercentage
+      ? this.canaryModel
+      : null;
   }
 }

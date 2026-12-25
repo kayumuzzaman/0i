@@ -65,7 +65,7 @@ SOURCES: list[dict[str, object]] = [
 
 # region pack
 # The system section is 31 tokens, so a budget of 60 leaves room for the
-# question (8 tokens) and one source.
+# question (8 tokens) and two sources.
 for budget in (100, 60, 45):
     result = packContext(SOURCES, budget)
     print(f"budget {budget}: {result['tokens']} tokens used")

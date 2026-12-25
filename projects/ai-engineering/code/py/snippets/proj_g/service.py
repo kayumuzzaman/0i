@@ -7,7 +7,7 @@ the code shown in projects/g-distil-and-serve.html.
 
 import math
 from collections.abc import Sequence
-from typing import TypedDict
+from typing import Any, TypedDict
 
 
 class DistillationLossResult(TypedDict):
@@ -57,10 +57,25 @@ def encode_prompt(prompt: str | Sequence[int], vocab_size: int) -> list[int]:
     return list(prompt)
 
 
+class ServiceSupport:
+    def __init__(self) -> None:
+        self.waiting_queue: list[dict[str, Any]] = []
+        self.running_queue: list[ActiveRequest] = []
+        self.completed_requests: list[ActiveRequest] = []
+        self.vocab_size = 100
+
+    def predict_next_token(self, tokens: list[int]) -> int:
+        return 0
+
+    def format_completed(self, req: ActiveRequest) -> ActiveRequest:
+        return req
+
+
 # region service
 # code/py/snippets/proj_g/service.py
-class DistilAndServeService:
+class DistilAndServeService(ServiceSupport):
     def __init__(self, total_blocks: int = 16, block_size: int = 4) -> None:
+        super().__init__()
         self.block_manager = BlockManager(total_blocks, block_size)
 
     def compute_distillation_loss(
@@ -78,6 +93,7 @@ class DistilAndServeService:
         return {"loss": loss, "task_loss": task_loss, "kl_loss": kl_loss, "scaled_kl_loss": scaled_kl}
 
     def step(self) -> bool:
+        # 1. Admission: check waiting queue & block capacity
         while self.waiting_queue:
             next_req = self.waiting_queue[0]
             tokens = encode_prompt(next_req["prompt"], self.vocab_size)
@@ -86,12 +102,16 @@ class DistilAndServeService:
                 self.block_manager.allocate_for_request(next_req["id"], len(tokens))
                 self.running_queue.append(ActiveRequest(next_req["id"], tokens, next_req["max_tokens"]))
             else:
-                break
+                break  # Await block release from active requests
+        # 2. Decode iteration across all admitted requests
         for req in self.running_queue:
+            # The full solution preempts a request here when no block is free.
             self.block_manager.append_token(req.id, len(req.prompt_tokens) + len(req.generated_tokens) + 1)
             req.generated_tokens.append(self.predict_next_token(req.prompt_tokens + req.generated_tokens))
             if len(req.generated_tokens) >= req.max_tokens:
                 self.block_manager.free_request(req.id)
                 self.completed_requests.append(self.format_completed(req))
+        # 3. Finished requests leave the batch, so their places are free in the next step
+        self.running_queue = [r for r in self.running_queue if len(r.generated_tokens) < r.max_tokens]
         return bool(self.running_queue or self.waiting_queue)
 # endregion service

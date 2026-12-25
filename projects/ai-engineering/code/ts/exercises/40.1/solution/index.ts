@@ -1,7 +1,10 @@
 /**
  * Exercise 40.1 Solution: OAuth Scoped Token Exchange & Validation
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+
+const sha256 = (text: string): string =>
+  createHash("sha256").update(text).digest("hex");
 
 export interface ClientProfile {
   clientId: string;
@@ -11,6 +14,7 @@ export interface ClientProfile {
 
 export class OAuthTokenExchange {
   private clients = new Map<string, ClientProfile>();
+  /** Keyed by the SHA-256 of the token: a leaked store holds no usable token. */
   private tokens = new Map<
     string,
     { clientId: string; scopes: string[]; expiresAt: number }
@@ -21,8 +25,11 @@ export class OAuthTokenExchange {
     clientSecret: string,
     allowedScopes: string[],
   ): void {
-    const secretHash = createHash("sha256").update(clientSecret).digest("hex");
-    this.clients.set(clientId, { clientId, secretHash, allowedScopes });
+    this.clients.set(clientId, {
+      clientId,
+      secretHash: sha256(clientSecret),
+      allowedScopes,
+    });
   }
 
   exchangeToken(
@@ -35,20 +42,17 @@ export class OAuthTokenExchange {
     const client = this.clients.get(clientId);
     if (!client) throw new Error("Client not found");
 
-    const hash = createHash("sha256").update(clientSecret).digest("hex");
-    if (hash !== client.secretHash) throw new Error("Invalid client secret");
+    if (sha256(clientSecret) !== client.secretHash)
+      throw new Error("Invalid client secret");
 
     const scopes = requestedScope.split(" ").filter(Boolean);
     if (!scopes.every((s) => client.allowedScopes.includes(s))) {
       throw new Error(`Forbidden: requested scope exceeds allowed scopes`);
     }
 
-    const token = `mcp_oauth_${clientId}_${createHash("sha256")
-      .update(`${clientId}:${nowSeconds}:${requestedScope}`)
-      .digest("hex")
-      .slice(0, 16)}`;
-
-    this.tokens.set(token, {
+    // 32 random bytes. A hash of the client id and the time can be guessed.
+    const token = `mcp_oauth_${randomBytes(32).toString("base64url")}`;
+    this.tokens.set(sha256(token), {
       clientId,
       scopes,
       expiresAt: nowSeconds + ttlSeconds,
@@ -62,7 +66,7 @@ export class OAuthTokenExchange {
     requiredScope: string,
     nowSeconds = Math.floor(Date.now() / 1000),
   ): { valid: boolean; clientId?: string; error?: string } {
-    const record = this.tokens.get(token);
+    const record = this.tokens.get(sha256(token));
     if (!record) return { valid: false, error: "Invalid token" };
     if (nowSeconds >= record.expiresAt)
       return { valid: false, error: "Token expired" };

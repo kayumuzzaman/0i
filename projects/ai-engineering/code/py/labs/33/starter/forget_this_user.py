@@ -18,6 +18,8 @@ class PiiScanResult:
 @dataclass
 class FairnessReport:
     ratio: float
+    # Pairs in which the decision changed with the demographic marker.
+    flipped_pairs: int
     fair: bool
 
 
@@ -76,7 +78,8 @@ class ForgetThisUserPipeline:
         pass
 
     def redact(self, text: str) -> PiiScanResult:
-        # TODO: detect and redact API keys, SSNs and emails.
+        # TODO: detect and redact API keys (sk-..., and GitHub's ghp_... and
+        # github_pat_...), SSNs and emails.
         return PiiScanResult(sanitized="", pii_types=[])
 
     def audit_fairness(
@@ -85,8 +88,9 @@ class ForgetThisUserPipeline:
         counterfactual_inputs: list[str],
         classifier: Callable[[str], bool],
     ) -> FairnessReport:
-        # TODO: compare paired outcomes and compute the four-fifths ratio.
-        return FairnessReport(ratio=0.0, fair=False)
+        # TODO: count the pairs whose decision changed and compute the four-fifths ratio.
+        # The audit is fair only if no pair flipped and the ratio is at least 0.8.
+        return FairnessReport(ratio=0.0, flipped_pairs=0, fair=False)
 
     def forget_user(self, user_id: str) -> DeletionAuditResult:
         # TODO: append a tombstone to each store before deleting, re-read to

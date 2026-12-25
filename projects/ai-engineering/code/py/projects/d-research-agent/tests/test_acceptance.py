@@ -26,6 +26,12 @@ RECORDED_TOPICS = provider_module.RECORDED_TOPICS
 create_research_tool_registry = tools_module.create_research_tool_registry
 create_corpus_search_tool = tools_module.create_corpus_search_tool
 
+# An operator of the platform tenant: the recorded reports cite documents of two groups.
+READER = {
+    "tenantId": "kestrel-platform",
+    "accessGroups": ["engineering", "support", "security", "finance"],
+}
+
 
 @pytest.fixture(autouse=True)
 def offline_tripwire():
@@ -44,7 +50,7 @@ def test_research_agent_executes_plan_search_reflect_synthesize():
     def _on_step(e: dict[str, Any]) -> None:
         steps_seen.append(str(e.get("step", "")))
 
-    agent = DeepResearchAgent(on_step=_on_step)
+    agent = DeepResearchAgent(READER, on_step=_on_step)
 
     question = (
         "Analyze the Kestrel platform incident response procedures and webhook"
@@ -66,7 +72,7 @@ def test_research_agent_executes_plan_search_reflect_synthesize():
 
 def test_breaks_down_complex_question_into_subqueries():
     """Planning step breaks down research question into subqueries."""
-    agent = DeepResearchAgent()
+    agent = DeepResearchAgent(READER)
     question = (
         "Analyze the Kestrel platform incident response procedures and webhook"
         " reliability architecture"
@@ -81,7 +87,7 @@ def test_breaks_down_complex_question_into_subqueries():
 
 def test_invokes_tools_via_tool_registry():
     """Tools execute safely through ToolRegistry with parameter validation."""
-    registry = create_research_tool_registry()
+    registry = create_research_tool_registry(READER)
     assert registry.has("corpus_search")
     assert registry.has("hosted_search")
     assert registry.has("fetch_document")
@@ -103,7 +109,7 @@ def test_invokes_tools_via_tool_registry():
 
 def test_searches_cached_corpus_with_shared_retrieval():
     """Corpus search retrieves relevant Kestrel documents."""
-    tool = create_corpus_search_tool()
+    tool = create_corpus_search_tool(READER)
     hits = tool["execute"](query="Relay webhook delivery contract", limit=3)
 
     assert len(hits) > 0
@@ -114,9 +120,56 @@ def test_searches_cached_corpus_with_shared_retrieval():
     assert hits[0]["source"] == "corpus"
 
 
+def test_tools_show_a_reader_only_their_own_documents():
+    """Search and fetch apply the access rule of Project C."""
+    engineer = {**READER, "accessGroups": ["engineering"]}
+    registry = create_research_tool_registry(engineer)
+
+    def call(name: str, arguments: dict[str, Any]) -> Any:
+        return registry.execute({"id": "call-acl", "name": name, "arguments": arguments})
+
+    # The best matches are Commerce, finance and security documents. None of them is listed.
+    found = call(
+        "corpus_search",
+        {"query": "Commerce finance settlement reconciliation", "limit": 10},
+    )
+    ids = [hit["id"] for hit in found["result"]]
+    assert len(ids) > 0
+    allowed = [
+        d["id"]
+        for d in tools_module.load_full_documents()
+        if d["tenant_id"] == "kestrel-platform" and "engineering" in d["access_groups"]
+    ]
+    assert all(doc_id in allowed for doc_id in ids)
+
+    # Another tenant, another group: the same answer as for a document that does not exist.
+    for doc_id in ("KES-DOC-032", "KES-DOC-011"):
+        denied = call("fetch_document", {"docId": doc_id})
+        assert denied["isError"] is True
+        assert "not found" in denied["error"]
+    assert call("fetch_document", {"docId": "KES-DOC-001"})["isError"] is False
+
+    # The quarantined document stays out, also for a reader who has its group.
+    quarantined = create_research_tool_registry(READER).execute(
+        {
+            "id": "call-quarantine",
+            "name": "fetch_document",
+            "arguments": {"docId": "KES-DOC-025"},
+        }
+    )
+    assert quarantined["isError"] is True
+
+    # A report that cites a document this reader could not read is rejected.
+    deletion = next(
+        t for t in RECORDED_TOPICS if "KES-DOC-011" in t["report"]["sourcesUsed"]
+    )
+    with pytest.raises(Exception, match="Citation verification failed"):
+        DeepResearchAgent(engineer).run(deletion["plan"]["question"])
+
+
 def test_compares_hosted_and_corpus_search():
     """Compares provider hosted search with corpus search."""
-    agent = DeepResearchAgent()
+    agent = DeepResearchAgent(READER)
     query = "platform incident response protocols"
     comparison = agent.compare_search(query)
 
@@ -130,7 +183,7 @@ def test_compares_hosted_and_corpus_search():
 def test_reflection_identifies_gaps_and_triggers_followup():
     """Reflection identifies information gaps and returns follow-up queries."""
     provider = RecordedResearchProvider()
-    agent = DeepResearchAgent(provider=provider)
+    agent = DeepResearchAgent(READER, provider=provider)
     question = (
         "Analyze the Kestrel platform incident response procedures and webhook"
         " reliability architecture"
@@ -179,7 +232,7 @@ def test_reflection_identifies_gaps_and_triggers_followup():
 
 def test_synthesizes_report_with_valid_citations():
     """Generated report contains valid markdown citations matching sources."""
-    agent = DeepResearchAgent()
+    agent = DeepResearchAgent(READER)
     question = (
         "Analyze the Kestrel platform incident response procedures and webhook"
         " reliability architecture"
@@ -196,7 +249,7 @@ def test_synthesizes_report_with_valid_citations():
 
 def test_citation_verification_detects_hallucinations():
     """Citation verification catches hallucinated document citations."""
-    agent = DeepResearchAgent()
+    agent = DeepResearchAgent(READER)
     evidence = [
         {
             "docId": "KES-DOC-001",
@@ -262,7 +315,7 @@ def test_citation_quotes_are_verbatim_substrings():
             )
 
     # 2. The verifier must reject a fabricated quote even when the ID is real.
-    agent = DeepResearchAgent()
+    agent = DeepResearchAgent(READER)
     evidence = [
         {
             "docId": "KES-DOC-001",
@@ -321,7 +374,7 @@ def test_gold_answers_never_leak_into_prompts():
     assert len(gold_answers) > 50
 
     provider = RecordedResearchProvider()
-    agent = DeepResearchAgent(provider=provider)
+    agent = DeepResearchAgent(READER, provider=provider)
     for topic in RECORDED_TOPICS:
         agent.run(topic["plan"]["question"])
 
@@ -362,7 +415,7 @@ def test_gold_answers_never_leak_into_prompts():
 
 def test_offline_mode_runs_without_network_or_keys():
     """Agent operates completely offline without network requests."""
-    agent = DeepResearchAgent()
+    agent = DeepResearchAgent(READER)
     question = (
         "Compare document permission authorities between Atlas, Finch, and the"
         " primary database"
@@ -377,7 +430,7 @@ def test_offline_mode_runs_without_network_or_keys():
 def test_mutation_authored_quote_in_request_is_rejected() -> None:
     """The verifier fails when an authored quote reaches a provider request."""
     authored_quotes = provider_module.authored_quotes
-    agent = DeepResearchAgent()
+    agent = DeepResearchAgent(READER)
     question = (
         "Analyze the Kestrel platform incident response procedures and webhook"
         " reliability architecture"
@@ -405,7 +458,7 @@ def test_mutation_authored_quote_in_request_is_rejected() -> None:
 
 
 def test_mutation_hosted_search_fails_closed_for_unrecorded_query() -> None:
-    registry = create_research_tool_registry()
+    registry = create_research_tool_registry(READER)
     result = registry.execute(
         {
             "id": "call-hosted-mutation",
@@ -419,7 +472,7 @@ def test_mutation_hosted_search_fails_closed_for_unrecorded_query() -> None:
 
 def test_handles_tool_errors_gracefully():
     """Tool errors are trapped safely and returned with error descriptions."""
-    registry = create_research_tool_registry()
+    registry = create_research_tool_registry(READER)
 
     # 1. Unknown tool
     unknown_res = registry.execute(

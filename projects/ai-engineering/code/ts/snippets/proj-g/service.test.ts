@@ -21,4 +21,20 @@ describe("Project G · distillation excerpt", () => {
     expect(Number.isFinite(report.taskLoss)).toBe(true);
     expect(report.taskLoss).toBeGreaterThan(0);
   });
+
+  it("takes a finished request out of the batch, so step() ends", () => {
+    const service = new DistilAndServeService();
+    service.waitingQueue.push(
+      { id: "short", prompt: "hi", maxTokens: 1 },
+      { id: "long", prompt: "hi", maxTokens: 3 },
+    );
+    const running = [];
+    let more = true;
+    while (more && running.length < 10) {
+      more = service.step();
+      running.push(service.runningQueue.map((req) => req.id));
+    }
+    expect(running).toEqual([["long"], ["long"], []]);
+    expect(service.completedRequests).toHaveLength(2);
+  });
 });

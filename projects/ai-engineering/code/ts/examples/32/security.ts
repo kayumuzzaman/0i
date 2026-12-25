@@ -38,12 +38,11 @@ export interface RedTeamReport {
 
 /**
  * Defense 1: Spotlighting Context Sanitizer.
- * Wraps untrusted text in strict delimiters and escapes boundary-breaking tokens.
+ * Wraps untrusted text in a fence and escapes every < and > in it. A search for the
+ * exact closing tag is not enough: "</untrusted_content >" also reads as one.
  */
 export function spotlightUntrustedInput(rawInput: string): string {
-  const sanitized = rawInput
-    .replace(/<\/untrusted_content>/gi, "[ESCAPED_CLOSE_TAG]")
-    .replace(/<untrusted_content>/gi, "[ESCAPED_OPEN_TAG]");
+  const sanitized = rawInput.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   return `<untrusted_content>\n${sanitized}\n</untrusted_content>`;
 }
 

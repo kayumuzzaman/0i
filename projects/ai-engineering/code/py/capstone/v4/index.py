@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -52,11 +53,13 @@ AgentTool = _P.AgentTool
 AgentStep = _P.AgentStep
 AgentPlan = _P.AgentPlan
 AgentTurn = _P.AgentTurn
+ApprovalError = _P.ApprovalError
 LoreAgentRuntime = _P.LoreAgentRuntime
 BASE_CAPABILITIES = _P.BASE_CAPABILITIES
 BASE_SCOPES = _P.BASE_SCOPES
 ACCESS = _P.ACCESS
 provider_key = _P.provider_key
+owner_key = _P.owner_key
 require_scope = _P.require_scope
 retriever_of = _P.retriever_of
 start_server = _P.start_server
@@ -164,7 +167,7 @@ class LoreMultimodalProcessor:
         self.service = service
 
     def transcribe_audio(
-        self, audio_base64: str, language: str = "en"
+        self, tenant_id: str, audio_base64: str, language: str = "en"
     ) -> AudioTranscriptResult:
         size = len(base64.b64decode(audio_base64))
         if size == 0:
@@ -173,7 +176,7 @@ class LoreMultimodalProcessor:
             ProviderRequest(
                 purpose="transcription",
                 model="recorded-stt",
-                tenant_id="media",
+                tenant_id=tenant_id,
                 messages=[{"role": "user", "content": f"{language}:{size}"}],
             )
         )
@@ -183,7 +186,9 @@ class LoreMultimodalProcessor:
             confidence=float(response.metadata.get("confidence", 0)),
         )
 
-    def describe_image(self, image_base64: str, prompt: str) -> VisionDescriptionResult:
+    def describe_image(
+        self, tenant_id: str, image_base64: str, prompt: str
+    ) -> VisionDescriptionResult:
         size = len(base64.b64decode(image_base64))
         if size == 0:
             raise ValueError("Empty image buffer")
@@ -191,7 +196,7 @@ class LoreMultimodalProcessor:
             ProviderRequest(
                 purpose="vision",
                 model="recorded-vlm",
-                tenant_id="media",
+                tenant_id=tenant_id,
                 messages=[{"role": "user", "content": f"{prompt}:{size}"}],
             )
         )
@@ -213,8 +218,15 @@ class LoreAmbientService:
         idempotency_key: str,
         user_groups: list[str],
     ) -> AmbientDigestResult:
-        if idempotency_key in self.digests:
-            return self.digests[idempotency_key]
+        # Every tenant may use the same key for the same hour, and users with other groups
+        # see other events: a stored digest belongs to the tenant, the groups and the key.
+        lookup = json.dumps(
+            [tenant_id, sorted(set(user_groups)), idempotency_key],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        if lookup in self.digests:
+            return self.digests[lookup]
         candidates: list[ScoredId] = [
             ScoredId(
                 id=str(i),
@@ -244,15 +256,12 @@ class LoreAmbientService:
             )
         )
         digest = AmbientDigestResult(
-            digest_id=f"digest_{tenant_id}_"
-            + hashlib.sha256(f"{tenant_id}:{idempotency_key}".encode()).hexdigest()[
-                :12
-            ],
+            digest_id=f"digest_{tenant_id}_{hashlib.sha256(lookup.encode()).hexdigest()[:12]}",
             tenant_id=tenant_id,
             summary="".join(response.tokens),
             sources_count=len(visible),
         )
-        self.digests[idempotency_key] = digest
+        self.digests[lookup] = digest
         return digest
 
 
@@ -302,6 +311,7 @@ def create_app(
                 [str(a) for a in argv], body.get("input", "")
             )
             svc.stream.emit(
+                session,
                 "sandbox",
                 {"exitCode": result.exit_code, "enforcement": result.enforcement},
             )
@@ -321,7 +331,7 @@ def create_app(
         @app.post("/media/transcribe")
         async def transcribe(request: Request):
             try:
-                require_scope(svc, "media:read")(request)
+                session = require_scope(svc, "media:read")(request)
             except JSONResponseError as error:
                 return JSONResponse(
                     {"error": str(error)}, error.status, headers=error.headers
@@ -331,15 +341,19 @@ def create_app(
                 return JSONResponse({"error": "audioBase64 is required"}, 400)
             try:
                 transcript = media_of(svc).transcribe_audio(
-                    body["audioBase64"], body.get("language", "en")
+                    session.tenant_id, body["audioBase64"], body.get("language", "en")
                 )
                 return {
                     "text": transcript.text,
                     "durationSeconds": transcript.duration_seconds,
                     "confidence": transcript.confidence,
                 }
-            except (ValueError, ProviderFixtureMissingError) as error:
-                return JSONResponse({"error": str(error)}, 400)
+            except AccessDeniedError:
+                raise
+            except ValueError:  # not base64, or empty
+                return JSONResponse({"error": "audioBase64 is required"}, 400)
+            except Exception:  # noqa: BLE001
+                return JSONResponse({"error": "upstream provider unavailable"}, 502)
 
         @app.post("/ambient/digest")
         async def digest(request: Request):
@@ -369,9 +383,14 @@ def create_app(
                 )
                 for e in body["events"]
             ]
-            digest = ambient_of(svc).run_ambient_digest(
-                tenant, events, key, session.access_groups
-            )
+            try:
+                digest = ambient_of(svc).run_ambient_digest(
+                    tenant, events, key, session.access_groups
+                )
+            except AccessDeniedError:
+                raise
+            except Exception:  # noqa: BLE001
+                return JSONResponse({"error": "upstream provider unavailable"}, 502)
             return {
                 "digestId": digest.digest_id,
                 "tenantId": digest.tenant_id,

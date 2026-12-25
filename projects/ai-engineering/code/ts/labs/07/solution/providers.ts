@@ -171,7 +171,11 @@ export function anthropicRequest(
   }
   // Automatic caching: one top-level marker; the API places and moves the breakpoint.
   if (options.promptCacheKey) body.cache_control = { type: "ephemeral" };
-  return { body, model, dropped: settings.dropped };
+  // The Messages API keeps no conversation, so it has no field for an earlier response.
+  const dropped = options.previousResponseId
+    ? [...settings.dropped, "previousResponseId"]
+    : settings.dropped;
+  return { body, model, dropped };
 }
 // #endregion anthropic-build
 
@@ -214,7 +218,7 @@ export function anthropicTranslator(
         if (tool && data.delta.type === "input_json_delta")
           tool.arguments += data.delta.partial_json;
       } else if (data.type === "content_block_stop" && tools.has(data.index)) {
-        // Only a finished block is a usable call; a cut-off one never reaches the caller.
+        // A cut-off call closes its block too: run it only if the stop reason is tool_use.
         const tool = tools.get(data.index) as {
           id: string;
           name: string;
@@ -468,7 +472,12 @@ export function compatibleRequest(
   if (settings.temperature !== undefined)
     body.temperature = settings.temperature;
   if (settings.topP !== undefined) body.top_p = settings.topP;
-  return { body, model, dropped: settings.dropped };
+  // Neither is sent: Chat Completions takes the whole history each time, and not every
+  // compatible server knows a cache key.
+  const unsent = (["promptCacheKey", "previousResponseId"] as const).filter(
+    (name) => options[name],
+  );
+  return { body, model, dropped: [...settings.dropped, ...unsent] };
 }
 
 export function compatibleTranslator(
@@ -692,6 +701,15 @@ export class LangChainProvider implements Provider {
     return this.modelId;
   }
 
+  /** The built model has its own settings: only the signal is passed on to it. */
+  private dropped(options: ChatOptions): string[] {
+    const ours = options.model === "default" || options.model === this.modelId;
+    return Object.entries(options)
+      .filter(([key, value]) => value !== undefined && key !== "signal")
+      .map(([key]) => key)
+      .filter((key) => !(key === "model" && ours));
+  }
+
   async *streamChat(
     messages: Message[],
     options: ChatOptions = {},
@@ -724,7 +742,7 @@ export class LangChainProvider implements Provider {
         providerStopReason: stop || "unreported",
         usage,
         model: this.modelId,
-        droppedSettings: [],
+        droppedSettings: this.dropped(options),
       },
     };
   }

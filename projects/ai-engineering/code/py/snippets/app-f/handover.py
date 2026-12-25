@@ -38,7 +38,8 @@ def handover(history: Sequence[Turn], current: Turn, threshold: float = 0.65) ->
         return {"escalate": True, "reason": "user_requested"}
     if current["frustrated"]:
         return {"escalate": True, "reason": "frustration"}
-    recent = history[-2:]
+    # The current turn counts too: otherwise the handover comes one turn late.
+    recent = [*history, current][-2:]
     if len(recent) == 2 and all(t["confidence"] < threshold for t in recent):
         return {"escalate": True, "reason": "low_confidence"}
     return {"escalate": False}

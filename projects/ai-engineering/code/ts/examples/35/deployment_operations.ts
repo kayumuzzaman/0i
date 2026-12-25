@@ -5,7 +5,6 @@
  * 1. Multi-tenant quota enforcement and cost attribution.
  * 2. Canary traffic splitting with health monitoring.
  * 3. Automated rollback trigger on error rate threshold breach.
- * 4. Shadow mode evaluation.
  */
 
 export interface TenantPolicy {

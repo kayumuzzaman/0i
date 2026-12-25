@@ -18,6 +18,11 @@ def test_checkpoint_1_roi_design_doc_and_handover() -> None:
     assert roi.monthly_savings > 0
     assert roi.payback_months > 0
 
+    # A feature that costs more than the work it replaces never pays back.
+    loss = pipeline.calculate_roi(1000, 0.01, 10, 1200, 350)
+    assert math.isclose(loss.monthly_savings, 1.67 - 256.5, abs_tol=0.005)
+    assert loss.payback_months == math.inf
+
     doc = lab.DesignDoc(
         feature_name="Support copilot",
         target_eval_score=0.9,
@@ -134,5 +139,5 @@ def test_checkpoint_3_needs_a_request_for_a_person_not_a_bare_word() -> None:
 
     for message in ["Can I talk to a person?", "I want to speak to an agent", "Please transfer me to a representative", "I need a real human", "agent, please", "Let me talk to someone"]:
         assert asks(message), message
-    for message in ["The agent crashed again", "Our user agent string is wrong", "Is this agentic workflow safe?", "The operator pattern restarts the pod", "How many people attend in person?", "Humanize the error message"]:
+    for message in ["The agent crashed again", "Our user agent string is wrong", "Is this agentic workflow safe?", "The operator pattern restarts the pod", "How many people attend in person?", "Do I need an operator for Kafka?", "Humanize the error message"]:
         assert not asks(message), message

@@ -5,6 +5,7 @@ Demonstrates ROI economics calculation, design doc validation, and confidence-ga
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Literal
@@ -56,6 +57,7 @@ class TurnHandoffResult:
 
 
 # A request for a person is a phrase. A bare "agent" also matches "user agent".
+# "need an operator" is left out: it may be a Kubernetes one.
 _PERSON = (
     r"(?:(?:a|an|the|your) )?(?:(?:real|live|actual|human) )?"
     r"(?:human|person|agent|representative|operator|someone|somebody)\b"
@@ -66,7 +68,7 @@ _HUMAN_REQUEST = re.compile(
             rf"\b(?:talk|speak|chat)(?:ing)? (?:to|with) {_PERSON}",
             rf"\b(?:transfer|connect|escalate|put) me (?:to|with|through to) {_PERSON}",
             r"\bget me (?:a|an) (?:(?:real|live|actual) )?(?:human|person|agent|representative|operator)\b",
-            r"\b(?:want|need) (?:a |an )?(?:(?:real|live|actual) )?(?:human|person|representative|operator)\b",
+            r"\b(?:want|need) (?:a |an )?(?:(?:real|live|actual) )?(?:human|person|representative)\b",
             r"\b(?:real|live|actual) (?:person|human)\b|\b(?:human|live) agent\b",
             r"^\W*(?:human|agent|representative|operator)(?:,? please)?\W*$",
         )
@@ -96,10 +98,11 @@ class ProductScopingSuite:
         )
         monthly_ai_cost = token_cost + 250.0
 
-        monthly_savings = max(0.0, monthly_human_cost - monthly_ai_cost)
+        # Negative when the feature costs more than the work it replaces.
+        monthly_savings = monthly_human_cost - monthly_ai_cost
         annual_savings = monthly_savings * 12.0
         roi_percentage = (annual_savings / implementation_cost * 100.0) if implementation_cost > 0 else 0.0
-        payback_months = (implementation_cost / monthly_savings) if monthly_savings > 0 else 0.0
+        payback_months = (implementation_cost / monthly_savings) if monthly_savings > 0 else math.inf
 
         return RoiEstimate(
             monthly_human_cost=monthly_human_cost,

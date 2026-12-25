@@ -1,5 +1,14 @@
 # pyright: reportMissingImports=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false, reportUnknownParameterType=false
-"""Lore Capstone v7 = v6 + quotas, policy, canary, flags, shadow mode and receipts."""
+"""Lore Capstone v7 = v6 + operation of the cumulative service.
+
+Before every provider call the service checks the tenant's provider policy and its token
+quota, and sends a share of the users to a canary model with a breaker. It also adds an
+eval gate for migrations, SLO checks, feedback, stored settings for flags and shadow mode,
+and a retention receipt that is measured, not asserted.
+
+`ops:admin` is a scope for the people who run the service, not for a tenant's
+administrator: its routes change every tenant.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +16,7 @@ import hashlib
 import math
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -43,11 +52,13 @@ AgentTool = _P.AgentTool
 AgentStep = _P.AgentStep
 AgentPlan = _P.AgentPlan
 AgentTurn = _P.AgentTurn
+ApprovalError = _P.ApprovalError
 LoreAgentRuntime = _P.LoreAgentRuntime
 BASE_CAPABILITIES = _P.BASE_CAPABILITIES
 BASE_SCOPES = _P.BASE_SCOPES
 ACCESS = _P.ACCESS
 provider_key = _P.provider_key
+owner_key = _P.owner_key
 require_scope = _P.require_scope
 retriever_of = _P.retriever_of
 start_server = _P.start_server
@@ -133,8 +144,32 @@ class CanaryConfig:
         )
 
 
+@dataclass(frozen=True)
+class ProviderFacts:
+    """What the operator knows about a provider. Its name proves nothing."""
+
+    # Runs on our own machines, so no text leaves them.
+    local: bool
+    # Keeps prompts or trains on them.
+    retains_data: bool
+
+
+def estimate_tokens(request: ProviderRequest) -> int:
+    """A rough count before the call; the provider reports the real one after it."""
+    return math.ceil(sum(len(m["content"]) for m in request.messages) / 4)
+
+
+def bucket_of(session: UserSession) -> int:
+    """The same user always gets the same number, so a user does not switch models."""
+    owner = owner_key(session.tenant_id, session.user_id)
+    return int(hashlib.sha256(owner.encode()).hexdigest()[:8], 16)
+
+
 class LoreOperatingCore:
     def __init__(self) -> None:
+        self.providers = {"ollama_local": ProviderFacts(local=True, retains_data=False)}
+        # The provider that this service calls.
+        self.provider = "ollama_local"
         self.tenant_configs: dict[str, TenantQuotaConfig] = {}
         self.tenant_tokens: dict[str, int] = {}
         self.feedback: list[dict[str, Any]] = []
@@ -173,9 +208,12 @@ class LoreOperatingCore:
             "totalCostUsd": cost(total),
         }
 
-    def validate_routing(
-        self, tenant_id: str, provider: str, provider_retains_data: bool = False
-    ) -> dict[str, Any]:
+    def settle_usage(self, tenant_id: str, difference: int) -> None:
+        """Put the real count in place of the estimate, or take the estimate back."""
+        used = self.tenant_tokens.get(tenant_id, 0)
+        self.tenant_tokens[tenant_id] = used + difference
+
+    def validate_routing(self, tenant_id: str, provider: str) -> dict[str, Any]:
         config = self.tenant_configs.get(tenant_id)
         if not config:
             return {"routeApproved": False, "reason": f"Unknown tenant: {tenant_id}"}
@@ -184,12 +222,15 @@ class LoreOperatingCore:
                 "routeApproved": False,
                 "reason": f"Provider {provider} not in tenant allowed whitelist [{', '.join(config.allowed_providers)}]",
             }
-        if config.require_local_inference and "cloud" in provider:
+        facts = self.providers.get(provider)
+        if not facts:
+            return {"routeApproved": False, "reason": f"Unknown provider: {provider}"}
+        if config.require_local_inference and not facts.local:
             return {
                 "routeApproved": False,
-                "reason": f"Tenant requires local/on-prem inference; cloud provider {provider} rejected",
+                "reason": f"Tenant requires local/on-prem inference; hosted provider {provider} rejected",
             }
-        if config.zero_retention and provider_retains_data:
+        if config.zero_retention and facts.retains_data:
             return {
                 "routeApproved": False,
                 "reason": f"Tenant requires zero data retention (no training use); provider {provider} retains data",
@@ -306,7 +347,43 @@ def create_service(**options: Any) -> LoreService:
     service = _P.create_service(**options)
     service.capabilities.extend(V7_CAPABILITIES)
     service.scopes.extend(["ops:read", "ops:admin"])
-    service.state["ops"] = LoreOperatingCore()
+    ops = LoreOperatingCore()
+    service.state["ops"] = ops
+
+    complete = service.complete
+
+    def operated_complete(
+        request: ProviderRequest, caller: UserSession | None = None
+    ) -> ProviderResponse:
+        tenant_id = request.tenant_id
+        policy = ops.validate_routing(tenant_id, ops.provider)
+        if not policy["routeApproved"]:
+            raise AccessDeniedError(403, policy["reason"])
+        # Reserve before the call: two calls at once must not both take the last tokens.
+        estimate = estimate_tokens(request)
+        if not ops.record_usage(tenant_id, estimate)["allowed"]:
+            raise AccessDeniedError(429, "monthly token quota exceeded")
+        # The canary takes a share of the calls that ask for the primary model.
+        canary = ops.canary_config
+        model = request.model
+        if caller and canary and canary.primary_model == request.model:
+            model = ops.route_model(bucket_of(caller))
+        on_canary = model != request.model
+        try:
+            response = complete(replace(request, model=model), caller)
+        except Exception as error:
+            ops.settle_usage(tenant_id, -estimate)
+            # A refused text says nothing about the canary model.
+            if on_canary and not isinstance(error, AccessDeniedError):
+                ops.record_canary_result(False)
+            raise
+        real = response.usage["inputTokens"] + response.usage["outputTokens"]
+        ops.settle_usage(tenant_id, real - estimate)
+        if on_canary:
+            ops.record_canary_result(True)
+        return response
+
+    service.complete = operated_complete
     return service
 
 
@@ -324,9 +401,10 @@ def create_app(
                     {"error": str(error)}, error.status, headers=error.headers
                 )
             body = await _json(request)
-            if not body.get("tenantId"):
-                return JSONResponse({"error": "tenantId is required"}, 400)
-            config = TenantQuotaConfig.from_json(body)
+            try:
+                config = TenantQuotaConfig.from_json(body)
+            except (KeyError, TypeError, ValueError):
+                return JSONResponse({"error": "incomplete tenant configuration"}, 400)
             ops_of(svc).configure_tenant(config)
             return JSONResponse({"configured": config.tenant_id}, 201)
 
@@ -356,7 +434,15 @@ def create_app(
             _session, tenant, denied = scoped_session(request, body)
             if denied:
                 return denied
-            return ops_of(svc).record_usage(tenant, int(body.get("tokens", 0)))
+            tokens = body.get("tokens", 0)
+            # A negative number would hand the tenant its quota back.
+            if not isinstance(tokens, int) or tokens < 0:
+                return JSONResponse(
+                    {"error": "tokens must be a whole number, 0 or more"}, 400
+                )
+            if tenant not in ops_of(svc).tenant_configs:
+                return JSONResponse({"error": f"Unknown tenant: {tenant}"}, 404)
+            return ops_of(svc).record_usage(tenant, tokens)
 
         @app.post("/ops/route")
         async def route(request: Request):
@@ -364,16 +450,13 @@ def create_app(
             _session, tenant, denied = scoped_session(request, body)
             if denied:
                 return denied
-            return ops_of(svc).validate_routing(
-                tenant, str(body.get("provider", "")), bool(body.get("retained", False))
-            )
+            return ops_of(svc).validate_routing(tenant, str(body.get("provider", "")))
 
         @app.get("/ops/retention-receipt")
         def retention(
             request: Request,
             tenantId: str | None = None,
-            provider: str = "ollama_local",
-            retained: bool = False,
+            provider: str | None = None,
         ):
             try:
                 session = require_scope(svc, "ops:read")(request)
@@ -385,18 +468,12 @@ def create_app(
             if tenant != session.tenant_id:
                 return JSONResponse({"error": ACCESS["denied"]}, 403)
             ops = ops_of(svc)
-            validation = ops.validate_routing(tenant, provider, retained)
-            core = hardened_of(svc)
-            copies = (
-                core.app_cache.copies_for_user(session.user_id)
-                + core.gateway_cache.copies_for_user(session.user_id)
-                + (1 if session.user_id in core.postgres_users else 0)
-                + sum(
-                    1
-                    for c in core.vector_chunks.values()
-                    if c.get("ownerId") == session.user_id
-                )
-            )
+            provider = provider or ops.provider
+            validation = ops.validate_routing(tenant, provider)
+            facts = ops.providers.get(provider)
+            retained = facts.retains_data if facts else True
+            owner = owner_key(session.tenant_id, session.user_id)
+            copies = sum(hardened_of(svc).copies_of(owner).values())
             raw_feedback = any(
                 f["tenantId"] == tenant
                 and (
@@ -428,7 +505,11 @@ def create_app(
                 return JSONResponse(
                     {"error": str(error)}, error.status, headers=error.headers
                 )
-            ops_of(svc).configure_canary(CanaryConfig.from_json(await _json(request)))
+            try:
+                config = CanaryConfig.from_json(await _json(request))
+            except (KeyError, TypeError, ValueError):
+                return JSONResponse({"error": "incomplete canary configuration"}, 400)
+            ops_of(svc).configure_canary(config)
             return {"circuitBreakerTripped": False}
 
         @app.post("/ops/canary/result")
@@ -507,7 +588,10 @@ def create_app(
             raw = ops_of(svc).record_feedback(
                 session.tenant_id, str(body["caseId"]), float(body["rating"])
             )
-            return {"rawStored": raw, "entries": len(ops_of(svc).feedback)}
+            own = [
+                f for f in ops_of(svc).feedback if f["tenantId"] == session.tenant_id
+            ]
+            return {"rawStored": raw, "entries": len(own)}
 
         @app.post("/ops/shadow")
         async def shadow(request: Request):

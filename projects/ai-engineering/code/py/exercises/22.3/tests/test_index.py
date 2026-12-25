@@ -64,3 +64,22 @@ def test_ephemeral_credential_manager_denies_expired():
     res = manager.validate_query(token, "SELECT * FROM incidents", 1001)
     assert res.allowed is False
     assert res.reason == "Token expired"
+
+
+def test_ephemeral_credential_manager_issues_random_tokens_and_stores_only_their_hash():
+    manager = ex.EphemeralCredentialManager()
+
+    def issue() -> str:
+        return manager.issue_token(
+            ex.CredentialScope(
+                role="read_only",
+                allowed_tables=["incidents"],
+                expires_at_ms=1000,
+            )
+        )
+
+    first, second = issue(), issue()
+    assert first != second
+    # 32 bytes are 43 characters of base64url.
+    assert len(first) >= 43
+    assert first not in f"{vars(manager)}"

@@ -24,9 +24,10 @@ export class DeepResearchAgent {
   private searchLimit: number;
   private onStep?: (event: StepEvent) => void;
 
-  constructor(options: DeepResearchAgentOptions = {}) {
+  constructor(options: DeepResearchAgentOptions) {
     this.provider = options.provider ?? new RecordedResearchProvider();
-    this.tools = options.toolRegistry ?? createResearchToolRegistry();
+    this.tools =
+      options.toolRegistry ?? createResearchToolRegistry(options.reader);
     this.maxIterations = options.maxIterations ?? 3;
     this.searchLimit = options.searchLimit ?? 3;
     this.onStep = options.onStep;

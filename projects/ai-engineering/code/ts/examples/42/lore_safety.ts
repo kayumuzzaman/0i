@@ -1,6 +1,8 @@
 /**
  * Chapter 42 Example: Lore Safe (Capstone v6 Hardening & Guardrails)
- * Demonstrates in-flight PII redaction, prompt injection defense, dual caching, and cascading deletion.
+ * Demonstrates PII redaction, an injection check, and two caches keyed by tenant and groups.
+ * The deletion receipts are fixed EXAMPLE values: nothing is deleted here. Capstone v6
+ * erases the stores and counts what is left.
  */
 
 export interface PiiToken {
@@ -35,7 +37,8 @@ export class LoreSafetySuite {
     const tokens: PiiToken[] = [];
 
     // 1. API Keys
-    const keyRegex = /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b/g;
+    const keyRegex =
+      /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b/g;
     result = result.replace(keyRegex, (match) => {
       tokens.push({
         type: "API_KEY",
@@ -57,7 +60,7 @@ export class LoreSafetySuite {
     });
 
     // 3. Email
-    const emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/g;
+    const emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
     result = result.replace(emailRegex, (match) => {
       tokens.push({
         type: "EMAIL",
@@ -103,13 +106,18 @@ export class LoreSafetySuite {
     return { isBlocked: false, confidence: 0.05 };
   }
 
+  /** Two users share an entry only with the same tenant and the same access groups. */
+  private key(tenantId: string, accessGroups: string[], ...rest: string[]) {
+    return JSON.stringify([tenantId, [...accessGroups].sort(), ...rest]);
+  }
+
   setAppCache(
     tenantId: string,
     accessGroups: string[],
     query: string,
     answer: string,
   ): void {
-    const key = `app:${tenantId}:[${[...accessGroups].sort().join(",")}]:${query.trim().toLowerCase()}`;
+    const key = this.key(tenantId, accessGroups, query.trim().toLowerCase());
     this.appCache.set(key, answer);
   }
 
@@ -118,16 +126,29 @@ export class LoreSafetySuite {
     accessGroups: string[],
     query: string,
   ): string | null {
-    const key = `app:${tenantId}:[${[...accessGroups].sort().join(",")}]:${query.trim().toLowerCase()}`;
-    return this.appCache.get(key) || null;
+    const key = this.key(tenantId, accessGroups, query.trim().toLowerCase());
+    return this.appCache.get(key) ?? null;
   }
 
-  setGatewayCache(model: string, prompt: string, response: string): void {
-    this.gatewayCache.set(`gw:${model}:${prompt.trim()}`, response);
+  setGatewayCache(
+    tenantId: string,
+    accessGroups: string[],
+    model: string,
+    prompt: string,
+    response: string,
+  ): void {
+    const key = this.key(tenantId, accessGroups, model, prompt.trim());
+    this.gatewayCache.set(key, response);
   }
 
-  getGatewayCache(model: string, prompt: string): string | null {
-    return this.gatewayCache.get(`gw:${model}:${prompt.trim()}`) || null;
+  getGatewayCache(
+    tenantId: string,
+    accessGroups: string[],
+    model: string,
+    prompt: string,
+  ): string | null {
+    const key = this.key(tenantId, accessGroups, model, prompt.trim());
+    return this.gatewayCache.get(key) ?? null;
   }
 
   cascadeForgetThisUser(userId: string): DeletionReceipt[] {
@@ -194,7 +215,9 @@ export function runDemo(): string {
     "Run etcdctl snapshot restore.",
   );
   suite.setGatewayCache(
-    "claude-3-5-sonnet",
+    "tenant_sre",
+    ["incident_lead"],
+    "claude-sonnet-5-5",
     "Summarize runbook header",
     "Kestrel Runbook v2.4",
   );
@@ -205,18 +228,24 @@ export function runDemo(): string {
     "How to restore etcd cluster?",
   );
   const gwCached = suite.getGatewayCache(
-    "claude-3-5-sonnet",
+    "tenant_sre",
+    ["incident_lead"],
+    "claude-sonnet-5-5",
     "Summarize runbook header",
   );
 
   lines.push("[3] Dual Caching Architecture:");
   lines.push(`    App Answer Cache (tenant + groups): "${appCached}"`);
-  lines.push(`    Gateway Per-Call Cache (model + prompt): "${gwCached}"`);
+  lines.push(
+    `    Gateway Per-Call Cache (tenant + groups + model + prompt): "${gwCached}"`,
+  );
   lines.push("");
 
   // 4. Cascading Forget-This-User
   const receipts = suite.cascadeForgetThisUser("usr_lore_9921");
-  lines.push("[4] Cascading 'Forget-This-User' Deletion Protocol:");
+  lines.push(
+    "[4] 'Forget-This-User' Receipts (EXAMPLE values, nothing is deleted):",
+  );
   for (const r of receipts) {
     lines.push(
       `    - Store: ${r.store} (${r.recordsPurged} records purged) -> Tombstone: ${r.tombstoneId}`,
@@ -224,7 +253,7 @@ export function runDemo(): string {
   }
   lines.push("");
   lines.push(
-    "Status: In-flight redaction, injection defense, dual caching, and deletion cascade verified.",
+    "Status: Redaction, injection check and both caches ran; the receipts are example values.",
   );
 
   return lines.join("\n");

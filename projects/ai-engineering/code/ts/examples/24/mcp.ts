@@ -24,6 +24,9 @@ export interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
+/** How long a client may reuse a list, and whether a shared cache may serve it to others. */
+const CACHE_HINTS = { ttlMs: 300_000, cacheScope: "public" };
+
 export class McpServer {
   private serverInfo = { name: "kestrel-incident-server", version: "1.0.0" };
 
@@ -84,6 +87,7 @@ export class McpServer {
           capabilities: { tools: { listChanged: false } },
           _meta: { "io.modelcontextprotocol/serverInfo": this.serverInfo },
           instructions: "Query incidents through search_incidents.",
+          ...CACHE_HINTS,
         },
       };
     }
@@ -92,7 +96,11 @@ export class McpServer {
       return {
         jsonrpc: "2.0",
         id: req.id,
-        result: { resultType: "complete", tools: this.tools },
+        result: {
+          resultType: "complete",
+          tools: this.tools,
+          ...CACHE_HINTS,
+        },
       };
     }
 

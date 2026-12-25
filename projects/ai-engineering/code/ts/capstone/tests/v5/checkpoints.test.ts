@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { load } from "../../../scripts/target.ts";
 import { recallAtKFromLists } from "../../../shared/metrics/index.ts";
 import type * as V5Module from "../../v5/index.ts";
-import { authHeader, capabilities, prepare } from "../_harness.ts";
+import { authHeader, capabilities, prepare, sessionFor } from "../_harness.ts";
 
 const v5 = await load<typeof V5Module>("index");
 
@@ -73,6 +73,62 @@ describe("Capstone v5 = v4 + measured evals and traces", () => {
     expect(body.spans[0]?.attributes["gen_ai.operation.name"]).toBe("chat");
     expect(body.spans[0]?.attributes["gen_ai.usage.output_tokens"]).toBe(2);
     expect(body.spans[0]?.durationMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("records a span for every call, also for one that fails, and shows a tenant its own", async () => {
+    const prepared = await prepare(v5 as never, {
+      prompt: "status",
+      tokens: ["ok"],
+    });
+    const { app, token } = prepared;
+    const chat = async (prompt: string) => {
+      const res = await app.request("/chat", {
+        method: "POST",
+        headers: { ...authHeader(token), "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt }),
+      });
+      await res.text();
+      return res.status;
+    };
+    // There is no recording for the third prompt, so the provider throws.
+    expect(await chat("status")).toBe(200);
+    expect(await chat("status")).toBe(200);
+    expect(await chat("no recording")).toBe(502);
+
+    const spansOf = async (credential: string) => {
+      const res = await app.request("/telemetry", {
+        headers: authHeader(credential),
+      });
+      return ((await res.json()) as { spans: V5Module.TraceSpan[] }).spans;
+    };
+    const spans = await spansOf(token);
+    expect(spans.map((s) => s.traceId)).toEqual(["tr_0", "tr_1", "tr_2"]);
+    expect(spans.map((s) => s.attributes["error.type"])).toEqual([
+      undefined,
+      undefined,
+      "ProviderFixtureMissingError",
+    ]);
+    const stranger = sessionFor(prepared, { tenantId: "team_other" });
+    expect(await spansOf(stranger)).toEqual([]);
+  });
+
+  it("does not call a claim with a wrong number grounded", () => {
+    const context =
+      "The ingestion queue batch size is capped at 200 records per worker thread.";
+    const wrong = "The batch size is 500 records.";
+    const right = "The batch size is 200 records.";
+    const result = new v5.LoreEvalSuite().faithfulness([wrong, right], context);
+    expect(result).toEqual({ score: 0.5, ungroundedClaims: [wrong] });
+  });
+
+  it("reports a drop as drift and an improvement as a negative one", () => {
+    const telemetry = new v5.LoreTelemetryCollector();
+    const drop = telemetry.drift(0.8, [0.6, 0.6]);
+    expect(drop.hasDrift).toBe(true);
+    expect(drop.driftPercentage).toBeCloseTo(0.25);
+    const better = telemetry.drift(0.8, [0.95]);
+    expect(better.hasDrift).toBe(false);
+    expect(better.driftPercentage).toBeCloseTo(-0.1875);
   });
 
   it("detects drift and denies metrics without the eval scope", async () => {

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 
 @dataclass
@@ -21,6 +21,10 @@ class ChatRequest:
     provider: str
     model: str
     user_id: str | None = None
+    # Continues this user's conversation. Without it (or a user_id) a request stands alone.
+    conversation_id: str | None = None
+    # The reader's groups: a cached answer is only for readers with the same ones.
+    access_groups: list[str] | None = None
     simulated_confidence: float | None = None
     provider_retains_data: bool = False
 
@@ -54,6 +58,10 @@ class TraceSpan:
 
 
 class ProductionChatbotService:
+    def __init__(self, connections: Any = None) -> None:
+        """The tests pass Project A connections that fail; None: replay the recordings."""
+        self.connections = connections
+
     def set_tenant_policy(self, _policy: TenantPolicy) -> None:
         pass
 
@@ -85,6 +93,9 @@ class ProductionChatbotService:
         return {"ready": False}
 
     def chat(self, _req: ChatRequest) -> ChatResponse:
+        # TODO: gateway policies, quotas, prompt injection checks, PII redaction, caching
+        # and tracing. Every model turn goes through Project A's ChatService. It keeps one
+        # conversation and resends it, so create one per tenant, user and conversation.
         return ChatResponse(
             reply="Not implemented",
             cached=False,

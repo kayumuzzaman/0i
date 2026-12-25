@@ -121,6 +121,8 @@ CANDIDATE_K = 8
 CITATION_K = 3
 #: How many related articles the recommender returns by default.
 RELATED_K = 3
+#: The answer when nothing was retrieved for this reader. No model is asked.
+NO_ANSWER = "The documents available to you do not answer this question."
 #: The chunk size the shared chunker uses for a document.
 CHUNK_SIZE = 800
 
@@ -198,7 +200,9 @@ class DocsQaService:
            document the user may not read is never scored;
         3. rerank the survivors with the trained ``shared.reranker`` model;
         4. build the prompt with the shared builder;
-        5. call the provider and return the answer with its citations.
+        5. call the provider and return the answer with its citations. When
+           nothing was retrieved for this reader, do not call it: the answer
+           is ``NO_ANSWER``.
         """
         # TODO step 2: embed the question, search the corpus index with the
         # access filter on, rerank, chunk each cited document with the shared

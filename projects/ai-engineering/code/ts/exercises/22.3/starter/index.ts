@@ -18,7 +18,7 @@ export interface QueryValidationResult {
 
 export class EphemeralCredentialManager {
   issueToken(_scope: CredentialScope): string {
-    // TODO: generate token and save scope
+    // TODO: make a token of 32 random bytes and save the scope under its SHA-256
     return "token_placeholder";
   }
 

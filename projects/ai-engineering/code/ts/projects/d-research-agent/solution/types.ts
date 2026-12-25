@@ -3,6 +3,7 @@
  */
 
 import type { ToolRegistry } from "../../../shared/agents/index.ts";
+import type { RetrievalUser } from "../../../shared/retrieval/index.ts";
 
 export interface ResearchPlan {
   question: string;
@@ -86,6 +87,8 @@ export interface StepEvent {
 }
 
 export interface DeepResearchAgentOptions {
+  /** Who asks. The tools show this reader only the documents that they may read. */
+  reader: RetrievalUser;
   provider?: ResearchProvider;
   toolRegistry?: ToolRegistry;
   maxIterations?: number;

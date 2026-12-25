@@ -163,17 +163,12 @@ export class BatchedInferenceScheduler {
       const ttft =
         (r.firstTokenTimestamp ?? r.request.arrivalTimestamp) -
         r.request.arrivalTimestamp;
-      const decodeCount = r.tokensGenerated;
+      // The first token comes out of the prefill, and tokensGenerated counts the
+      // decode steps after it. So there is one gap for each decode step.
+      const gaps = r.tokensGenerated;
       let tpot = 0;
-      if (decodeCount > 1 && r.completionTimestamp && r.firstTokenTimestamp) {
-        tpot =
-          (r.completionTimestamp - r.firstTokenTimestamp) / (decodeCount - 1);
-      } else if (
-        decodeCount === 1 &&
-        r.completionTimestamp &&
-        r.firstTokenTimestamp
-      ) {
-        tpot = r.completionTimestamp - r.firstTokenTimestamp;
+      if (gaps > 0 && r.completionTimestamp && r.firstTokenTimestamp) {
+        tpot = (r.completionTimestamp - r.firstTokenTimestamp) / gaps;
       }
       return {
         id: r.request.id,

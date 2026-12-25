@@ -115,6 +115,16 @@ describe("Project E Acceptance Tests: Mini Coding Agent", () => {
     await expect(
       agent.installPackage("malicious-crypto-miner"),
     ).rejects.toThrow(/violates dependency allowlist/);
+
+    // An empty allowlist forbids every package. It does not mean "use the defaults".
+    const closed = new agentMod.MiniCodingAgent({
+      sandbox: fixture(),
+      provider: provider(CORRECT_REPLY),
+      allowedPackages: [],
+    });
+    await expect(closed.installPackage("zod")).rejects.toThrow(
+      /violates dependency allowlist/,
+    );
   });
 
   it("test_requires_human_approval_for_risky_actions", async () => {

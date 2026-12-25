@@ -160,8 +160,11 @@ class ChatService:
         for item in cast(list[Any], messages):
             m: dict[str, Any] = cast(dict[str, Any], item) if isinstance(item, dict) else {}
             role, content = m.get("role"), m.get("content")
-            if role not in ("user", "assistant") or not isinstance(content, str) or message_length(content) > MAX_MESSAGE:
+            if role not in ("user", "assistant") or not isinstance(content, str):
                 raise RequestError(400, "each message needs role user or assistant and string content")
+            # Only what a user types has a limit: a model's reply may be longer than that.
+            if role == "user" and message_length(content) > MAX_MESSAGE:
+                raise RequestError(400, f"message is longer than {MAX_MESSAGE} characters")
             turns.append(Turn(role=role, content=content))
         self.turns = turns
         return self.history()

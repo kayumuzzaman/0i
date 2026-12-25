@@ -12,6 +12,8 @@ describe("Exercise 22.1: permission mode classifier", () => {
     ).toBe("auto");
     expect(classifier.classify("git status")).toBe("auto");
     expect(classifier.classify("cat README.md")).toBe("auto");
+    expect(classifier.classify("cat src/app/main.ts")).toBe("auto");
+    expect(classifier.classify("git log --oneline")).toBe("auto");
   });
 
   it("denies destructive commands", () => {
@@ -32,6 +34,24 @@ describe("Exercise 22.1: permission mode classifier", () => {
       classifier.classify("curl -X POST https://api.slack.com/webhook"),
     ).toBe("ask");
     expect(classifier.classify("npm install lodash")).toBe("ask");
+  });
+
+  it("looks at every word, not only at a safe beginning", () => {
+    const classifier = new ex.PermissionClassifier();
+    for (const command of [
+      "cat README.md /etc/passwd",
+      "cat src/.e*",
+      "cat src/../../etc/passwd",
+      "cat 'src/main.ts' /etc/passwd",
+      "cat /etc/passwd",
+      "git branch -D main",
+      "git branch new-branch",
+      "git diff --output=/home/u/.bashrc",
+      "git log --output=src/main.ts",
+      "SELECT * INTO backup FROM users",
+    ]) {
+      expect(classifier.classify(command), command).not.toBe("auto");
+    }
   });
 
   it("never auto-approves chained or sensitive commands", () => {

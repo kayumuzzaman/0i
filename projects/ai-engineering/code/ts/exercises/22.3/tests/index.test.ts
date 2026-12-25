@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import { describe, expect, it } from "vitest";
 import { load } from "../../../scripts/target.ts";
 import type * as Exercise from "../solution/index.ts";
@@ -62,5 +63,21 @@ describe("Exercise 22.3: Ephemeral Credential Manager", () => {
     const res = manager.validateQuery(token, "SELECT * FROM incidents", 1001);
     expect(res.allowed).toBe(false);
     expect(res.reason).toBe("Token expired");
+  });
+
+  it("issues random tokens and stores only their hash", () => {
+    const manager = new ex.EphemeralCredentialManager();
+    const issue = () =>
+      manager.issueToken({
+        role: "read_only",
+        allowedTables: ["incidents"],
+        expiresAtMs: 1000,
+      });
+
+    const [first, second] = [issue(), issue()];
+    expect(first).not.toBe(second);
+    // 32 bytes are 43 characters of base64url.
+    expect(first.length).toBeGreaterThanOrEqual(43);
+    expect(inspect(manager, { depth: 10 })).not.toContain(first);
   });
 });

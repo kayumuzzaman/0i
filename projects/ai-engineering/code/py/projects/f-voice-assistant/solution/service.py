@@ -22,6 +22,7 @@ import inspect
 import json
 import math
 import random
+import secrets
 import time
 import uuid
 from dataclasses import dataclass
@@ -164,9 +165,6 @@ class RecordedFixture:
 def fingerprint(clip: AudioClip) -> str:
     quantised = ",".join(str(round(s * 10_000)) for s in clip.samples)
     return hashlib.sha256(quantised.encode()).hexdigest()
-
-
-DEMO_SECRET = "project-f-demo-secret-not-for-production"
 
 
 FIXTURES: tuple[RecordedFixture, ...] = (
@@ -314,7 +312,10 @@ class VoiceAssistantService:
         self.llm = llm
         self.tts = tts
         self.tools = tools or {}
-        self.secret = secret or DEMO_SECRET
+        # Without a secret the service makes a random one, so its tokens end with the process.
+        self.secret = secret or secrets.token_hex(32)
+        # The jti and expiry of every token used so far. Several servers need a shared store.
+        self.used_tokens: dict[str, float] = {}
         self.playback_active = False
         self.state = "idle"
 
@@ -363,9 +364,10 @@ class VoiceAssistantService:
             self.playback_active = False
             self.state = "interrupted"
         elif event_type == "audio_chunk":
-            if self.playback_active:
-                self.playback_active = False
-            self.state = "listening"
+            # The microphone sends chunks during silence too, so a chunk never stops playback.
+            # Voice activity detection decides, and it sends user_speech_start.
+            if not self.playback_active:
+                self.state = "listening"
         elif event_type == "assistant_speech_start":
             self.playback_active = True
             self.state = "speaking"
@@ -432,13 +434,18 @@ class VoiceAssistantService:
     def validate_ephemeral_token(
         self, token: str, now_seconds: float | None = None
     ) -> TokenValidationResult:
+        """Accept a token once: a second use of the same token is refused."""
         now = int(time.time()) if now_seconds is None else now_seconds
         parts = token.split(".")
         if len(parts) != 2:
             return TokenValidationResult(valid=False, error="Malformed token")
         body, signature = parts
         expected = hmac.new(self.secret.encode(), body.encode(), hashlib.sha256).digest()
-        if not hmac.compare_digest(_unb64url(signature), expected):
+        try:
+            supplied = _unb64url(signature)
+        except ValueError:  # not base64 at all, such as a wrong length
+            supplied = b""
+        if not hmac.compare_digest(supplied, expected):
             return TokenValidationResult(valid=False, error="Invalid signature")
         try:
             payload: dict[str, Any] = json.loads(_unb64url(body).decode())
@@ -447,9 +454,14 @@ class VoiceAssistantService:
         exp = payload.get("exp")
         if not isinstance(exp, (int, float)) or now >= exp:
             return TokenValidationResult(valid=False, error="Token expired")
-        sub, scope = payload.get("sub"), payload.get("scope")
-        if not isinstance(sub, str) or scope != "realtime":
+        sub, scope, jti = payload.get("sub"), payload.get("scope"), payload.get("jti")
+        if not isinstance(sub, str) or scope != "realtime" or not isinstance(jti, str):
             return TokenValidationResult(valid=False, error="Invalid claims")
+        # An expired token is refused above, so its jti need not be kept any longer.
+        self.used_tokens = {j: e for j, e in self.used_tokens.items() if now < e}
+        if jti in self.used_tokens:
+            return TokenValidationResult(valid=False, error="Token already used")
+        self.used_tokens[jti] = exp
         return TokenValidationResult(valid=True, client_id=sub, scope=scope)
 
     validateEphemeralToken = validate_ephemeral_token

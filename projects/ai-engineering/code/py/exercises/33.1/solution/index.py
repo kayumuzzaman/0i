@@ -10,7 +10,7 @@ class PiiMasker:
         result = text
         # API Keys
         result = re.sub(
-            r"\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b",
+            r"\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b",
             "<REDACTED_API_KEY>",
             result,
         )
