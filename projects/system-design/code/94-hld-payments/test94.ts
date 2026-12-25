@@ -87,6 +87,8 @@ for (const rate of [0.005, 0.01, 0.02, 0.05]) {
   assert.equal(found.get("amount differs"), day.injected["wrong amount"]);
   assert.equal(found.get("matched a day late"), day.injected["after the cutoff"]);
   assert.equal(found.get("fee differs"), day.injected["fee changed"]);
+  // the next day's run finds the late ones in its own file and must not report them as unknown
+  assert.equal(reconcile(day.ours, day.theirs, 1).get("in their file, not in ours"), undefined);
   // without tomorrow's file, the late ones look missing
   const strict = reconcile(day.ours, day.theirs.filter((t) => t.day === 0), 0);
   console.log(`  matching against today's file only reports ${fmt(strict.get("in ours, not in their file") ?? 0)} as missing instead of ${day.injected["recorded but failed"]}`);

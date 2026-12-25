@@ -194,12 +194,14 @@ export class VendingMachine {
   }
   collectCash(leave: CoinCounts): Coin[] {
     this.mustBeOpen();
+    // Check first: a refusal must leave the money where it is.
+    for (const [coin, count] of Object.entries(leave)) {
+      if ((this.cash.available[Number(coin) as Coin] ?? 0) < (count ?? 0)) throw new MachineError(`not enough ${coin}-cent coins to leave as a float`);
+    }
     const taken = this.cash.empty();
     const float = Object.entries(leave).flatMap(([coin, count]) => Array.from({ length: count ?? 0 }, () => Number(coin) as Coin));
     for (const coin of float) {
-      const at = taken.indexOf(coin);
-      if (at < 0) throw new MachineError(`not enough ${coin}-cent coins to leave as a float`);
-      taken.splice(at, 1);
+      taken.splice(taken.indexOf(coin), 1);
     }
     this.cash.add(float);
     return taken;

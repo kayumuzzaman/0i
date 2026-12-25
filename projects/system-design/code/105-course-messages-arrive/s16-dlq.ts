@@ -99,7 +99,7 @@ export interface ReplayOptions {
 
 // Replay is a person's action, not an automatic retry. Stale work is flagged rather than applied,
 // because applying it now would undo a newer event for the same order.
-export async function replay(dlq: Dlq, queue: FifoQueue, opts: ReplayOptions): Promise<{ applied: number; flagged: number }> {
+export async function replay(dlq: Dlq, opts: ReplayOptions): Promise<{ applied: number; flagged: number }> {
   let applied = 0, flagged = 0;
   for (const entry of [...dlq.entries]) {
     const key = `${entry.message.order ?? ""}:${entry.message.type}`;
@@ -109,8 +109,7 @@ export async function replay(dlq: Dlq, queue: FifoQueue, opts: ReplayOptions): P
       continue;
     }
     const fixed = opts.fix ? opts.fix(entry.message) : entry.message;
-    queue.send(fixed);
-    await opts.handler(fixed);
+    await opts.handler(fixed); // handled here, so it does not go back on the main queue as well
     dlq.remove(entry.message.id);
     applied += 1;
   }
