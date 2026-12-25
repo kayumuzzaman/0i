@@ -28,7 +28,7 @@
       if (t === 1) {
         decision = 'Accepted';
         verdict = strict
-          ? 'Accepted, correctly. typ is at+jwt, aud names this API, and the signature and expiry check out. Authorization of each project still follows, and the API cannot tell from the token whether Omar was disabled after 13:55.'
+          ? 'Accepted, correctly. typ is at+jwt, aud names this API, and the signature and expiry check out. Authorization of each project still follows, and the API cannot tell from the token whether Omar was disabled after 13:50.'
           : 'Accepted, and rightly so for this token. But the same verifier would accept the ID token too: try it.';
       } else if (t === 2) {
         decision = strict ? 'Rejected: 401 invalid_token' : 'Accepted (wrongly)';

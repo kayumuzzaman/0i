@@ -74,7 +74,7 @@ router.get('/v1/projects/:projectId',
   withProject('project:read'),
   (req, res) =&gt; res.json(view(res.locals.project)));
 </pre>
-<p><b>Assumptions.</b> <code>authorize()</code> and <code>decide()</code> are the ones from <x-ref to="authorization-decisions"></x-ref>; the scoped query is the one from <x-ref to="roles-and-ownership"></x-ref>. <b>Left out:</b> list endpoints, which use a scoped query with the decision applied per row or pushed into SQL, and write routes, which reload inside the transaction that performs the change so that a concurrent grant revocation cannot slip between check and write.</p>
+<p><b>Assumptions.</b> <code>authorize()</code> and <code>decide()</code> are the ones from <x-ref to="authorization-decisions"></x-ref>; the scoped query is the one from <x-ref to="roles-and-ownership"></x-ref>. <b>Left out:</b> list endpoints, which use a scoped query with the decision applied per row or pushed into SQL, and write routes, which reload inside the transaction that performs the change and lock the membership and grant rows the decision relied on (<code>SELECT … FOR SHARE</code>), so that a concurrent grant revocation cannot slip between check and write. Without the lock it still can.</p>
 <p>The URL no longer names a workspace at all. A route that acts on a workspace itself (inviting a member, exporting the workspace) loads the workspace through a scoped query in the same way and authorizes an action on it. That is still object-level authorization; the object is a workspace.</p>
 
 <h2 id="pipeline">The request pipeline, check by check</h2>
@@ -140,7 +140,7 @@ router.get('/v1/projects/:projectId',
 <figcaption>The early checks are generic and cheap. The decisive checks come after the load, because only the loaded row says which tenant, owner and visibility apply.</figcaption>
 </figure>
 
-<p>Three properties of this order are deliberate. Authentication comes first, so unauthenticated traffic never reaches the database. Function-level checks come before the load, so a member probing admin routes costs one in-memory comparison. And the object check comes last among the checks but before any handler code, so the handler cannot use an unauthorized object even by accident.</p>
+<p>Three properties of this order are deliberate. Authentication comes first, so unauthenticated traffic never reaches the tenant tables; at most it costs one session lookup. Function-level checks come before the load, so a member probing admin routes costs one in-memory comparison. And the object check comes last among the checks but before any handler code, so the handler cannot use an unauthorized object even by accident.</p>
 
 <div class="mcq" data-qid="enforcement-boundaries-q1" data-answer="b">
 <p class="mcq-q">Maya proposes a single global middleware that, for every route with an <code>:id</code> parameter, looks up the ID in a table of “object ID to workspace” and checks that the caller is a member of that workspace. What is the best objection?</p>
@@ -356,10 +356,10 @@ export function defineRoute(r: { method: Method; path: string; authz: Authz; han
 <div><dt>Request skips the gateway, no token</dt><dd data-out="b1">Stopped by service re-validation</dd></div>
 <div><dt>Expired token</dt><dd data-out="b2">Stopped by the gateway</dd></div>
 <div><dt>Member calls an admin-only route</dt><dd data-out="b3">Stopped by the route policy</dd></div>
-<div><dt>Raw unscoped query, other tenant’s ID (the incident)</dt><dd data-out="b4">Stopped by authorize()</dd></div>
+<div><dt>Raw unscoped query, other tenant’s ID, authorize() still called</dt><dd data-out="b4">Stopped by authorize()</dd></div>
 <div><dt>Handler forgets authorize(), other tenant’s ID</dt><dd data-out="b5">Stopped by the scoped repository</dd></div>
 <div><dt>Handler forgets authorize(), private project in own tenant</dt><dd data-out="b6">Gets through</dd></div>
-<div><dt>Raw query and no authorize(), other tenant’s ID</dt><dd data-out="b7">Gets through</dd></div>
+<div><dt>Raw query and no authorize(), other tenant’s ID (the incident)</dt><dd data-out="b7">Gets through</dd></div>
 </dl>
 <p class="verdict" data-out="verdict">5 of 7 bugs are stopped. Still getting through: a forgotten authorize() inside one tenant and a raw query with no decision across tenants. Add row-level security for the raw query with no decision. The forgotten decision inside one tenant is caught only by the test matrix, because no structural layer knows what “private” means.</p>
 </div>
@@ -444,7 +444,7 @@ X-Request-Id: req_01J0EXAMPLED
 <li><b>Impact.</b> The same as the export incident: cross-tenant read or write, limited only by knowledge of IDs.</li>
 <li><b>How to test.</b> In the matrix, for every route with two IDs, add a cell that pairs the caller’s workspace with the other tenant’s object, expecting 404. Static check: flag any handler that reads <code>req.params.workspaceId</code> and also loads by another ID.</li>
 <li><b>Prevention.</b> Routes take the object ID only; the scoped load derives the tenant from the row; row-level security filters the row regardless.</li>
-<li><b>Detection and response.</b> Cross-tenant deny events per subject, as in <x-ref to="bola-incident"></x-ref>; a successful read whose object workspace differs from every workspace the subject belongs to is logged as an anomaly by the repository, which should never produce one.</li>
+<li><b>Detection and response.</b> Cross-tenant misses and denies per subject, as in <x-ref to="bola-incident"></x-ref> (a scoped load that finds nothing never reaches <code>authorize()</code>, so the handler records the miss); a successful read whose object workspace differs from every workspace the subject belongs to is logged as an anomaly by the repository, which should never produce one.</li>
 <li><b>Residual risk.</b> A compromised application process can set any principal, so row-level security does not protect against code execution in the app. Inside a tenant, only the decision point and its tests protect private projects.</li>
 </ol>
 
@@ -492,7 +492,7 @@ X-Request-Id: req_01J0EXAMPLED
 <li>The tenant of a decision comes from the loaded row, never from a workspace named in the URL or a header.</li>
 <li>Load through the scoped repository, decide on the loaded object, and hand the handler the object rather than the ID.</li>
 <li>The resource-owning service decides, because it holds the facts. A gateway validates tokens and rate-limits; it cannot decide whether Dana may read <code>p_12</code>.</li>
-<li>Row-level security is a second tenant boundary that holds when code forgets: forced on every tenant table, restrictive, keyed on a principal set per transaction, with no bypass for the request role.</li>
+<li>Row-level security is a second tenant boundary that holds when code forgets: forced on every tenant table except <code>memberships</code>, restrictive, keyed on a principal set per transaction, with no bypass for the request role.</li>
 <li>Use <code>SET LOCAL</code> or <code>set_config(..., true)</code>; a session-level setting leaks between requests on pooled connections.</li>
 <li>Guards stop the mistake from shipping: routes must declare authorization, request code cannot import unscoped data, and tests remove one layer at a time.</li>
 <li>401 asks for authentication, 403 refuses a visible object, 404 hides what you may not see, 503 says no decision was made. The decision log, not the status code, explains why.</li>
