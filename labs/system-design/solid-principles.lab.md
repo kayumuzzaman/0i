@@ -35,6 +35,14 @@ test('a plan invented today is billed correctly', () => {
   const student = { name: 'student', price: (gb: number) => (gb > 50 ? 250 : 100) };
   assert.equal(bill([{ plan: student, gigabytes: 10 }, { plan: student, gigabytes: 60 }, { plan: plus, gigabytes: 0 }]), 650);
 });
+test('the bill asks the plan itself, whatever the plan is called', () => {
+  class Blocks {
+    constructor(readonly name: string, private readonly perBlock: number) {}
+    price(gb: number) { return Math.ceil(gb / 1000) * this.perBlock; }
+  }
+  assert.equal(bill([{ plan: new Blocks('team', 500), gigabytes: 1500 }]), 1000, 'call price on the plan object: a plan may keep numbers of its own');
+  assert.equal(bill([{ plan: new Blocks('plus', 90), gigabytes: 10 }]), 90, 'monthlyBill still knows a plan by its name');
+});
 ```
 
 ```ts solution
@@ -56,6 +64,21 @@ const plus = { name: 'plus' };
 const rules: Record<string, (gb: number) => number> = { free: () => 0, plus: (gb) => 300 + Math.max(0, gb - 100) * 2 };
 function monthlyBill(customers: Customer[]): number {
   return customers.reduce((total, c) => total + (rules[c.plan.name]?.(c.gigabytes) ?? 0), 0);
+}
+```
+
+```ts wrong | Asks new plans for their price and keeps the old branches for the old names
+type Plan = { name: string; price(gigabytes: number): number };
+type Customer = { plan: Plan; gigabytes: number };
+const free: Plan = { name: 'free', price: () => 0 };
+const plus: Plan = { name: 'plus', price: (gb) => 300 + Math.max(0, gb - 100) * 2 };
+function monthlyBill(customers: Customer[]): number {
+  let total = 0;
+  for (const c of customers) {
+    if (c.plan.name === 'plus') total += 300 + Math.max(0, c.gigabytes - 100) * 2;
+    else total += c.plan.price(c.gigabytes);
+  }
+  return total;
 }
 ```
 
@@ -131,6 +154,14 @@ test('a store that complains about a missing id fails', () => {
 test('a store that answers for ids it never saw fails', () => {
   rejects(class extends Good { load(id: string) { return super.load(id) ?? []; } }, 'load an id that was never saved');
 });
+test('a store that stops just short of the largest file fails', () => {
+  rejects(class extends Good {
+    save(id: string, bytes: number[]) { if (bytes.length >= 10_000) throw new Error('too big'); super.save(id, bytes); }
+  }, 'the promise covers exactly 10,000 bytes too: try the largest file it allows');
+});
+test('a store that quietly cuts a large file short fails', () => {
+  rejects(class extends Good { save(id: string, bytes: number[]) { super.save(id, bytes.slice(0, 4096)); } }, 'load the large file again and compare it');
+});
 ```
 
 ```ts solution
@@ -161,6 +192,26 @@ function keepsPromise(make: () => PhotoStore): boolean {
     const ok = JSON.stringify(store.load('a')) === '[1,2,3]';
     store.delete('a');
     return ok && store.load('a') === null;
+  } catch {
+    return false;
+  }
+}
+```
+
+```ts wrong | Saves a large file and never looks at what comes back
+function keepsPromise(make: () => PhotoStore): boolean {
+  try {
+    const store = make();
+    const same = (id: string, want: number[] | null) => JSON.stringify(store.load(id)) === JSON.stringify(want);
+    if (!same('a', null)) return false;
+    store.save('a', [1]);
+    store.save('b', [4]);
+    store.save('a', [2, 3]);
+    store.save('big', new Array(10_000).fill(1));
+    if (!same('a', [2, 3]) || !same('b', [4])) return false;
+    store.delete('a');
+    store.delete('never-saved');
+    return same('a', null) && same('b', [4]);
   } catch {
     return false;
   }
@@ -220,8 +271,14 @@ function fixture() {
   const sent: string[] = [];
   const saved: User[] = [];
   const clock = { at: start };
-  const job = new Reminder({ all: () => rows, save: (u) => saved.push({ ...u }) }, { send: (to) => sent.push(to) }, () => clock.at);
-  return { job, sent, saved, clock };
+  const mail = { broken: false };
+  const users: Users = {
+    all: () => rows.map((r) => ({ ...r })), // like a database: only save changes what is stored
+    save: (u) => { saved.push({ ...u }); rows[rows.findIndex((r) => r.email === u.email)] = { ...u }; },
+  };
+  const mailer: Mailer = { send: (to) => { if (mail.broken) throw new Error('mail server down'); sent.push(to); } };
+  const job = new Reminder(users, mailer, () => clock.at);
+  return { job, sent, saved, clock, mail, rows };
 }
 
 test('only the trial that ends soon gets a message', () => {
@@ -241,6 +298,19 @@ test('the rule follows the clock it is given', () => {
   f.clock.at = start + 8 * DAY;
   f.job.run();
   assert.deepEqual(f.sent, ['later@x.test']);
+});
+test('a trial that ends exactly 3 days ahead counts, and one that ends this moment does not', () => {
+  const f = fixture();
+  f.rows.length = 0;
+  f.rows.push({ email: 'three@x.test', trialEnds: start + 3 * DAY, reminded: false }, { email: 'now@x.test', trialEnds: start, reminded: false });
+  f.job.run();
+  assert.deepEqual(f.sent, ['three@x.test']);
+});
+test('a user whose message could not be sent is not saved as reminded', () => {
+  const f = fixture();
+  f.mail.broken = true;
+  try { f.job.run(); } catch { /* letting the error out is fine */ }
+  assert.deepEqual(f.saved, [], 'send first and save after it, or this user is never told');
 });
 ```
 
@@ -284,6 +354,34 @@ class TrialReminder {
       this.mailer.send(user.email, 'Your trial ends soon');
       user.reminded = true;
       this.users.save(user);
+    }
+  }
+}
+```
+
+```ts wrong | Marks the user as reminded before the message is sent
+class TrialReminder {
+  constructor(private readonly users: Users, private readonly mailer: Mailer, private readonly now: () => number) {}
+  run() {
+    for (const user of this.users.all()) {
+      const left = user.trialEnds - this.now();
+      if (user.reminded || left <= 0 || left > 3 * DAY) continue;
+      this.users.save({ ...user, reminded: true });
+      this.mailer.send(user.email, 'Your trial ends soon');
+    }
+  }
+}
+```
+
+```ts wrong | Leaves out the trial that ends exactly 3 days ahead
+class TrialReminder {
+  constructor(private readonly users: Users, private readonly mailer: Mailer, private readonly now: () => number) {}
+  run() {
+    for (const user of this.users.all()) {
+      const left = user.trialEnds - this.now();
+      if (user.reminded || left <= 0 || left >= 3 * DAY) continue;
+      this.mailer.send(user.email, 'Your trial ends soon');
+      this.users.save({ ...user, reminded: true });
     }
   }
 }

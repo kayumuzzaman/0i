@@ -58,6 +58,8 @@ test('a saved photo comes back byte for byte', async () => {
   const store = new BlobPhotoStore(vendor().client);
   await store.save('p1', [0, 127, 255]);
   assert.deepEqual(await store.load('p1'), [0, 127, 255]);
+  await store.save('empty', []);
+  assert.deepEqual(await store.load('empty'), [], 'a file with no bytes in it exists: the status says so');
 });
 test('files are laid out under photos/', async () => {
   const v = vendor();
@@ -71,6 +73,11 @@ test('a failing vendor is not reported as a missing photo', async () => {
   const store = new BlobPhotoStore(vendor(503).client);
   await assert.rejects(() => store.load('p1'), undefined, 'a 503 on get must throw');
   await assert.rejects(() => store.save('p1', [1]), undefined, 'a 503 on put means nothing was stored');
+});
+test('every other status is an error too, not only the ones from 500 up', async () => {
+  await assert.rejects(() => new BlobPhotoStore(vendor(403).client).load('p1'), undefined, 'a 403 on get must throw');
+  await assert.rejects(() => new BlobPhotoStore(vendor(403).client).save('p1', [1]), undefined, 'a 403 on put must throw');
+  await assert.rejects(() => new BlobPhotoStore(vendor(404).client).save('p1', [1]), undefined, 'a 404 means missing only on a get: on a put, nothing was stored');
 });
 ```
 
@@ -102,6 +109,22 @@ class BlobPhotoStore implements PhotoStore {
   async load(id: string): Promise<number[] | null> {
     const reply = await this.client.get(`photos/${id}`);
     if (reply.status !== 200) return null;
+    return Array.from(atob(reply.base64 ?? ''), (c) => c.charCodeAt(0));
+  }
+}
+```
+
+```ts wrong | Treats only a status of 500 or more as a failure
+class BlobPhotoStore implements PhotoStore {
+  constructor(private readonly client: BlobClient) {}
+  async save(id: string, bytes: number[]) {
+    const reply = await this.client.put(`photos/${id}`, btoa(String.fromCharCode(...bytes)));
+    if (reply.status >= 500) throw new Error('save failed');
+  }
+  async load(id: string): Promise<number[] | null> {
+    const reply = await this.client.get(`photos/${id}`);
+    if (reply.status === 404) return null;
+    if (reply.status >= 500) throw new Error('load failed');
     return Array.from(atob(reply.base64 ?? ''), (c) => c.charCodeAt(0));
   }
 }
@@ -145,7 +168,7 @@ function readerFor(user: string, disk: Reader, maySee: MaySee, cache: Cache): Re
 ```
 
 ```ts tests
-const maySee: MaySee = (user) => user === 'ana';
+const maySee: MaySee = (user) => user !== 'ben';
 function world(failures = 0) {
   const disk = {
     reads: 0,
@@ -171,6 +194,12 @@ test('two views at the same moment share one read', async () => {
   await Promise.all([w.reader('ana').load('p1'), w.reader('ana').load('p1')]);
   assert.equal(w.disk.reads, 1);
 });
+test('Chi, who may see the photo too, is served from the same cache', async () => {
+  const w = world();
+  await w.reader('ana').load('p1');
+  assert.equal(await w.reader('chi').load('p1'), 'bytes of p1');
+  assert.equal(w.disk.reads, 1, 'one cache for all users means one read, not one for each user');
+});
 test('Ben gets nothing, even after Ana has warmed the cache', async () => {
   const w = world();
   await w.reader('ana').load('p1');
@@ -185,6 +214,16 @@ test('a failed read is tried again', async () => {
   const w = world(1);
   await assert.rejects(() => w.reader('ana').load('p1'));
   assert.equal(await w.reader('ana').load('p1'), 'bytes of p1');
+});
+test('a failed read of one photo leaves the others in the cache', async () => {
+  const reads: string[] = [];
+  const disk: Reader = { async load(id) { reads.push(id); if (id === 'broken') throw new Error('disk timeout'); return `bytes of ${id}`; } };
+  const cache: Cache = new Map();
+  const load = (id: string) => readerFor('ana', disk, maySee, cache).load(id);
+  await load('p1');
+  await assert.rejects(() => load('broken'));
+  await load('p1');
+  assert.deepEqual(reads, ['p1', 'broken'], 'forget the photo that failed, not the whole cache');
 });
 ```
 
@@ -240,6 +279,24 @@ function readerFor(user: string, disk: Reader, maySee: MaySee, cache: Cache): Re
 }
 ```
 
+```ts wrong | Keeps the cache outside and gives every user entries of their own
+class Caching implements Reader {
+  constructor(private readonly inner: Reader, private readonly cache: Cache, private readonly user: string) {}
+  load(id: string): Promise<string | null> {
+    const key = `${this.user}/${id}`;
+    let found = this.cache.get(key);
+    if (!found) {
+      found = this.inner.load(id).catch((error: unknown) => { this.cache.delete(key); throw error; });
+      this.cache.set(key, found);
+    }
+    return found;
+  }
+}
+function readerFor(user: string, disk: Reader, maySee: MaySee, cache: Cache): Reader {
+  return new Caching(new Guarded(disk, user, maySee), cache, user);
+}
+```
+
 hint: Ask what each layer would see. A shared cache must sit where every request has not yet been decided, or behind the point where it is decided?
 hint: Store the promise in the map at once. Attach a `catch` that deletes the entry and throws again.
 why: With the check outside, every request is authorized and the cache only saves disk reads. The other order is the same two classes and the same lines of code, and it serves private photos to strangers.
@@ -247,7 +304,7 @@ why: With the check outside, every request is authorized and the cache only save
 ## code | totals | Keep folder sizes without walking the tree
 see: composite
 
-A folder with a million photos cannot add them up on every page view. Give each `Folder` a stored total that `add` keeps up to date, **including in every folder above it**. `bytes()` must answer without asking any child. A folder may have only one parent, and may not be put inside itself or its own descendant.
+A folder with a million photos cannot add them up on every page view. Give each `Folder` a stored total that `add` keeps up to date, **including in every folder above it**. `bytes()` must answer without asking any child. `add` throws, and changes nothing, when the item is already in a folder, or when a folder would end up inside itself or one of its own descendants.
 
 ```ts setup
 interface Item {
@@ -307,6 +364,33 @@ test('a folder cannot go inside itself, or have two parents', () => {
   assert.throws(() => a.add(a));
   assert.throws(() => new Folder().add(b));
 });
+test('the check looks all the way up, and holds for photos too', () => {
+  const top = new Folder();
+  const middle = new Folder();
+  const bottom = new Folder();
+  top.add(middle);
+  middle.add(bottom);
+  // Reading top.parent a thousand times in one add means the code is walking in a circle: stop it.
+  let parent: Folder | null = null;
+  let reads = 0;
+  Object.defineProperty(top, 'parent', {
+    get() { reads += 1; if (reads > 1000) throw new Error('walking in a circle'); return parent; },
+    set(value: Folder | null) { parent = value; },
+  });
+  assert.throws(() => bottom.add(top), undefined, 'top is two levels above bottom, not only one');
+  assert.ok(reads <= 1000 && parent === null, 'top was put inside bottom, which is two levels below it');
+  const photo = new Photo(6);
+  top.add(photo);
+  assert.throws(() => bottom.add(photo), undefined, 'this photo would be counted twice');
+});
+test('a refused add leaves every total as it was', () => {
+  const top = new Folder();
+  const inner = new Folder().add(new Photo(4));
+  top.add(inner);
+  try { inner.add(top); } catch { /* refused, as it should be */ }
+  try { top.add(inner); } catch { /* refused, as it should be */ }
+  assert.deepEqual([inner.bytes(), top.bytes()], [4, 4], 'check first, and only then change anything');
+});
 ```
 
 ```ts solution
@@ -340,6 +424,22 @@ class Folder implements Item {
     if (item.parent) throw new Error('two parents');
     item.parent = this;
     this.total += item.bytes();
+    return this;
+  }
+  bytes(): number { return this.total; }
+}
+```
+
+```ts wrong | Looks for a cycle only one level up
+class Folder implements Item {
+  parent: Folder | null = null;
+  private total = 0;
+  add(item: Item): this {
+    if (item === this || item === this.parent) throw new Error('cycle');
+    if (item.parent) throw new Error('two parents');
+    item.parent = this;
+    const size = item.bytes();
+    for (let f: Folder | null = this; f; f = f.parent) f.total += size;
     return this;
   }
   bytes(): number { return this.total; }

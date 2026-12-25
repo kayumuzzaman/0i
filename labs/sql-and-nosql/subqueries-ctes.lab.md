@@ -118,7 +118,7 @@ Write `recursive(anchor, term, union)`. It does what PostgreSQL does:
 1. The anchor rows go into the result and become the **working table**.
 2. While the working table is not empty, call `term(working)`. The rows it returns go into the result and become the next working table.
 
-With `union` set to `'ALL'`, every row is kept. With `'DISTINCT'`, a row that is equal to one already in the result is dropped, and does not go into the working table either.
+With `union` set to `'ALL'`, every row is kept. With `'DISTINCT'`, a row that is equal to one already in the result is dropped, and does not go into the working table either. That holds for the anchor rows too.
 
 Then write `referrals(customers, start)` on top of it. It returns `{ id, depth }` for the start customer (depth 1) and everybody below them, each person once, and it must end even when the data contains a loop.
 
@@ -171,6 +171,7 @@ test('DISTINCT drops rows that are already in the result, and so ends in a loop'
   const next = (w: { n: number }[]) => w.map(({ n }) => ({ n: (n + 1) % 3 }));
   assert.deepEqual(recursive([{ n: 0 }], guarded(next), 'DISTINCT'), [{ n: 0 }, { n: 1 }, { n: 2 }]);
   assert.deepEqual(recursive([{ n: 5 }], (w) => (w[0].n === 5 ? [{ n: 6 }, { n: 6 }] : []), 'DISTINCT'), [{ n: 5 }, { n: 6 }], 'two equal rows in one round count once');
+  assert.deepEqual(recursive([{ n: 8 }, { n: 8 }], () => [], 'DISTINCT'), [{ n: 8 }], 'two equal anchor rows count once');
 });
 test('referrals gives the chapter\'s depths', () => {
   assert.deepEqual(byDepth(referrals(jhuri, 1)), ['1:1', '2:3', '2:5', '3:7', '3:9', '4:12']);
@@ -242,6 +243,30 @@ function recursive<T>(anchor: T[], term: (working: T[]) => T[], union: 'ALL' | '
 }
 function referrals(customers: Customer[], start: number): { id: number; depth: number }[] {
   return recursive([{ id: start, depth: 1 }], (w) => w.flatMap((p) => customers.filter((c) => c.referred_by === p.id).map((c) => ({ id: c.id, depth: p.depth + 1 }))), 'DISTINCT');
+}
+```
+
+```ts wrong | Checks the new rows for duplicates and forgets the anchor
+function recursive<T>(anchor: T[], term: (working: T[]) => T[], union: 'ALL' | 'DISTINCT'): T[] {
+  const result: T[] = [...anchor];
+  const seen = new Set(anchor.map((row) => JSON.stringify(row)));
+  let working = anchor;
+  while (working.length) {
+    working = term(working).filter((row) => {
+      const key = JSON.stringify(row);
+      if (union === 'DISTINCT' && seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    result.push(...working);
+  }
+  return result;
+}
+function referrals(customers: Customer[], start: number): { id: number; depth: number }[] {
+  const visited = new Set([start]);
+  return recursive([{ id: start, depth: 1 }], (w) => w.flatMap((p) => customers
+    .filter((c) => c.referred_by === p.id && !visited.has(c.id))
+    .map((c) => { visited.add(c.id); return { id: c.id, depth: p.depth + 1 }; })), 'ALL');
 }
 ```
 

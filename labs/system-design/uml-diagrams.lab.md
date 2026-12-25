@@ -138,9 +138,13 @@ test('the bytes are stored before the album lists the photo', () => {
 test('the notifier is told without waiting', () => {
   assert.ok(one('N', 'photoAdded').arrow.endsWith(')'), 'a filled arrowhead means the uploader waits');
 });
+test('the notifier hears of the photo only after the album lists it', () => {
+  assert.ok(one('A', 'save').row < one('N', 'photoAdded').row, 'if saving the album fails, people were told about a photo that is not there');
+});
 test('a refused file touches nothing', () => {
   const refused = messages.filter((m) => m.row > elseRow && m.row < endRow);
   assert.deepEqual(refused.map((m) => `${m.from}-${m.to}`), ['U-C'], 'the refused branch should hold one return to the client');
+  assert.equal(refused[0].arrow, '-->>', 'Rejected is the answer to a call, so it is drawn as a return');
 });
 ```
 
@@ -175,6 +179,23 @@ sequenceDiagram
     U-->>C: photo
   else file refused
     U-->>C: Rejected
+  end
+```
+
+```text wrong | Draws the refusal as a new call to the client
+sequenceDiagram
+  C->>U: upload(albumId, file)
+  U->>V: check(file)
+  V-->>U: problem or null
+  alt file accepted
+    U->>A: find(albumId)
+    A-->>U: album
+    U->>S: save(id, bytes)
+    U->>A: save(album)
+    U-)N: photoAdded(album, photo)
+    U-->>C: photo
+  else file refused
+    U->>C: Rejected
   end
 ```
 
@@ -218,6 +239,10 @@ test('nothing else is allowed', () => {
 test('Expired and Canceled lead to the end mark', () => {
   for (const s of ['Expired', 'Canceled']) assert.ok(edges.some(([a, b]) => a === s && b === '[*]'), `${s} has no arrow to [*]`);
 });
+test('no other state is an end', () => {
+  const ends = edges.filter(([, b]) => b === '[*]').map(([a]) => a).filter((a) => a !== 'Expired' && a !== 'Canceled');
+  assert.deepEqual(ends, [], 'an end is a state that accepts no more events, and a Confirmed booking can still be canceled');
+});
 ```
 
 ```text solution
@@ -245,6 +270,20 @@ stateDiagram-v2
   Confirmed --> Canceled: cancel
   Expired --> [*]
   Canceled --> [*]
+```
+
+```text wrong | Marks Confirmed as an end although it can still be canceled
+stateDiagram-v2
+  [*] --> Held
+  Held --> Paid: pay
+  Held --> Expired: expire
+  Paid --> Confirmed: confirm
+  Held --> Canceled: cancel
+  Paid --> Canceled: cancel
+  Confirmed --> Canceled: cancel
+  Expired --> [*]
+  Canceled --> [*]
+  Confirmed --> [*]
 ```
 
 hint: Six arrows join states, and three more belong to the start and end marks.
@@ -292,6 +331,10 @@ test('a state that nothing leads to is unreachable', () => {
   const t = { a: { ok: 'done' }, review: { approve: 'done' }, appeal: { send: 'review' }, done: {} };
   assert.deepEqual(audit(t, 'a', ['done']), { unreachable: ['appeal', 'review'], stuck: [] });
 });
+test('a state can be unreachable and stuck at once', () => {
+  const t = { a: { ok: 'done' }, limbo: { wait: 'limbo' }, done: {} };
+  assert.deepEqual(audit(t, 'a', ['done']), { unreachable: ['limbo'], stuck: ['limbo'] }, 'check every key of the table, not only the states you can get to');
+});
 ```
 
 ```ts solution
@@ -317,6 +360,21 @@ function audit(table: Table, start: string, finals: string[]): { unreachable: st
   return {
     unreachable: Object.keys(table).filter((s) => !seen.has(s)).sort(),
     stuck: Object.keys(table).filter((s) => Object.keys(table[s]).length === 0 && !finals.includes(s)).sort(),
+  };
+}
+```
+
+```ts wrong | Looks for stuck states only among those that can be reached
+function audit(table: Table, start: string, finals: string[]): { unreachable: string[]; stuck: string[] } {
+  const reach = (from: string) => {
+    const seen = new Set([from]);
+    for (const state of seen) for (const next of Object.values(table[state])) seen.add(next);
+    return seen;
+  };
+  const live = reach(start);
+  return {
+    unreachable: Object.keys(table).filter((s) => !live.has(s)).sort(),
+    stuck: [...live].filter((s) => !finals.some((f) => reach(s).has(f))).sort(),
   };
 }
 ```

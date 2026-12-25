@@ -31,6 +31,14 @@ test('both found, first at rank 1', () => {
 test('nothing found', () => {
   assert.deepEqual(score(['a', 'b'], ['ingest'], 2), { recall: 0, rr: 0 });
 });
+test('the rank is looked up in the whole list, the recall only in the first k', () => {
+  const r = score(['noise', 'other', 'ingest'], ['ingest'], 2);
+  assert.equal(r.recall, 0);
+  assert.close(r.rr, 1 / 3, 1e-9);
+});
+test('two relevant documents cannot both fit in k = 1', () => {
+  assert.equal(score(['ingest', 'limits'], ['ingest', 'limits'], 1).recall, 0.5, 'divide by all the relevant documents');
+});
 ```
 
 ```ts solution
@@ -46,6 +54,15 @@ function score(ranked: string[], relevant: string[], k: number) {
   const found = ranked.slice(0, k).filter((id) => relevant.includes(id)).length;
   const first = ranked.findIndex((id) => relevant.includes(id));
   return { recall: found / k, rr: first < 0 ? 0 : 1 / (first + 1) };
+}
+```
+
+```ts wrong | Stops looking for the first relevant document after k results
+function score(ranked: string[], relevant: string[], k: number) {
+  const top = ranked.slice(0, k);
+  const found = top.filter((id) => relevant.includes(id)).length;
+  const first = top.findIndex((id) => relevant.includes(id));
+  return { recall: found / relevant.length, rr: first < 0 ? 0 : 1 / (first + 1) };
 }
 ```
 
@@ -90,6 +107,12 @@ test('the runbook was found, but the packer cut it before the number', () => {
 test('the model saw the number and said another', () => {
   assert.equal(diagnose(wrong), 'GENERATION_HALLUCINATION');
 });
+test('any of the retrieved documents may hold the fact', () => {
+  assert.equal(diagnose({ ...base, docs: ['Cluster sizing guide.', runbook] }), 'OK');
+});
+test('a right answer without the document is a guess, so the search still failed', () => {
+  assert.equal(diagnose({ ...base, docs: ['Cluster sizing guide.'], prompt: 'Cluster sizing guide.' }), 'RETRIEVAL_MISS');
+});
 ```
 
 ```ts solution
@@ -115,12 +138,12 @@ why: Changing the prompt or the model cannot fix the first two cases, and they l
 ## code | drift | Alarm on a real drop
 see: failure-modes
 
-Write `drift(baseline, window)` for a metric where higher is better. `window` holds recent values, one per query. Return `'insufficient'` when there are fewer than 30 values, `'alert'` when the mean has fallen by **more than 15% of the baseline**, and `'ok'` otherwise.
+Write `drift(baseline, window)` for a metric where higher is better. `window` holds recent values, one per query. Return `'insufficient'` when there are fewer than 30 values, `'alert'` when the mean has fallen by **15% of the baseline or more**, and `'ok'` otherwise. The chapter's class alerts at the same line but accepts any number of values; the minimum of 30 is added here, because the mean of a few values says little.
 
 ```ts starter
 function drift(baseline: number, window: number[]): string {
   const mean = window.reduce((a, b) => a + b, 0) / window.length;
-  return Math.abs(baseline - mean) > 0.15 ? 'alert' : 'ok';
+  return Math.abs(baseline - mean) >= 0.15 ? 'alert' : 'ok';
 }
 ```
 
@@ -141,13 +164,17 @@ test('five bad queries are not yet evidence', () => {
 test('an improvement never alerts', () => {
   assert.equal(drift(0.6, of(0.9)), 'ok');
 });
+test('30 values are enough', () => {
+  assert.equal(drift(0.92, of(0.5, 30)), 'alert');
+  assert.equal(drift(0.92, of(0.5, 29)), 'insufficient');
+});
 ```
 
 ```ts solution
 function drift(baseline: number, window: number[]): string {
   if (window.length < 30) return 'insufficient';
   const mean = window.reduce((a, b) => a + b, 0) / window.length;
-  return (baseline - mean) / baseline > 0.15 ? 'alert' : 'ok';
+  return (baseline - mean) / baseline >= 0.15 ? 'alert' : 'ok';
 }
 ```
 
@@ -155,7 +182,7 @@ function drift(baseline: number, window: number[]): string {
 function drift(baseline: number, window: number[]): string {
   if (window.length < 30) return 'insufficient';
   const mean = window.reduce((a, b) => a + b, 0) / window.length;
-  return Math.abs(baseline - mean) / baseline > 0.15 ? 'alert' : 'ok';
+  return Math.abs(baseline - mean) / baseline >= 0.15 ? 'alert' : 'ok';
 }
 ```
 

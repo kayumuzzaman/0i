@@ -37,6 +37,7 @@ test('blocks do not have to end at a dot', () => {
   assert.equal(contains('10.0.0.0/20', '10.0.16.1'), false, 'the next block');
   assert.equal(contains('10.0.0.0/20', '10.0.15.255'), true, 'the last address');
   assert.equal(contains('10.1.0.0/16', '10.10.0.1'), false, '10.1 and 10.10 are different networks');
+  assert.equal(contains('10.0.5.130/20', '10.0.0.9'), true, '10.0.5.130/20 is another name for 10.0.0.0/20');
 });
 test('addresses above 127 work too', () => {
   assert.deepEqual(range('203.0.113.10/24'), { first: '203.0.113.0', last: '203.0.113.255', size: 256 });
@@ -99,6 +100,19 @@ function range(block: string): { first: string; last: string; size: number } {
 function contains(block: string, address: string): boolean {
   const { first, size } = range(block);
   return num(address) >= num(first) && num(address) < num(first) + size;
+}
+```
+
+```ts wrong | Lets contains start at the address before the slash
+function toN(a: string) { return a.split('.').reduce((n, p) => n * 256 + Number(p), 0); }
+function toA(n: number) { return [24, 16, 8, 0].map((s) => Math.floor(n / 2 ** s) % 256).join('.'); }
+function range(block: string): { first: string; last: string; size: number } {
+  const [a, b] = block.split('/'); const size = 2 ** (32 - Number(b)); const start = Math.floor(toN(a) / size) * size;
+  return { first: toA(start), last: toA(start + size - 1), size };
+}
+function contains(block: string, address: string): boolean {
+  const [a, b] = block.split('/'); const size = 2 ** (32 - Number(b)); const n = toN(address);
+  return n >= toN(a) && n < toN(a) + size;
 }
 ```
 
@@ -218,7 +232,7 @@ function accept(heard: Route[], statements: Statement[]): Route[] {
 
 hint: The most specific route is the one with the most `bits` among those that contain the address.
 hint: A statement covers an announcement if the announced block starts inside the signed one and is not larger than it.
-why: Longest match is what makes a hijack effective: the attacker does not have to be closer, only more specific. The check stops that, and it would not have helped Facebook in 2021. Nobody announced anything false that day. The routes were withdrawn, and then `nextHop` has nothing to return.
+why: Longest match is what makes a hijack effective: the attacker does not have to be closer, only more specific. The check stops this one, because the origin is wrong. An attacker who also fakes the origin at the end of a false path gets past it. And it would not have helped Facebook in 2021. Nobody announced anything false that day. The routes were withdrawn, and then `nextHop` has nothing to return.
 
 ## code | nat | Build the gateway that hides an office
 see: nat
@@ -269,6 +283,7 @@ test('a packet that nobody asked for is dropped', () => {
   nat.outbound({ from: '10.0.1.5:51000', to: server }, 0);
   assert.equal(nat.inbound({ from: server, to: '198.51.100.7:40002' }, 1), null, 'a port without a mapping');
   assert.equal(nat.inbound({ from: '192.0.2.66:443', to: '198.51.100.7:40001' }, 1), null, 'the right port, and a sender the laptop never spoke to');
+  assert.equal(nat.inbound({ from: '203.0.113.10:8080', to: '198.51.100.7:40001' }, 1), null, 'the right machine, and a port on it that the laptop never spoke to');
 });
 test('a database connection that is quiet for 20 minutes is dead, and nobody is told', () => {
   const nat = make();
@@ -371,6 +386,32 @@ class Nat {
   inbound(p: Packet, now: number): Packet | null {
     const m = this.table.find((x) => p.to === `${this.publicIp}:${x.port}` && x.remote === p.from);
     return m ? { from: p.from, to: m.inside } : null;
+  }
+}
+```
+
+```ts wrong | Checks the address of the sender and not its port
+class Nat {
+  private table: Mapping[] = [];
+  constructor(private publicIp: string, private ports: number[], private idleMs: number) {}
+  private clean(now: number) { this.table = this.table.filter((m) => now - m.lastUsed < this.idleMs); }
+  outbound(p: Packet, now: number): Packet | null {
+    this.clean(now);
+    let m = this.table.find((x) => x.inside === p.from && x.remote === p.to);
+    if (!m) {
+      const port = this.ports.find((q) => !this.table.some((x) => x.port === q && x.remote === p.to));
+      if (port === undefined) return null;
+      m = { inside: p.from, remote: p.to, port, lastUsed: now }; this.table.push(m);
+    }
+    m.lastUsed = now;
+    return { from: `${this.publicIp}:${m.port}`, to: p.to };
+  }
+  inbound(p: Packet, now: number): Packet | null {
+    this.clean(now);
+    const m = this.table.find((x) => x.remote.split(':')[0] === p.from.split(':')[0] && x.port === Number(p.to.split(':')[1]));
+    if (!m) return null;
+    m.lastUsed = now;
+    return { from: p.from, to: m.inside };
   }
 }
 ```

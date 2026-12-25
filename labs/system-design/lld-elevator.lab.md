@@ -31,6 +31,10 @@ test('it turns only when nothing is ahead', () => {
   assert.deepEqual(nextStop(14, 'up', [3, 10]), { floor: 10, heading: 'down' });
   assert.equal(nextStop(5, 'up', []), null);
 });
+test('floor 0 is a floor like any other', () => {
+  assert.deepEqual(nextStop(4, 'down', [0]), { floor: 0, heading: 'down' }, 'the lobby is a real stop: compare with null or undefined, not with falsy');
+  assert.deepEqual(nextStop(4, 'up', [0]), { floor: 0, heading: 'down' });
+});
 test('a stream of requests near the car cannot starve floor 19', () => {
   let floor = 2;
   let heading: Direction = 'up';
@@ -62,6 +66,18 @@ function nextStop(floor: number, heading: Direction, stops: number[]): Move | nu
 function nextStop(floor: number, heading: Direction, stops: number[]): Move | null {
   const nearest = [...stops].sort((a, b) => Math.abs(a - floor) - Math.abs(b - floor))[0];
   return nearest === undefined ? null : { floor: nearest, heading: nearest > floor ? 'up' : 'down' };
+}
+```
+
+```ts wrong | Forgets that the lobby is floor 0, which is falsy
+function nextStop(floor: number, heading: Direction, stops: number[]): Move | null {
+  const above = stops.filter((s) => s > floor).sort((a, b) => a - b)[0];
+  const below = stops.filter((s) => s < floor).sort((a, b) => b - a)[0];
+  if (heading === 'up' && above) return { floor: above, heading: 'up' };
+  if (heading === 'down' && below) return { floor: below, heading: 'down' };
+  if (above) return { floor: above, heading: 'up' };
+  if (below) return { floor: below, heading: 'down' };
+  return null;
 }
 ```
 
@@ -156,6 +172,7 @@ test('the chapter case: the idle car beats the near one going the wrong way', ()
 test('a call on the way costs the direct distance', () => {
   assert.equal(travel(up, { floor: 15, direction: 'up' }), 3);
   assert.equal(travel(up, { floor: 15, direction: 'down' }), 11, 'on the way, but the caller wants to go down');
+  assert.equal(travel(up, { floor: 12, direction: 'up' }), 0, 'the car is at the floor of the caller and goes their way');
 });
 test('a call behind costs a run to the turning point and back', () => {
   assert.equal(travel(up, { floor: 10, direction: 'up' }), 16);

@@ -43,6 +43,7 @@ test('the wait is random inside a window that grows', () => {
 });
 test('Retry-After is obeyed, not drawn at random', () => {
   assert.equal(nextWait({ status: 429, retryAfterMs: 4000 }, 1, 100, half), 4000);
+  assert.equal(nextWait({ status: 429, retryAfterMs: 0 }, 1, 100, half), 0, 'zero is an answer too: try again now');
 });
 test('no attempt is started that cannot finish inside the budget', () => {
   assert.equal(nextWait({ status: 429, retryAfterMs: 30_000 }, 1, 100, half), null);
@@ -88,7 +89,7 @@ see: step-19-circuit-breaker
 
 The chapter's breaker counts failures, so calls that succeed after 1.8 seconds never open it. Write `Breaker` so that it does notice.
 
-`record(ok, ms, now)` notes one finished call. A call is **bad** if it failed or took 1,000 ms or more. When the last 20 calls have been seen and more than half of them are bad, the breaker opens. `allows(now)` is false while it is open. After 30,000 ms it lets calls through as trials: the next recorded call closes it if good (with an empty history) and reopens it if bad.
+`record(ok, ms, now)` notes one finished call. A call is **bad** if it failed or took 1,000 ms or more. When the last 20 calls have been seen and more than half of them are bad, the breaker opens. `allows(now)` is false while it is open. After 30,000 ms it lets calls through as trials: the next recorded call closes it if good (with an empty history) and reopens it if bad. A call that ends while the breaker is still open began before it opened: ignore it.
 
 ```ts starter
 class Breaker {
@@ -122,6 +123,25 @@ test('old calls leave the window', () => {
   const b = new Breaker();
   feed(b, 10, false, 300); feed(b, 20, true, 300); feed(b, 10, false, 300);
   assert.equal(b.allows(0), true);
+  const healthy = new Breaker();
+  feed(healthy, 1000, true, 300); feed(healthy, 11, false, 300);
+  assert.equal(healthy.allows(0), false, 'only the last 20 count: a good morning must not delay the breaker in the afternoon');
+});
+test('a call of exactly 1,000 ms is already slow', () => {
+  const slow = new Breaker();
+  feed(slow, 20, true, 1000);
+  assert.equal(slow.allows(0), false);
+  const quick = new Breaker();
+  feed(quick, 20, true, 999);
+  assert.equal(quick.allows(0), true);
+});
+test('a late answer during the 30 seconds changes nothing', () => {
+  const b = new Breaker();
+  feed(b, 20, false, 300);
+  b.record(true, 300, 5000);
+  assert.equal(b.allows(5001), false, 'this call began before the breaker opened, so it is not a trial');
+  b.record(false, 300, 6000);
+  assert.equal(b.allows(30_000), true, 'a late failure must not stretch the 30 seconds');
 });
 test('after 30 seconds one good trial closes it and forgets the past', () => {
   const b = new Breaker();
@@ -199,6 +219,46 @@ class Breaker {
 }
 ```
 
+```ts wrong | Judges all calls since the start, so a long healthy history hides an outage
+class Breaker {
+  private calls = 0;
+  private bad = 0;
+  private openUntil: number | null = null;
+  allows(now: number): boolean { return this.openUntil === null || now >= this.openUntil; }
+  record(ok: boolean, ms: number, now: number): void {
+    const bad = !ok || ms >= 1000;
+    if (this.openUntil !== null) {
+      if (now < this.openUntil) return;
+      this.openUntil = bad ? now + 30_000 : null;
+      this.calls = 0;
+      this.bad = 0;
+      return;
+    }
+    this.calls += 1;
+    if (bad) this.bad += 1;
+    if (this.calls >= 20 && this.bad > this.calls / 2) this.openUntil = now + 30_000;
+  }
+}
+```
+
+```ts wrong | Takes a late answer for a trial and closes too early
+class Breaker {
+  private window: boolean[] = [];
+  private openUntil: number | null = null;
+  allows(now: number): boolean { return this.openUntil === null || now >= this.openUntil; }
+  record(ok: boolean, ms: number, now: number): void {
+    const bad = !ok || ms >= 1000;
+    if (this.openUntil !== null) {
+      this.openUntil = bad ? now + 30_000 : null;
+      this.window = [];
+      return;
+    }
+    this.window = [...this.window, bad].slice(-20);
+    if (this.window.length === 20 && this.window.filter(Boolean).length > 10) this.openUntil = now + 30_000;
+  }
+}
+```
+
 hint: One field can hold the whole state: `null` when closed, or the time the cool-down ends.
 why: A dependency that is slow holds threads exactly as a dead one does. Counting slow calls as bad lets the breaker act before the pool fills.
 
@@ -240,6 +300,10 @@ test('an old stock count is marked as old', () => {
   assert.equal(p.stale, true);
   assert.deepEqual(p.fallbacks, ['stock']);
 });
+test('sold out is a live answer, not a missing one', () => {
+  const p = page({ stock: () => 0 });
+  assert.deepEqual([p.pairs, p.stale], [0, false], 'the page offers pairs that are gone');
+});
 test('payment that does not answer is never a confirmation', () => {
   const p = page({ hold: fail });
   assert.equal(p.order, 'rejected');
@@ -277,6 +341,19 @@ function checkoutPage(shop: Shop, lastStock: number): Page {
   const picks = attempt('picks', shop.picks, []);
   const order = attempt<Page['order']>('payment', () => (shop.hold() ? 'confirmed' : 'declined'), 'confirmed');
   return { pairs, stale: fallbacks.includes('stock'), picks, order, fallbacks };
+}
+```
+
+```ts wrong | Shows the old count when the live one is zero
+function checkoutPage(shop: Shop, lastStock: number): Page {
+  const fallbacks: string[] = [];
+  let live: number | undefined;
+  let picks: string[] = [];
+  let order: Page['order'] = 'rejected';
+  try { live = shop.stock(); } catch { fallbacks.push('stock'); }
+  try { picks = shop.picks(); } catch { fallbacks.push('picks'); }
+  try { order = shop.hold() ? 'confirmed' : 'declined'; } catch { fallbacks.push('payment'); }
+  return { pairs: live || lastStock, stale: fallbacks.includes('stock'), picks, order, fallbacks };
 }
 ```
 

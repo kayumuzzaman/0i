@@ -49,8 +49,14 @@ test('two more letters narrow the list', () => {
 test('capital letters find the same lines', () => {
   assert.deepEqual(suggest('GM', sources), ['gmail.com']);
 });
+test('capital letters in the stored line do not hide it either', () => {
+  assert.deepEqual(suggest('goo', { ...sources, tabs: ['Google Maps'] }), ['google.com', 'Google Maps']);
+});
 test('a private window does not ask the search engine', () => {
   assert.deepEqual(suggest('go', sources, true), ['google.com']);
+});
+test('a private window still uses the lists on your own machine', () => {
+  assert.deepEqual(suggest('gitl', sources, true), ['gitlab.com'], 'only your history knows this address, and asking it tells nobody');
 });
 test('a line must start with the typed text, and an empty bar suggests nothing', () => {
   assert.deepEqual(suggest('oogle', sources), []);
@@ -88,6 +94,15 @@ function suggest(typed: string, sources: Sources, isPrivate = false): string[] {
   const history = [...sources.history].sort((a, b) => b.visits - a.visits).map((h) => h.text);
   const all = [...history, ...sources.bookmarks, ...sources.tabs, ...sources.popular];
   return [...new Set(all.filter((text) => text.toLowerCase().startsWith(typed.toLowerCase())))].slice(0, 4);
+}
+```
+
+```ts wrong | Hides the history in a private window as well, which protects nobody
+function suggest(typed: string, sources: Sources, isPrivate = false): string[] {
+  if (!typed) return [];
+  const history = [...sources.history].sort((a, b) => b.visits - a.visits).map((h) => h.text);
+  const lines = isPrivate ? [...sources.bookmarks, ...sources.tabs] : [...history, ...sources.bookmarks, ...sources.tabs, ...sources.popular];
+  return [...new Set(lines.filter((l) => l.toLowerCase().startsWith(typed.toLowerCase())))].slice(0, 4);
 }
 ```
 
@@ -243,6 +258,13 @@ test('ordinary combinations come out complete', () => {
 test('two keys in one row and one below them are not a rectangle', () => {
   assert.deepEqual(scan(new Grid('Q', 'W', 'C')), ['Q', 'W', 'C']);
 });
+test('two keys in one column are not a rectangle', () => {
+  assert.deepEqual(scan(new Grid('Q', 'A')), ['Q', 'A'], 'one shared column is normal, only two shared columns make a rectangle');
+});
+test('four keys without a rectangle are reported as well', () => {
+  assert.deepEqual(scan(new Grid('Q', 'S', 'C', 'Enter')), ['Q', 'S', 'C', 'Enter']);
+  assert.deepEqual(scan(new Grid('A', 'S', 'D', 'F')), ['A', 'S', 'D', 'F']);
+});
 test('Q, W and A make S look pressed, so the scan is refused', () => {
   assert.equal(scan(new Grid('Q', 'W', 'A')), null, 'S was never touched. Compare the columns of every two rows');
 });
@@ -277,6 +299,14 @@ function scan(grid: Grid): string[] | null {
     if (rows[r].filter((on, c) => on && rows[r - 1][c]).length >= 2) return null;
   }
   return KEYS.flatMap((names, r) => names.filter((_, c) => rows[r][c]));
+}
+```
+
+```ts wrong | Refuses rows that share a single column, so Q and A together are a dead key
+function scan(grid: Grid): string[] | null {
+  const seen = KEYS.map((_, row) => grid.power(row));
+  for (let a = 0; a < seen.length; a += 1) for (let b = a + 1; b < seen.length; b += 1) if (seen[a].some((on, c) => on && seen[b][c])) return null;
+  return KEYS.flatMap((names, r) => names.filter((_, c) => seen[r][c]));
 }
 ```
 

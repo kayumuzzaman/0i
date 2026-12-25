@@ -91,7 +91,7 @@ see: s06
 Write `destination(typed)`. It returns the URL that the browser opens. Trim spaces around the text first. The text is an address when one of these is true:
 
 - it starts with `http://` or `https://`
-- it contains no space, and its host (the part before the first `/`, `?`, `#` or `:`) is `localhost`, four numbers from 0 to 255 with dots between them, or a name with a dot whose last part is in `TOP_LEVEL`
+- it contains no space, and its host (the part before the first `/`, `?`, `#` or `:`) is `localhost`, four numbers from 0 to 255 with dots between them, or a name whose last part is in `TOP_LEVEL`, with a dot and at least one more part before it
 
 An address without a scheme gets `https://` in front, or `http://` for `localhost` and for the four numbers, and is otherwise left as typed. Everything else goes to the search engine at `https://search.example/find`, with the text in `q` and with `from=addressbar`, so that the search engine knows where the query came from.
 
@@ -277,7 +277,7 @@ Write `shownInBar(host)`. It returns the text that the address bar shows: the ho
 
 ```ts setup
 const KNOWN: Record<string, string> = {
-  'gооgle': 'xn--ggle-55da', 'münchen': 'xn--mnchen-3ya', 'пример': 'xn--e1afmkfd', 'αpple': 'xn--pple-zld', 'москва24': 'xn--24-6kch3bloy',
+  'gооgle': 'xn--ggle-55da', 'münchen': 'xn--mnchen-3ya', 'пример': 'xn--e1afmkfd', 'αpple': 'xn--pple-zld', 'москва24': 'xn--24-6kch3bloy', 'москвα': 'xn--mxa1xxahks',
 };
 // A shortened version of the last task, enough for the names in this one.
 const asciiHost = (host: string): string => host.split('.').map((label) => KNOWN[label] ?? label).join('.');
@@ -296,6 +296,9 @@ test('Latin with Cyrillic letters is unmasked', () => {
   assert.equal(shownInBar('gооgle.com'), 'xn--ggle-55da.com', 'the two letters о in this name are Cyrillic');
 });
 test('Latin with a Greek letter is unmasked', () => { assert.equal(shownInBar('αpple.com'), 'xn--pple-zld.com'); });
+test('Cyrillic with a Greek letter is unmasked too', () => {
+  assert.equal(shownInBar('москвα.com'), 'xn--mxa1xxahks.com', 'the last letter of this name is a Greek alpha. Any two scripts in one label are suspicious');
+});
 test('an honest foreign name stays readable', () => {
   assert.equal(shownInBar('münchen.de'), 'münchen.de', 'ü is a Latin letter');
   assert.equal(shownInBar('пример.com'), 'пример.com', 'one script in each label is fine, even when the labels differ');
@@ -369,6 +372,12 @@ test('subdomains are covered only when the entry says so', () => {
   assert.equal(h.mustUseHttps('login.eu.bank.example', 0), true, 'two levels below bank.example');
   assert.equal(h.mustUseHttps('cdn.shop.example', 0), false, 'shop.example did not include its subdomains');
 });
+test('what a site says later never weakens the preloaded entry', () => {
+  const h = new Hsts();
+  h.learn('bank.example', 'max-age=10', true, 0);
+  assert.equal(h.mustUseHttps('login.bank.example', 5), true, 'the header said nothing about subdomains, and the preloaded entry still does');
+  assert.equal(h.mustUseHttps('bank.example', 20), true, 'the learned entry has run out, and the preloaded one has not');
+});
 test('a name that only ends the same is a different site', () => {
   assert.equal(new Hsts().mustUseHttps('notbank.example', 0), false, 'compare whole labels, not the end of the text');
 });
@@ -419,6 +428,24 @@ class Hsts {
   private learned = new Map<string, Entry>();
   mustUseHttps(host: string, now: number): boolean {
     return [...PRELOADED, ...this.learned].some(([name, e]) => now < e.until && (host === name || (e.sub && host.endsWith(name))));
+  }
+  learn(host: string, header: string, overHttps: boolean, now: number): void {
+    const age = Number(/max-age=(\d+)/i.exec(header)?.[1] ?? NaN);
+    if (!overHttps || Number.isNaN(age)) return;
+    if (age === 0) this.learned.delete(host); else this.learned.set(host, { sub: /includesubdomains/i.test(header), until: now + age });
+  }
+}
+```
+
+```ts wrong | Looks at the preloaded list only when nothing was learned, so a short header weakens it
+class Hsts {
+  private learned = new Map<string, Entry>();
+  mustUseHttps(host: string, now: number): boolean {
+    const labels = host.split('.');
+    return labels.some((_, i) => {
+      const e = this.learned.get(labels.slice(i).join('.')) ?? PRELOADED.get(labels.slice(i).join('.'));
+      return e !== undefined && now < e.until && (i === 0 || e.sub);
+    });
   }
   learn(host: string, header: string, overHttps: boolean, now: number): void {
     const age = Number(/max-age=(\d+)/i.exec(header)?.[1] ?? NaN);

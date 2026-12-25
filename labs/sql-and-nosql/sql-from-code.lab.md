@@ -304,7 +304,7 @@ see: fix-n1
 
 The operations screen loads 30 orders and then the lines of each one. Rewrite `loadOrders(q, maxIds)` so that it sends one statement for the orders and one for their lines.
 
-Use the texts in `SQL`. `q(SQL.linesOfMany, [ids])` takes an array of ids. One array may hold at most `maxIds` ids, so a very long page needs more than one of these statements. Return the orders in the order they came, each with `items`, a list of `{ name, quantity }`. An order without lines has an empty list.
+Use the texts in `SQL`. `q(SQL.linesOfMany, [ids])` takes an array of ids. One array may hold at most `maxIds` ids, so a very long page needs more than one of these statements, and a page without orders needs none. Return the orders in the order they came, each with `items`, a list of `{ name, quantity }`. An order without lines has an empty list.
 
 ```ts setup
 const SQL = {

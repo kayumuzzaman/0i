@@ -68,6 +68,8 @@ function run(capacity: number) {
   }
   return { worstSmallWait, starDone };
 }
+// What each job got, by id. A job that got nothing may be left out or be there with a 0.
+const got = (given: Map<string, number>) => Object.fromEntries([...given].filter(([, n]) => n !== 0).sort(([a], [b]) => (a < b ? -1 : 1)));
 test('no small post waits for the big one', () => {
   assert.equal(run(80).worstSmallWait, 0, 'small posts queued behind the celebrity');
 });
@@ -76,11 +78,19 @@ test('the big post uses all the spare capacity', () => {
 });
 test('a job that has shrunk below 100 batches is still big', () => {
   const given = schedule([{ id: 'star', size: 2000, left: 50 }, { id: 'ana', size: 3, left: 3 }], 3);
-  assert.deepEqual([...given], [['ana', 3]]);
+  assert.deepEqual(got(given), { ana: 3 });
 });
 test('a small job is counted once, even if it is older than the big one', () => {
   const given = schedule([{ id: 'ana', size: 3, left: 3 }, { id: 'star', size: 2000, left: 2000 }], 10);
-  assert.deepEqual([...given], [['ana', 3], ['star', 7]]);
+  assert.deepEqual(got(given), { ana: 3, star: 7 });
+});
+test('among small jobs the oldest goes first, whatever its size', () => {
+  const given = schedule([{ id: 'old', size: 90, left: 90 }, { id: 'new', size: 1, left: 1 }], 90);
+  assert.deepEqual(got(given), { old: 90 });
+});
+test('a job of exactly 100 batches is still small', () => {
+  const given = schedule([{ id: 'star', size: 101, left: 101 }, { id: 'hundred', size: 100, left: 100 }], 100);
+  assert.deepEqual(got(given), { hundred: 100 }, 'big means more than 100');
 });
 ```
 
@@ -102,6 +112,18 @@ function schedule(jobs: Job[], capacity: number): Map<string, number> {
   const out = new Map<string, number>();
   const ordered = [...jobs.filter((j) => j.left <= 100), ...jobs.filter((j) => j.left > 100)];
   for (const job of ordered) {
+    const n = Math.min(job.left, capacity);
+    if (n > 0) out.set(job.id, n);
+    capacity -= n;
+  }
+  return out;
+}
+```
+
+```ts wrong | Sorts by size, so a steady stream of tiny posts keeps an older one waiting
+function schedule(jobs: Job[], capacity: number): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const job of [...jobs].sort((a, b) => a.size - b.size)) {
     const n = Math.min(job.left, capacity);
     if (n > 0) out.set(job.id, n);
     capacity -= n;
@@ -149,6 +171,10 @@ test('a post in two lists is shown once', () => {
 test('deleted posts and unfollowed authors do not leave the page short', () => {
   assert.deepEqual(page([[75, 50, 30]], posts, following, 1, Infinity), [30]);
 });
+test('ids are compared as numbers', () => {
+  const many = new Map([[1000, 'ana'], [999, 'bo'], [20, 'ana'], [3, 'bo']]);
+  assert.deepEqual(page([[999, 3], [1000, 20]], many, following, 4, Infinity), [1000, 999, 20, 3], 'sort() without a comparison function puts 1000 before 20, as text');
+});
 ```
 
 ```ts solution
@@ -167,6 +193,16 @@ function page(lists: number[][], posts: Map<number, string>, following: Set<stri
     .sort((a, b) => b - a)
     .slice(0, limit)
     .filter((id) => following.has(posts.get(id) ?? ''));
+}
+```
+
+```ts wrong | Sorts the ids as text
+function page(lists: number[][], posts: Map<number, string>, following: Set<string>, limit: number, before: number): number[] {
+  return [...new Set(lists.flat())]
+    .filter((id) => id < before && following.has(posts.get(id) ?? ''))
+    .sort()
+    .reverse()
+    .slice(0, limit);
 }
 ```
 

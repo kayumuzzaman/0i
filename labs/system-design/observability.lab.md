@@ -97,6 +97,10 @@ test('a parent that does its own slow work is found too', () => {
 });
 test('only direct children are subtracted', () => {
   assert.equal(slowest([span('1', null, 'api', 100), span('2', '1', 'job', 70), span('3', '2', 'call', 60)]), 'call');
+  assert.equal(slowest([span('1', null, 'api', 100), span('2', '1', 'job', 50), span('3', '2', 'call', 45)]), 'api', 'api works for 50 ms itself. The call is already part of the job');
+});
+test('it is about one span, not about all spans with the same name', () => {
+  assert.equal(slowest([span('1', null, 'page', 100), span('2', '1', 'db', 20), span('3', '1', 'db', 20), span('4', '1', 'db', 20)]), 'page');
 });
 ```
 
@@ -111,6 +115,21 @@ function slowest(spans: Span[]): string {
 function slowest(spans: Span[]): string {
   const leaves = spans.filter((s) => !spans.some((c) => c.parent === s.id));
   return leaves.sort((a, b) => b.ms - a.ms)[0].name;
+}
+```
+
+```ts wrong | Subtracts the grandchildren a second time
+function slowest(spans: Span[]): string {
+  const desc = (id: string): number => spans.filter((s) => s.parent === id).reduce((n, s) => n + s.ms + desc(s.id), 0);
+  return [...spans].sort((a, b) => (b.ms - desc(b.id)) - (a.ms - desc(a.id)))[0].name;
+}
+```
+
+```ts wrong | Adds up all spans that have the same name
+function slowest(spans: Span[]): string {
+  const id = new Map(spans.map((s) => [s.id, s.name])); const self = new Map<string, number>();
+  for (const s of spans) { self.set(s.name, (self.get(s.name) ?? 0) + s.ms); if (s.parent) self.set(id.get(s.parent)!, (self.get(id.get(s.parent)!) ?? 0) - s.ms); }
+  return [...self].sort((a, b) => b[1] - a[1])[0][0];
 }
 ```
 
@@ -219,6 +238,13 @@ test('an outage that is already over does not page again', () => {
 test('a slow leak of 0.15% opens a ticket and wakes nobody', () => {
   assert.equal(alert(0.999, w(0.0015), w(0.0015), w(0.0015)), 'ticket');
 });
+test('a slow leak that has stopped needs no ticket either', () => {
+  assert.equal(alert(0.999, w(0), w(0), w(0.0015, 0)), 'none');
+});
+test('the thresholds are 14.4 and 6, and they are burn rates, not error rates', () => {
+  assert.equal(alert(0.999, w(0.012), w(0.005), w(0.0011)), 'ticket', 'burn rates of 12, 5 and 1.1');
+  assert.equal(alert(0.99, w(0.05), w(0.05), w(0.005)), 'none', 'with an objective of 99%, an error rate of 5% burns at 5');
+});
 test('a healthy service is left alone', () => {
   assert.equal(alert(0.999, w(0.0004), w(0.0004), w(0.0004)), 'none');
 });
@@ -240,6 +266,27 @@ function alert(slo: number, oneHour: Window, sixHours: Window, threeDays: Window
 function alert(slo: number, oneHour: Window, sixHours: Window, threeDays: Window): Alert {
   if (oneHour.long / (1 - slo) >= 14.4 || sixHours.long / (1 - slo) >= 6) return 'page';
   return threeDays.long / (1 - slo) >= 1 ? 'ticket' : 'none';
+}
+```
+
+```ts wrong | Pages at lower burn rates than asked
+function alert(slo: number, oneHour: Window, sixHours: Window, threeDays: Window): Alert {
+  const over = (w: Window, x: number) => w.long / (1 - slo) >= x && w.short / (1 - slo) >= x;
+  if (over(oneHour, 10) || over(sixHours, 3)) return 'page'; return over(threeDays, 1) ? 'ticket' : 'none';
+}
+```
+
+```ts wrong | Works out the burn rate for an objective of 99.9%, whatever the objective is
+function alert(slo: number, oneHour: Window, sixHours: Window, threeDays: Window): Alert {
+  const over = (w: Window, x: number) => w.long / 0.001 >= x && w.short / 0.001 >= x;
+  if (over(oneHour, 14.4) || over(sixHours, 6)) return 'page'; return over(threeDays, 1) ? 'ticket' : 'none';
+}
+```
+
+```ts wrong | Opens tickets from the long window alone
+function alert(slo: number, oneHour: Window, sixHours: Window, threeDays: Window): Alert {
+  const over = (w: Window, x: number) => w.long / (1 - slo) >= x && w.short / (1 - slo) >= x;
+  if (over(oneHour, 14.4) || over(sixHours, 6)) return 'page'; return threeDays.long / (1 - slo) >= 1 ? 'ticket' : 'none';
 }
 ```
 

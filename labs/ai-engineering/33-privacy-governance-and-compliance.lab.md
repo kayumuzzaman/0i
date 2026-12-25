@@ -31,6 +31,10 @@ test('every occurrence, not only the first', () => {
 test('ticket numbers and dates are not personal data', () => {
   assert.equal(redact('INC-901 opened 2026-12-23, task-list'), 'INC-901 opened 2026-12-23, task-list');
 });
+test('a whole address goes, and a short sk- word stays', () => {
+  assert.equal(redact('to ana.rahman+news@mail.kestrel.co.uk today'), 'to <REDACTED_EMAIL> today', 'part of an address is still personal data');
+  assert.equal(redact('upgrade sk-learn first'), 'upgrade sk-learn first', 'a key has 15 or more characters after sk-');
+});
 ```
 
 ```ts solution
@@ -57,7 +61,7 @@ why: A pattern like this never finds "I am Dr Thorne and I live at 44 Orchard Wa
 ## code | forget | Delete from every store, then check
 see: mental-model
 
-Write `forget(stores, userId)`. Delete every record owned by `userId` from **every** store. Then look again, and return one receipt per store: `{ store, purged, verified }`, where `verified` is true only if no record of that user is left. A store can refuse deletes, as a replica that is down would. Do not let that stop the others.
+Write `forget(stores, userId)`. Delete every record owned by `userId` from **every** store. Then look again, and return one receipt per store: `{ store, purged, verified }`, where `purged` is how many of the user's records are gone and `verified` is true only if none is left. A store can refuse deletes, as a replica that is down would. Do not let that stop the others.
 
 ```ts setup
 interface Row { id: string; owner: string; tenant: string }
@@ -114,6 +118,10 @@ test('a store that fails is reported, and the rest are still purged', () => {
   assert.equal(cache?.purged, 0);
   assert.equal(stores[3]!.rows().length, 0, 'traces were skipped');
 });
+test('a store that says nothing and deletes nothing is not verified', () => {
+  const silent: Store = { name: 'replica', rows: () => [row('r1', 'u1')], remove: () => {} };
+  assert.equal(forget([silent], 'u1')[0]?.verified, false, 'no error is not proof: read the store again');
+});
 ```
 
 ```ts solution
@@ -142,6 +150,24 @@ function forget(stores: Store[], userId: string) {
       // ignored
     }
     return { store: s.name, purged: mine.length, verified: true };
+  });
+}
+```
+
+```ts wrong | Trusts a delete that raised no error
+function forget(stores: Store[], userId: string) {
+  return stores.map((s) => {
+    let purged = 0;
+    let verified = true;
+    for (const r of s.rows().filter((x) => x.owner === userId)) {
+      try {
+        s.remove(r.id);
+        purged++;
+      } catch {
+        verified = false;
+      }
+    }
+    return { store: s.name, purged, verified };
   });
 }
 ```
@@ -176,6 +202,12 @@ test('the answer does not depend on which group you pass first', () => {
 test('no approvals at all is not a difference between groups', () => {
   assert.deepEqual(screen(yes(0), yes(0)), { ratio: 1, flagged: false });
 });
+test('one group with no approvals at all is the worst case', () => {
+  assert.deepEqual(screen(yes(0), yes(50)), { ratio: 0, flagged: true });
+});
+test('exactly 0.8 is not below 0.8', () => {
+  assert.equal(screen(yes(100), yes(80)).flagged, false);
+});
 ```
 
 ```ts solution
@@ -195,5 +227,14 @@ function screen(a: boolean[], b: boolean[]) {
 }
 ```
 
+```ts wrong | Guards against zero in the wrong place, so total exclusion looks equal
+function screen(a: boolean[], b: boolean[]) {
+  const rate = (x: boolean[]) => x.filter(Boolean).length / x.length;
+  const low = Math.min(rate(a), rate(b));
+  const ratio = low === 0 ? 1 : low / Math.max(rate(a), rate(b));
+  return { ratio, flagged: ratio < 0.8 };
+}
+```
+
 hint: Take the minimum over the maximum, and handle a maximum of zero.
-why: The 0.8 line is a screening rule of thumb. Falling below it starts an investigation, and passing it does not show that the system is fair.
+why: The 0.8 line is a screening rule of thumb. Falling below it starts an investigation, and passing it does not show that the system is fair. Two groups can have the same rate while single pairs got opposite answers, so the audit in the chapter also counts the pairs whose decision changed.

@@ -31,6 +31,7 @@ test('with 99% under 50 ms the capacity is 3,500 a second', () => {
 });
 test('a stricter promise gives the same machine a smaller capacity', () => {
   assert.equal(usableCapacity(measured, 5), 1000);
+  assert.equal(usableCapacity(measured, 32), 3500, 'exactly at the limit still meets it');
 });
 test('a lucky pass after a failure does not count', () => {
   assert.equal(usableCapacity([row(100, 100, 5), row(200, 200, 90), row(300, 300, 8)], 50), 100);
@@ -55,6 +56,12 @@ function usableCapacity(rows: Row[], p99LimitMs: number): number {
 function usableCapacity(rows: Row[], p99LimitMs: number): number {
   const ok = rows.filter((r) => r.completed >= 0.98 * r.offered && r.p99 <= p99LimitMs);
   return Math.max(0, ...ok.map((r) => r.offered));
+}
+```
+
+```ts wrong | Fails a rate whose p99 is exactly the limit
+function usableCapacity(rows: Row[], p99LimitMs: number): number {
+  let best = 0; for (const r of [...rows].sort((a, b) => a.offered - b.offered)) { if (r.completed < 0.98 * r.offered || r.p99 >= p99LimitMs) break; best = r.offered; } return best;
 }
 ```
 

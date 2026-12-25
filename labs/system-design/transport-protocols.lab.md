@@ -29,7 +29,7 @@ function coldPenalty(bytes: number, rtt: number): number {
 ```
 
 ```ts tests
-test('the first 14.6 KB arrive in one round trip, and one byte more costs a second', () => {
+test('the first 14.6 KB arrive in one round trip, and one byte more needs another round trip', () => {
   assert.equal(roundTrips(14600), 1);
   assert.equal(roundTrips(14601), 2);
 });
@@ -250,6 +250,12 @@ test('the dashboard that asks every 90 seconds never fails, and leaves nothing o
   for (let i = 0; i < 20; i += 1) assert.equal(request(net, pool, i * 90_000), 'ok', `request ${i}`);
   assert.equal(net.openNow, 1, 'connections still open');
 });
+test('idle for exactly maxIdleMs is too long', () => {
+  const net = new Net(60_000); const pool = new Pool(net, 10, 60_000);
+  assert.equal(request(net, pool, 0), 'ok');
+  assert.equal(request(net, pool, 60_000), 'ok', 'the device in the middle forgets it at that very moment');
+  assert.equal(net.opened, 2, 'connections opened');
+});
 test('at most 3 connections: the fourth caller is told no', () => {
   const net = new Net(60_000); const pool = new Pool(net, 3, 50_000);
   const busy = [1, 2, 3].map(() => pool.acquire(0));
@@ -342,6 +348,19 @@ class Pool {
     if (!ok || this.idle.length >= this.size) { this.net.close(conn); return; }
     conn.lastUsed = now; this.idle.push(conn);
   }
+}
+```
+
+```ts wrong | Reuses a connection at the very moment it expires
+class Pool {
+  private idle: Conn[] = []; private busy = 0;
+  constructor(private net: Net, private size: number, private maxIdleMs: number) {}
+  acquire(now: number): Conn | null {
+    this.idle = this.idle.filter((c) => { if (now - c.lastUsed <= this.maxIdleMs) return true; this.net.close(c); return false; });
+    if (this.busy >= this.size) return null;
+    this.busy++; return this.idle.pop() ?? this.net.open(now);
+  }
+  release(conn: Conn, now: number, ok: boolean) { this.busy--; if (!ok) { this.net.close(conn); return; } conn.lastUsed = now; this.idle.push(conn); }
 }
 ```
 

@@ -73,9 +73,15 @@ test('a column that needs part of the key breaks 2NF', () => {
   assert.equal(breaks('customer_id', key, known), '2NF', 'the order alone decides the customer');
 });
 test('a column that depends on a non-key column breaks 3NF', () => {
-  assert.equal(breaks('email', key, known), '3NF');
+  assert.equal(breaks('email', ['order_id'], known), '3NF', 'in a table of orders, the email hangs on customer_id, which is not the key');
   assert.equal(breaks('category_name', ['id'], [{ from: ['id'], to: 'category_id' }, { from: ['category_id'], to: 'category_name' }]), '3NF');
   assert.equal(breaks('category_id', ['id'], [{ from: ['id'], to: 'category_id' }]), 'ok', 'which category a product has is a fact about the product');
+});
+test('one bad dependency is enough, wherever it stands in the list', () => {
+  assert.equal(breaks('product', key, [{ from: ['order_id', 'product_id'], to: 'product' }, { from: ['product_id'], to: 'product' }]), '2NF', 'the whole key decides the product name too, and so does the product alone');
+});
+test('part of the key together with a non-key column is not "part of the key"', () => {
+  assert.equal(breaks('loyalty_price', key, [{ from: ['product_id', 'customer_id'], to: 'loyalty_price' }]), '3NF', 'customer_id is outside the key, and the product alone does not decide this price');
 });
 ```
 
@@ -126,9 +132,20 @@ function breaks(column: string, key: string[], dependencies: Dependency[]): '2NF
 }
 ```
 
+```ts wrong | Reads only the first dependency of a column and never sees the second
+function determines(rows: Row[], left: string[], right: string): boolean {
+  return rows.every((a) => rows.every((b) => left.some((c) => a[c] !== b[c]) || a[right] === b[right]));
+}
+function breaks(column: string, key: string[], dependencies: Dependency[]): '2NF' | '3NF' | 'ok' {
+  const from = dependencies.find((d) => d.to === column)?.from ?? key;
+  if (!from.every((c) => key.includes(c))) return '3NF';
+  return from.length < key.length ? '2NF' : 'ok';
+}
+```
+
 hint: Remember the `right` value you saw first for each combination of `left` values. A second, different value disproves the dependency.
 hint: In `breaks`, look only at the dependencies that lead **to** the column, and ask of each whether its `from` columns are all inside the key.
-why: Data can disprove a dependency and can never prove one. If tea had not become more expensive, this sheet would claim that the product decides the price paid. Whether a rule holds is a question for the people who run the shop.
+why: In the sheet itself, `email` breaks 2NF already: the order alone decides the customer, and the customer decides the email. Move the order's facts to a table of orders and what is left of the problem is 3NF. Data can disprove a dependency and can never prove one. If tea had not become more expensive, this sheet would claim that the product decides the price paid. Whether a rule holds is a question for the people who run the shop.
 
 ## sql | split | Rebuild the delivery sheet
 see: nf2
@@ -264,7 +281,7 @@ WHERE c.code = 'EID10' AND t.order_id = o.id AND o.id = 1030;
 
 ```sql variant
 UPDATE coupons SET percent = 15 WHERE code = 'EID10';
-INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (1030, 10, 3, 290);
+INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (1030, 10, 3, 270); -- sold at 270, while the price list says 290
 ```
 
 ```sql verify
@@ -282,6 +299,8 @@ UPDATE orders SET coupon_id = 99 WHERE id = 1028;
 UPDATE orders SET discount = -5 WHERE id = 1028;
 -- A missing discount is refused
 UPDATE orders SET discount = NULL WHERE id = 1028;
+-- Many orders can use the same coupon
+UPDATE orders SET coupon_id = 1 WHERE id = 1029;
 ```
 
 ```sql wrong | Copies the percentage into the discount, which is 10 taka and not 10 percent
@@ -312,6 +331,24 @@ FROM coupons AS c WHERE c.code = 'EID10' AND orders.id = 1030;
 ALTER TABLE orders
   ADD COLUMN coupon_id integer REFERENCES coupons (id),
   ADD COLUMN discount integer DEFAULT 0 CHECK (discount >= 0);
+UPDATE orders SET coupon_id = c.id,
+  discount = round((SELECT sum(quantity * unit_price) FROM order_items WHERE order_id = 1030) * c.percent / 100.0)
+FROM coupons AS c WHERE c.code = 'EID10' AND orders.id = 1030;
+```
+
+```sql wrong | Works from today's price list, not from what the order lines say was paid
+ALTER TABLE orders
+  ADD COLUMN coupon_id integer REFERENCES coupons (id),
+  ADD COLUMN discount integer NOT NULL DEFAULT 0 CHECK (discount >= 0);
+UPDATE orders SET coupon_id = c.id,
+  discount = round((SELECT sum(oi.quantity * p.price) FROM order_items AS oi JOIN products AS p ON p.id = oi.product_id WHERE oi.order_id = 1030) * c.percent / 100.0)
+FROM coupons AS c WHERE c.code = 'EID10' AND orders.id = 1030;
+```
+
+```sql wrong | Makes coupon_id unique, so each coupon works for a single order
+ALTER TABLE orders
+  ADD COLUMN coupon_id integer UNIQUE REFERENCES coupons (id),
+  ADD COLUMN discount integer NOT NULL DEFAULT 0 CHECK (discount >= 0);
 UPDATE orders SET coupon_id = c.id,
   discount = round((SELECT sum(quantity * unit_price) FROM order_items WHERE order_id = 1030) * c.percent / 100.0)
 FROM coupons AS c WHERE c.code = 'EID10' AND orders.id = 1030;

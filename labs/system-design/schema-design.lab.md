@@ -64,14 +64,20 @@ INSERT INTO wide_orders VALUES (1004, 'Ana', 'ana.k@example.com', 'Poster', 20, 
 ```sql verify
 -- Each customer, product and order is stored once
 SELECT (SELECT count(*) FROM buyers), (SELECT count(*) FROM prints), (SELECT count(*) FROM print_orders), (SELECT count(*) FROM print_lines);
+-- The names and prices are in the right rows
+SELECT name, price::numeric(12,2) FROM prints UNION ALL SELECT name || ' ' || email, NULL FROM buyers ORDER BY 1;
 -- Joined back together, nothing is lost
-SELECT o.id, b.email, p.name, l.qty, l.paid FROM print_lines l JOIN print_orders o ON o.id = l.order_id JOIN buyers b ON b.id = o.buyer_id JOIN prints p ON p.id = l.print_id ORDER BY 1, 3;
+SELECT o.id, b.email, p.name, l.qty, l.paid::numeric(12,2) FROM print_lines l JOIN print_orders o ON o.id = l.order_id JOIN buyers b ON b.id = o.buyer_id JOIN prints p ON p.id = l.print_id ORDER BY 1, 3;
 -- A new price does not change what was paid
-WITH raised AS (UPDATE prints SET price = 15 WHERE name = 'A4 print' RETURNING id) SELECT sum(l.qty * l.paid) FROM print_lines l JOIN prints p ON p.id = l.print_id WHERE p.name = 'A4 print';
+WITH raised AS (UPDATE prints SET price = 15 WHERE name = 'A4 print' RETURNING id) SELECT sum(l.qty * l.paid)::numeric(12,2) FROM print_lines l JOIN prints p ON p.id = l.print_id WHERE p.name = 'A4 print';
 -- The same product twice in one order is refused
 INSERT INTO print_lines (order_id, print_id, qty, paid) SELECT order_id, print_id, 1, 12 FROM print_lines LIMIT 1;
 -- An order of a customer who does not exist is refused
 INSERT INTO print_orders (id, buyer_id) VALUES (2000, 999);
+-- A second customer with the same email is refused
+INSERT INTO buyers (name, email) VALUES ('Ana again', 'ana@example.com');
+-- A second product with the same name is refused
+INSERT INTO prints (name, price) VALUES ('Frame', 31);
 ```
 
 ```sql wrong | Leaves out the foreign key from orders to customers
@@ -93,6 +99,17 @@ INSERT INTO prints (name, price) SELECT DISTINCT product, price FROM wide_orders
 CREATE TABLE print_orders (id BIGINT PRIMARY KEY, buyer_id BIGINT NOT NULL REFERENCES buyers (id));
 INSERT INTO print_orders SELECT DISTINCT w.order_id, b.id FROM wide_orders w JOIN buyers b ON b.name = w.customer;
 CREATE TABLE print_lines (order_id BIGINT, print_id BIGINT, qty INT, paid NUMERIC, PRIMARY KEY (order_id, print_id));
+INSERT INTO print_lines SELECT w.order_id, p.id, w.qty, w.price FROM wide_orders w JOIN prints p ON p.name = w.product;
+```
+
+```sql wrong | Leaves out the unique email and the unique product name
+CREATE TABLE buyers (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL);
+CREATE TABLE prints (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL, price NUMERIC NOT NULL);
+CREATE TABLE print_orders (id BIGINT PRIMARY KEY, buyer_id BIGINT NOT NULL REFERENCES buyers);
+CREATE TABLE print_lines (order_id BIGINT REFERENCES print_orders, print_id BIGINT REFERENCES prints, qty INT NOT NULL, paid NUMERIC NOT NULL, PRIMARY KEY (order_id, print_id));
+INSERT INTO buyers (name, email) SELECT DISTINCT customer, email FROM wide_orders;
+INSERT INTO prints (name, price) SELECT DISTINCT product, price FROM wide_orders;
+INSERT INTO print_orders SELECT DISTINCT w.order_id, b.id FROM wide_orders w JOIN buyers b USING (email);
 INSERT INTO print_lines SELECT w.order_id, p.id, w.qty, w.price FROM wide_orders w JOIN prints p ON p.name = w.product;
 ```
 
@@ -142,6 +159,12 @@ INSERT INTO comments_v2 (id, body) VALUES (3, 'Where am I?') RETURNING id;
 INSERT INTO comments_v2 (id, photo_id, video_id, body) VALUES (4, 871, 31, 'Both') RETURNING id;
 -- A comment on a photo that does not exist is refused
 INSERT INTO comments_v2 (id, photo_id, body) VALUES (5, 999, 'Lost') RETURNING id;
+-- A comment on a video that does not exist is refused
+INSERT INTO comments_v2 (id, video_id, body) VALUES (6, 999, 'Lost') RETURNING id;
+-- A comment without a body is refused
+INSERT INTO comments_v2 (id, photo_id) VALUES (7, 872) RETURNING id;
+-- An id can be used once
+INSERT INTO comments_v2 (id, photo_id, body) VALUES (1, 872, 'Second number 1') RETURNING id;
 ```
 
 ```sql wrong | Asks for at least one target and forgets that two are possible
@@ -152,6 +175,18 @@ CREATE TABLE comments_v2 (
   body     TEXT NOT NULL,
   CHECK (photo_id IS NOT NULL OR video_id IS NOT NULL)
 );
+```
+
+```sql wrong | Forgets the reference to the videos
+CREATE TABLE comments_v2 (id BIGINT PRIMARY KEY, photo_id BIGINT REFERENCES photo_items, video_id BIGINT, body TEXT NOT NULL, CHECK (num_nonnulls(photo_id, video_id) = 1));
+```
+
+```sql wrong | Allows a comment without a body
+CREATE TABLE comments_v2 (id BIGINT PRIMARY KEY, photo_id BIGINT REFERENCES photo_items, video_id BIGINT REFERENCES video_items, body TEXT, CHECK (num_nonnulls(photo_id, video_id) = 1));
+```
+
+```sql wrong | Forgets the primary key
+CREATE TABLE comments_v2 (id BIGINT, photo_id BIGINT REFERENCES photo_items, video_id BIGINT REFERENCES video_items, body TEXT NOT NULL, CHECK (num_nonnulls(photo_id, video_id) = 1));
 ```
 
 hint: Two nullable columns, each with its own `REFERENCES`, and one `CHECK` over both.

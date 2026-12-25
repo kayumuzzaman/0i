@@ -68,6 +68,7 @@ test('impossible times are refused', () => {
   const o = new Office();
   refused(() => o.book('blue', 'ana', 600, 600, 0), 'empty booking');
   refused(() => o.book('blue', 'ana', 600, 660, 601), 'starts in the past');
+  o.book('blue', 'ana', 600, 660, 600); // starting this very minute is allowed
 });
 test('the limit counts only bookings that are not over', () => {
   const o = new Office();
@@ -75,6 +76,20 @@ test('the limit counts only bookings that are not over', () => {
   o.book('red', 'ana', 200, 210, 0);
   refused(() => o.book('blue', 'ana', 300, 310, 0), 'third upcoming booking');
   o.book('blue', 'ana', 300, 310, 110);
+});
+test('a meeting that has started and is not over still counts', () => {
+  const o = new Office(1);
+  o.book('blue', 'ana', 100, 160, 0);
+  refused(() => o.book('red', 'ana', 200, 210, 130), 'the first booking ends at 160, which is after 130');
+});
+test('every booking keeps an id of its own, also after a cancellation', () => {
+  const o = new Office(3);
+  const first = o.book('blue', 'ana', 100, 110, 0);
+  const second = o.book('blue', 'ana', 200, 210, 0);
+  o.cancel(first, 'ana');
+  const third = o.book('blue', 'bo', 300, 310, 0);
+  assert.notEqual(third, second, 'two live bookings share one id');
+  refused(() => o.book('blue', 'cy', 200, 210, 0), 'the second booking is still there');
 });
 test('only the owner can cancel, and cancelling frees the room', () => {
   const o = new Office(1);
@@ -148,6 +163,47 @@ class Office {
   }
   cancel(id: string, person: string): void {
     if (this.bookings.get(id)?.person !== person) throw new BookingError('no');
+    this.bookings.delete(id);
+  }
+}
+```
+
+```ts wrong | Numbers a booking by how many there are, so an id comes back after a cancellation
+class Office {
+  private bookings = new Map<string, { room: string; person: string; start: number; end: number }>();
+  constructor(private limit = 2) {}
+  book(room: string, person: string, start: number, end: number, now: number): string {
+    if (end <= start || start < now) throw new BookingError('time');
+    const all = [...this.bookings.values()];
+    if (all.some((b) => b.room === room && start < b.end && b.start < end)) throw new BookingError('taken');
+    if (all.filter((b) => b.person === person && b.end > now).length >= this.limit) throw new BookingError('limit');
+    const id = `b${this.bookings.size + 1}`;
+    this.bookings.set(id, { room, person, start, end });
+    return id;
+  }
+  cancel(id: string, person: string): void {
+    if (this.bookings.get(id)?.person !== person) throw new BookingError('not yours');
+    this.bookings.delete(id);
+  }
+}
+```
+
+```ts wrong | Counts only bookings that have not started yet
+class Office {
+  private bookings = new Map<string, { room: string; person: string; start: number; end: number }>();
+  private count = 0;
+  constructor(private limit = 2) {}
+  book(room: string, person: string, start: number, end: number, now: number): string {
+    if (end <= start || start < now) throw new BookingError('time');
+    const all = [...this.bookings.values()];
+    if (all.some((b) => b.room === room && start < b.end && b.start < end)) throw new BookingError('taken');
+    if (all.filter((b) => b.person === person && b.start > now).length >= this.limit) throw new BookingError('limit');
+    const id = `b${++this.count}`;
+    this.bookings.set(id, { room, person, start, end });
+    return id;
+  }
+  cancel(id: string, person: string): void {
+    if (this.bookings.get(id)?.person !== person) throw new BookingError('not yours');
     this.bookings.delete(id);
   }
 }

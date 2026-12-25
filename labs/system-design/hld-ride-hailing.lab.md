@@ -52,6 +52,14 @@ test('it still reads only a small part of the city', () => {
   nearest(10230, 10180, 5);
   assert.ok(examined < 200, `examined ${examined} drivers`);
 });
+test('searching one ring more than needed to find k is not a rule either', () => {
+  assert.deepEqual(nearest(2045, 19430, 1), scan(2045, 19430, 1), 'the first driver found sits in a far corner, and a closer one is two rings out');
+  const at = seeded(7);
+  for (let i = 0; i < 100; i += 1) {
+    const x = at() * 20000, y = at() * 20000;
+    assert.deepEqual(nearest(x, y, 40), scan(x, y, 40), `the 40 nearest from (${Math.round(x)}, ${Math.round(y)}): compare distances, do not count rings`);
+  }
+});
 ```
 
 ```ts solution
@@ -78,6 +86,20 @@ function nearest(x: number, y: number, k: number): string[] {
     if (found.length >= k && found[k - 1].d <= (r + 1) * SIZE) break;
   }
   return found.slice(0, k).map((f) => f.id);
+}
+```
+
+```ts wrong | Searches one extra ring after finding k, and trusts that to be enough
+function nearest(x: number, y: number, k: number): string[] {
+  const found: { id: string; d: number }[] = [];
+  let enoughAt = Infinity;
+  for (let r = 0; r < 40 && r <= enoughAt + 1; r += 1) {
+    for (const d of ring(Math.floor(x / SIZE), Math.floor(y / SIZE), r)) {
+      found.push({ id: d.id, d: Math.hypot(d.x - x, d.y - y) });
+    }
+    if (found.length >= k) enoughAt = Math.min(enoughAt, r);
+  }
+  return found.sort((a, b) => a.d - b.d).slice(0, k).map((f) => f.id);
 }
 ```
 
@@ -118,6 +140,15 @@ test('three riders and four drivers', () => {
   assert.equal(new Set(pick).size, 3);
   assert.equal(total(m, pick), 5);
 });
+test('the total counts, not the longest single wait', () => {
+  assert.deepEqual(match([[1, 5], [5, 6]]), [0, 1], '1 + 6 is less than 5 + 5');
+});
+test('four riders and five drivers, where swapping two at a time is not enough', () => {
+  const evening = [[3, 7, 3, 8, 3], [5, 7, 5, 7, 7], [3, 2, 7, 1, 2], [5, 5, 4, 7, 6]];
+  assert.equal(total(evening, match(evening)), 13);
+  const concert = [[7, 3, 6, 6, 2], [1, 3, 5, 1, 8], [3, 8, 1, 1, 9], [6, 4, 3, 9, 8]];
+  assert.equal(total(concert, match(concert)), 7);
+});
 ```
 
 ```ts solution
@@ -147,6 +178,25 @@ function match(minutes: number[][]): number[] {
   const pick: number[] = minutes.map(() => -1);
   const used = new Set<number>();
   for (const p of pairs) if (pick[p.r] < 0 && !used.has(p.d)) { pick[p.r] = p.d; used.add(p.d); }
+  return pick;
+}
+```
+
+```ts wrong | Starts greedy and then swaps pairs of riders while that helps
+function match(minutes: number[][]): number[] {
+  const taken = new Set<number>();
+  const pick = minutes.map((row) => {
+    let best = -1;
+    row.forEach((m, d) => { if (!taken.has(d) && (best < 0 || m < row[best])) best = d; });
+    taken.add(best);
+    return best;
+  });
+  for (let round = 0; round < 20; round += 1) {
+    for (let a = 0; a < pick.length; a += 1) for (let b = a + 1; b < pick.length; b += 1) {
+      const now = minutes[a][pick[a]] + minutes[b][pick[b]];
+      if (minutes[a][pick[b]] + minutes[b][pick[a]] < now) [pick[a], pick[b]] = [pick[b], pick[a]];
+    }
+  }
   return pick;
 }
 ```
@@ -195,6 +245,11 @@ test('a retried request still holds its driver', async () => {
   assert.equal(await dispatch(store, 'd235', 't-981'), true);
   assert.equal(await dispatch(store, 'd235', 't-982'), false);
 });
+test('a request and its own retry at the same moment both hold the driver', async () => {
+  const store = new Store();
+  const held = await Promise.all([dispatch(store, 'd235', 't-981'), dispatch(store, 'd235', 't-981')]);
+  assert.deepEqual(held, [true, true], 'when the claim fails, ask who holds the driver now, not who held it before');
+});
 ```
 
 ```ts solution
@@ -206,6 +261,13 @@ async function dispatch(store: Store, driver: string, trip: string): Promise<boo
 
 ```ts wrong | Claims atomically but turns a retry into a refusal
 async function dispatch(store: Store, driver: string, trip: string): Promise<boolean> {
+  return store.compareAndSet(driver, null, trip);
+}
+```
+
+```ts wrong | Looks for its own claim before trying, so a retry that runs at the same time is refused
+async function dispatch(store: Store, driver: string, trip: string): Promise<boolean> {
+  if ((await store.read(driver)) === trip) return true;
   return store.compareAndSet(driver, null, trip);
 }
 ```

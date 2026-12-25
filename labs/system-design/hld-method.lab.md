@@ -46,6 +46,7 @@ test('at 200 million users the table is partitioned', () => {
 });
 test('rows that outgrow memory are enough to partition, even while writes are low', () => {
   assert.equal(decide(40_000_000).partition, true, '81 GB of rows do not fit in 64 GB');
+  assert.equal(decide(40_000_000).cacheNodes, 4, '100 GB at 32 GB a server is a little over three, so round up');
 });
 test('one app server is never enough, however little the traffic', () => {
   assert.equal(decide(1_000).singleAppServerIsEnough, false, 'what do users see when that one server crashes?');
@@ -89,10 +90,20 @@ function decide(users: number): Decisions {
 }
 ```
 
+```ts wrong | Rounds the number of cache servers to the nearest
+function decide(users: number): Decisions {
+  const createsPerDay = users * 0.25;
+  const peakCreates = (createsPerDay / 86_400) * 3;
+  const rowBytes = createsPerDay * 27 * 300;
+  const dayBytes = createsPerDay * 10_000;
+  return { partition: peakCreates > 1_000 || rowBytes > 64e9, cacheNodes: Math.max(1, Math.round(dayBytes / 32e9)), singleAppServerIsEnough: false };
+}
+```
+
 hint: Rows alive are creates a day times 27 days, each 300 bytes.
 hint: `Math.ceil` gives whole servers.
 hint: The third answer does not depend on `users` at all. Ask why the drawing has several app servers.
-why: Each number settles a choice: no partitioning today, a cache cluster at about ten times, a partitioned table at a hundred. Several app servers are in the first design for availability, and arithmetic about load would never have asked for them.
+why: Each number settles a choice: no partitioning today, a second cache server from about 6 times as many users, a partitioned table from about 16 times, when the rows outgrow memory. Several app servers are in the first design for availability, and arithmetic about load would never have asked for them.
 
 ## code | ramp | Count the pastes alive on a given day
 see: dive-expiry
@@ -164,8 +175,8 @@ see: design
 The code below has the stores from the drawing and a `Pastebin` whose `read` works on a good day. Fix it so that it matches the design:
 
 1. `create` stores the text in object storage **first**, then the row, then fills the cache.
-2. `read` returns `{ status: 404 }` for an unknown id and `{ status: 410 }` for an expired paste, whether or not anything has been cleaned up. A paste is expired when `now` has reached `expiresAt`.
-3. A cache entry must not outlive its paste. `cache.set(id, value, until)` drops the entry at time `until`.
+2. `read` returns `{ status: 404 }` for an unknown id and `{ status: 410 }` for an expired paste, even though nothing has cleaned it up yet. A paste is expired when `now` has reached `expiresAt`.
+3. A cache entry must not outlive its paste. `stores.cacheSet(id, text, until)` drops the entry at time `until`.
 4. A read that misses refills the cache.
 
 ```ts setup

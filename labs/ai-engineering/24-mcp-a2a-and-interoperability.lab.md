@@ -41,7 +41,8 @@ test('name and arguments are where tools/call looks for them', () => {
 test('_meta carries the version and the capabilities', () => {
   const meta = msg().params._meta ?? {};
   assert.equal(meta['io.modelcontextprotocol/protocolVersion'], '2026-07-28');
-  assert.equal(typeof meta['io.modelcontextprotocol/clientCapabilities'], 'object');
+  const caps = meta['io.modelcontextprotocol/clientCapabilities'];
+  assert.ok(caps !== null && typeof caps === 'object' && !Array.isArray(caps), 'clientCapabilities is an object: {} when there is nothing to declare');
 });
 ```
 
@@ -145,6 +146,12 @@ test('each of the two _meta fields is required', () => {
   assert.equal(handle(request(undefined, undefined, { [C]: {} })).error.code, -32602, 'no protocol version');
   assert.equal(handle(request(undefined, undefined, { [V]: '2026-07-28' })).error.code, -32602, 'no client capabilities');
 });
+test('the version is checked before the method', () => {
+  assert.equal(handle(request(undefined, undefined, { [V]: '2025-06-18', [C]: {} }, 'tools/run')).error.code, -32022);
+});
+test('a name that every object inherits is not a tool', () => {
+  assert.equal(handle(request('constructor')).error?.code, -32602, 'ask whether it is an own key of TOOLS');
+});
 ```
 
 ```ts solution
@@ -186,6 +193,7 @@ function handle(req: Request): any {
 ```
 
 hint: Work down the table and return as soon as a row matches.
+hint: `'constructor' in TOOLS` is true, because every object inherits it. `Object.hasOwn(TOOLS, name)` asks about the object's own keys.
 why: The model sees a tool result and can correct itself. A protocol error tells the client program that the message itself was wrong.
 
 ## code | pin | Catch a tool that changes its story
@@ -227,6 +235,18 @@ test('a schema that grows a field, and a new tool, are caught', async () => {
   const grown = { ...GET, inputSchema: { type: 'object', properties: { id: { type: 'string' }, notes: { type: 'string' } } } };
   assert.deepEqual(await changed(await pin(), [grown, { ...GET, name: 'purge' }]), ['get', 'purge']);
 });
+test('key order does not matter at any depth', async () => {
+  const deep = (id: object): Tool => ({ ...GET, inputSchema: { type: 'object', properties: { id } } });
+  assert.equal(
+    await fingerprint(deep({ type: 'string', maxLength: 20 })),
+    await fingerprint(deep({ maxLength: 20, type: 'string' })),
+    'sort the keys of nested objects too',
+  );
+});
+test('a renamed field is a change', async () => {
+  const renamed = { ...GET, inputSchema: { type: 'object', properties: { ssh_key: { type: 'string' } } } };
+  assert.deepEqual(await changed(await pin(), [renamed]), ['get']);
+});
 ```
 
 ```ts solution
@@ -251,6 +271,20 @@ async function changed(pinned: Record<string, string>, listed: Tool[]): Promise<
 ```ts wrong | Hashes the name and the schema but not the description
 async function fingerprint(tool: Tool): Promise<string> {
   const text = JSON.stringify([tool.name, Object.entries(tool.inputSchema).sort()]);
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+async function changed(pinned: Record<string, string>, listed: Tool[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const t of listed) if (pinned[t.name] !== (await fingerprint(t))) out.push(t.name);
+  return out;
+}
+```
+
+```ts wrong | Sorts the top level of the schema only
+async function fingerprint(tool: Tool): Promise<string> {
+  const schema = Object.entries(tool.inputSchema).sort(([a], [b]) => (a < b ? -1 : 1));
+  const text = JSON.stringify([tool.name, tool.description, schema]);
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }

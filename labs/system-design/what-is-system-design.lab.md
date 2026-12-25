@@ -61,6 +61,10 @@ test('without a time limit only the status counts', () => {
 });
 test('requests for other paths do not count', () => {
   assert.equal(check(feed, [...many(90, '/feed', 100), ...many(10, '/feed', 900), ...many(9000, '/avatar', 5)]).met, false);
+  assert.equal(check(feed, [...many(90, '/feed', 100), ...many(10, '/feed', 900), ...many(9000, '/feed/settings', 5)]).met, false, '/feed/settings is another path than /feed');
+});
+test('a 404 is an answer, and the system did its part', () => {
+  assert.equal(check(feed, [...many(90, '/feed', 100), ...many(10, '/feed', 20, 404)]).actual, 1, 'every status below 500 is good');
 });
 test('no traffic proves nothing', () => {
   assert.deepEqual(check(feed, many(10, '/avatar', 5)), { met: false, actual: 0 });
@@ -97,6 +101,24 @@ function check(need: Need, log: Req[]): { met: boolean; actual: number } {
 }
 ```
 
+```ts wrong | Counts every path that starts the same way
+function check(need: Need, log: Req[]) {
+  let n = 0, g = 0;
+  for (const r of log) { if (!r.path.startsWith(need.path)) continue; n++; if (r.status < 500 && (need.withinMs === undefined || r.ms <= need.withinMs)) g++; }
+  if (!n) return { met: false, actual: 0 };
+  return { met: g / n >= need.share, actual: g / n };
+}
+```
+
+```ts wrong | Blames the system for the user's 404
+function check(need: Need, log: Req[]) {
+  let n = 0, g = 0;
+  for (const r of log) { if (r.path !== need.path) continue; n++; if (r.status < 400 && (need.withinMs === undefined || r.ms <= need.withinMs)) g++; }
+  if (!n) return { met: false, actual: 0 };
+  return { met: g / n >= need.share, actual: g / n };
+}
+```
+
 hint: Keep only the requests for `need.path` first. Everything after that is a count divided by a count.
 hint: `need.withinMs ?? Infinity` gives a limit that every request meets when none was asked for.
 why: "Fast" can be argued about for a year. This function settles it in one run, and it can run every day. A requirement with a number is worth the effort because it is the only kind that can tell you that you were wrong.
@@ -128,28 +150,29 @@ function decide(options: Option[], needs: Limit[]): Decision {
 ```
 
 ```ts tests
-const options: Option[] = [
-  { name: 'compute on every request', cost: 400, qualities: { p99Ms: 900, staleSeconds: 0 } },
-  { name: 'precompute at upload', cost: 2500, qualities: { p99Ms: 90, staleSeconds: 5 } },
+const options = (): Option[] => [
   { name: 'cache for 60 seconds', cost: 700, qualities: { p99Ms: 180, staleSeconds: 60 } },
+  { name: 'precompute at upload', cost: 2500, qualities: { p99Ms: 90, staleSeconds: 5 } },
+  { name: 'compute on every request', cost: 400, qualities: { p99Ms: 900, staleSeconds: 0 } },
   { name: 'precompute in five regions', cost: 12000, qualities: { p99Ms: 40, staleSeconds: 8 } },
 ];
 const fast = { quality: 'p99Ms', max: 300 };
 test('a feed that may be two minutes old gets the cache', () => {
-  assert.equal(decide(options, [fast, { quality: 'staleSeconds', max: 120 }]).chosen, 'cache for 60 seconds');
+  assert.equal(decide(options(), [fast, { quality: 'staleSeconds', max: 120 }]).chosen, 'cache for 60 seconds');
+  assert.equal(decide(options(), [fast, { quality: 'staleSeconds', max: 60 }]).chosen, 'cache for 60 seconds', '60 seconds is the highest value accepted, so 60 is accepted');
 });
 test('the same options and a stricter need give a different answer', () => {
-  assert.equal(decide(options, [fast, { quality: 'staleSeconds', max: 10 }]).chosen, 'precompute at upload');
+  assert.equal(decide(options(), [fast, { quality: 'staleSeconds', max: 10 }]).chosen, 'precompute at upload');
 });
 test('every option that lost comes with its reason, in the order given', () => {
-  assert.deepEqual(decide(options, [fast, { quality: 'staleSeconds', max: 10 }]).rejected, [
-    { name: 'compute on every request', because: ['p99Ms'] },
+  assert.deepEqual(decide(options(), [fast, { quality: 'staleSeconds', max: 10 }]).rejected, [
     { name: 'cache for 60 seconds', because: ['staleSeconds'] },
+    { name: 'compute on every request', because: ['p99Ms'] },
     { name: 'precompute in five regions', because: ['cost'] },
   ]);
 });
 test('when nothing fits, it says which number would have to move, cheapest first', () => {
-  const d = decide(options, [{ quality: 'p99Ms', max: 100 }, { quality: 'staleSeconds', max: 2 }]);
+  const d = decide(options(), [{ quality: 'p99Ms', max: 100 }, { quality: 'staleSeconds', max: 2 }]);
   assert.equal(d.chosen, null, 'no option meets both needs');
   assert.deepEqual(d.renegotiate, [
     { option: 'compute on every request', quality: 'p99Ms', to: 900 },
@@ -159,9 +182,9 @@ test('when nothing fits, it says which number would have to move, cheapest first
   assert.equal(d.rejected.length, 4);
 });
 test('nothing to renegotiate when a design was found, and the input is left alone', () => {
-  const before = structuredClone(options);
-  assert.deepEqual(decide(options, [fast]).renegotiate, []);
-  assert.deepEqual(options, before, 'sort a copy, not the list you were given');
+  const given = options();
+  assert.deepEqual(decide(given, [fast]).renegotiate, []);
+  assert.deepEqual(given, options(), 'sort a copy, not the list you were given');
 });
 ```
 
@@ -202,6 +225,34 @@ function decide(options: Option[], needs: Limit[]): Decision {
 }
 ```
 
+```ts wrong | Sorts the list it was given
+function decide(options: Option[], needs: Limit[]): Decision {
+  const br = (o: Option) => needs.filter((n) => o.qualities[n.quality] > n.max).map((n) => n.quality);
+  const keep = [...options];
+  const s = options.sort((a, b) => a.cost - b.cost);
+  const best = s.find((o) => !br(o).length);
+  return { chosen: best?.name ?? null, rejected: keep.filter((o) => o !== best).map((o) => ({ name: o.name, because: br(o).length ? br(o) : ['cost'] })), renegotiate: best ? [] : s.filter((o) => br(o).length === 1).map((o) => ({ option: o.name, quality: br(o)[0], to: o.qualities[br(o)[0]] })) };
+}
+```
+
+```ts wrong | Lists the rejected options by price
+function decide(options: Option[], needs: Limit[]): Decision {
+  options = [...options].sort((a, b) => a.cost - b.cost);
+  const br = (o: Option) => needs.filter((n) => o.qualities[n.quality] > n.max).map((n) => n.quality);
+  const best = options.find((o) => !br(o).length);
+  return { chosen: best?.name ?? null, rejected: options.filter((o) => o !== best).map((o) => ({ name: o.name, because: br(o).length ? br(o) : ['cost'] })), renegotiate: best ? [] : options.filter((o) => br(o).length === 1).map((o) => ({ option: o.name, quality: br(o)[0], to: o.qualities[br(o)[0]] })) };
+}
+```
+
+```ts wrong | Refuses an option that meets the limit exactly
+function decide(options: Option[], needs: Limit[]): Decision {
+  const br = (o: Option) => needs.filter((n) => o.qualities[n.quality] >= n.max).map((n) => n.quality);
+  const s = [...options].sort((a, b) => a.cost - b.cost);
+  const best = s.find((o) => !br(o).length);
+  return { chosen: best?.name ?? null, rejected: options.filter((o) => o !== best).map((o) => ({ name: o.name, because: br(o).length ? br(o) : ['cost'] })), renegotiate: best ? [] : s.filter((o) => br(o).length === 1).map((o) => ({ option: o.name, quality: br(o)[0], to: o.qualities[br(o)[0]] })) };
+}
+```
+
 hint: Start with a helper that returns the names of the needs an option breaks. All three fields use it.
 hint: `[...options].sort((a, b) => a.cost - b.cost)` sorts a copy. The first one in it that breaks nothing is the choice.
 hint: For `renegotiate`, keep the options whose list of broken needs has length 1. The new number is the option's own value.
@@ -212,7 +263,7 @@ see: worked-example
 
 Here is the thirty-line photo app, shortened. It works on the first try. Now stress it: what happens when two people upload `beach.jpg`, and what happens when the resizing service is down?
 
-Rewrite `upload` and write `workOnce`. `upload` must keep the photo and its row under an ID that nobody else has, return that ID, and answer in under 100 ms whatever the resizer is doing. `workOnce` handles one job from the queue: it stores the small version of photo `id` under the key `small/` followed by the ID. A job that failed must still be in the queue afterwards. If the database refuses the row, `upload` must throw and leave no job behind.
+Rewrite `upload` and write `workOnce`. `upload` must save the photo in `w.files` with an ID that no other photo has as its key, insert a row with the same ID, return that ID, and answer in under 100 ms whatever the resizer is doing. `workOnce` handles one job from the queue: it stores the small version of photo `id` under the key `small/` followed by the ID. A job that failed must still be in the queue afterwards. If the database refuses the row, `upload` must throw and leave no job behind.
 
 ```ts setup
 class World {
@@ -260,6 +311,15 @@ test('two people can both upload beach.jpg', () => {
   assert.equal(w.files.get(a), 'waves', 'the photo Ana uploaded was replaced');
   assert.equal(w.files.get(b), 'sand');
   assert.deepEqual(w.rows.map((r) => [r.id, r.user, r.name]), [[a, 'ana', 'beach.jpg'], [b, 'ben', 'beach.jpg']]);
+});
+test('Ana can upload a second beach.jpg too', () => {
+  const w = new World();
+  const first = upload(w, 'ana', 'beach.jpg', 'waves');
+  const second = upload(w, 'ana', 'beach.jpg', 'dunes');
+  assert.equal(w.files.get(first), 'waves', 'her first photo was replaced');
+  assert.equal(w.files.get(second), 'dunes');
+  workOnce(w);
+  assert.equal(w.queue.length, 1, 'workOnce handles one job, so the other one waits');
 });
 test('the user does not wait for the resizer', () => {
   const w = new World();
@@ -339,6 +399,27 @@ function workOnce(w: World): void {
   if (id === undefined) return;
   w.save(`small/${id}`, w.resize(w.files.get(id) ?? ''));
   w.queue.shift();
+}
+```
+
+```ts wrong | Builds the ID from the user and the file name
+function upload(w: World, user: string, name: string, bytes: string): string {
+  const id = `${user}/${name}`;
+  w.save(id, bytes); w.insert({ id, user, name }); w.queue.push(id); return id;
+}
+function workOnce(w: World): void {
+  const id = w.queue[0]; if (!id) return;
+  w.save(`small/${id}`, w.resize(w.files.get(id)!)); w.queue.shift();
+}
+```
+
+```ts wrong | Works through the whole queue in one call
+function upload(w: World, user: string, name: string, bytes: string): string {
+  const id = w.newId(); w.save(id, bytes); w.insert({ id, user, name }); w.queue.push(id); return id;
+}
+function workOnce(w: World): void {
+  while (w.queue.length) { const id = w.queue[0];
+  w.save(`small/${id}`, w.resize(w.files.get(id)!)); w.queue.shift(); }
 }
 ```
 

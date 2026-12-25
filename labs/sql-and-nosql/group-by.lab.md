@@ -143,7 +143,7 @@ Write the two functions that a `GROUP BY` is made of. A missing value is `null`.
 - `sum` and `avg` always have `of`. They skip nulls, and they are `null` when there is nothing to add.
 - `distinct: true` uses each different non-null value once. It works for all three.
 
-`groupBy(rows, key, columns)` returns one row per group, in the order in which the groups first appear. Each row holds the grouping column and one property per entry in `columns`.
+`groupBy(rows, key, columns)` returns one row per group, in the order in which the groups first appear. Rows whose key is `null` form one group together, as in PostgreSQL. Each result row holds the grouping column and one property per entry in `columns`.
 
 ```ts setup
 type Row = Record<string, string | number | null>;
@@ -192,10 +192,17 @@ test('DISTINCT uses each different value once', () => {
   assert.equal(aggregate(pays, { fn: 'count', of: 'amount', distinct: true }), 2);
   assert.equal(aggregate(pays, { fn: 'sum', of: 'amount', distinct: true }), 7850, 'this is why sum(DISTINCT amount) loses real money');
   assert.equal(aggregate(pays, { fn: 'sum', of: 'amount' }), 11050);
+  assert.equal(aggregate(pays, { fn: 'avg', of: 'amount', distinct: true }), 3925, 'avg(DISTINCT amount) adds 3200 and 4650 and divides by 2');
 });
 test('the chapter\'s six orders make three groups', () => {
   assert.deepEqual(groupBy(orders, 'ship_city', { count: { fn: 'count' }, sum: { fn: 'sum', of: 'total' } }), [
     { ship_city: 'Dhaka', count: 3, sum: 4910 }, { ship_city: 'Chattogram', count: 2, sum: 5850 }, { ship_city: 'Sylhet', count: 1, sum: 4650 },
+  ]);
+});
+test('customers without a referrer form one group, and the groups keep their first-seen order', () => {
+  const people: Row[] = [{ id: 12, referred_by: 7 }, { id: 1, referred_by: null }, { id: 6, referred_by: 2 }, { id: 2, referred_by: null }];
+  assert.deepEqual(groupBy(people, 'referred_by', { people: { fn: 'count' } }), [
+    { referred_by: 7, people: 1 }, { referred_by: null, people: 2 }, { referred_by: 2, people: 1 },
   ]);
 });
 test('a customer whose left join found no order has 0 orders and no spend', () => {
@@ -255,6 +262,43 @@ function aggregate(rows: Row[], agg: Agg): number | null {
   if (agg.fn === 'count') return values.length;
   const sum = values.reduce<number>((t, v) => t + Number(v), 0);
   return agg.fn === 'sum' ? sum : sum / (values.length || 1);
+}
+function groupBy(rows: Row[], key: string, columns: Record<string, Agg>): Row[] {
+  return [...new Set(rows.map((r) => r[key]))].map((value) => {
+    const group = rows.filter((r) => r[key] === value);
+    return { [key]: value, ...Object.fromEntries(Object.entries(columns).map(([n, a]) => [n, aggregate(group, a)])) } as Row;
+  });
+}
+```
+
+```ts wrong | Keeps the groups in a plain object, which sorts number keys and turns NULL into the text "null"
+function aggregate(rows: Row[], agg: Agg): number | null {
+  if (agg.of === undefined) return rows.length;
+  let values = rows.map((row) => row[agg.of!]).filter((v) => v !== null);
+  if (agg.distinct) values = [...new Set(values)];
+  if (agg.fn === 'count') return values.length;
+  if (!values.length) return null;
+  const sum = values.reduce<number>((t, v) => t + Number(v), 0);
+  return agg.fn === 'sum' ? sum : sum / values.length;
+}
+function groupBy(rows: Row[], key: string, columns: Record<string, Agg>): Row[] {
+  const groups: Record<string, Row[]> = {};
+  for (const row of rows) (groups[String(row[key])] ||= []).push(row);
+  return Object.values(groups).map((group) => (
+    { [key]: group[0][key], ...Object.fromEntries(Object.entries(columns).map(([n, a]) => [n, aggregate(group, a)])) } as Row
+  ));
+}
+```
+
+```ts wrong | Divides avg(DISTINCT x) by the count of all values, not of the different ones
+function aggregate(rows: Row[], agg: Agg): number | null {
+  if (agg.of === undefined) return rows.length;
+  const all = rows.map((row) => row[agg.of!]).filter((v) => v !== null);
+  const values = agg.distinct ? [...new Set(all)] : all;
+  if (agg.fn === 'count') return values.length;
+  if (!values.length) return null;
+  const sum = values.reduce<number>((t, v) => t + Number(v), 0);
+  return agg.fn === 'sum' ? sum : sum / all.length;
 }
 function groupBy(rows: Row[], key: string, columns: Record<string, Agg>): Row[] {
   return [...new Set(rows.map((r) => r[key]))].map((value) => {

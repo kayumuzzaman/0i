@@ -32,6 +32,12 @@ test('different inputs never share a number, even at the limits', () => {
   assert.ok(Number.isSafeInteger(packed(m, SLOT - 1)), 'past 2^53 a double cannot tell neighbors apart');
   assert.ok(packed(m, SLOT - 2) < packed(m, SLOT - 1));
 });
+test('times far apart stay in order too', () => {
+  const times = [1, 900, 61_000, 62_024, 125_000, 3_600_000, 2 ** 31 - 1];
+  for (let i = 1; i < times.length; i += 1) {
+    assert.ok(packed(times[i - 1], 7) < packed(times[i], 7), `${times[i - 1]} ms must come before ${times[i]} ms: << works on 32 bits and throws the rest away`);
+  }
+});
 ```
 
 ```ts solution
@@ -43,6 +49,12 @@ function packed(millis: number, secondsIntoMonth: number): number {
 ```ts wrong | Copies the points board, where the time is subtracted
 function packed(millis: number, secondsIntoMonth: number): number {
   return millis * SLOT + (SLOT - 1 - secondsIntoMonth);
+}
+```
+
+```ts wrong | Shifts with <<, which keeps only 32 bits, so times 1,024 ms apart collide
+function packed(millis: number, secondsIntoMonth: number): number {
+  return (millis << 22) + secondsIntoMonth;
 }
 ```
 
@@ -140,17 +152,17 @@ why: Writing a total is safe to repeat, so the code needs no memory of how far i
 ## code | shards | Rank a player across hash shards
 see: sharding
 
-The board is now split by a hash of the player: each shard holds some of the players. Write `rankOf(shards, player)`, counted from 1 with shared ranks for equal points (1, 2, 2, 4), and `top(shards, n)`, the best `n` of the whole board. An unknown player has rank `undefined`.
+The board is now split by a hash of the player: each shard holds some of the players. Write `rankOf(shards, player)`, counted from 1 with shared ranks for equal points (1, 2, 2, 4), and `top(shards, n)`, the best `n` of the whole board. An unknown player has rank `undefined`. Shards hold millions of players: `rankOf` reads no entries, and `top` reads at most `n` from each shard.
 
 ```ts setup
 type Entry = [player: string, points: number];
-let calls = 0;
+let entriesRead = 0;
 function shard(entries: Entry[]) {
   const sorted = [...entries].sort((a, b) => b[1] - a[1]);
   return {
-    score(player: string): number | undefined { calls += 1; return sorted.find((e) => e[0] === player)?.[1]; },
-    countAbove(points: number): number { calls += 1; return sorted.filter((e) => e[1] > points).length; },
-    top(n: number): Entry[] { calls += 1; return sorted.slice(0, n); },
+    score(player: string): number | undefined { return sorted.find((e) => e[0] === player)?.[1]; },
+    countAbove(points: number): number { return sorted.filter((e) => e[1] > points).length; },
+    top(n: number): Entry[] { const out = sorted.slice(0, n); entriesRead += out.length; return out; },
   };
 }
 type Shard = ReturnType<typeof shard>;
@@ -185,12 +197,23 @@ test('equal points share a rank', () => {
 });
 test('an unknown player has no rank', () => {
   assert.equal(rankOf(board(), 'nobody'), undefined);
+  const newMonth = [shard([['ana', 5], ['ben', 0]]), shard([['chi', 0]])];
+  assert.equal(rankOf(newMonth, 'chi'), 2, 'everyone starts the month at 0 points, which is a score and has a rank');
 });
 test('the top merges by points, not by shard order', () => {
   assert.deepEqual(top(board(), 3).map((e) => e[1]), [90, 80, 70]);
+  const uneven = [shard([['ana', 9], ['ben', 8], ['chi', 7]]), shard([['dev', 2]]), shard([['eve', 1]])];
+  assert.deepEqual(top(uneven, 3).map((e) => e[1]), [9, 8, 7], 'the best three can all live on one shard');
 });
 test('a short shard does not matter', () => {
   assert.equal(top([shard([['a', 1]]), shard([['b', 5], ['c', 4]])], 5).length, 3);
+});
+test('no question copies the board', () => {
+  entriesRead = 0;
+  rankOf(board(), 'dev');
+  assert.equal(entriesRead, 0, 'countAbove answers this without sending a single player');
+  top(board(), 2);
+  assert.ok(entriesRead <= 6, `read ${entriesRead} entries for the top 2 of three shards`);
 });
 ```
 
@@ -218,6 +241,19 @@ function rankOf(shards: Shard[], player: string): number | undefined {
 }
 function top(shards: Shard[], n: number): Entry[] {
   return shards.flatMap((s) => s.top(n)).slice(0, n);
+}
+```
+
+```ts wrong | Asks each shard only for its share of the top n
+function rankOf(shards: Shard[], player: string): number | undefined {
+  let points: number | undefined;
+  for (const s of shards) points ??= s.score(player);
+  if (points === undefined) return undefined;
+  const p = points;
+  return 1 + shards.reduce((sum, s) => sum + s.countAbove(p), 0);
+}
+function top(shards: Shard[], n: number): Entry[] {
+  return shards.flatMap((s) => s.top(Math.ceil(n / shards.length))).sort((a, b) => b[1] - a[1]).slice(0, n);
 }
 ```
 

@@ -67,6 +67,11 @@ test('the copy lives for 300 seconds', async () => {
   clock.tick(301_000); await getProduct(redis, db, 9);
   assert.equal(db.reads, 2, 'after five minutes the row is read again');
 });
+test('a page that is opened all the time is still read again after 300 seconds', async () => {
+  const { clock, redis, db } = start(); await getProduct(redis, db, 9);
+  for (let i = 0; i < 4; i += 1) { clock.tick(100_000); await getProduct(redis, db, 9); }
+  assert.equal(db.reads, 2, 'database reads in 400 seconds. A hit must not restart the clock, or a busy page keeps its old copy for ever');
+});
 test('a product that does not exist is null, and the page does not break', async () => {
   const { redis, db } = start(); assert.equal(await getProduct(redis, db, 99), null);
 });
@@ -110,6 +115,25 @@ async function getProduct(redis: Redis, db: Database, id: number): Promise<Produ
 async function changePrice(redis: Redis, db: Database, id: number, price: number): Promise<void> {
   await redis.del(`product:${id}`);
   await db.updatePrice(id, price);
+}
+```
+
+```ts wrong | Starts the 300 seconds again on every hit, so the busiest page is never refreshed
+async function getProduct(redis: Redis, db: Database, id: number): Promise<Product | null> {
+  const key = `product:${id}`;
+  const cached = await redis.get(key);
+  if (cached !== null) {
+    await redis.set(key, cached, { EX: 300 });
+    return JSON.parse(cached);
+  }
+  const row = await db.readProduct(id);
+  if (!row) return null;
+  await redis.set(key, JSON.stringify(row), { EX: 300 });
+  return row;
+}
+async function changePrice(redis: Redis, db: Database, id: number, price: number): Promise<void> {
+  await db.updatePrice(id, price);
+  await redis.del(`product:${id}`);
 }
 ```
 
@@ -168,7 +192,7 @@ class World {
       for (let i = 0; i < 60; i += 1) await null;
       if (done.length >= wanted) break;
       this.timers.sort((a, b) => a.at - b.at); const next = this.timers.shift();
-      if (!next || this.now > 60_000 || steps > 20_000) throw new Error(`after ${this.now / 1000} s, ${wanted - done.length} requests are still waiting`);
+      if (!next || this.now > 60_000 || steps > 120_000) throw new Error(`after ${this.now / 1000} s, ${wanted - done.length} requests are still waiting`);
       this.now = Math.max(this.now, next.at); next.go();
     }
     return done;
@@ -194,6 +218,10 @@ test('a hundred simultaneous requests cost one database read', async () => {
   const world = new World(); const answers = await world.run(crowd(world, 100));
   assert.equal(good(answers), 100, 'requests that got the tea');
   assert.equal(world.db.reads, 1, 'database reads');
+});
+test('two different pages are rebuilt side by side', async () => {
+  const world = new World(); await world.run([getProduct(world, 9), getProduct(world, 3)]);
+  assert.ok(world.now <= 250, `both pages were ready after ${world.now} ms, and each read takes 200 ms: give every product a lock of its own`);
 });
 test('nobody waits much longer than the one read takes', async () => {
   const world = new World(); await world.run(crowd(world, 100));
@@ -249,6 +277,24 @@ async function getProduct(world: World, id: number): Promise<Product> {
     if (cached !== null) return JSON.parse(cached);
     if (await world.redis.set(`lock:${key}`, '1', { NX: true })) {
       try { const row = await world.db.readProduct(id); await world.redis.set(key, JSON.stringify(row), { EX: 300 }); return row; } finally { await world.redis.del(`lock:${key}`); }
+    }
+    await world.sleep(50);
+  }
+}
+```
+
+```ts wrong | Uses one lock for the whole shop, so products wait for each other
+async function getProduct(world: World, id: number): Promise<Product> {
+  const key = `product:${id}`;
+  for (;;) {
+    const cached = await world.redis.get(key);
+    if (cached !== null) return JSON.parse(cached);
+    if (await world.redis.set('lock', '1', { NX: true, EX: 5 })) {
+      try {
+        const row = await world.db.readProduct(id);
+        await world.redis.set(key, JSON.stringify(row), { EX: 300 });
+        return row;
+      } finally { await world.redis.del('lock'); }
     }
     await world.sleep(50);
   }

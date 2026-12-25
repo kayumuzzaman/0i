@@ -51,6 +51,9 @@ test('the same group name in another tenant opens nothing', () => {
 test('a user with no groups gets nothing', () => {
   assert.deepEqual(retrieve(corpus, { tenant: 'platform', groups: [] }, [1, 0], 3), []);
 });
+test('one shared group is enough', () => {
+  assert.deepEqual(retrieve(corpus, { tenant: 'platform', groups: ['infra'] }, [1, 0], 5), ['kafka_01', 'runbook_04'], 'kafka_01 is open to eng and to infra');
+});
 ```
 
 ```ts solution
@@ -71,6 +74,17 @@ function retrieve(docs: Doc[], user: User, query: [number, number], k: number): 
     .sort((a, b) => score(b) - score(a))
     .slice(0, k)
     .filter((d) => d.tenant === user.tenant && d.groups.some((g) => user.groups.includes(g)))
+    .map((d) => d.id);
+}
+```
+
+```ts wrong | Asks for every group of the document instead of one
+function retrieve(docs: Doc[], user: User, query: [number, number], k: number): string[] {
+  const score = (d: Doc) => d.vec[0] * query[0] + d.vec[1] * query[1];
+  return docs
+    .filter((d) => d.tenant === user.tenant && d.groups.every((g) => user.groups.includes(g)))
+    .sort((a, b) => score(b) - score(a))
+    .slice(0, k)
     .map((d) => d.id);
 }
 ```
@@ -98,6 +112,12 @@ test('a real document that was not retrieved is also bad', () => {
 });
 test('an answer with good citations passes', () => {
   assert.deepEqual(badCitations('A [kafka_01] B [runbook_04]', ['runbook_04', 'kafka_01']), []);
+});
+test('the order is the order of the answer', () => {
+  assert.deepEqual(badCitations('See [zoo_9], then [api_1], then [zoo_9].', []), ['zoo_9', 'api_1']);
+});
+test('part of a real id is not a real id', () => {
+  assert.deepEqual(badCitations('See [kafka_0].', ['kafka_01']), ['kafka_0']);
 });
 ```
 

@@ -38,6 +38,10 @@ test('a change that commits before the first run is found', () => {
 test('a change that no run has had the chance to see is waiting, not lost', () => {
   assert.deepEqual(lost([{ id: 'b', stampedAt: 3600, committedAt: 9000 }], [1500, 3500], 0), []);
 });
+test('the edges: a stamp equal to the last run is missed, and an overlap keeps the chance of the next run alive', () => {
+  assert.deepEqual(lost([{ id: 'edge', stampedAt: 1500, committedAt: 1600 }], [1500, 3500], 0), ['edge'], 'the run asks for stamps later than 1500, and 1500 is not later');
+  assert.deepEqual(lost([{ id: 'open', stampedAt: 2500, committedAt: 9000 }], [1500, 3500], 2000), [], 'the next run asks for everything after 1500, so it can still find a row stamped 2500');
+});
 test('an overlap of two seconds saves this row', () => {
   assert.deepEqual(lost([slow], [1500, 3500], 2000), []);
 });
@@ -70,6 +74,22 @@ function lost(changes: Change[], polls: number[], overlap: number): string[] {
 function lost(changes: Change[], polls: number[], overlap: number): string[] {
   const last = polls[polls.length - 1];
   return changes.filter((c) => c.committedAt > last && c.stampedAt <= last - overlap).map((c) => c.id);
+}
+```
+
+```ts wrong | Forgets that the next run looks back as well
+function lost(changes: Change[], polls: number[], overlap: number): string[] {
+  if (!polls.length) return [];
+  const seen = (c: Change) => polls.some((t, i) => c.committedAt <= t && (i === 0 || c.stampedAt > polls[i - 1] - overlap));
+  return changes.filter((c) => !seen(c) && c.stampedAt <= polls[polls.length - 1]).map((c) => c.id);
+}
+```
+
+```ts wrong | Asks for stamps from the last run on, and not later than it
+function lost(changes: Change[], polls: number[], overlap: number): string[] {
+  if (!polls.length) return [];
+  const seen = (c: Change) => polls.some((t, i) => c.committedAt <= t && (i === 0 || c.stampedAt >= polls[i - 1] - overlap));
+  return changes.filter((c) => !seen(c) && c.stampedAt < polls[polls.length - 1] - overlap).map((c) => c.id);
 }
 ```
 
@@ -127,6 +147,13 @@ test('a row that is deleted and created again comes back', () => {
   const docs = after([life[2], { op: 'c', key: 871, after: row('Again'), lsn: 40 }, life[1]]);
   assert.equal(docs.get(871)?.caption, 'Again');
 });
+test('a snapshot row that arrives late does not win either', () => {
+  assert.equal(after([life[1], { op: 'r', key: 871, after: row('Old copy'), lsn: 12 }]).get(871)?.caption, 'Sunrise', 'a row read for the snapshot has a position like every other event');
+});
+test('a value that was cleared is cleared in the index', () => {
+  const docs = after([life[0], { op: 'u', key: 871, after: { ...row('Sunset'), tags: null }, lsn: 20 }]);
+  assert.deepEqual(docs.get(871), { caption: 'Sunset', tags: null }, 'the event holds the whole row, so nothing of the old document is kept');
+});
 test('only the listed columns reach the index', () => {
   assert.deepEqual(after([life[3]]).get(872), { caption: 'Boats', tags: ['sea'] });
 });
@@ -168,6 +195,30 @@ class SearchIndex {
     if (event.lsn <= (this.applied.get(event.key) ?? -1)) return;
     this.applied.set(event.key, event.lsn);
     if (event.op === 'd') this.docs.delete(event.key); else this.docs.set(event.key, event.after!);
+  }
+}
+```
+
+```ts wrong | Merges into the old document, so a cleared value stays
+class SearchIndex {
+  docs = new Map<number, Record<string, unknown>>(); private seen = new Map<number, number>();
+  apply(event: ChangeEvent): void {
+    if (event.lsn <= (this.seen.get(event.key) ?? -1)) return;
+    this.seen.set(event.key, event.lsn);
+    if (event.op === 'd') { this.docs.delete(event.key); return; }
+    this.docs.set(event.key, { ...this.docs.get(event.key), ...Object.fromEntries(COLUMNS.filter((c) => event.after![c] !== null).map((c) => [c, event.after![c]])) });
+  }
+}
+```
+
+```ts wrong | Trusts every row of a snapshot, however old
+class SearchIndex {
+  docs = new Map<number, Record<string, unknown>>(); private seen = new Map<number, number>();
+  apply(event: ChangeEvent): void {
+    if (event.op !== 'r' && event.lsn <= (this.seen.get(event.key) ?? -1)) return;
+    this.seen.set(event.key, Math.max(event.lsn, this.seen.get(event.key) ?? -1));
+    if (event.op === 'd') { this.docs.delete(event.key); return; }
+    this.docs.set(event.key, Object.fromEntries(COLUMNS.map((c) => [c, event.after![c]])));
   }
 }
 ```

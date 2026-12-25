@@ -296,7 +296,7 @@ async function screen(password: string, fetchRange: FetchRange): Promise<'breach
 
 hint: `hash.slice(0, 5)` goes out and `hash.slice(5)` stays home.
 hint: Split the text into lines, split each line at the colon, and turn the count into a number.
-why: The service learns one of about a million prefixes, and hundreds of passwords share each one. The third result matters as much as the other two: an outage that looks like "clean" would let a breached password in for good.
+why: The service learns one of about a million prefixes, and about two thousand leaked passwords share each one. The third result matters as much as the other two: an outage that looks like "clean" would let a breached password in for good.
 
 ## code | diagnose | Name the attack from the log
 see: online

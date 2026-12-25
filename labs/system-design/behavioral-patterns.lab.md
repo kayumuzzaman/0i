@@ -51,6 +51,16 @@ test('an empty album is one request and no photos', async () => {
   for await (const p of allPhotos(s.fetch)) assert.ok(false, `unexpected ${p}`);
   assert.equal(s.fetched, 1);
 });
+test('a page with no photos in the middle is not the end', async () => {
+  const pages: Record<string, Page> = {
+    start: { photos: ['a'], next: 'two' },
+    two: { photos: [], next: 'three' }, // every photo on it was deleted a moment ago
+    three: { photos: ['b'], next: null },
+  };
+  const seen: string[] = [];
+  for await (const p of allPhotos(async (cursor) => pages[cursor ?? 'start'])) seen.push(p);
+  assert.deepEqual(seen, ['a', 'b'], 'only next: null marks the last page');
+});
 ```
 
 ```ts solution
@@ -74,6 +84,17 @@ async function* allPhotos(fetchPage: FetchPage): AsyncGenerator<string> {
     cursor = page.next;
   } while (cursor !== null);
   yield* all;
+}
+```
+
+```ts wrong | Takes a page without photos for the end of the album
+async function* allPhotos(fetchPage: FetchPage): AsyncGenerator<string> {
+  let page = await fetchPage(null);
+  while (page.photos.length > 0) {
+    yield* page.photos;
+    if (page.next === null) return;
+    page = await fetchPage(page.next);
+  }
 }
 ```
 
@@ -110,11 +131,13 @@ test('a listener that throws does not silence the next one', () => {
   const s = new Subject();
   const seen: string[] = [];
   s.on(() => seen.push('feed'));
-  s.on(() => { throw new Error('push service down'); });
+  const down = new Error('push service down');
+  s.on(() => { throw down; });
   s.on(() => seen.push('search'));
   const errors = s.emit('p1');
   assert.deepEqual(seen, ['feed', 'search']);
   assert.equal(errors.length, 1, 'the error should be handed back, not lost');
+  assert.equal(errors[0], down, 'hand back the error itself, not a text made from it');
 });
 test('unsubscribing removes that listener only', () => {
   const s = new Subject();
@@ -286,6 +309,18 @@ test('width and height are both changed, and an edit that was redone can be undo
   assert.equal(h.undo(), true, 'after a redo there is something to undo again');
   assert.equal(size(p), '4000x3000');
 });
+test('two edits undone come back in the order they were made', () => {
+  const p = { width: 4000, height: 3000 };
+  const h = new History();
+  h.run(new Crop(p, 3000, 3000));
+  h.run(new Crop(p, 1000, 500));
+  h.undo();
+  h.undo();
+  h.redo();
+  assert.equal(size(p), '3000x3000', 'the edit undone last is the first to come back');
+  h.redo();
+  assert.equal(size(p), '1000x500');
+});
 ```
 
 ```ts solution
@@ -363,6 +398,22 @@ class History {
   run(command: Command) { command.run(); this.done.push(command); this.undone = []; }
   undo(): boolean { const c = this.done.pop(); if (!c) return false; c.undo(); this.undone.push(c); return true; }
   redo(): boolean { const c = this.undone.pop(); if (!c) return false; c.run(); this.done.push(c); return true; }
+}
+```
+
+```ts wrong | Redoes the edit that was undone first
+class Crop implements Command {
+  private before: Picture = { width: 0, height: 0 };
+  constructor(private picture: Picture, private width: number, private height: number) {}
+  run() { this.before = { ...this.picture }; this.picture.width = this.width; this.picture.height = this.height; }
+  undo() { this.picture.width = this.before.width; this.picture.height = this.before.height; }
+}
+class History {
+  private done: Command[] = [];
+  private undone: Command[] = [];
+  run(command: Command) { command.run(); this.done.push(command); this.undone = []; }
+  undo(): boolean { const c = this.done.pop(); if (!c) return false; c.undo(); this.undone.push(c); return true; }
+  redo(): boolean { const c = this.undone.shift(); if (!c) return false; c.run(); this.done.push(c); return true; }
 }
 ```
 

@@ -62,6 +62,13 @@ test('the next call after a failure tries again', async () => {
   assert.equal(await pool(), second);
   assert.equal(db.opened, 2);
 });
+test('a create that gives back nothing still runs once', async () => {
+  let runs = 0;
+  const migrate = once(async () => { runs += 1; });
+  await migrate();
+  await migrate();
+  assert.equal(runs, 1, 'do not use the value to decide whether create has run: undefined is a result too');
+});
 ```
 
 ```ts solution
@@ -90,6 +97,23 @@ function once<T>(create: () => Promise<T>): () => Promise<T> {
   return async () => {
     value ??= await create();
     return value;
+  };
+}
+```
+
+```ts wrong | Shares the run in progress and then judges by the value whether it happened
+function once<T>(create: () => Promise<T>): () => Promise<T> {
+  let value: T | undefined;
+  let running: Promise<T> | undefined;
+  return async () => {
+    if (value !== undefined) return value;
+    running ??= create();
+    try {
+      value = await running;
+      return value;
+    } finally {
+      running = undefined;
+    }
   };
 }
 ```
@@ -141,6 +165,16 @@ test('changing a date you passed in does not break the range', () => {
   const q = searchQuery({ owner: 'ana', from, to: may(31) });
   from.setUTCFullYear(2030);
   assert.equal(q.from?.getUTCFullYear(), 2026, 'the query shares your Date object');
+  const to = may(31);
+  const r = searchQuery({ owner: 'ana', from: may(1), to });
+  to.setUTCFullYear(2020);
+  assert.equal(r.to?.getUTCFullYear(), 2026, 'the query shares the Date you passed as to');
+});
+test('the edges of both rules are allowed', () => {
+  assert.equal(searchQuery({ owner: 'ana', limit: 1 }).limit, 1);
+  assert.equal(searchQuery({ owner: 'ana', limit: 200 }).limit, 200);
+  const day = searchQuery({ owner: 'ana', from: may(1), to: may(1) });
+  assert.equal(day.from?.getTime(), day.to?.getTime(), 'from may equal to: it must only not be after it');
 });
 ```
 
@@ -168,6 +202,16 @@ function searchQuery(options: Options): Query {
 ```ts wrong | Copies the tags and forgets that a Date can be changed
 function searchQuery(options: Options): Query {
   const q = { owner: options.owner, from: options.from ?? null, to: options.to ?? null, tags: Object.freeze([...(options.tags ?? [])]), limit: options.limit ?? 50 };
+  if (q.limit < 1 || q.limit > 200) throw new Error('limit');
+  if (q.from && q.to && q.from > q.to) throw new Error('range');
+  return Object.freeze(q);
+}
+```
+
+```ts wrong | Copies the first date and shares the second
+function searchQuery(options: Options): Query {
+  const from = options.from ? new Date(options.from) : null;
+  const q = { owner: options.owner, from, to: options.to ?? null, tags: Object.freeze([...(options.tags ?? [])]), limit: options.limit ?? 50 };
   if (q.limit < 1 || q.limit > 200) throw new Error('limit');
   if (q.from && q.to && q.from > q.to) throw new Error('range');
   return Object.freeze(q);

@@ -82,7 +82,7 @@ see: caches
 
 Below is Maya's runbook. Each line is a time in minutes, an action (`publish`, `sign` or `remove`) and a key. Lines that start with `#` are comments.
 
-The tests run your lines against API instances and CDN nodes that refreshed their copies at every possible moment. Copies live 60 minutes at the CDN and 10 more in the API. ID tokens are accepted for up to 10 minutes after issue, plus 30 seconds. The simulation has no refetch on an unknown `kid`, because a scheduled rotation should not need luck.
+The tests run your lines against API instances and CDN nodes that refreshed their copies at every possible moment. Copies live 60 minutes at the CDN and 10 more in the API. Plan with ID tokens that stay valid for 10 minutes after issue, plus 30 seconds of tolerance. The simulation has no refetch on an unknown `kid`, because a scheduled rotation should not need luck.
 
 The rotation must finish within 3 hours, without one rejected token. At the end `ws-2027-01` signs, `ws-2026-10` is gone, and `ws-2027-04` is published as the standby.
 

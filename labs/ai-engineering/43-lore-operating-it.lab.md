@@ -51,6 +51,21 @@ test('a refused request holds nothing', () => {
   q.reserve(2000);
   assert.equal(q.reserve(1000), true);
 });
+test('settling one request leaves the others on hold', () => {
+  const q = new Quota(1000);
+  q.reserve(400);
+  q.reserve(400);
+  q.settle(400, 100);
+  assert.equal(q.reserve(600), false, '100 spent, 400 still held and 600 more would pass 1000');
+  assert.equal(q.reserve(500), true);
+});
+test('an answer that ran longer than the estimate is recorded in full', () => {
+  const q = new Quota(1000);
+  q.reserve(100);
+  q.settle(100, 900);
+  assert.equal(q.spent, 900);
+  assert.equal(q.reserve(200), false);
+});
 ```
 
 ```ts solution
@@ -79,6 +94,23 @@ class Quota {
     return this.spent + estimate <= this.limit;
   }
   settle(estimate: number, actual: number): void {
+    this.spent += actual;
+  }
+}
+```
+
+```ts wrong | Clears every hold when one request settles
+class Quota {
+  spent = 0;
+  held = 0;
+  constructor(private limit: number) {}
+  reserve(estimate: number): boolean {
+    if (this.spent + this.held + estimate > this.limit) return false;
+    this.held += estimate;
+    return true;
+  }
+  settle(estimate: number, actual: number): void {
+    this.held = 0;
     this.spent += actual;
   }
 }
@@ -185,6 +217,9 @@ test('a missing case is not a pass', () => {
 test('a shorter or an empty list is refused, whatever its scores', () => {
   assert.equal(canPromote([10, 10, 10], [90, 90]), false);
   assert.equal(canPromote([], [90]), false);
+});
+test('a longer list is refused too', () => {
+  assert.equal(canPromote([50], [60, 90]), false, 'the two runs did not see the same cases');
 });
 ```
 

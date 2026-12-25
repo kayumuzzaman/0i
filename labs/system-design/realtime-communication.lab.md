@@ -27,7 +27,7 @@ see: sse
 The network cuts a stream wherever it likes, in the middle of a word if it must. Finish `EventReader`, the part of `EventSource` that turns text into events.
 
 - `push(chunk)` takes the next piece of the stream and returns the events that are now complete, as `{ event, data }`. An event ends at a blank line. Every line ends with `\n`.
-- A line is `field: value`. The space after the colon is not part of the value. `event` names the type, which is `'message'` if missing. Several `data` lines are joined with `\n`. Lines without data, such as a lone `id`, do not make an event.
+- A line is `field: value`. If a space follows the colon directly, that one space is not part of the value. `event` names the type, which is `'message'` if missing. Several `data` lines are joined with `\n`. Lines without data, such as a lone `id`, do not make an event.
 - `retry` sets `retryMs`. A line that starts with a colon is a comment. Ignore other fields.
 - `lastId` is the `id` of the last event that was **complete**. The browser sends it as `Last-Event-ID` after a drop.
 - `dropped()` is called when the connection is lost. What was incomplete is thrown away.
@@ -66,6 +66,11 @@ test('the same stream, cut into pieces of 1, 7 and 50 characters', () => {
 });
 test('an answer of several lines stays one event', () => {
   assert.deepEqual(new EventReader().push('data: Dear Ana,\ndata: \ndata: your photo won.\n\n'), [{ event: 'message', data: 'Dear Ana,\n\nyour photo won.' }]);
+});
+test('one space after the colon belongs to the format, and every other space to the text', () => {
+  const read = (s: string) => new EventReader().push(s).map((e) => e.data);
+  assert.deepEqual(read('data: Hello\n\ndata:  world\n\n'), ['Hello', ' world'], 'a chat answer that arrives word by word: trim it and the words stick together');
+  assert.deepEqual(read('data:Hello\n\n'), ['Hello'], 'the space may be missing');
 });
 test('a keep-alive comment is not an event', () => { assert.deepEqual(new EventReader().push(': keep-alive\n\n: keep-alive\n\n'), []); });
 test('the connection drops in the middle of event 4103: the server has to send it again', () => {
@@ -162,6 +167,50 @@ class EventReader {
 }
 ```
 
+```ts wrong | Trims the value, so the words of a streamed answer stick together
+class EventReader {
+  lastId = ''; retryMs = 3000;
+  private buf = '';
+  push(chunk: string): StreamEvent[] {
+    this.buf += chunk; const out: StreamEvent[] = [];
+    const blocks = this.buf.split('\n\n'); this.buf = blocks.pop()!;
+    for (const b of blocks) {
+      const data: string[] = []; let event = 'message', id: string | undefined;
+      for (const line of b.split('\n')) {
+        if (!line || line[0] === ':') continue;
+        const c = line.indexOf(':'), k = line.slice(0, c), v = line.slice(c + 1).trim();
+        if (k === 'data') data.push(v); if (k === 'event') event = v; if (k === 'id') id = v; if (k === 'retry') this.retryMs = +v;
+      }
+      if (data.length) { if (id !== undefined) this.lastId = id; out.push({ event, data: data.join('\n') }); }
+    }
+    return out;
+  }
+  dropped() { this.buf = ''; }
+}
+```
+
+```ts wrong | Skips two characters after the field name, space or not
+class EventReader {
+  lastId = ''; retryMs = 3000;
+  private buf = '';
+  push(chunk: string): StreamEvent[] {
+    this.buf += chunk; const out: StreamEvent[] = [];
+    const blocks = this.buf.split('\n\n'); this.buf = blocks.pop()!;
+    for (const b of blocks) {
+      const data: string[] = []; let event = 'message', id: string | undefined;
+      for (const line of b.split('\n')) {
+        if (!line || line[0] === ':') continue;
+        const c = line.indexOf(':'), k = line.slice(0, c), v = line.slice(c + 2);
+        if (k === 'data') data.push(v); if (k === 'event') event = v; if (k === 'id') id = v; if (k === 'retry') this.retryMs = +v;
+      }
+      if (data.length) { if (id !== undefined) this.lastId = id; out.push({ event, data: data.join('\n') }); }
+    }
+    return out;
+  }
+  dropped() { this.buf = ''; }
+}
+```
+
 hint: Keep the text after the last `\n` for the next call. `split('\n')` gives it to you as the last element.
 hint: Split a line at its **first** colon only. Values contain colons too.
 hint: Collect the id, the type and the data of the current event in fields. Hand them over, and start again, at the blank line.
@@ -221,6 +270,13 @@ test('everyone in the room gets the message, and it is stored', () => {
   assert.equal(texts(ana), 'hi hey'); assert.equal(texts(ben), 'hi hey');
   assert.deepEqual(store.map((m) => m.seq), [1, 2]);
 });
+test('the message is in the store before anybody sees it', () => {
+  const store: Msg[] = []; const room = new Room(store); const ana = new Socket(); room.connect(ana, 0);
+  let stored = -1;
+  ana.write = () => { stored = store.length; return true; };
+  room.send('ben', 'hi');
+  assert.equal(stored, 1, 'messages in the store at the moment of the push: if the gateway stops here, nobody else would ever get it');
+});
 test('Ben drives through a tunnel and misses nothing, and sees nothing twice', () => {
   const room = new Room([]); const before = new Socket();
   room.connect(before, 0); room.send('ana', 'one');
@@ -261,6 +317,13 @@ test('a socket that was closed is not written to again', () => {
   dead.write = () => { writes += 1; return false; };
   room.send('ana', 'one'); room.send('ana', 'two'); room.send('ana', 'three');
   assert.equal(writes, 1, 'writes to a socket that had already failed');
+});
+test('a backlog stops at the first message that does not fit', () => {
+  const room = new Room([]); for (let i = 1; i <= 4; i += 1) room.send('ana', `m${i}`);
+  const phone = new Socket(); const seen: number[] = [];
+  phone.write = (m) => { if (m.seq === 2) return false; seen.push(m.seq); return true; }; // full for one moment
+  room.connect(phone, 0); room.send('ana', 'm5');
+  assert.deepEqual(seen, [1], 'message 3 after message 1 is a hole that the client never asks about');
 });
 ```
 
@@ -339,6 +402,36 @@ class Room {
     return message.seq;
   }
   connect(socket: Socket, after: number) { this.sockets.add(socket); }
+}
+```
+
+```ts wrong | Pushes first and stores afterwards
+class Room {
+  private sockets = new Set<Socket>();
+  constructor(private store: Msg[]) {}
+  private push(s: Socket, m: Msg): boolean { let ok = false; try { ok = s.write(m); } catch { ok = false; } if (!ok) { s.close(); this.sockets.delete(s); } return ok; }
+  send(from: string, text: string): number { const m = { seq: this.store.length + 1, from, text }; for (const s of [...this.sockets]) this.push(s, m); this.store.push(m); return m.seq; }
+  connect(socket: Socket, after: number) { for (const m of this.store.slice(after)) if (!this.push(socket, m)) return; this.sockets.add(socket); }
+}
+```
+
+```ts wrong | Goes on with a client whose backlog broke off
+class Room {
+  private sockets = new Set<Socket>();
+  constructor(private store: Msg[]) {}
+  private push(s: Socket, m: Msg): boolean { let ok = false; try { ok = s.write(m); } catch { ok = false; } if (!ok) { s.close(); this.sockets.delete(s); } return ok; }
+  send(from: string, text: string): number { const m = { seq: this.store.length + 1, from, text }; this.store.push(m); for (const s of [...this.sockets]) this.push(s, m); return m.seq; }
+  connect(socket: Socket, after: number) { for (const m of this.store.slice(after)) if (!this.push(socket, m)) break; this.sockets.add(socket); }
+}
+```
+
+```ts wrong | Goes on with the backlog after a message that did not fit
+class Room {
+  private sockets = new Set<Socket>();
+  constructor(private store: Msg[]) {}
+  private push(s: Socket, m: Msg): boolean { let ok = false; try { ok = s.write(m); } catch { ok = false; } if (!ok) { s.close(); this.sockets.delete(s); } return ok; }
+  send(from: string, text: string): number { const m = { seq: this.store.length + 1, from, text }; this.store.push(m); for (const s of [...this.sockets]) this.push(s, m); return m.seq; }
+  connect(socket: Socket, after: number) { this.sockets.add(socket); for (const m of this.store.slice(after)) this.push(socket, m); }
 }
 ```
 

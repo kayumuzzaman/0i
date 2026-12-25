@@ -39,6 +39,13 @@ test('nothing found is an error', () => {
 test('two matches are an error, not a guess', () => {
   assert.throws(() => find(PAGE, 'button', 'invoice'));
 });
+test('the error says which of the two went wrong', () => {
+  const message = (nodes: Node[]) => {
+    try { find(nodes, 'button', 'invoice'); } catch (e) { return (e as Error).message; }
+    return '';
+  };
+  assert.notEqual(message([]), message(PAGE), 'none and more than one need different messages');
+});
 ```
 
 ```ts solution
@@ -103,6 +110,10 @@ test('an ordinary link runs by itself', () => {
   assert.equal(needsApproval('click', node('link', 'Invoice 1042')), false);
   assert.equal(needsApproval('fill', node('checkbox', 'Invoice number')), true, 'only a textbox is safe to fill');
 });
+test('the word can be part of a longer one, and it matters for clicks only', () => {
+  assert.equal(needsApproval('click', node('link', 'Payment methods')), true, 'Payment contains pay');
+  assert.equal(needsApproval('fill', node('textbox', 'Payment reference')), false, 'typing sends nothing yet');
+});
 ```
 
 ```ts solution
@@ -159,6 +170,9 @@ test('a user name alone, or a password alone, is refused too', () => {
   assert.equal(allowed('https://example.com/', domains), true);
   assert.equal(allowed('https://ana@example.com/', domains), false);
   assert.equal(allowed('https://:secret@example.com/', domains), false);
+});
+test('any of your domains will do', () => {
+  assert.equal(allowed('https://docs.kestrel.dev/', ['kestrel.internal', 'kestrel.dev']), true);
 });
 ```
 

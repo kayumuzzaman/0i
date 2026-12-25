@@ -41,7 +41,7 @@ function world(status: Status) {
     async save(order, lines) { rows.set(order.id, structuredClone({ order, lines })); },
     async get(id) { return structuredClone(rows.get(id) ?? null); },
   };
-  return { rows, released, orders, inventory: { async release(id: string) { released.push(id); } } };
+  return { rows, released, orders, inventory: { async release(id: string) { for (let i = 0; i < 9; i += 1) await null; released.push(id); } } };
 }
 test('an order that has not shipped is canceled and its pairs are freed', async () => {
   for (const status of ['pending', 'confirmed'] as const) {
@@ -64,6 +64,12 @@ test('an unknown order releases nothing', async () => {
   const w = world('pending');
   assert.equal(await cancelOrder('o-9', w.orders, w.inventory), 'unknown order');
   assert.deepEqual(w.released, []);
+});
+test('if the save fails, the pairs stay reserved', async () => {
+  const w = world('confirmed');
+  const failing: Orders = { ...w.orders, async save() { throw new Error('database is down'); } };
+  await assert.rejects(() => cancelOrder('o-1', failing, w.inventory));
+  assert.deepEqual(w.released, [], 'the order still stands, and its pairs could now be sold to somebody else');
 });
 ```
 
@@ -97,6 +103,18 @@ async function cancelOrder(id: string, orders: Orders, inventory: Inventory): Pr
   if (found.order.status === 'canceled') return 'too late';
   await orders.save({ ...found.order, status: 'canceled' }, found.lines);
   await inventory.release(id);
+  return 'canceled';
+}
+```
+
+```ts wrong | Frees the pairs before the cancellation is saved
+async function cancelOrder(id: string, orders: Orders, inventory: Inventory): Promise<Outcome> {
+  const found = await orders.get(id);
+  if (!found) return 'unknown order';
+  const { order, lines } = found;
+  if (order.status === 'shipped' || order.status === 'canceled') return 'too late';
+  await inventory.release(id);
+  await orders.save({ ...order, status: 'canceled' }, lines);
   return 'canceled';
 }
 ```
@@ -157,6 +175,7 @@ test('changing what get returned changes nothing stored', async () => {
   const { repo } = await stored();
   const got = (await repo.get('o-1'))!;
   got.order.status = 'canceled';
+  got.lines[0].quantity = 9;
   got.lines.push({ product: 'p01', quantity: 1 });
   assert.deepEqual(await repo.get('o-1'), make());
 });
@@ -193,6 +212,19 @@ class InMemoryOrders {
 }
 ```
 
+```ts wrong | Hands out a new list that holds its own lines
+class InMemoryOrders {
+  private rows = new Map<string, Row>();
+  async save(order: Order, lines: Line[]): Promise<void> {
+    this.rows.set(order.id, structuredClone({ order, lines }));
+  }
+  async get(id: string): Promise<Row | null> {
+    const row = this.rows.get(id);
+    return row ? { order: { ...row.order }, lines: [...row.lines] } : null;
+  }
+}
+```
+
 hint: `structuredClone` makes a deep copy. You need it in both directions.
 why: Two adapters on one port must behave the same, or a test that passes on the fake proves nothing about production. That is what a contract test run against both is for.
 
@@ -201,7 +233,7 @@ see: step-03-modular-monolith
 
 The team names every table after its module: `inventory_stock`, `orders_lines`, or just `orders`. Write `violations(module, sql)`: the other modules' tables that these statements read or write, each once, sorted.
 
-A table name is the word after `FROM`, `JOIN`, `INTO` or `UPDATE`. Its owner is the part before the first `_`. Keywords may be in any case.
+A table name is the word after `FROM`, `JOIN`, `INTO` or `UPDATE`. Its owner is the part before the first `_`. Keywords may be in any case, and a statement may run over several lines. This is enough for the shop's own SQL: an upsert, with `DO UPDATE SET`, would need a real parser.
 
 ```ts starter
 function violations(module: string, sql: string[]): string[] {
@@ -222,14 +254,22 @@ test('reading and writing another module is reported', () => {
 test('a join is found, and a table is listed once', () => {
   assert.deepEqual(
     violations('orders', [
-      'SELECT * FROM orders JOIN inventory_stock ON 1 = 1',
+      'SELECT * FROM orders JOIN payments_holds ON 1 = 1',
+      'SELECT * FROM orders\nJOIN\n  shipping_parcels ON 1 = 1',
       'SELECT * FROM inventory_stock',
     ]),
-    ['inventory_stock'],
+    ['inventory_stock', 'payments_holds', 'shipping_parcels'],
   );
+});
+test('every table of a statement is found, not only the first', () => {
+  assert.deepEqual(violations('orders', ['INSERT INTO orders SELECT id FROM catalog_products JOIN shipping_parcels ON 1 = 1']), ['catalog_products', 'shipping_parcels']);
+});
+test('the owner is the whole first part of the name', () => {
+  assert.deepEqual(violations('order', ['SELECT * FROM orders_lines']), ['orders_lines'], 'the module order does not own the tables of orders');
 });
 test('a column that only looks like another module is not a table', () => {
   assert.deepEqual(violations('orders', ['SELECT payments_total FROM orders WHERE catalog_id = ?']), []);
+  assert.deepEqual(violations('orders', ['SELECT shipped_from AS origin FROM orders']), [], 'shipped_from is one word: the keyword must stand alone');
 });
 ```
 
@@ -257,6 +297,17 @@ function violations(module: string, sql: string[]): string[] {
 function violations(module: string, sql: string[]): string[] {
   const words = sql.join(' ').match(/[a-z]+_[a-z_]+/g) ?? [];
   return [...new Set(words.filter((w) => w.split('_')[0] !== module))].sort();
+}
+```
+
+```ts wrong | Looks only at the first table of each statement
+function violations(module: string, sql: string[]): string[] {
+  const found = new Set<string>();
+  for (const statement of sql) {
+    const match = statement.match(/\b(?:from|join|into|update)\s+([a-z_][a-z0-9_]*)/i);
+    if (match && match[1].split('_')[0] !== module) found.add(match[1]);
+  }
+  return [...found].sort();
 }
 ```
 

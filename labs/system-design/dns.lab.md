@@ -215,7 +215,7 @@ The zone below has been edited by many hands. A name that ends with a dot is com
 - Mail goes to `mail.example.com`, which is the machine at `203.0.113.25`.
 - The `promo` campaign is over and its cloud site was deleted.
 
-Leave the SOA, NS, `ns1` and CAA records as they are.
+Leave the NS, `ns1` and CAA records as they are. In the SOA, raise only the first number, the serial: it goes up with every edit, so that the second name server notices the new version. (The checks do not insist on it.)
 
 ```text starter
 $ORIGIN example.com.

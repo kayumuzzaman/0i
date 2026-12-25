@@ -132,6 +132,13 @@ test('the key decides, not the text', () => {
   assert.equal(l.send('triage_draft_A', 'A, reworded by a second model call'), 'duplicate');
   assert.equal(l.send('triage_draft_B', 'A'), 'stored');
 });
+test('it remembers every key, and each ledger has its own memory', () => {
+  const l = ledger();
+  l.send('triage_draft_A', 'A');
+  l.send('triage_draft_B', 'B');
+  assert.equal(l.send('triage_draft_A', 'A'), 'duplicate', 'a replay can arrive after other drafts');
+  assert.equal(ledger().send('triage_draft_A', 'A'), 'stored', 'a new ledger has seen nothing');
+});
 ```
 
 ```ts solution
@@ -157,6 +164,22 @@ function ledger(): Ledger {
     drafts,
     send(key, id) {
       if (drafts.some((d) => d.id === id)) return 'duplicate';
+      drafts.push({ key, id });
+      return 'stored';
+    },
+  };
+}
+```
+
+```ts wrong | Remembers only the last key, so a replay that comes later is stored again
+function ledger(): Ledger {
+  const drafts: Draft[] = [];
+  let last = '';
+  return {
+    drafts,
+    send(key, id) {
+      if (key === last) return 'duplicate';
+      last = key;
       drafts.push({ key, id });
       return 'stored';
     },

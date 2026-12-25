@@ -113,6 +113,7 @@ test('the owner is the next point clockwise', () => {
     const expected = points.find((p) => p.at >= hash(k)) ?? points[0];
     assert.equal(ring.ownerOf(k), expected.s, `owner of ${k}`);
   }
+  for (const s of names(3)) assert.equal(ring.ownerOf(`${s}#0`), s, 'a key that lands exactly on a point belongs to that point: at or after, not only after');
 });
 test('an eleventh server takes about its fair share, and only it gains keys', () => {
   const before = new Ring(names(10), 200);
@@ -180,6 +181,17 @@ class Ring {
 }
 ```
 
+```ts wrong | Skips a point that sits exactly where the key does
+class Ring {
+  private points: { at: number; server: string }[] = [];
+  constructor(servers: string[], pointsPerServer: number) {
+    for (const s of servers) for (let i = 0; i < pointsPerServer; i++) this.points.push({ at: hash(`${s}#${i}`), server: s });
+    this.points.sort((a, b) => a.at - b.at);
+  }
+  ownerOf(key: string): string { const h = hash(key); return (this.points.find((p) => p.at > h) ?? this.points[0]).server; }
+}
+```
+
 hint: Keep one sorted array of points. JavaScript sorts numbers as text unless you pass a comparison function.
 hint: `find` works for a small ring. With 2,000 points and 20,000 keys, a binary search is quicker: find the first point whose position is not below the key's hash.
 hint: Taking the found index modulo the number of points handles the wrap.
@@ -195,7 +207,7 @@ field: Keys that would move with `hash % servers` || 57600000 || 3% || keys
 
 hint: With consistent hashing, the new server takes an equal share: one part in 25.
 hint: With the remainder, a key stays only when both remainders agree. Going from N to N + 1 servers, that happens for about one key in N + 1.
-why: The two numbers add up to all the keys, because each scheme moves exactly what the other one keeps. The gap between 2.4 million and 57.6 million misses is the difference between a quiet evening and an outage.
+why: The two numbers add up to all the keys: the remainder keeps one key in 25 where it was, and the ring moves one key in 25. The gap between 2.4 million and 57.6 million misses is the difference between a quiet evening and an outage.
 
 ## code | hot-key | Split a key that is too hot
 see: hot-keys

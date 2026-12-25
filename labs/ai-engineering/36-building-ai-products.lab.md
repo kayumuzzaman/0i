@@ -29,7 +29,7 @@ Write `review(doc)`. Return the list of problems, in any order:
 - `'baseline'`: the target score is not strictly above the non-AI baseline
 - `'fallback'`: no human fallback plan
 - `'failures'`: no failure modes listed
-- `'economics'`: the AI cost per ticket, including the share handed to a person, is not below the human cost
+- `'economics'`: the AI cost per ticket, including the share handed to a person, is not below the human cost. The model runs on every ticket, also on those that are handed over
 
 ```ts setup
 interface Doc {
@@ -58,6 +58,9 @@ test('missing safety sections are both reported', () => {
 });
 test('a model that hands almost everything over saves nothing', () => {
   assert.deepEqual(run({ handover: 1 }), ['economics']);
+});
+test('the model is paid for on every ticket, and breaking even is not a saving', () => {
+  assert.deepEqual(run({ humanCost: 10, modelCost: 5, handover: 0.5 }), ['economics']);
 });
 ```
 
@@ -122,6 +125,11 @@ test('low confidence hands over, and 0.75 itself does not', () => {
 });
 test('a blocked draft wins over everything', () => {
   assert.equal(handoff(turn('talk to a human', 0.2, true)), 'policy');
+});
+test('all three phrases work, and the noun has to come after them', () => {
+  assert.equal(handoff(turn('I want to speak to an agent')), 'requested');
+  assert.equal(handoff(turn('Can I speak with a human, please?')), 'requested');
+  assert.equal(handoff(turn('The agent told me to speak to billing')), null, 'agent comes before the phrase here');
 });
 ```
 

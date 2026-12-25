@@ -37,6 +37,9 @@ test('the most common category comes first, and ties go by name', () => {
   const traces: Trace[] = [{ id: 'a', codes: ['tone', 'access_leak'] }, { id: 'b', codes: ['zero_hits'] }, { id: 'c', codes: ['zero_hits'] }];
   assert.deepEqual(taxonomy(traces), [['zero_hits', 2], ['access_leak', 1], ['tone', 1]]);
 });
+test('a code that comes back later in the same trace still counts once', () => {
+  assert.deepEqual(taxonomy([{ id: 'a', codes: ['tone', 'access_leak', 'tone'] }]), [['access_leak', 1], ['tone', 1]]);
+});
 ```
 
 ```ts solution
@@ -136,6 +139,9 @@ test('a judge that follows content gives the same winner both ways', () => {
 test('a judge that follows position is caught', () => {
   assert.equal(compare(alwaysFirst, 'x', 'y'), 'position_bias');
 });
+test('a judge that always picks the second place is caught too', () => {
+  assert.equal(compare(() => 'second', 'x', 'y'), 'position_bias');
+});
 ```
 
 ```ts solution
@@ -195,6 +201,10 @@ test('every failure is reported, in order', () => {
 test('a suite that ran nothing does not pass', () => {
   assert.deepEqual(gate({ schemaOk: [], flips: [], rouge: [], judge: [] }), ['schema', 'flips', 'rouge', 'judge']);
 });
+test('two flips in ten are too many', () => {
+  const flips = Array.from({ length: 10 }, (_, i): [string, string] => ['bug', i < 2 ? 'ask' : 'bug']);
+  assert.deepEqual(gate({ ...GOOD, flips }), ['flips'], 'the limit is 0.10');
+});
 ```
 
 ```ts solution
@@ -222,5 +232,5 @@ function gate(run: Run): string[] {
 ```
 
 hint: `[].every(Boolean)` is true, and the mean of nothing is `NaN`. Write each condition as "passes when", then negate it.
-hint: (0.8 + 0.6) / 2 is not exactly 0.7 in floating point. Allow a tiny tolerance.
+hint: In floating point the mean of 0.7, 0.7 and 0.7 comes out just under 0.7. Allow a tiny tolerance, or a run exactly on the threshold can fail.
 why: A gate that passes when the evals did not run is the failure you find out about in production.

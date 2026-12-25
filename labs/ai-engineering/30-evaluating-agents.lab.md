@@ -66,6 +66,10 @@ test('rephrased queries are not identical, but the turn budget catches them', ()
 test('only the draft has to wait for the ticket', () => {
   assert.deepEqual(run([call('search_docs'), call('get_ticket'), call('draft_ticket')]), []);
 });
+test('asking twice is not a loop yet', () => {
+  const s = call('search_docs', 'pool limits');
+  assert.deepEqual(run([call('get_ticket'), s, s, call('draft_ticket')]), []);
+});
 ```
 
 ```ts solution
@@ -158,6 +162,10 @@ test('no trials means no evidence, so nothing ships', () => {
   assert.equal(r.p, 0);
   assert.equal(r.ship, false);
 });
+test('exactly on the bar ships, and an empty suite never does', () => {
+  assert.equal(gate([ok, ok], 5, 1).ship, true);
+  assert.equal(gate([], 5, 0).ship, false, 'even a bar of 0 needs a trial');
+});
 ```
 
 ```ts solution
@@ -212,6 +220,9 @@ test('the required fix ends the conversation at that round', () => {
 });
 test('a fix that arrives after the turn limit is a failure', () => {
   assert.deepEqual(converse(sre, ['Hm.', 'Checking.', 'Set max_connections.'], 2), { solved: false, rounds: 2 });
+});
+test('another customer needs another fix, and case is ignored on both sides', () => {
+  assert.deepEqual(converse({ required: 'Rotate the KEY' }, ['Raise max_connections.', 'Please rotate the key.'], 4), { solved: true, rounds: 2 });
 });
 ```
 

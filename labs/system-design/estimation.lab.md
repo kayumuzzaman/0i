@@ -23,7 +23,7 @@ why: The write rate is nothing for a database, and the storage is about half of 
 ## code | sheet | Repair the capacity sheet
 see: mistakes
 
-A colleague wrote `estimate(a)` for the photo app. The result went into a budget meeting, and it is wrong by large factors. There are four mistakes in it, and every one is described in the chapter. Fix them.
+A colleague wrote `estimate(a)` for the photo app. The result went into a budget meeting, and it is wrong by large factors. There are four mistakes in it: three from the chapter's list, and one in the calendar. Fix them.
 
 All sizes are in bytes. The results are: `writesPeak` and `readsPeak` per second, `storedBytes` for the whole time the data is kept with every copy, `outPeakBits` in **bits** per second, and `cacheBytes`, the metadata of the hot share of the items viewed in a day. Do not round anything.
 
@@ -70,9 +70,9 @@ test('28 Gbit/s leave the building at peak', () => {
 });
 test('the hot metadata is 20 GB', () => { near(estimate(photoApp).cacheBytes / 1e9, 20, 'gigabytes'); });
 test('every assumption is used: a text-only app with other numbers', () => {
-  const chat = estimate({ users: 50e6, readsPerUser: 80, writesPerUser: 40, mediaBytes: 0, metaBytes: 200, sentBytes: 200, peak: 2, copies: 1, years: 1, itemsViewedPerDay: 2e9, hotShare: 0.1 });
+  const chat = estimate({ users: 50e6, readsPerUser: 80, writesPerUser: 40, mediaBytes: 0, metaBytes: 200, sentBytes: 200, peak: 2, copies: 2, years: 1, itemsViewedPerDay: 2e9, hotShare: 0.1 });
   near(chat.writesPeak, 46296, 'writes per second at peak');
-  near(chat.storedBytes / 1e12, 146, 'terabytes');
+  near(chat.storedBytes / 1e12, 292, 'terabytes: the metadata has two copies as well');
   near(chat.outPeakBits / 1e6, 148, 'megabits per second');
   near(chat.cacheBytes / 1e9, 40, 'gigabytes');
 });
@@ -126,6 +126,20 @@ function estimate(a: Assumptions) {
     writesPeak: writes, readsPeak: reads,
     storedBytes: writes * 86400 * 365 * a.years * (a.mediaBytes + a.metaBytes) * a.copies,
     outPeakBits: reads * a.sentBytes * 8,
+    cacheBytes: a.itemsViewedPerDay * a.hotShare * a.metaBytes,
+  };
+}
+```
+
+```ts wrong | Copies the photos and forgets that the metadata is replicated too
+function estimate(a: Assumptions) {
+  const reads = (a.users * a.readsPerUser) / 86400;
+  const writes = (a.users * a.writesPerUser) / 86400;
+  return {
+    writesPeak: writes * a.peak,
+    readsPeak: reads * a.peak,
+    storedBytes: a.users * a.writesPerUser * 365 * a.years * (a.mediaBytes * a.copies + a.metaBytes),
+    outPeakBits: reads * a.peak * a.sentBytes * 8,
     cacheBytes: a.itemsViewedPerDay * a.hotShare * a.metaBytes,
   };
 }
@@ -273,9 +287,9 @@ test('each input is doubled alone, and your inputs come back unchanged', () => {
 });
 test('an input that lowers the result can matter just as much', () => {
   const originGbits = (a: Record<string, number>) => a.viewsPerSecond * a.bytes * 8 * (1 - a.hitRate) / 1e9;
-  const cdn = { viewsPerSecond: 5800, bytes: 200e3, hitRate: 0.45 };
+  const cdn = { hitRate: 0.45, viewsPerSecond: 5800, bytes: 200e3 };
   assert.close(effects(originGbits, cdn).hitRate, 0.1 / 0.55, 1e-9, 'a CDN that answers 90% instead of 45%');
-  assert.deepEqual(worthChecking(originGbits, cdn), ['viewsPerSecond', 'bytes', 'hitRate']);
+  assert.deepEqual(worthChecking(originGbits, cdn), ['hitRate', 'viewsPerSecond', 'bytes'], 'in the order of the inputs');
 });
 ```
 
@@ -319,6 +333,18 @@ function effects(model: (a: Inputs) => number, inputs: Inputs): Record<string, n
 function worthChecking(model: (a: Inputs) => number, inputs: Inputs): string[] {
   const factor = effects(model, inputs);
   return Object.keys(inputs).filter((name) => factor[name] > 1.1);
+}
+```
+
+```ts wrong | Returns the names in order of effect, not in the order of the inputs
+type Inputs = Record<string, number>;
+function effects(model: (a: Inputs) => number, inputs: Inputs): Record<string, number> {
+  const base = model(inputs); const out: Record<string, number> = {};
+  for (const k of Object.keys(inputs)) out[k] = model({ ...inputs, [k]: inputs[k] * 2 }) / base;
+  return out;
+}
+function worthChecking(model: (a: Inputs) => number, inputs: Inputs): string[] {
+  const e = effects(model, inputs); return Object.keys(inputs).filter((k) => Math.abs(e[k] - 1) > 0.1).sort((a, b) => e[b] - e[a]);
 }
 ```
 

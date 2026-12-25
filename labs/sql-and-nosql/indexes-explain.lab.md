@@ -27,7 +27,7 @@ The support team opens a customer and sees two boxes:
 1. the customer's three largest orders: `WHERE customer_id = 4242 ORDER BY total DESC LIMIT 3`,
 2. the customer's orders above 20,000 taka: `WHERE customer_id = 4242 AND total > 20000`.
 
-Create **one** index that serves both. Each query may read at most 10 pages, and neither may sort.
+Create **one** index that serves both boxes, for every customer. Each query may read at most 10 pages, and neither may sort.
 
 ```sql before
 CREATE FUNCTION plan_report(query text, page_budget integer) RETURNS text LANGUAGE plpgsql AS $$
@@ -51,6 +51,10 @@ CREATE INDEX support_idx ON big_orders (total);
 SELECT plan_report('SELECT id, total FROM big_orders WHERE customer_id = 4242 ORDER BY total DESC LIMIT 3', 10);
 -- The orders of customer 4242 above 20,000 taka
 SELECT plan_report('SELECT id, total FROM big_orders WHERE customer_id = 4242 AND total > 20000', 10);
+-- The three largest orders of another customer, 77
+SELECT plan_report('SELECT id, total FROM big_orders WHERE customer_id = 77 ORDER BY total DESC LIMIT 3', 10);
+-- One new index, and no more
+SELECT count(*) AS new_indexes FROM pg_index WHERE indrelid = 'big_orders'::regclass AND NOT indisprimary;
 ```
 
 ```sql solution
@@ -59,6 +63,15 @@ CREATE INDEX support_idx ON big_orders (customer_id, total);
 
 ```sql wrong | The right columns in the wrong order
 CREATE INDEX support_idx ON big_orders (total, customer_id);
+```
+
+```sql wrong | A partial index for the customer in the example, which helps nobody else
+CREATE INDEX support_idx ON big_orders (total) WHERE customer_id = 4242;
+```
+
+```sql wrong | The right index and a second one that neither box needs
+CREATE INDEX support_idx ON big_orders (customer_id, total);
+CREATE INDEX support_total_idx ON big_orders (total);
 ```
 
 ```sql wrong | One index per column, which are not one index on both

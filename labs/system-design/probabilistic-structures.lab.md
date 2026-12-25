@@ -231,7 +231,7 @@ const near = (registers: Uint8Array, truth: number, label: string) => {
   assert.ok(Math.abs(got / truth - 1) < 0.1, `${label}: the estimate is ${Math.round(got)}, and the truth is ${truth}. The typical error is 3.25%`);
 };
 test('the right register gets the right run', () => {
-  for (const user of ['ana', 'ben', 'chi', 'dee', 'user-77']) {
+  for (const user of ['ana', 'ben', 'chi', 'dee', 'user-77', 'user-4153585']) { // the last one has 22 zeros after the first ten bits
     const bits = hash32(user, 0).toString(2).padStart(32, '0');
     const expected = empty();
     expected[parseInt(bits.slice(0, 10), 2)] = `${bits.slice(10)}1`.indexOf('1') + 1;
@@ -296,6 +296,13 @@ function merge(a: Uint8Array, b: Uint8Array): Uint8Array { return a.map((x, i) =
 function addVisitor(registers: Uint8Array, user: string) {
   const h = hash32(user, 0);
   registers[h >>> 22] = Math.min(Math.clz32(h << 10) + 1, 23);
+}
+function merge(a: Uint8Array, b: Uint8Array): Uint8Array { return a.map((x, i) => Math.max(x, b[i])); }
+```
+
+```ts wrong | Counts a run of 33 when all 22 bits are zero
+function addVisitor(registers: Uint8Array, user: string) {
+  const h = hash32(user, 0); const r = h >>> 22; const rest = (h << 10) >>> 0; registers[r] = Math.max(registers[r], Math.clz32(rest) + 1);
 }
 function merge(a: Uint8Array, b: Uint8Array): Uint8Array { return a.map((x, i) => Math.max(x, b[i])); }
 ```
@@ -371,6 +378,16 @@ test('a small stream you can count by hand', () => {
 });
 test('a photo viewed once does not push out one viewed twice', () => {
   assert.deepEqual(watch(['a', 'a', 'a', 'b', 'b', 'c'], 2).top(), [{ photo: 'a', views: 3 }, { photo: 'b', views: 2 }]);
+});
+test('with equal counts, whoever is in the list stays', () => {
+  assert.deepEqual(watch(['a', 'b', 'c'], 2).top().map((t) => t.photo).sort(), ['a', 'b'], 'c has to beat the smallest entry, not equal it');
+});
+test('it remembers k names and no more', () => {
+  const trending = watch(Array.from({ length: 500 }, (_, i) => `photo-${i}`), 5);
+  for (const [field, value] of Object.entries(trending)) {
+    const held = value instanceof Map || value instanceof Set ? value.size : value instanceof CountMinSketch || !value || typeof value !== 'object' ? 0 : Object.keys(value).length;
+    assert.ok(held <= 5, `the field "${field}" holds ${held} entries after 500 photos, and with millions of photos it would hold millions`);
+  }
 });
 test('a photo that becomes popular late still gets in', () => {
   const views = [...Array(5).fill('old-1'), ...Array(5).fill('old-2'), ...Array(9).fill('new')];
@@ -451,6 +468,29 @@ class Trending {
       this.list.delete(smallest[0]);
     }
     this.list.set(photo, this.sketch.estimate(photo));
+  }
+  top() { return [...this.list].map(([photo, views]) => ({ photo, views })).sort((a, b) => b.views - a.views); }
+}
+```
+
+```ts wrong | Keeps a number for every photo and cuts the list only at the end
+class Trending {
+  private all = new Map<string, number>();
+  constructor(private k: number, private sketch: CountMinSketch) {}
+  see(photo: string) { this.sketch.add(photo); this.all.set(photo, this.sketch.estimate(photo)); }
+  top() { return [...this.all].map(([photo, views]) => ({ photo, views })).sort((a, b) => b.views - a.views).slice(0, this.k); }
+}
+```
+
+```ts wrong | Lets a photo in that only equals the smallest entry
+class Trending {
+  private list = new Map<string, number>();
+  constructor(private k: number, private sketch: CountMinSketch) {}
+  see(photo: string) {
+    this.sketch.add(photo); const n = this.sketch.estimate(photo);
+    if (this.list.has(photo) || this.list.size < this.k) { this.list.set(photo, n); return; }
+    let low: string | null = null; for (const [p, v] of this.list) if (low === null || v < this.list.get(low)!) low = p;
+    if (low !== null && n >= this.list.get(low)!) { this.list.delete(low); this.list.set(photo, n); }
   }
   top() { return [...this.list].map(([photo, views]) => ({ photo, views })).sort((a, b) => b.views - a.views); }
 }

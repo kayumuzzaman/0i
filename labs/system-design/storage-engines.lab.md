@@ -59,6 +59,7 @@ test('the later commit wins, not the later change', () => {
 });
 test('a committed delete removes the key', () => {
   assert.deepEqual(Object.fromEntries(recover(['set 1 a 1;', 'commit 1;', 'del 2 a;', 'commit 2;'])), {});
+  assert.deepEqual(Object.fromEntries(recover(['set 1 a 1;', 'commit 1;', 'del 2 a;', 'set 2 a 2;', 'commit 2;'])), { a: '2' }, 'inside a transaction the changes keep their order: deleted, then written again');
 });
 test('half of "commit 21" is not "commit 2"', () => {
   assert.deepEqual(Object.fromEntries(recover(['set 2 ana 15;', 'commit 21'])), {});
@@ -113,6 +114,19 @@ function recover(log: string[]): Map<string, string> {
 }
 ```
 
+```ts wrong | Applies the writes of a transaction first and its deletes last
+function recover(log: string[]): Map<string, string> {
+  const data = new Map<string, string>(); const open = new Map<string, string[][]>();
+  for (const line of log) {
+    if (!line.endsWith(';')) continue;
+    const [kind, tx, key, value] = line.slice(0, -1).split(' ');
+    if (kind === 'commit') { const r = open.get(tx) ?? []; for (const [k, , a, b] of r) if (k === 'set') data.set(a, b); for (const [k, , a] of r) if (k === 'del') data.delete(a); open.delete(tx); }
+    else open.set(tx, [...(open.get(tx) ?? []), [kind, tx, key, value]]);
+  }
+  return data;
+}
+```
+
 hint: Keep the changes of each transaction in a list, and touch the data only when you meet its commit record.
 hint: Only the last line can be incomplete, because the log is only ever appended to.
 why: The client was told "committed" at the moment the commit record was on disk, so that record alone decides. Nothing else on the disk has to be right. That is why a database can write its data files late and in any order.
@@ -154,6 +168,12 @@ test('a deleted key does not come back from a deeper level', () => {
   const level1 = compact(entries('d=X'), entries('c=3'), false);
   assert.equal(text(level1), 'c=3 d=X', 'level 2 still holds d=9, so the tombstone has to stay');
   assert.equal(text(compact(level1, level2, true)), 'c=3', 'after the last merge both are gone');
+  assert.equal(text(compact(entries('a=1'), entries('d=X'), false)), 'a=1 d=X', 'a tombstone in the older file still hides what lies below it');
+});
+test('an empty value is a value, and the input files stay as they are', () => {
+  const newer = entries('b= c=X'); const older = entries('a=1 c=2');
+  assert.equal(text(compact(newer, older, true)), 'a=1 b=', 'b was set to an empty text, not deleted');
+  assert.equal(`${text(newer)} | ${text(older)}`, 'b= c=X | a=1 c=2', 'files on disk are never changed: a query may still be reading them');
 });
 test('two files of 20,000 entries merge in one pass', () => {
   const file = (offset: number) => Array.from({ length: 20000 }, (_, i) => ({ key: String(2 * i + offset).padStart(6, '0'), value: 'x' }));
@@ -195,6 +215,28 @@ function compact(newer: Entry[], older: Entry[], oldestLevel: boolean): Entry[] 
 function compact(newer: Entry[], older: Entry[], oldestLevel: boolean): Entry[] {
   const merged = new Map([...newer, ...older].map((e) => [e.key, e]));
   return [...merged.values()].filter((e) => e.value !== null || !oldestLevel).sort((a, b) => (a.key < b.key ? -1 : 1));
+}
+```
+
+```ts wrong | Drops the tombstones of the older file too early
+function compact(newer: Entry[], older: Entry[], oldestLevel: boolean): Entry[] {
+  const m = new Map<string, Entry>(); for (const e of older) if (e.value !== null) m.set(e.key, e); for (const e of newer) m.set(e.key, e);
+  return [...m.values()].filter((e) => !oldestLevel || e.value !== null).sort((a, b) => (a.key < b.key ? -1 : 1));
+}
+```
+
+```ts wrong | Takes an empty value for a tombstone
+function compact(newer: Entry[], older: Entry[], oldestLevel: boolean): Entry[] {
+  const m = new Map<string, Entry>(); for (const e of older) m.set(e.key, e); for (const e of newer) m.set(e.key, e);
+  return [...m.values()].filter((e) => !oldestLevel || !!e.value).sort((a, b) => (a.key < b.key ? -1 : 1));
+}
+```
+
+```ts wrong | Empties the input files while it merges
+function compact(newer: Entry[], older: Entry[], oldestLevel: boolean): Entry[] {
+  const out: Entry[] = [];
+  while (newer.length || older.length) { const e = !older.length || (newer.length && newer[0].key <= older[0].key) ? newer.shift()! : older.shift()!; if (older[0]?.key === e.key) older.shift(); if (e.value !== null || !oldestLevel) out.push(e); }
+  return out;
 }
 ```
 
@@ -259,6 +301,11 @@ test('a deleted key stays deleted, although an older file still has a value', ()
 test('after a false alarm of the Bloom filter the search goes on', () => {
   assert.deepEqual(look('ben'), { value: '7', reads: 2 }, 'one wasted read, then the right file');
 });
+test('an empty text is a value too', () => {
+  const files = [new SortedFile({ note: '' }), new SortedFile({ note: 'old', bio: 'older' })];
+  assert.equal(get({ memtable: new Map([['bio', '']]), files }, 'note'), '', 'the newest file says that note is empty');
+  assert.equal(get({ memtable: new Map([['bio', '']]), files }, 'bio'), '', 'the memtable says that bio is empty');
+});
 test('a key that was never written costs almost nothing', () => {
   assert.deepEqual(look('omar'), { value: null, reads: 0 }, 'all three filters say no');
   assert.deepEqual(look('zoe'), { value: null, reads: 1 }, 'one filter gives a false alarm');
@@ -297,6 +344,14 @@ function get(engine: Engine, key: string): string | null {
   if (recent !== undefined) return recent;
   const file = engine.files.find((f) => f.mightContain(key));
   return file?.read(key) ?? null;
+}
+```
+
+```ts wrong | Skips an empty value and brings back the text the user had deleted
+function get(engine: Engine, key: string): string | null {
+  if (engine.memtable.has(key)) return engine.memtable.get(key) || null;
+  for (const f of engine.files) { if (!f.mightContain(key)) continue; const v = f.read(key); if (v === undefined || v === '') continue; return v; }
+  return null;
 }
 ```
 

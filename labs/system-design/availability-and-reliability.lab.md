@@ -232,6 +232,13 @@ test('an outage at the evening peak costs more than a longer one at night', () =
   assert.equal(night.advice, 'take more risk');
   assert.equal(peak.advice, 'freeze', '35,000 failures against a budget of 30,000');
 });
+test('the advice changes at a tenth of the budget and at all of it', () => {
+  const advice = (bad: number) => budget(0.999, [...quiet(29), { good: 1_000_000 - bad, bad }]).advice;
+  assert.equal(advice(2_900), 'take more risk', '2,900 of 30,000 is less than a tenth');
+  assert.equal(advice(3_300), 'ship', '3,300 of 30,000 is more than a tenth');
+  assert.equal(advice(29_700), 'ship', '99% of the budget is not all of it');
+  assert.equal(advice(30_300), 'freeze', 'one percent over is over');
+});
 test('a busy day counts for more than a quiet one', () => {
   const days = [...quiet(29, 100_000), { good: 9_960_000, bad: 40_000 }];
   assert.close(budget(0.999, days).spent, 40_000 / 12_900, 0.01, 'the bad day had most of the traffic of the month');
@@ -270,6 +277,15 @@ function budget(slo: number, days: Day[]): { allowed: number; spent: number; adv
   const allowed = (1 - slo) * days.reduce((sum, d) => sum + d.good + d.bad, 0);
   const spent = bad / allowed;
   return { allowed, spent, advice: spent >= 1 ? 'freeze' : spent < 0.1 ? 'take more risk' : 'ship' };
+}
+```
+
+```ts wrong | Asks for more risk while a quarter of the budget is gone
+function budget(slo: number, days: Day[]): { allowed: number; spent: number; advice: 'ship' | 'freeze' | 'take more risk' } {
+  const last = days.slice(-30);
+  const bad = last.reduce((a, d) => a + d.bad, 0), total = last.reduce((a, d) => a + d.good + d.bad, 0);
+  const allowed = total * (1 - slo), spent = bad / allowed;
+  return { allowed, spent, advice: spent >= 1 ? 'freeze' : spent < 0.25 ? 'take more risk' : 'ship' };
 }
 ```
 
@@ -342,6 +358,24 @@ test('a fault on one server in 20 slips through the first wave and is caught by 
   assert.ok(fleet.crashedOnce.size <= 1, `${fleet.crashedOnce.size} servers crashed`);
   assert.ok(Array.from({ length: 300 }, (_, i) => i).every((i) => fleet.version(i) === 'v1'), 'the first wave has to go back as well');
 });
+test('a server of the first wave that falls ill during the second is noticed', () => {
+  const fleet: Fleet = new Fleet(300, (v, i) => v === 'v2' && i === 1 && fleet.version(29) === 'v2');
+  assert.equal(rollOut(fleet, 'v2'), false, 'after each wave, check every server that has the new version');
+  assert.equal(fleet.version(299), 'v1', 'the third wave must not start');
+});
+test('a small fleet has a first wave too, and each server gets its own old version back', () => {
+  const fleet = new Fleet(50, (v) => v === 'v2');
+  fleet.push(0, 'v0'); fleet.push(3, 'v1-fix');
+  assert.equal(rollOut(fleet, 'v2'), false);
+  assert.ok(fleet.crashedOnce.size <= 1, `${fleet.crashedOnce.size} of 50 servers crashed: 1% is rounded up to one server`);
+  assert.deepEqual([0, 1, 2, 3].map((i) => fleet.version(i)), ['v0', 'v1', 'v1', 'v1-fix'], 'versions after the way back');
+});
+test('servers that ran different versions get them back', () => {
+  const fleet = new Fleet(300, (v, i) => v === 'v2' && i === 20);
+  fleet.push(3, 'v1-fix');
+  rollOut(fleet, 'v2');
+  assert.equal(fleet.version(3), 'v1-fix', 'server 3 did not run what server 0 ran');
+});
 test('text where the list should be is not a list', () => {
   assert.deepEqual(load(['good'], '{"entries": "all of them"}'), ['good']);
   assert.deepEqual(load(['good'], '{"entries": {"length": 3}}'), ['good']);
@@ -408,6 +442,52 @@ function rollOut(fleet: Fleet, next: string): boolean {
   if (all.every((i) => fleet.healthy(i))) return true;
   all.forEach((i) => fleet.push(i, before[i]));
   return false;
+}
+```
+
+```ts wrong | Looks only at the servers of the newest wave
+function load(current: string[], text: string): string[] {
+  try { const e = JSON.parse(text)?.entries; return Array.isArray(e) && e.length >= 1 && e.length <= 200 ? e : current; } catch { return current; }
+}
+function rollOut(fleet: Fleet, next: string): boolean {
+  const before: string[] = [];
+  for (const share of [0.01, 0.1, 1]) {
+    const from = before.length;
+    const until = Math.ceil(fleet.size * share);
+    for (let i = from; i < until; i++) { before.push(fleet.version(i)); fleet.push(i, next); }
+    for (let i = from; i < until; i++) if (!fleet.healthy(i)) { before.forEach((v, j) => fleet.push(j, v)); return false; }
+  }
+  return true;
+}
+```
+
+```ts wrong | Gives every server the old version of server 0
+function load(current: string[], text: string): string[] {
+  try { const e = JSON.parse(text)?.entries; return Array.isArray(e) && e.length >= 1 && e.length <= 200 ? e : current; } catch { return current; }
+}
+function rollOut(fleet: Fleet, next: string): boolean {
+  const old = fleet.version(0); let done = 0;
+  for (const share of [0.01, 0.1, 1]) {
+    const until = Math.ceil(fleet.size * share);
+    for (; done < until; done++) fleet.push(done, next);
+    for (let i = 0; i < done; i++) if (!fleet.healthy(i)) { for (let j = 0; j < done; j++) fleet.push(j, old); return false; }
+  }
+  return true;
+}
+```
+
+```ts wrong | Rounds the waves down, so a small fleet gets everything at once
+function load(current: string[], text: string): string[] {
+  try { const e = JSON.parse(text)?.entries; return Array.isArray(e) && e.length >= 1 && e.length <= 200 ? e : current; } catch { return current; }
+}
+function rollOut(fleet: Fleet, next: string): boolean {
+  const before: string[] = [];
+  for (const share of [0.01, 0.1, 1]) {
+    const until = Math.floor(fleet.size * share);
+    for (let i = before.length; i < until; i++) { before.push(fleet.version(i)); fleet.push(i, next); }
+    for (let i = 0; i < before.length; i++) if (!fleet.healthy(i)) { before.forEach((v, j) => fleet.push(j, v)); return false; }
+  }
+  return true;
 }
 ```
 

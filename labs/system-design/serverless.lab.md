@@ -154,6 +154,7 @@ test('with the default limit of 1,000 the burst is throttled until it ends', () 
 });
 test('to throttle nobody, the whole burst must be warm', () => {
   assert.equal(keepWarm(burst, 5000, 0), 4000);
+  assert.equal(keepWarm([20, 733, 733], 1000, 0), 733, 'the smallest number, not the next hundred: every warm environment costs money');
 });
 test('ten seconds of patience save 1,000 warm environments', () => {
   assert.equal(keepWarm(burst, 5000, 10), 3000);
@@ -204,6 +205,17 @@ function throttled(needed: number[], warm: number, limit: number): number[] {
 }
 function keepWarm(needed: number[], limit: number, patience: number): number | null {
   for (let warm = 0; warm <= 10_000; warm += 1) if (throttled(needed, warm, limit).filter((n) => n > 0).length <= patience) return warm;
+  return null;
+}
+```
+
+```ts wrong | Tries only full hundreds
+function throttled(needed: number[], warm: number, limit: number): number[] {
+  let env = Math.min(warm, limit);
+  return needed.map((n) => { const miss = Math.max(0, n - env); env = Math.min(limit, env + Math.min(100, miss)); return miss; });
+}
+function keepWarm(needed: number[], limit: number, patience: number): number | null {
+  for (let w = 0; w <= limit; w += 100) if (throttled(needed, w, limit).filter((x) => x > 0).length <= patience) return w;
   return null;
 }
 ```

@@ -15,7 +15,7 @@ The function `tokenize` is given. It does the first half of parsing. Write `buil
 
 - `html` always holds a `head` and a `body`, even if the markup has neither. Start tags for these three do not create second ones, and their end tags do nothing.
 - A start tag adds an element to the innermost open one, or to `body`, and is open from then on. The elements in `VOID` are never open.
-- `<p>` closes a paragraph that is still open.
+- `<p>` closes a paragraph that is still open, with everything opened inside it.
 - An end tag closes the nearest open element of that name and everything opened inside it. If there is none, it is ignored.
 - Text goes into the innermost open element. Text that is only spaces and line breaks is dropped, as in the drawing of the chapter.
 
@@ -55,6 +55,12 @@ test('text after a closed element belongs to its parent', () => {
 });
 test('a new paragraph closes the open one', () => {
   assert.equal(page('<p>one<p>two'), 'html(head body(p("one") p("two")))', 'paragraphs never sit inside each other');
+});
+test('a new paragraph also closes what is open inside the old one', () => {
+  assert.equal(page('<p>one <span>two<p>three'), 'html(head body(p("one " span("two")) p("three")))');
+});
+test('an end tag closes the nearest element of its name', () => {
+  assert.equal(page('<div><div>a</div>b</div>c'), 'html(head body(div(div("a") "b") "c"))');
 });
 test('an end tag that matches nothing is ignored', () => {
   assert.equal(page('<p>a</div>b</p>'), 'html(head body(p("ab")))');
@@ -255,6 +261,7 @@ test('one line of text', () => { assert.deepEqual(size(layout({ text: 'Hello wor
 test('text wraps when it does not fit, and the box grows', () => {
   assert.equal(layout({ text: 'Hello world' }, 0, 0, 100).height, 40, '11 letters at 10 to a line are two lines');
   assert.equal(layout({ text: 'Hello worl' }, 0, 0, 100).height, 20, '10 letters fit exactly');
+  assert.equal(layout({ text: 'x'.repeat(21) }, 0, 0, 105).height, 60, 'a line of 105 pixels holds 10 whole letters, so 21 letters need three lines');
 });
 test('padding leaves less room for the text', () => {
   assert.deepEqual(size(layout({ padding: 20, text: 'Hello world' }, 0, 0, 140)), [0, 0, 140, 80], '100 pixels are left inside, so two lines, plus 20 above and 20 below');
@@ -287,6 +294,20 @@ function layout(box: Box, x: number, y: number, available: number): Placed {
     children.push(placed);
     bottom += placed.height;
   }
+  return { x, y, width: available, height: bottom + padding - y, children };
+}
+```
+
+```ts wrong | Divides the total length by the width, as if half a letter could stand at the end of a line
+function layout(box: Box, x: number, y: number, available: number): Placed {
+  const padding = box.padding ?? 0;
+  const inner = available - 2 * padding;
+  let bottom = y + padding + Math.ceil(((box.text ?? '').length * LETTER) / inner) * LINE;
+  const children = (box.children ?? []).map((c) => {
+    const placed = layout(c, x + padding, bottom, inner);
+    bottom += placed.height;
+    return placed;
+  });
   return { x, y, width: available, height: bottom + padding - y, children };
 }
 ```

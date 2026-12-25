@@ -72,6 +72,7 @@ test('you stay signed in, whichever server answers', () => {
   const ana = c.next().signIn('ana'); const ben = c.next().signIn('ben');
   for (const s of c.servers) { assert.equal(s.whoAmI(ana), 'ana', 'the session Ana was given'); assert.equal(s.whoAmI(ben), 'ben'); }
   assert.equal(c.next().whoAmI('made-up'), null);
+  assert.equal(c.next().whoAmI('ana'), null, 'a user name is not a session: anybody could type it');
 });
 test('a deployment replaces every server and nobody is signed out', () => {
   const c = cluster();
@@ -151,6 +152,18 @@ class Server {
 }
 ```
 
+```ts wrong | Uses the user name as the session ID
+class Server {
+  constructor(private shared: Shared, private files: Map<string, string>) {}
+  signIn(user: string): string { this.shared.set(user, user); return user; }
+  whoAmI(session: string): string | null { return this.shared.get(session); }
+  upload(name: string, bytes: string) { this.files.set(name, bytes); }
+  download(name: string): string | null { return this.files.get(name) ?? null; }
+  allow(user: string, minute: number): boolean { return this.shared.incr(`${user}@${minute}`) <= 100; }
+  nightly(date: string): boolean { return this.shared.setIfFree(date, '1'); }
+}
+```
+
 hint: When you are done, the class has no fields of its own except `shared` and `files`.
 hint: `incr` counts and returns in one step, so two servers can never both see the count 100.
 hint: For the nightly job, let the servers race for a key that contains the date. `setIfFree` has one winner.
@@ -198,7 +211,7 @@ test('a cache that answers 90% of the reads gives nearly seven times more', () =
 test('four replicas help a read-heavy system, but not five times over', () => {
   near(capacity({ ...start, app: 100, replicas: 4 }, readHeavy).rps, 41667, 'every machine still stores every write');
 });
-test('when 60% are writes, replicas do almost nothing and partitions do', () => {
+test('when 60% are writes, four more machines add 47% as replicas and 400% as partitions', () => {
   const chat = { writes: 0.6 };
   near(capacity({ ...start, app: 100, replicas: 4 }, chat).rps, 14706, 'five machines, four of them replicas');
   near(capacity({ ...start, app: 100, partitions: 5 }, chat).rps, 50000, 'five machines, five partitions');
@@ -248,7 +261,7 @@ A server handles 100 requests per second here and needs 3 minutes to start. Once
 
 `s` holds `requests` (per second, right now), `ready` and `starting` (numbers of servers), `minute`, and `event`: a spike that somebody announced, as `{ at, requests }` with the minute it begins, or `null`. Return the total you want, ready and starting together. Whatever you return below the current total is removed at once.
 
-The targets, checked over a simulated day: no dropped requests, no more than 1.9 times as many servers as the load strictly needs, no nervous adding and removing under steady load, and the television advertisement at 20:00 survived.
+The targets, checked over a simulated day: no dropped requests, no more than 1.9 times as many servers as the load strictly needs, no nervous adding and removing (at most 12 changes in ten hours of steady load), and the television advertisement at 20:00 survived.
 
 ```ts setup
 const PER_SERVER = 100;
@@ -296,7 +309,7 @@ test('the bill stays below 1.9 times the strict minimum', () => {
 });
 test('steady load with a little noise does not make it nervous', () => {
   const r = simulate(desired, noisy(() => 1500, 9), 600);
-  assert.ok(r.changes <= 12, `${r.changes} changes in ten hours of steady load`);
+  assert.ok(r.changes <= 12, `${r.changes} changes in ten hours of steady load, and 12 are allowed`);
 });
 test('servers that are still starting are counted', () => {
   const s = { minute: 10, requests: 900, ready: 10, event: null };

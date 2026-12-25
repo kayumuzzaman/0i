@@ -60,6 +60,13 @@ test('the daily cap is three, not four', () => {
   const offer = item({ category: 'marketing', channel: 'email', priority: 'bulk' });
   assert.equal(decide(offer, { ...user, sentToday: { marketing: 2 } }, 14), 'send');
   assert.equal(decide(offer, { ...user, sentToday: { marketing: 3 } }, 14), 'skip');
+  assert.equal(decide(offer, { ...user, caps: { marketing: 0 } }, 14), 'skip', 'a cap of 0 means none at all, not no cap');
+});
+test('the cap is checked before the quiet hours, and holds for critical ones too', () => {
+  const offer = item({ category: 'marketing', channel: 'email', priority: 'bulk' });
+  const full = { ...user, sentToday: { marketing: 3 } };
+  assert.equal(decide(offer, full, 23), 'skip', 'holding it until morning only sends it past the cap');
+  assert.equal(decide({ ...offer, priority: 'critical' }, full, 23), 'skip', 'critical lifts the quiet hours and nothing else');
 });
 test('a stale code is dropped, not sent late', () => {
   assert.equal(decide(item({ expiresAt: 100, now: 100 }), user, 14), 'expired');
@@ -92,8 +99,20 @@ function decide(item: Item, user: User, hour: number): Decision {
 }
 ```
 
+```ts wrong | Takes a cap of zero for no cap
+function decide(item: Item, user: User, hour: number): Decision {
+  if (item.expiresAt <= item.now) return 'expired';
+  if (!(user.allowed[item.category] ?? []).includes(item.channel)) return 'skip';
+  const cap = user.caps[item.category];
+  if (cap && (user.sentToday[item.category] ?? 0) >= cap) return 'skip';
+  const { from, to } = user.quiet;
+  const quiet = from <= to ? hour >= from && hour < to : hour >= from || hour < to;
+  return quiet && item.priority !== 'critical' ? 'delay' : 'send';
+}
+```
+
 hint: If `from` is greater than `to`, the quiet time is "at or after `from`, or before `to`".
-why: Because the router decides just before sending, a user who opts out at 9:00 gets nothing that was queued at 8:59.
+why: An item can still wait in a channel queue after the router has decided. If the sender runs the same check of the opt-out just before the call, a user who opts out at 9:00 gets nothing that was queued at 8:59.
 
 ## code | unsure | Choose what to risk when there is no answer
 see: dedup
@@ -127,6 +146,7 @@ test('a marketing email is not', () => {
 test('a push is always retried, so that the copies collapse', () => {
   for (const category of ['security', 'orders', 'marketing'] as const) {
     assert.equal(onTimeout({ channel: 'push', category, dedupes: false }), 'retry-with-collapse-id', category);
+    assert.equal(onTimeout({ channel: 'push', category, dedupes: true }), 'retry-with-collapse-id', `${category}: for a push, collapsing wins over every other rule`);
   }
 });
 test('a provider that ignores repeats removes the dilemma', () => {

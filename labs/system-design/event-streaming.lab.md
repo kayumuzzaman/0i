@@ -122,10 +122,17 @@ test('a poison record goes to the dead letters after 3 tries, and the rest conti
   assert.equal(done.length, 119, 'other records handled');
   assert.equal(log.committed, 120, 'committed offset at the end');
 });
-test('a record that works at the third try is not dead-lettered', () => {
-  const { dead, done } = make().run({ 10: 2 });
+test('a record that works at the third try is not dead-lettered, and keeps its place', () => {
+  const { records, run } = make();
+  const { dead, done } = run({ 10: 2 });
   assert.deepEqual(dead.sent, []);
-  assert.equal(done.length, 120);
+  assert.deepEqual(done, records.map((r) => r.offset), 'record 11 must wait for record 10: try three times in a row, or the order inside the partition is lost');
+});
+test('a crash anywhere loses no poison record either', () => {
+  for (let at = 1; at <= 260; at += 1) {
+    const { dead, where } = make(at).run({ 60: Infinity });
+    assert.ok(dead.sent.includes(60), `${where}: record 60 was never handled and is not in the dead letters`);
+  }
 });
 ```
 
@@ -166,6 +173,27 @@ function consume(log: PartitionLog, deadLetters: DeadLetters, handle: (r: LogRec
 function consume(log: PartitionLog, deadLetters: DeadLetters, handle: (r: LogRecord) => boolean) {
   for (let batch = log.read(log.committed, 50); batch.length > 0; batch = log.read(log.committed, 50)) {
     for (const record of batch) if (!handle(record)) handle(record);
+    log.commit(batch[batch.length - 1].offset + 1);
+  }
+}
+```
+
+```ts wrong | Sends the dead letters after the commit, so a crash in between loses them
+function consume(log: PartitionLog, deadLetters: DeadLetters, handle: (r: LogRecord) => boolean) {
+  for (;;) {
+    const batch = log.read(log.committed, 50); if (!batch.length) return; const poison: LogRecord[] = [];
+    for (const r of batch) { let ok = false; for (let i = 0; i < 3 && !ok; i++) ok = handle(r); if (!ok) poison.push(r); }
+    log.commit(batch[batch.length - 1].offset + 1); for (const r of poison) deadLetters.send(r);
+  }
+}
+```
+
+```ts wrong | Tries failed records again at the end of the batch, out of order
+function consume(log: PartitionLog, deadLetters: DeadLetters, handle: (r: LogRecord) => boolean) {
+  for (;;) {
+    const batch = log.read(log.committed, 50); if (!batch.length) return;
+    let todo = batch; for (let i = 0; i < 3; i++) todo = todo.filter((r) => !handle(r));
+    for (const r of todo) deadLetters.send(r);
     log.commit(batch[batch.length - 1].offset + 1);
   }
 }
