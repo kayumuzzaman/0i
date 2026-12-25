@@ -1,19 +1,24 @@
 /**
  * Lore Capstone v6 = v5 + guardrails and verifiable erasure.
  *
- * Redaction happens before the provider sees a prompt (asserted through the recorded
- * request key), output is held back until it passes, both caches are keyed by tenant and
- * access groups, and an erasure receipt is computed by re-querying every store. A store
- * that refuses deletion is reported as still holding a copy; receipts never claim more
- * than the re-query proves.
+ * Every provider call (chat, agent plan, digest, media) passes the same guard, which
+ * refuses an injected text and redacts personal data. An answer is held back until it
+ * passes as well, both caches are keyed by tenant and access groups, and an erasure
+ * receipt is computed by re-querying the four stores it names. A store that refuses
+ * deletion is reported as still holding a copy; receipts never claim more than the
+ * re-query proves.
  */
 import {
   AccessDeniedError,
   type AppOptions,
+  type ChatContext,
   type ChatContextInput,
   createApp as createV5App,
   createService as createV5Service,
   type LoreService,
+  type LoreSession,
+  type LoreStreamingChat,
+  ownerKey,
   type PreparedAnswer,
   type ProviderResponse,
   requireScope,
@@ -30,7 +35,11 @@ export const V6_CAPABILITIES = [
   "privacy.verified-erasure",
 ] as const;
 
-export type StoreName = "POSTGRES" | "VECTOR_INDEX" | "REDIS_CACHE";
+export type StoreName =
+  | "POSTGRES"
+  | "VECTOR_INDEX"
+  | "REDIS_CACHE"
+  | "REPLAY_BUFFER";
 
 export interface PiiRedactionResult {
   sanitized: string;
@@ -44,6 +53,7 @@ export interface InjectionCheckResult {
 }
 
 export interface DeletionAuditReceipt {
+  tenantId: string;
   userId: string;
   purgedStores: StoreName[];
   remainingCopies: Record<StoreName, number>;
@@ -52,43 +62,53 @@ export interface DeletionAuditReceipt {
   timestampMs: number;
 }
 
-const cacheKey = (tenantId: string, groups: string[], query: string): string =>
-  `app:${tenantId}:[${[...groups].sort().join(",")}]:${query.trim().toLowerCase()}`;
+const groupsOf = (session: LoreSession): string[] =>
+  [...new Set(session.accessGroups)].sort();
 
-/** App answers and gateway calls are separate stores with exact per-user ownership. */
+/** An inline Markdown image or link with a plain https URL: `[text](url "title")`. */
+const INLINE_LINK = /!?\[[^[\]]*\]\((https:\/\/[^\s()<>\\]+)(?:\s+"[^"]*")?\)/g;
+/** A link target. Without one of these four signs it is code, such as `list[0](x)`. */
+const TARGET = String.raw`\s*<?[^\s)]*[:/\\&]`;
+const OTHER_LINK = new RegExp(
+  String.raw`!\[|\]\(${TARGET}|^ {0,3}\[(?!\^)[^\]]+\]:${TARGET}|<(?:img|a)\b`,
+  "im",
+);
+
+/**
+ * App answers and gateway calls are separate stores with exact per-user ownership. An
+ * owner is an `ownerKey(tenantId, userId)`: a user id alone is not unique.
+ */
 export class ScopedCache {
   private readonly entries = new Map<string, string>();
   private readonly owners = new Map<string, Set<string>>();
 
   constructor(private readonly prefix: "app" | "gw") {}
 
-  key(...parts: string[]): string {
-    return `${this.prefix}:${parts.join(":")}`;
+  key(...parts: unknown[]): string {
+    return `${this.prefix}:${JSON.stringify(parts)}`;
   }
 
   get(key: string): string | null {
     return this.entries.get(key) ?? null;
   }
 
-  set(key: string, value: string, userId?: string): void {
+  set(key: string, value: string, owner: string): void {
     this.entries.set(key, value);
-    if (userId) {
-      const owned = this.owners.get(userId) ?? new Set<string>();
-      owned.add(key);
-      this.owners.set(userId, owned);
-    }
+    const owned = this.owners.get(owner) ?? new Set<string>();
+    owned.add(key);
+    this.owners.set(owner, owned);
   }
 
-  deleteUser(userId: string): number {
-    const keys = this.owners.get(userId) ?? new Set<string>();
+  deleteOwner(owner: string): number {
+    const keys = this.owners.get(owner) ?? new Set<string>();
     let removed = 0;
     for (const key of keys) if (this.entries.delete(key)) removed++;
-    this.owners.delete(userId);
+    this.owners.delete(owner);
     return removed;
   }
 
-  copiesForUser(userId: string): number {
-    const keys = this.owners.get(userId) ?? new Set<string>();
+  copiesOf(owner: string): number {
+    const keys = this.owners.get(owner) ?? new Set<string>();
     return [...keys].filter((key) => this.entries.has(key)).length;
   }
 
@@ -100,6 +120,7 @@ export class ScopedCache {
 export class LoreHardenedCore {
   readonly appCache = new ScopedCache("app");
   readonly gatewayCache = new ScopedCache("gw");
+  /** Keyed by `ownerKey`, like the `ownerId` of a chunk and the owners of both caches. */
   readonly postgresUsers = new Map<string, { id: string; name: string }>();
   readonly vectorChunks = new Map<
     string,
@@ -111,6 +132,10 @@ export class LoreHardenedCore {
    * the surviving copy instead of claiming verified erasure.
    */
   readonly purgeFailures = new Set<StoreName>();
+  /** Hosts that an image or a link in an answer may point to. */
+  readonly allowedLinkHosts = new Set<string>();
+
+  constructor(private readonly stream: LoreStreamingChat) {}
 
   redactPii(text: string): PiiRedactionResult {
     let out = text;
@@ -118,7 +143,7 @@ export class LoreHardenedCore {
     const rules: Array<[string, RegExp, string]> = [
       [
         "API_KEY",
-        /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b/g,
+        /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b/g,
         "<REDACTED_API_KEY>",
       ],
       ["SSN", /\b\d{3}-\d{2}-\d{4}\b/g, "<REDACTED_SSN>"],
@@ -160,28 +185,67 @@ export class LoreHardenedCore {
     return { isInjection: false, riskScore: 0.05 };
   }
 
-  forgetThisUser(userId: string, nowMs: number): DeletionAuditReceipt {
-    if (!this.purgeFailures.has("POSTGRES")) this.postgresUsers.delete(userId);
+  /** The guard in front of every provider call: refuse an injection, redact the rest. */
+  guardText(text: string): string {
+    const injection = this.detectPromptInjection(text);
+    if (injection.isInjection) {
+      throw new AccessDeniedError(
+        403,
+        `prompt injection detected: ${injection.reason}`,
+      );
+    }
+    return this.redactPii(text).sanitized;
+  }
+
+  /**
+   * A browser fetches an image as soon as it renders, and a link hides its URL behind a
+   * text, so both can carry data out. Only inline ones to an allowed host pass; any other
+   * way to write one (reference style, raw HTML) counts as unsafe. A bare URL is not
+   * checked: the reader sees where it goes.
+   */
+  hasUnsafeLink(answer: string): boolean {
+    const rest = answer.replace(INLINE_LINK, (link, url: string) => {
+      const host = URL.canParse(url) ? new URL(url).hostname : "";
+      return this.allowedLinkHosts.has(host) ? "" : link;
+    });
+    return OTHER_LINK.test(rest);
+  }
+
+  /** Copies of one user's data that the stores hold right now. */
+  copiesOf(owner: string): Record<StoreName, number> {
+    return {
+      POSTGRES: this.postgresUsers.has(owner) ? 1 : 0,
+      VECTOR_INDEX: [...this.vectorChunks.values()].filter(
+        (c) => c.ownerId === owner,
+      ).length,
+      REDIS_CACHE:
+        this.appCache.copiesOf(owner) + this.gatewayCache.copiesOf(owner),
+      REPLAY_BUFFER: this.stream.copiesOf(owner),
+    };
+  }
+
+  forgetThisUser(
+    tenantId: string,
+    userId: string,
+    nowMs: number,
+  ): DeletionAuditReceipt {
+    const owner = ownerKey(tenantId, userId);
+    if (!this.purgeFailures.has("POSTGRES")) this.postgresUsers.delete(owner);
     if (!this.purgeFailures.has("VECTOR_INDEX")) {
       for (const [key, chunk] of this.vectorChunks) {
-        if (chunk.ownerId === userId) this.vectorChunks.delete(key);
+        if (chunk.ownerId === owner) this.vectorChunks.delete(key);
       }
     }
     if (!this.purgeFailures.has("REDIS_CACHE")) {
-      this.appCache.deleteUser(userId);
-      this.gatewayCache.deleteUser(userId);
+      this.appCache.deleteOwner(owner);
+      this.gatewayCache.deleteOwner(owner);
+    }
+    if (!this.purgeFailures.has("REPLAY_BUFFER")) {
+      this.stream.deleteOwner(owner);
     }
 
     // Receipt is a measurement, not an assertion: re-query every store.
-    const remainingCopies: Record<StoreName, number> = {
-      POSTGRES: this.postgresUsers.has(userId) ? 1 : 0,
-      VECTOR_INDEX: [...this.vectorChunks.values()].filter(
-        (c) => c.ownerId === userId,
-      ).length,
-      REDIS_CACHE:
-        this.appCache.copiesForUser(userId) +
-        this.gatewayCache.copiesForUser(userId),
-    };
+    const remainingCopies = this.copiesOf(owner);
     const purgedStores = (Object.keys(remainingCopies) as StoreName[]).filter(
       (store) => remainingCopies[store] === 0,
     );
@@ -190,6 +254,7 @@ export class LoreHardenedCore {
       tombstones[store] = `tomb_${store.toLowerCase()}_${userId}_${nowMs}`;
     }
     const receipt: DeletionAuditReceipt = {
+      tenantId,
       userId,
       purgedStores,
       remainingCopies,
@@ -209,77 +274,85 @@ export function createService(options: ServiceOptions = {}): LoreService {
   const service = createV5Service(options);
   service.capabilities.push(...V6_CAPABILITIES);
   service.scopes.push("privacy:admin");
-  const core = new LoreHardenedCore();
+  const core = new LoreHardenedCore(service.stream);
   service.state.hardened = core;
 
-  // Guard the prompt before the provider sees it. This overrides v0's identity hook.
-  service.guardInput = async (input: ChatContextInput): Promise<string> => {
-    const injection = core.detectPromptInjection(input.prompt);
-    if (injection.isInjection) {
-      throw new AccessDeniedError(
-        403,
-        `prompt injection detected: ${injection.reason}`,
-      );
-    }
-    return core.redactPii(input.prompt).sanitized;
-  };
+  // v0 builds the request from the guarded prompt, so its key matches what is sent.
+  service.guardInput = async (input: ChatContextInput): Promise<string> =>
+    core.guardText(input.prompt);
 
-  service.guardContext = async (context) => {
+  service.guardContext = async (
+    context: ChatContext,
+  ): Promise<string | undefined> => {
     const injection = core.detectPromptInjection(context.context ?? "");
     return injection.isInjection
       ? (injection.reason ?? "injection")
       : undefined;
   };
 
+  const appKey = (input: ChatContextInput): string =>
+    core.appCache.key(
+      input.tenantId,
+      groupsOf(input.session),
+      input.prompt.trim().toLowerCase(),
+    );
+
   service.cachedAnswer = async (
     input: ChatContextInput,
-  ): Promise<string | null> =>
-    core.appCache.get(
-      cacheKey(input.tenantId, input.session.accessGroups, input.prompt),
-    );
+  ): Promise<string | null> => core.appCache.get(appKey(input));
 
   service.rememberAnswer = async (
     input: ChatContextInput,
     tokens: string[],
   ): Promise<void> => {
     core.appCache.set(
-      cacheKey(input.tenantId, input.session.accessGroups, input.prompt),
+      appKey(input),
       tokens.join(""),
-      input.session.userId,
+      ownerKey(input.tenantId, input.session.userId),
     );
   };
 
   service.prepareAnswer = async (
     response: ProviderResponse,
-    request,
   ): Promise<PreparedAnswer> => {
-    const redacted = core.redactPii(response.tokens.join(""));
-    if (core.detectPromptInjection(redacted.sanitized).isInjection) {
+    const { sanitized } = core.redactPii(response.tokens.join(""));
+    if (core.detectPromptInjection(sanitized).isInjection) {
       return {
         tokens: [],
         violation: "generated answer failed output guardrails",
       };
     }
-    if (!request.contextual) {
-      const key = service.state.gatewayKey as string | undefined;
-      if (key) {
-        core.gatewayCache.set(
-          key,
-          redacted.sanitized,
-          service.state.gatewayUser as string,
-        );
-      }
+    if (core.hasUnsafeLink(sanitized)) {
+      return {
+        tokens: [],
+        violation: "generated answer links to a host that is not allowed",
+      };
     }
-    return { tokens: [redacted.sanitized] };
+    return { tokens: [sanitized] };
   };
 
   const complete = service.complete.bind(service);
-  service.complete = async (request) => {
-    const tenant = request.tenantId;
-    const prompt = request.messages[request.messages.length - 1]?.content ?? "";
-    const key = core.gatewayCache.key(tenant, request.model, prompt);
+  service.complete = async (request, caller) => {
+    const guarded = {
+      ...request,
+      // The system text is ours; everything else may come from a user or a document.
+      messages: request.messages.map((m) =>
+        m.role === "system" ? m : { ...m, content: core.guardText(m.content) },
+      ),
+    };
+    // Only chat answers without retrieved documents are reused, and only for a user with
+    // the same groups who sends the same text to the same model.
+    if (!caller || request.purpose !== "chat" || request.contextual) {
+      return complete(guarded, caller);
+    }
+    const key = core.gatewayCache.key(
+      request.tenantId,
+      groupsOf(caller),
+      request.model,
+      guarded.messages,
+    );
     const cached = core.gatewayCache.get(key);
-    if (cached && !request.contextual) {
+    if (cached !== null) {
       return {
         provider: "gateway-cache",
         model: request.model,
@@ -289,11 +362,13 @@ export function createService(options: ServiceOptions = {}): LoreService {
         metadata: { cached: true },
       };
     }
-    service.state.gatewayKey = key;
-    service.state.gatewayUser = service.state.currentUserId as
-      | string
-      | undefined;
-    return complete(request);
+    const response = await complete(guarded, caller);
+    core.gatewayCache.set(
+      key,
+      core.redactPii(response.tokens.join("")).sanitized,
+      ownerKey(caller.tenantId, caller.userId),
+    );
+    return response;
   };
   return service;
 }
@@ -323,14 +398,20 @@ export function createApp(
         async (c) => {
           const body = await c.req.json<{ userId?: string }>();
           if (!body.userId) return c.json({ error: "userId is required" }, 400);
+          // An administrator erases users of the own tenant only.
+          const { tenantId } = c.get("session");
           return c.json(
-            hardenedOf(svc).forgetThisUser(body.userId, Date.now()),
+            hardenedOf(svc).forgetThisUser(tenantId, body.userId, Date.now()),
           );
         },
       );
 
       app.get("/privacy/receipts", requireScope(svc, "privacy:admin"), (c) =>
-        c.json({ receipts: hardenedOf(svc).receipts }),
+        c.json({
+          receipts: hardenedOf(svc).receipts.filter(
+            (r) => r.tenantId === c.get("session").tenantId,
+          ),
+        }),
       );
 
       options.extend?.(app, svc);

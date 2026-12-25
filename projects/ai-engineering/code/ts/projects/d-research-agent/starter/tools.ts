@@ -9,15 +9,16 @@ import {
   type ToolDefinition,
   ToolRegistry,
 } from "../../../shared/agents/index.ts";
+import type { RetrievalUser } from "../../../shared/retrieval/index.ts";
 import type { SearchResult } from "./types.ts";
 
 /**
- * Step 2: Implement internal corpus search using `shared/retrieval`.
+ * Step 2: Implement internal corpus search using `shared/retrieval`. Score only the
+ * documents that the reader may read (Project C's rule; see `accessPredicate`).
  */
-export function createCorpusSearchTool(): ToolDefinition<
-  { query: string; limit?: number },
-  SearchResult[]
-> {
+export function createCorpusSearchTool(
+  _reader: RetrievalUser,
+): ToolDefinition<{ query: string; limit?: number }, SearchResult[]> {
   return {
     name: "corpus_search",
     description: "Search internal document corpus.",
@@ -60,9 +61,10 @@ export function createHostedSearchTool(): ToolDefinition<
 }
 
 /**
- * Step 4: Implement document fetch tool.
+ * Step 4: Implement document fetch tool. A document that the reader may not read is
+ * "not found", like one that does not exist.
  */
-export function createFetchDocumentTool(): ToolDefinition<
+export function createFetchDocumentTool(_reader: RetrievalUser): ToolDefinition<
   { docId: string },
   {
     id: string;
@@ -88,10 +90,12 @@ export function createFetchDocumentTool(): ToolDefinition<
   };
 }
 
-export function createResearchToolRegistry(): ToolRegistry {
+export function createResearchToolRegistry(
+  reader: RetrievalUser,
+): ToolRegistry {
   const registry = new ToolRegistry();
-  registry.register(createCorpusSearchTool());
+  registry.register(createCorpusSearchTool(reader));
   registry.register(createHostedSearchTool());
-  registry.register(createFetchDocumentTool());
+  registry.register(createFetchDocumentTool(reader));
   return registry;
 }

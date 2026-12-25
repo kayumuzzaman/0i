@@ -179,7 +179,10 @@
       return entry ? allows(user, entry.tenantId, entry.accessGroups) : false;
     });
 
-    els.answerText.textContent = question.answer;
+    // Nothing the reader may read: no model is asked, so the recorded answer stays hidden.
+    els.answerText.textContent = readable.length
+      ? question.answer
+      : "The documents available to you do not answer this question.";
     els.citations.innerHTML = "";
     readable.forEach(function (citation) {
       var item = document.createElement("li");

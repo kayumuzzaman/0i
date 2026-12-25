@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import itertools
+import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -43,11 +45,13 @@ AgentTool = _P.AgentTool
 AgentStep = _P.AgentStep
 AgentPlan = _P.AgentPlan
 AgentTurn = _P.AgentTurn
+ApprovalError = _P.ApprovalError
 LoreAgentRuntime = _P.LoreAgentRuntime
 BASE_CAPABILITIES = _P.BASE_CAPABILITIES
 BASE_SCOPES = _P.BASE_SCOPES
 ACCESS = _P.ACCESS
 provider_key = _P.provider_key
+owner_key = _P.owner_key
 require_scope = _P.require_scope
 retriever_of = _P.retriever_of
 start_server = _P.start_server
@@ -96,6 +100,8 @@ class TraceSpan:
     name: str
     attributes: dict[str, Any]
     duration_ms: float
+    # Whose call this was: GET /telemetry shows a tenant only its own spans.
+    tenant_id: str
     start_time_ms: float = field(default=0)
     parent_id: str | None = None
 
@@ -118,13 +124,17 @@ class LoreEvalSuite:
         return successes / len(trials_per_case)
 
     def faithfulness(self, claims: list[str], context: str) -> FaithfulnessResult:
-        import re
-
         if not claims:
             return FaithfulnessResult(1.0, [])
         lower = context.lower()
-        ungrounded = []
+        numbers_in_context = re.findall(r"\b\d+\b", context)
+        ungrounded: list[str] = []
         for claim in claims:
+            # "500 records" is not grounded in a text that says 200, however similar it is.
+            numbers = re.findall(r"\b\d+\b", claim)
+            if not all(n in numbers_in_context for n in numbers):
+                ungrounded.append(claim)
+                continue
             words = [
                 w
                 for w in re.sub(r"[^a-z0-9 ]", "", claim.lower()).split()
@@ -151,6 +161,7 @@ class LoreTelemetryCollector:
         name: str,
         attributes: dict[str, Any],
         duration_ms: float,
+        tenant_id: str,
         parent_id: str | None = None,
     ) -> TraceSpan:
         import time
@@ -162,6 +173,7 @@ class LoreTelemetryCollector:
             name,
             attributes,
             duration_ms,
+            tenant_id,
             time.time() * 1000 - duration_ms,
             parent_id,
         )
@@ -171,9 +183,16 @@ class LoreTelemetryCollector:
     def for_trace(self, trace_id: str) -> list[TraceSpan]:
         return [s for s in self.spans if s.trace_id == trace_id]
 
+    def for_tenant(self, tenant_id: str) -> list[TraceSpan]:
+        return [s for s in self.spans if s.tenant_id == tenant_id]
+
     def drift(
         self, baseline: float, recent: list[float], threshold: float = 0.15
     ) -> dict[str, Any]:
+        """`driftPercentage` is the drop below the baseline as a fraction of it.
+
+        It is negative when the metric got better, and an improvement is never drift.
+        """
         if not recent:
             return {
                 "hasDrift": False,
@@ -184,7 +203,7 @@ class LoreTelemetryCollector:
             }
         current = sum(recent) / len(recent)
         delta = baseline - current
-        percentage = abs(delta) / baseline if baseline else 0.0
+        percentage = delta / baseline if baseline > 0 else 0.0
         return {
             "hasDrift": percentage >= threshold,
             "baseline": baseline,
@@ -211,30 +230,46 @@ def create_service(**options: Any) -> LoreService:
     service.state["telemetry"] = telemetry
 
     complete = service.complete
+    trace_numbers = itertools.count()
 
-    def recorded_complete(request: ProviderRequest) -> ProviderResponse:
+    def recorded_complete(
+        request: ProviderRequest, caller: UserSession | None = None
+    ) -> ProviderResponse:
         import time
 
-        trace_id = f"tr_{service.state.get('spanCount', 0)}"
-        service.state["spanCount"] = service.state.get("spanCount", 0) + 1
+        trace_id = f"tr_{next(trace_numbers)}"
         started = time.perf_counter()
-        response = complete(request)
-        telemetry.record(
-            trace_id,
-            "gen_ai.chat",
+
+        def record(outcome: dict[str, Any]) -> None:
+            telemetry.record(
+                trace_id,
+                "gen_ai.chat",
+                {
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.request.model": request.model,
+                    "gen_ai.request.purpose": request.purpose,
+                    **outcome,
+                },
+                (time.perf_counter() - started) * 1000,
+                request.tenant_id,
+            )
+
+        try:
+            response = complete(request, caller)
+        except Exception as error:
+            # A call that failed is the one you will look for, so it gets a span as well.
+            record({"error.type": type(error).__name__})
+            raise
+        record(
             {
-                "gen_ai.operation.name": "chat",
                 "gen_ai.provider.name": response.provider,
-                "gen_ai.request.model": request.model,
                 "gen_ai.response.model": response.model,
                 "gen_ai.usage.input_tokens": response.usage["inputTokens"],
                 "gen_ai.usage.output_tokens": response.usage["outputTokens"],
-                "gen_ai.request.purpose": request.purpose,
                 "gen_ai.data_retention": "retained"
                 if response.retained
                 else "zero-retention",
-            },
-            (time.perf_counter() - started) * 1000,
+            }
         )
         return response
 
@@ -287,17 +322,18 @@ def create_app(
         @app.get("/telemetry")
         def telemetry(request: Request, traceId: str | None = None):
             try:
-                require_scope(svc, "telemetry:read")(request)
+                session = require_scope(svc, "telemetry:read")(request)
             except JSONResponseError as error:
                 return JSONResponse(
                     {"error": str(error)}, error.status, headers=error.headers
                 )
-            collector = telemetry_of(svc)
-            spans = collector.for_trace(traceId) if traceId else collector.spans
+            own = telemetry_of(svc).for_tenant(session.tenant_id)
+            spans = [s for s in own if s.trace_id == traceId] if traceId else own
             return {
                 "spans": [
                     {
                         "traceId": s.trace_id,
+                        "tenantId": s.tenant_id,
                         "spanId": s.span_id,
                         "parentId": s.parent_id,
                         "name": s.name,

@@ -243,7 +243,7 @@ export function runObservabilityPipeline(): void {
       durationMs: 5000,
       status: "ERROR",
       attributes: {
-        toolName: "deploy_service",
+        toolName: "query_database",
         errorType: "ETIMEDOUT",
       },
     },

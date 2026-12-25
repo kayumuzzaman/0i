@@ -12,8 +12,10 @@ import {
   ToolRegistry,
 } from "../../../shared/agents/index.ts";
 import {
+  accessPredicate,
   buildCorpusIndex,
   embed,
+  type RetrievalUser,
   searchIndex,
 } from "../../../shared/retrieval/index.ts";
 import type { SearchResult } from "./types.ts";
@@ -24,6 +26,7 @@ export interface KestrelFullDoc {
   body: string;
   tenant_id: string;
   access_groups: string[];
+  default_retrievable: boolean;
 }
 
 const DOCUMENTS_JSONL = new URL(
@@ -48,6 +51,20 @@ export function loadFullDocuments(): KestrelFullDoc[] {
   }
   cachedFullDocs = docs;
   return docs;
+}
+
+/**
+ * The documents this reader may read, by Project C's rule: retrievable, same tenant and
+ * at least one shared access group. Filter before the scoring, so that a denied document
+ * is never scored, listed or fetched.
+ */
+function readableDocuments(reader: RetrievalUser): KestrelFullDoc[] {
+  const mayRead = accessPredicate(reader);
+  return loadFullDocuments().filter(
+    (doc) =>
+      doc.default_retrievable &&
+      mayRead({ tenantId: doc.tenant_id, accessGroups: doc.access_groups }),
+  );
 }
 
 const STOP_WORDS = new Set([
@@ -80,13 +97,12 @@ const STOP_WORDS = new Set([
 
 /**
  * Searches the cached Kestrel corpus using semantic retrieval from `shared/retrieval`
- * and keyword relevance across the full documents corpus.
+ * and keyword relevance across the documents that the reader may read.
  */
-export function createCorpusSearchTool(): ToolDefinition<
-  { query: string; limit?: number },
-  SearchResult[]
-> {
-  const docs = loadFullDocuments();
+export function createCorpusSearchTool(
+  reader: RetrievalUser,
+): ToolDefinition<{ query: string; limit?: number }, SearchResult[]> {
+  const docs = readableDocuments(reader);
   const index = buildCorpusIndex();
 
   return {
@@ -115,7 +131,12 @@ export function createCorpusSearchTool(): ToolDefinition<
 
       // 1. Vector similarity search via shared/retrieval
       const queryVec = embed(query);
-      const vectorHits = searchIndex(index, queryVec, 15);
+      const vectorHits = searchIndex(
+        index,
+        queryVec,
+        15,
+        accessPredicate(reader),
+      );
 
       // 2. Keyword relevance scoring across title and full body
       const terms = query
@@ -263,9 +284,10 @@ export function createHostedSearchTool(): ToolDefinition<
 }
 
 /**
- * Fetches the full text and metadata for a specific document from the corpus.
+ * Fetches the full text and metadata for a specific document from the corpus. A document
+ * that the reader may not read is "not found", so the answer does not reveal that it exists.
  */
-export function createFetchDocumentTool(): ToolDefinition<
+export function createFetchDocumentTool(reader: RetrievalUser): ToolDefinition<
   { docId: string },
   {
     id: string;
@@ -275,7 +297,7 @@ export function createFetchDocumentTool(): ToolDefinition<
     accessGroups: string[];
   }
 > {
-  const docs = loadFullDocuments();
+  const docs = readableDocuments(reader);
 
   return {
     name: "fetch_document",
@@ -308,12 +330,15 @@ export function createFetchDocumentTool(): ToolDefinition<
 }
 
 /**
- * Creates and registers all research tools in a ToolRegistry from `shared/agents`.
+ * Creates and registers all research tools in a ToolRegistry from `shared/agents`. The
+ * reader comes from the login, never from the model's tool arguments.
  */
-export function createResearchToolRegistry(): ToolRegistry {
+export function createResearchToolRegistry(
+  reader: RetrievalUser,
+): ToolRegistry {
   const registry = new ToolRegistry();
-  registry.register(createCorpusSearchTool());
+  registry.register(createCorpusSearchTool(reader));
   registry.register(createHostedSearchTool());
-  registry.register(createFetchDocumentTool());
+  registry.register(createFetchDocumentTool(reader));
   return registry;
 }

@@ -301,6 +301,8 @@ test('no other service gets in, and neither does a caller with no identity', () 
 test('the digest job reads the top feed and nothing more', () => {
   assert.ok(allowed(digest, 'GET', '/feed/top'), 'GET /feed/top is refused');
   assert.ok(!allowed(digest, 'GET', '/feed/42'), 'the digest job can read the feed of any user');
+  assert.ok(!allowed(digest, 'GET', '/feed/top/drafts'), 'GET /feed/top/drafts is allowed: a star at the end opens everything that starts like /feed/top');
+  assert.ok(!allowed(digest, 'DELETE', '/feed/top'), 'DELETE /feed/top is allowed');
 });
 ```
 
@@ -337,6 +339,13 @@ test('the digest job reads the top feed and nothing more', () => {
     }]
   }
 }
+```
+
+```json wrong | Ends the single path in a star
+{ "apiVersion": "security.istio.io/v1", "kind": "AuthorizationPolicy", "metadata": { "name": "feed-callers", "namespace": "social" },
+  "spec": { "selector": { "matchLabels": { "app": "feed" } }, "action": "ALLOW", "rules": [
+    { "from": [{ "source": { "principals": ["cluster.local/ns/web/sa/web-frontend"] } }], "to": [{ "operation": { "methods": ["GET"], "paths": ["/feed/*"] } }] },
+    { "from": [{ "source": { "principals": ["cluster.local/ns/jobs/sa/weekly-digest"] } }], "to": [{ "operation": { "methods": ["GET"], "paths": ["/feed/top*"] } }] } ] } }
 ```
 
 hint: The starter has two items in `rules`. One says who and the other says what, and matching either of them is enough.

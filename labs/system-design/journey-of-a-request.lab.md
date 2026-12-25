@@ -35,6 +35,7 @@ test('a port that is not the default is for the connection, not for DNS', () => 
   const s = split('https://staging.example.com:8443/feed');
   assert.equal(s.lookup, 'staging.example.com', 'DNS knows names, not ports');
   assert.equal(s.port, 8443);
+  assert.equal(s.encrypted, true, 'the scheme decides about encryption, not the port');
 });
 test('plain http means port 80 and no secrets', () => {
   const s = split('http://www.example.com/');
@@ -75,6 +76,14 @@ function split(url: string) {
   const u = new URL(url);
   const encrypted = u.protocol === 'https:';
   return { lookup: u.host, port: Number(u.port) || (encrypted ? 443 : 80), requestLine: `GET ${u.pathname}${u.search} HTTP/1.1`, encrypted, local: u.hash.slice(1) };
+}
+```
+
+```ts wrong | Takes port 443 as the sign of encryption
+function split(url: string) {
+  const u = new URL(url);
+  const port = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
+  return { lookup: u.hostname, port, requestLine: `GET ${u.pathname}${u.search} HTTP/1.1`, encrypted: port === 443, local: u.hash.slice(1) };
 }
 ```
 
@@ -121,6 +130,7 @@ test('a repeat visit over HTTP/3 sends its GET in the first packet', () => {
 });
 test('a POST may not travel in that first packet', () => {
   assert.equal(firstByte({ ...base, version: '3', reuse: 'resumed', method: 'POST' }), 240, 'an attacker who captured it could send it again');
+  assert.equal(firstByte({ ...base, version: '3', reuse: 'resumed', method: 'DELETE' }), 240, 'every method but GET and HEAD waits');
 });
 test('once a connection is open, the version makes no difference', () => {
   assert.equal(firstByte({ ...base, version: '1.1', reuse: 'open', method: 'POST' }), 140);
@@ -156,6 +166,15 @@ function firstByte(v: Visit): number {
   if (v.reuse === 'open') return v.server;
   const early = v.version === '3' && v.reuse === 'resumed' && (v.method === 'GET' || v.method === 'HEAD');
   return v.dns + (early ? 0 : v.version === '3' ? 1 : 2) * v.rtt + v.server;
+}
+```
+
+```ts wrong | Holds back only the POST
+function firstByte(v: Visit): number {
+  const rr = v.rtt + v.server;
+  if (v.reuse === 'open') return rr;
+  const setup = v.version === '3' ? (v.reuse === 'resumed' && v.method !== 'POST' ? 0 : 1) : 2;
+  return v.dns + setup * v.rtt + rr;
 }
 ```
 
@@ -328,7 +347,9 @@ test('the second request does not reach the database', () => {
 test('malformed, unknown and broken are three different answers', () => {
   const app = new App();
   assert.equal(get(app, '/photos/abc', '8f3a').status, 400, 'a photo ID that is not a number');
+  assert.equal(get(app, '/photos/42abc', '8f3a').status, 400, '42abc is not a whole number either');
   assert.equal(get(app, '/albums/42', '8f3a').status, 404, 'a path that does not exist');
+  assert.equal(get(app, '/photosets/42', '8f3a').status, 404, 'another path that only starts like /photos');
   assert.equal(get(app, '/photos/99', '8f3a').status, 404, 'a photo that does not exist');
   app.up = false;
   assert.equal(get(app, '/photos/8', '8f3a').status, 503, 'the database is down');
@@ -406,6 +427,27 @@ function handle(req: Req, app: App): Res {
   if (photo.followersOnly && user !== photo.owner && !app.followers(photo.owner).includes(user)) return reply(403);
   const headers = { 'Cache-Control': 'public, max-age=60', ETag: `"${id}-${photo.version}"` };
   if (req.headers['if-none-match'] === headers.ETag) return reply(304, '', headers);
+  return reply(200, photo.title, headers);
+}
+```
+
+```ts wrong | Lets parseInt read the 42 out of 42abc
+function handle(req: Req, app: App): Res {
+  if (!req.path.startsWith('/photos/')) return reply(404);
+  const id = parseInt(req.path.slice(8), 10);
+  if (Number.isNaN(id)) return reply(400);
+  const user = app.sessions.get(req.headers['session'] ?? '');
+  if (!user) return reply(401);
+  let photo = app.cache.get(id);
+  if (!photo) {
+    try { photo = app.db.photo(id); } catch { return reply(503); }
+    if (!photo) return reply(404);
+    app.cache.set(id, photo);
+  }
+  if (photo.followersOnly && photo.owner !== user && !app.followers(photo.owner).includes(user)) return reply(403);
+  const etag = `"${photo.id}-${photo.version}"`;
+  const headers = { 'Cache-Control': 'private, max-age=60', ETag: etag };
+  if (req.headers['if-none-match'] === etag) return reply(304, '', headers);
   return reply(200, photo.title, headers);
 }
 ```

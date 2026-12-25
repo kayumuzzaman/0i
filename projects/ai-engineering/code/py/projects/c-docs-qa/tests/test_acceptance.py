@@ -66,6 +66,7 @@ RECORDINGS = provider_module.RECORDINGS
 
 DocsQaService = service_module.DocsQaService
 DocsQaError = service_module.DocsQaError
+NO_ANSWER = service_module.NO_ANSWER
 
 
 def user_named(user_id: str) -> Any:
@@ -155,24 +156,24 @@ def test_a_document_the_user_may_not_see_is_never_retrieved() -> None:
 
     result = service.answer(question["text"], guest)
 
+    # Nothing is cited, because nothing may be read.
     assert result["citations"] == []
-    # And, the point of the test: the denied document never reached the
-    # request. It was not retrieved and then hidden.
-    assert len(provider.requests) > 0
-    for request in provider.requests:
-        body = repr(request["messages"])
-        assert "KES-DOC-001" not in body
-        assert "Relay delivers webhooks" not in body
+    # Nothing was retrieved, so there is nothing to answer from. The service
+    # says so and does not ask the model, which could answer from memory.
+    assert result["answer"] == NO_ANSWER
+    assert provider.requests == []
 
     # The stronger case: a reader of the platform tenant may not read a
-    # security document, and asking a question whose answer lives there
-    # must not put that document in the request either.
+    # security document, and asking a question whose answer lives there must
+    # not put that document in the request. It is not retrieved and then
+    # hidden: the request itself is checked.
     reader = user_named("kestrel-platform-reader")
     security_question = question_named("KES-QUESTION-067")
     security_result = service.answer(security_question["text"], reader)
     assert "KES-DOC-035" not in [
         citation["documentId"] for citation in security_result["citations"]
     ]
+    assert len(provider.requests) == 1
     for request in provider.requests:
         assert "KES-DOC-035" not in repr(request["messages"])
 

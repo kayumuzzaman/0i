@@ -17,6 +17,7 @@
 import {
   createHash,
   createHmac,
+  randomBytes,
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
@@ -107,7 +108,10 @@ export interface VoiceAssistantOptions {
   llm?: LlmProvider;
   tts?: TtsProvider;
   tools?: Record<string, (args: Record<string, unknown>) => VoiceToolResult>;
-  /** Server-held HMAC secret. A real deployment never sends this to a client. */
+  /**
+   * Server-held HMAC secret. A real deployment never sends this to a client. Without one
+   * the service makes a random secret, so its tokens end with the process.
+   */
   secret?: string;
 }
 
@@ -127,8 +131,6 @@ export function fingerprint(clip: AudioClip): string {
   const quantised = Array.from(clip.samples, (s) => Math.round(s * 10_000));
   return createHash("sha256").update(quantised.join(",")).digest("hex");
 }
-
-const DEMO_SECRET = "project-f-demo-secret-not-for-production";
 
 const FIXTURES: RecordedFixture[] = [
   {
@@ -244,13 +246,15 @@ export class VoiceAssistantService {
   playbackActive = false;
   state = "idle";
   private readonly secret: string;
+  /** The jti and expiry of every token used so far. Several servers need a shared store. */
+  private readonly usedTokens = new Map<string, number>();
   private readonly tools: Record<
     string,
     (args: Record<string, unknown>) => VoiceToolResult
   >;
 
   constructor(private readonly opts: VoiceAssistantOptions = {}) {
-    this.secret = opts.secret ?? DEMO_SECRET;
+    this.secret = opts.secret ?? randomBytes(32).toString("hex");
     this.tools = opts.tools ?? {};
   }
 
@@ -288,8 +292,9 @@ export class VoiceAssistantService {
         this.state = "interrupted";
         break;
       case "audio_chunk":
-        if (this.playbackActive) this.playbackActive = false;
-        this.state = "listening";
+        // The microphone sends chunks during silence too, so a chunk never stops playback.
+        // Voice activity detection decides, and it sends user_speech_start.
+        if (!this.playbackActive) this.state = "listening";
         break;
       case "assistant_speech_start":
         this.playbackActive = true;
@@ -354,6 +359,7 @@ export class VoiceAssistantService {
     };
   }
 
+  /** Accept a token once: a second use of the same token is refused. */
   validateEphemeralToken(
     token: string,
     nowSeconds = Math.floor(Date.now() / 1000),
@@ -374,6 +380,7 @@ export class VoiceAssistantService {
       exp?: unknown;
       iat?: unknown;
       scope?: unknown;
+      jti?: unknown;
     };
     try {
       payload = JSON.parse(unb64url(body).toString("utf8")) as typeof payload;
@@ -386,10 +393,17 @@ export class VoiceAssistantService {
     if (
       typeof payload.sub !== "string" ||
       typeof payload.scope !== "string" ||
-      payload.scope !== "realtime"
+      payload.scope !== "realtime" ||
+      typeof payload.jti !== "string"
     ) {
       return { valid: false, error: "Invalid claims" };
     }
+    // An expired token is refused above, so its jti need not be kept any longer.
+    for (const [jti, exp] of this.usedTokens)
+      if (nowSeconds >= exp) this.usedTokens.delete(jti);
+    if (this.usedTokens.has(payload.jti))
+      return { valid: false, error: "Token already used" };
+    this.usedTokens.set(payload.jti, payload.exp);
     return { valid: true, clientId: payload.sub, scope: payload.scope };
   }
 }

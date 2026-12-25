@@ -23,6 +23,10 @@ def test_checkpoint_1_discover_and_tools_list():
 
     tool_list = client.send_request("tools/list")
     assert tool_list.result is not None
+    for cacheable in (discovery.result, tool_list.result):
+        hints = cast(dict[str, Any], cacheable)
+        assert hints["ttlMs"] >= 0
+        assert hints["cacheScope"] in ("public", "private")
     tools = cast(dict[str, list[dict[str, str]]], tool_list.result)["tools"]
     assert [t["name"] for t in tools] == ["kestrel_get_incident", "kestrel_escalate_incident"]
 

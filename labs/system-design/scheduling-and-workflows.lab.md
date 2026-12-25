@@ -150,6 +150,7 @@ test('skip starts the latest only while it is still worth it', () => {
   const reminder: Job = { ...report, name: 'reminder', missed: 'skip', grace: 60_000 };
   assert.deepEqual(hours(trigger(new RunsTable(), reminder, h(1), h(5, 60))), [5]);
   assert.deepEqual(trigger(new RunsTable(), reminder, h(1), h(5, 61)), []);
+  assert.deepEqual(hours(trigger(new RunsTable(), { ...reminder, grace: 3 * HOUR }, h(1), h(5, 30))), [5], 'only the latest, also when older ones lie within the grace time');
 });
 test('two jobs due at the same time do not block each other', () => {
   const table = new RunsTable();
@@ -183,6 +184,15 @@ function trigger(table: RunsTable, job: Job, since: number, now: number): number
   const due: number[] = [];
   for (let t = (Math.floor(since / job.every) + 1) * job.every; t <= now; t += job.every) due.push(t);
   return due.filter((t) => table.insert(`${job.name}/${new Date(t).toISOString()}`, t));
+}
+```
+
+```ts wrong | Starts every missed run that is still within the grace time
+function trigger(table: RunsTable, job: Job, since: number, now: number): number[] {
+  const due: number[] = [];
+  for (let t = (Math.floor(since / job.every) + 1) * job.every; t <= now; t += job.every) due.push(t);
+  const pick = job.missed === 'catch-up' ? due : job.missed === 'run-once' ? due.slice(-1) : due.filter((t) => now - t <= job.grace);
+  return pick.filter((t) => table.insert(`${job.name}/${t}`, t));
 }
 ```
 
@@ -248,6 +258,11 @@ test('a canceled timer does not fire', () => {
   w.add('keep', 14); w.add('drop', 14); w.cancel('drop');
   assert.deepEqual(firedAt(w, 40), { keep: 14 });
 });
+test('a name can be used again after it was canceled', () => {
+  const w = new Wheel();
+  w.add('session 7', 5); w.cancel('session 7'); w.add('session 7', 9);
+  assert.deepEqual(firedAt(w, 40), { 'session 7': 9 }, 'the user came back, and the session got a new timer');
+});
 ```
 
 ```ts solution
@@ -298,6 +313,19 @@ class Wheel {
 }
 ```
 
+```ts wrong | Remembers canceled names for ever, so a new timer with the same name never fires
+class Wheel {
+  private slots: { name: string; laps: number }[][] = Array.from({ length: 12 }, () => []); private pointer = 3; private dead = new Set<string>();
+  add(name: string, delay: number): void { this.slots[(this.pointer + delay) % 12].push({ name, laps: Math.ceil(delay / 12) - 1 }); }
+  tick(): string[] {
+    this.pointer = (this.pointer + 1) % 12; const out: string[] = []; const stay = [];
+    for (const t of this.slots[this.pointer]) if (t.laps === 0) out.push(t.name); else { t.laps--; stay.push(t); }
+    this.slots[this.pointer] = stay; return out.filter((n) => !this.dead.has(n));
+  }
+  cancel(name: string): void { this.dead.add(name); }
+}
+```
+
 hint: When the pointer reaches a slot, a timer with no laps left fires. Any other loses one lap and stays.
 hint: Try the edge by hand. With a delay of 12, the pointer comes back to the same slot after 12 ticks, and the timer must fire at that visit. So it has 0 laps to wait.
 why: Adding and firing cost the same with ten timers and with ten million, because nothing is ever sorted. The wheel lives in memory, though. A reminder for next week belongs in a table with a `run_at` column, and the wheel holds only what is due in the next minute.
@@ -307,7 +335,7 @@ see: determinism
 
 `printPhotoBook` works until a worker dies. Then it charges twice, or refuses to continue because the code takes another path than the history. Fix it. The engine is the chapter's: finished steps are read back, and everything else runs again from the top.
 
-In the tests, a worker dies after a step has had its effect and *before* its result is saved. The next worker starts a few minutes later. Orders placed before 18:00 go by express, for $31.00, and all others cost $25.00.
+In the tests, a worker dies after a step has had its effect and *before* its result is saved. The next worker starts a few minutes later. Orders placed before 18:00 go by express, for $31.00, and all others cost $25.00. An order counts as placed when its first worker starts, before anything else is done.
 
 `world.charge(key, cents)` and `world.print(key, pdf, speed)` do nothing new when they see a key again.
 
@@ -372,7 +400,7 @@ test('a worker that dies after any step causes one charge and one book', async (
   }
 });
 test('an order placed at 17:58 keeps its price and speed when the next worker starts after 18:00', async () => {
-  for (const step of ['charge card', 'send to printer']) {
+  for (const step of ['render book', 'charge card', 'send to printer']) {
     const { world } = await order(SIX_PM - 2, [step, step]);
     assert.deepEqual(cents(world), [3100], `cents charged after two crashes in "${step}"`);
     assert.deepEqual([...world.prints.values()], ['books/7.pdf express']);
@@ -415,6 +443,16 @@ async function printPhotoBook(wf: Workflow, world: World, orderId: number): Prom
   if (express) await wf.step('reserve express slot', () => 'reserved');
   await wf.step('charge card', () => world.charge(`order-${orderId}`, express ? 3100 : 2500));
   return wf.step('send to printer', () => world.print(`order-${orderId}`, pdf, express ? 'express' : 'standard'));
+}
+```
+
+```ts wrong | Reads the clock in a step, but only after the slow rendering
+async function printPhotoBook(wf: Workflow, world: World, orderId: number): Promise<string> {
+  const pdf = await wf.step('render book', () => world.render(orderId));
+  const express = await wf.step('choose speed', () => world.now() < SIX_PM);
+  if (express) await wf.step('reserve express slot', () => 'reserved');
+  await wf.step('charge card', () => world.charge(`charge/${orderId}`, express ? 3100 : 2500));
+  return wf.step('send to printer', () => world.print(`print/${orderId}`, pdf, express ? 'express' : 'standard'));
 }
 ```
 

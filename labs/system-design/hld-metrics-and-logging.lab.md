@@ -40,6 +40,9 @@ test('early scrapes have edges too', () => {
   const one = (change: number) => timeBits([0, 10_000, 20_000 + change])[0];
   assert.deepEqual([-255, -256, -2047, -2048].map(one), [12, 16, 16, 36]);
 });
+test('the gap is compared with the one just before it', () => {
+  assert.deepEqual(timeBits([0, 10_000, 20_000, 35_000, 50_000]), [1, 36, 1], 'a new, steady interval costs one long code and then one bit each');
+});
 ```
 
 ```ts solution
@@ -59,6 +62,20 @@ function timeBits(times: number[]): number[] {
 function timeBits(times: number[]): number[] {
   return times.slice(2).map((t, i) => {
     const change = t - (times[0] as number) - (i + 2) * 15_000;
+    if (change === 0) return 1;
+    if (change >= -63 && change <= 64) return 9;
+    if (change >= -255 && change <= 256) return 12;
+    if (change >= -2047 && change <= 2048) return 16;
+    return 36;
+  });
+}
+```
+
+```ts wrong | Compares every gap with the first one
+function timeBits(times: number[]): number[] {
+  const first = (times[1] as number) - (times[0] as number);
+  return times.slice(2).map((t, i) => {
+    const change = t - (times[i + 1] as number) - first;
     if (change === 0) return 1;
     if (change >= -63 && change <= 64) return 9;
     if (change >= -255 && change <= 256) return 12;
@@ -110,6 +127,10 @@ test('many quiet minutes dilute one slow minute, as they should', () => {
 test('the order of the two periods does not matter', () => {
   assert.deepEqual(merge(slow, quiet), merge(quiet, slow));
 });
+test('the rank is rounded up, and the request at that rank is included', () => {
+  assert.equal(p99([99, 1, 0, 0, 0]), 100, 'of 100 requests, the one at rank 99 is still in the first bucket');
+  assert.equal(p99([148, 2, 0, 0, 0]), 250, 'of 150 requests, 0.99 × 150 is 148.5, so the rank is 149');
+});
 ```
 
 ```ts solution
@@ -152,6 +173,24 @@ function p99(buckets: number[]): number {
 }
 ```
 
+```ts wrong | Rounds the rank down
+function merge(a: Rollup, b: Rollup): Rollup {
+  return {
+    min: Math.min(a.min, b.min), max: Math.max(a.max, b.max), sum: a.sum + b.sum, count: a.count + b.count,
+    buckets: a.buckets.map((n, i) => n + (b.buckets[i] as number)),
+  };
+}
+function p99(buckets: number[]): number {
+  const rank = Math.floor(0.99 * buckets.reduce((s, n) => s + n, 0));
+  let seen = 0;
+  for (let i = 0; i < buckets.length; i += 1) {
+    seen += buckets[i] as number;
+    if (seen >= rank) return BOUNDS[i] as number;
+  }
+  return BOUNDS[BOUNDS.length - 1] as number;
+}
+```
+
 hint: Every field has its own way to combine: smallest, largest, added.
 why: Buckets add across minutes and servers. Percentiles do not: in the chapter the average of 60 per-minute values was 230 ms for a true 864 ms.
 
@@ -177,11 +216,11 @@ function firing(samples: number[], i: number): boolean {
 ```
 
 ```ts tests
-function notifications() {
+function notifications(samples: number[] = day) {
   const at: number[] = [];
   let before = false;
-  day.forEach((_, i) => {
-    const now = firing(day, i);
+  samples.forEach((_, i) => {
+    const now = firing(samples, i);
     if (now && !before) at.push(i);
     before = now;
   });
@@ -196,6 +235,11 @@ test('it arrives within 5 minutes of the incident starting', () => {
 });
 test('it is quiet again 10 minutes after the incident', () => {
   assert.equal(firing(day, START + 80 + 40), false);
+});
+test('the same rule works on a day where the incident comes earlier', () => {
+  const at = notifications(day.slice(150));
+  assert.equal(at.length, 1, 'notifications at evaluations ' + at.join(', '));
+  assert.ok(at[0] >= START - 150 && at[0] <= START - 130, 'decide from the samples, not from when the incident is known to start');
 });
 ```
 
@@ -215,6 +259,12 @@ function firing(samples: number[], i: number): boolean {
 ```ts wrong | Requires one minute above, so each dip ends the alert and starts another
 function firing(samples: number[], i: number): boolean {
   return i >= 3 && samples.slice(i - 3, i + 1).every((v) => v > 300);
+}
+```
+
+```ts wrong | Knows when the incident starts
+function firing(samples: number[], i: number): boolean {
+  return i >= START && i < START + 80;
 }
 ```
 

@@ -8,7 +8,7 @@ Nothing in this lab fails with an error message. That is the point: every broken
 ## sql | sidebar | Fix the filter sidebar
 see: precedence
 
-A customer ticks "Audio" (category 3) and "Cookware" (category 5), "in stock only", and a price from 1,000 to 3,000 taka, both ends included. Only active products are for sale. The code that builds the query forgot something, and the page shows a product that costs too much and one that nobody can buy.
+A customer ticks "Audio" (category 3) and "Cookware" (category 5), "in stock only", and a price from 1,000 to 3,000 taka, both ends included. Only active products are for sale. The code that builds the query forgot something, and the page shows a product that costs too much, two that nobody can buy, and two that are neither Audio nor Cookware.
 
 Return `id`, `name` and `price`, cheapest first, with `id` as the tie-breaker.
 
@@ -209,6 +209,14 @@ test('DISTINCT runs before LIMIT', () => {
   const q: Query = { select: { category: (r) => r.category }, distinct: true, orderBy: [['category', 'DESC']], limit: 3 };
   assert.deepEqual(col(run(products, q), 'category'), ['Groceries', 'Cookware', 'Clothing'], 'there are four different categories, so a LIMIT of 3 must return three different ones');
 });
+test('DISTINCT compares every column as a value: two NULLs are equal, and NULL is not empty text', () => {
+  const rows: Row[] = [{ city: null, note: 'x' }, { city: '', note: 'x' }, { city: null, note: 'x' }];
+  const out = run(rows, { select: { city: (r) => r.city, note: (r) => r.note }, distinct: true });
+  assert.deepEqual(col(out, 'city'), [null, '']);
+});
+test('LIMIT 0 returns no rows', () => {
+  assert.equal(run(products, { select: { id }, limit: 0 }).length, 0, '0 is a limit; only a missing limit means "all rows"');
+});
 test('NULL sorts last in ASC and first in DESC', () => {
   const rows: Row[] = [{ id: 1025, at: '10-18' }, { id: 1026, at: null }, { id: 1024, at: '10-07' }];
   const at = (r: Row) => r.at;
@@ -263,6 +271,27 @@ function run(rows: Row[], query: Query): Row[] {
   out = out.filter((row) => !query.where || query.where(row) === true)
     .map((row) => Object.fromEntries(Object.keys(query.select).map((n) => [n, row[n]])) as Row);
   if (query.distinct) out = out.filter((row, i) => out.findIndex((o) => JSON.stringify(o) === JSON.stringify(row)) === i);
+  out.sort((a, b) => { for (const [n, d] of query.orderBy ?? []) { const c = compare(a[n], b[n]); if (c) return d === 'DESC' ? -c : c; } return 0; });
+  return query.limit === undefined ? out : out.slice(0, query.limit);
+}
+```
+
+```ts wrong | Reads a limit of 0 as "no limit"
+function run(rows: Row[], query: Query): Row[] {
+  let out = rows.filter((row) => !query.where || query.where(row) === true)
+    .map((row) => Object.fromEntries(Object.entries(query.select).map(([n, fn]) => [n, fn(row)])) as Row);
+  if (query.distinct) out = out.filter((row, i) => out.findIndex((o) => JSON.stringify(o) === JSON.stringify(row)) === i);
+  out.sort((a, b) => { for (const [n, d] of query.orderBy ?? []) { const c = compare(a[n], b[n]); if (c) return d === 'DESC' ? -c : c; } return 0; });
+  return query.limit ? out.slice(0, query.limit) : out;
+}
+```
+
+```ts wrong | Joins the columns with commas for DISTINCT, so NULL and empty text look the same
+function run(rows: Row[], query: Query): Row[] {
+  let out = rows.filter((row) => !query.where || query.where(row) === true)
+    .map((row) => Object.fromEntries(Object.entries(query.select).map(([n, fn]) => [n, fn(row)])) as Row);
+  const key = (row: Row) => Object.values(row).join(',');
+  if (query.distinct) out = out.filter((row, i) => out.findIndex((o) => key(o) === key(row)) === i);
   out.sort((a, b) => { for (const [n, d] of query.orderBy ?? []) { const c = compare(a[n], b[n]); if (c) return d === 'DESC' ? -c : c; } return 0; });
   return query.limit === undefined ? out : out.slice(0, query.limit);
 }
@@ -323,6 +352,9 @@ test('orders placed in the same second are neither lost nor repeated', () => {
   const same = [1, 2, 3, 4, 5].map((id) => at(id, '2026-10-29T09:00'));
   assert.deepEqual(readAll([same[2], same[0], same[4], same[1], same[3]], 2), [5, 4, 3, 2, 1]);
 });
+test('a phone order typed in late has a high id and an old time, and still gets its place', () => {
+  assert.deepEqual(readAll([...feed(), at(1031, '2026-10-20T18:00')], 3), [1030, 1029, 1028, 1027, 1026, 1031, 1025, 1024], 'the time decides; the id counts only when two times are equal');
+});
 test('a new order at the top does not shift the next page', () => {
   const orders = feed();
   const seen = readAll(orders, 2, (page) => { if (page === 1) orders.push(at(1031, '2026-10-29T09:10')); });
@@ -357,9 +389,15 @@ function nextPage(orders: Order[], after: Order | null, size: number): Order[] {
 ```ts wrong | Demands an older time and also a smaller id, which is not how a pair is compared
 function nextPage(orders: Order[], after: Order | null, size: number): Order[] {
   return orders
-    .filter((o) => !after || (o.placedAt <= after.placedAt && o.id <= after.id))
+    .filter((o) => !after || (o.placedAt <= after.placedAt && o.id < after.id))
     .sort((a, b) => (a.placedAt === b.placedAt ? b.id - a.id : a.placedAt < b.placedAt ? 1 : -1))
     .slice(0, size);
+}
+```
+
+```ts wrong | Uses the id as if it were the time, which works only while orders are entered as they arrive
+function nextPage(orders: Order[], after: Order | null, size: number): Order[] {
+  return orders.filter((o) => !after || o.id < after.id).sort((a, b) => b.id - a.id).slice(0, size);
 }
 ```
 

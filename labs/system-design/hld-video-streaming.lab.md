@@ -29,7 +29,11 @@ test('the file starts with #EXTM3U', () => {
   assert.equal(lines[0], '#EXTM3U');
 });
 test('the target duration covers the longest segment', () => {
-  assert.ok(Number(tag('#EXT-X-TARGETDURATION:')?.split(':')[1]) === 6, 'whole seconds, the longest segment rounded');
+  const target = Number(tag('#EXT-X-TARGETDURATION:')?.split(':')[1]);
+  assert.ok(target === 6 || target === 7, 'whole seconds, no less than the longest segment rounded, and close to it');
+});
+test('the version is one that allows an initialization file', () => {
+  assert.ok(Number(tag('#EXT-X-VERSION:')?.split(':')[1]) >= 6, 'without a version line, or with a low one, a player may refuse #EXT-X-MAP');
 });
 test('the initialization file is named before the segments', () => {
   const map = lines.findIndex((l) => l.startsWith('#EXT-X-MAP:') && l.includes('URI="init.mp4"'));
@@ -172,7 +176,7 @@ see: transcoding
 
 A video is cut into 20 chunks, and each chunk is encoded at 9 rungs (0 is the smallest): 180 jobs on 32 workers. A worker that becomes free takes the next job in your order. The video can go public when rungs 0, 1 and 2 are complete.
 
-Write `order(jobs)`. Public must come within 2 minutes, and everything must still be finished within 6.5 minutes.
+Write `order(jobs)`. Public must come within 2 minutes, and everything must still be finished within 3.5 minutes.
 
 ```ts setup
 type Job = { chunk: number; rung: number; seconds: number };
@@ -208,9 +212,9 @@ test('three rungs are ready within 2 minutes', () => {
   const { publicAt } = run(order([...JOBS]));
   assert.ok(publicAt <= 120, `public after ${publicAt} s`);
 });
-test('all nine rungs are ready within 6.5 minutes', () => {
+test('all nine rungs are ready within 3.5 minutes', () => {
   const { done } = run(order([...JOBS]));
-  assert.ok(done <= 390, `finished after ${done} s`);
+  assert.ok(done <= 210, `finished after ${done} s: long jobs that start last leave the other workers idle at the end`);
 });
 ```
 
@@ -224,6 +228,12 @@ function order(jobs: Job[]): Job[] {
 ```ts wrong | Encodes one chunk at every rung before starting the next chunk
 function order(jobs: Job[]): Job[] {
   return [...jobs].sort((a, b) => a.chunk - b.chunk || a.rung - b.rung);
+}
+```
+
+```ts wrong | Takes the smallest jobs first and leaves the longest for the end
+function order(jobs: Job[]): Job[] {
+  return [...jobs].sort((a, b) => a.seconds - b.seconds);
 }
 ```
 

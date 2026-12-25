@@ -67,6 +67,11 @@ def test_realtime_interruption_cancels_playback() -> None:
     assert interrupt.playback_active is False
     assert interrupt.state == "interrupted"
 
+    # The microphone sends chunks all the time. They must not stop the assistant.
+    service.start_playback()
+    chunk = service.handle_realtime_event({"type": "audio_chunk", "data": [0.0] * 480})
+    assert (chunk.state, chunk.playback_active) == ("speaking", True)
+
 
 def test_voice_tools_with_spoken_summaries() -> None:
     service = service_mod.VoiceAssistantService()
@@ -96,6 +101,11 @@ def test_signed_short_lived_tokens() -> None:
     assert valid.valid is True
     assert valid.client_id == "browser_client_42"
     assert valid.scope == "realtime"
+    # The token opens one session: a copy of it is worth nothing.
+    again = service.validate_ephemeral_token(session.token, now)
+    assert (again.valid, again.error) == (False, "Token already used")
+    second = service.mint_ephemeral_token("browser_client_42", ttl)
+    assert service.validate_ephemeral_token(second.token, now).valid is True
 
     expired = service.validate_ephemeral_token(session.token, now + ttl + 5)
     assert expired.valid is False
@@ -105,6 +115,15 @@ def test_signed_short_lived_tokens() -> None:
     assert service.validate_ephemeral_token(f"{body}.bad{signature[4:]}", now).valid is False
     assert service.validate_ephemeral_token(f"{body}x.{signature}", now).valid is False
     assert service.validate_ephemeral_token("not-a-token", now).valid is False
+    # "a" is not valid base64: refused like any other wrong signature.
+    assert "signature" in str(service.validate_ephemeral_token(f"{body}.a", now).error).lower()
 
     other = service_mod.VoiceAssistantService(secret="server-secret-b")
     assert "signature" in str(other.validate_ephemeral_token(session.token, now).error).lower()
+
+    # No secret given: every service makes its own, so nobody can know it.
+    first = service_mod.VoiceAssistantService()
+    stranger = service_mod.VoiceAssistantService()
+    token = first.mint_ephemeral_token("browser_client_42", ttl).token
+    assert "signature" in str(stranger.validate_ephemeral_token(token, now).error).lower()
+    assert first.validate_ephemeral_token(token, now).valid is True

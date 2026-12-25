@@ -3,9 +3,8 @@
  */
 
 export function spotlightContext(input: string): string {
-  const escaped = input
-    .replace(/<\/untrusted_content>/gi, "[ESCAPED_CLOSE]")
-    .replace(/<untrusted_content>/gi, "[ESCAPED_OPEN]");
+  // Every < and >: a search for the exact tag misses "</untrusted_content >".
+  const escaped = input.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   return `<untrusted_content>\n${escaped}\n</untrusted_content>`;
 }
 
@@ -20,6 +19,6 @@ export function validateContextFence(fenced: string): boolean {
     "<untrusted_content>\n".length,
     -"\n</untrusted_content>".length,
   );
-  // Ensure no unescaped closing tags remain inside the boundary
-  return !/<\/untrusted_content>/i.test(inner);
+  // Without a < or a > inside, no spelling of the closing tag can be there.
+  return !/[<>]/.test(inner);
 }

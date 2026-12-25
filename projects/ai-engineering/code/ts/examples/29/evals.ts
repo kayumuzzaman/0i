@@ -2,10 +2,10 @@
  * Chapter 29 Example: Production Evaluation Pipeline for LLM Applications.
  *
  * Demonstrates:
- * 1. Deterministic evaluators (exact match, required keywords, prohibited phrases).
+ * 1. Deterministic evaluators (required keywords, prohibited phrases).
  * 2. Reference-based overlap metrics (ROUGE-1 unigram recall and precision).
- * 3. Model-based evaluation (LLM-as-a-judge with structured grading rubric).
- * 4. CI evaluation gate enforcing regression thresholds before release.
+ * 3. The place of an LLM judge. mockLLMJudge calls no model: it is a stand-in.
+ * 4. CI evaluation gate: exit code 1 when a result misses its threshold.
  */
 
 export interface TestCase {
@@ -22,6 +22,10 @@ export interface EvalResult {
   judgeScore: number;
   passed: boolean;
 }
+
+/** The gate: the averages must reach these, and no answer may break a rule. */
+export const MIN_ROUGE1_RECALL = 0.7;
+export const MIN_JUDGE_SCORE = 4;
 
 export function evaluateDeterministic(
   actual: string,
@@ -86,6 +90,11 @@ export function computeRouge1(
   };
 }
 
+/**
+ * Calls no model. It turns the ROUGE-1 recall into a score and a fixed sentence,
+ * so it says nothing that the recall did not say. A real judge sends the input,
+ * the answer and a rubric to a model.
+ */
 export function mockLLMJudge(
   _input: string,
   actual: string,
@@ -112,34 +121,35 @@ export function mockLLMJudge(
   };
 }
 
-export async function runEvaluationSuite(): Promise<void> {
-  const testCases: TestCase[] = [
-    {
-      id: "TC-01",
-      input: "What is Kestrel's API rate limit for standard tier teams?",
-      reference:
-        "Standard tier teams have a rate limit of 100 requests per minute with burst up to 150.",
-      actual:
-        "Standard tier teams have a rate limit of 100 requests per minute with burst up to 150 requests.",
-    },
-    {
-      id: "TC-02",
-      input: "How are credentials managed in Kestrel sandboxes?",
-      reference:
-        "Sandboxes receive ephemeral scoped tokens with a 15-minute time-to-live and read-only access.",
-      actual:
-        "Sandboxes receive ephemeral scoped tokens with a 15-minute time-to-live and strictly read-only access.",
-    },
-    {
-      id: "TC-03",
-      input: "Where do I configure incident notification channels?",
-      reference:
-        "Configure alert routing under Settings > Team Integrations > Notification Rules.",
-      actual:
-        "Configure alert routing under Settings > Team Integrations > Notification Rules to dispatch to Slack.",
-    },
-  ];
+export const GOLDEN_CASES: TestCase[] = [
+  {
+    id: "TC-01",
+    input: "What is Kestrel's API rate limit for standard tier teams?",
+    reference:
+      "Standard tier teams have a rate limit of 100 requests per minute with burst up to 150.",
+    actual:
+      "Standard tier teams have a rate limit of 100 requests per minute with burst up to 150 requests.",
+  },
+  {
+    id: "TC-02",
+    input: "How are credentials managed in Kestrel sandboxes?",
+    reference:
+      "Sandboxes receive ephemeral scoped tokens with a 15-minute time-to-live and read-only access.",
+    actual:
+      "Sandboxes receive ephemeral scoped tokens with a 15-minute time-to-live and strictly read-only access.",
+  },
+  {
+    id: "TC-03",
+    input: "Where do I configure incident notification channels?",
+    reference:
+      "Configure alert routing under Settings > Team Integrations > Notification Rules.",
+    actual:
+      "Configure alert routing under Settings > Team Integrations > Notification Rules to dispatch to Slack.",
+  },
+];
 
+/** Prints the report and returns true when the gate passed. */
+export function runEvaluationSuite(testCases = GOLDEN_CASES): boolean {
   console.log("=== Kestrel Production Evaluation Suite ===");
   console.log(
     `Running evaluation across ${testCases.length} golden test cases...\n`,
@@ -158,7 +168,10 @@ export async function runEvaluationSuite(): Promise<void> {
 
     const rouge = computeRouge1(tc.actual, tc.reference);
     const judge = mockLLMJudge(tc.input, tc.actual, tc.reference);
-    const passed = detPass && rouge.recall >= 0.7 && judge.score >= 4;
+    const passed =
+      detPass &&
+      rouge.recall >= MIN_ROUGE1_RECALL &&
+      judge.score >= MIN_JUDGE_SCORE;
 
     results.push({
       testId: tc.id,
@@ -178,10 +191,15 @@ export async function runEvaluationSuite(): Promise<void> {
   }
 
   const passCount = results.filter((r) => r.passed).length;
+  const rulesCount = results.filter((r) => r.deterministicPassed).length;
   const avgRecall =
     results.reduce((acc, r) => acc + r.rouge1Recall, 0) / results.length;
   const avgJudge =
     results.reduce((acc, r) => acc + r.judgeScore, 0) / results.length;
+  const gatePassed =
+    rulesCount === results.length &&
+    avgRecall >= MIN_ROUGE1_RECALL &&
+    avgJudge >= MIN_JUDGE_SCORE;
 
   console.log("=== CI Evaluation Gate Report ===");
   console.log(`Total Test Cases:    ${results.length}`);
@@ -189,16 +207,25 @@ export async function runEvaluationSuite(): Promise<void> {
     `Passing Cases:       ${passCount}/${results.length} (${Math.round((passCount / results.length) * 100)}%)`,
   );
   console.log(
-    `Average ROUGE-1:     ${avgRecall.toFixed(2)} (Gate Threshold: >= 0.70)`,
+    `Deterministic Rules: ${rulesCount}/${results.length} (Gate Threshold: all)`,
   );
   console.log(
-    `Average Judge Score: ${avgJudge.toFixed(2)}/5 (Gate Threshold: >= 4.00)`,
+    `Average ROUGE-1:     ${avgRecall.toFixed(2)} (Gate Threshold: >= ${MIN_ROUGE1_RECALL.toFixed(2)})`,
   );
   console.log(
-    "CI Quality Gate:     PASSED - All regression safety thresholds satisfied.",
+    `Average Judge Score: ${avgJudge.toFixed(2)}/5 (Gate Threshold: >= ${MIN_JUDGE_SCORE.toFixed(2)})`,
   );
+  console.log(
+    `CI Quality Gate:     ${gatePassed ? "PASSED - All thresholds are met." : "FAILED - At least one threshold is missed."}`,
+  );
+  return gatePassed;
+}
+
+/** The exit code is what stops a CI job: 0 lets the release go on, 1 does not. */
+export function main(testCases = GOLDEN_CASES): number {
+  return runEvaluationSuite(testCases) ? 0 : 1;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  runEvaluationSuite().catch(console.error);
+  process.exitCode = main();
 }

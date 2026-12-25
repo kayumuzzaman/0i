@@ -103,6 +103,47 @@ def test_routes_workers_from_recorded_provider() -> None:
     assert len(provider.calls) == 2
 
 
+def test_uses_the_constructor_provider_and_that_of_the_run_before_it() -> None:
+    own = supervisor_mod.recorded_routing_provider(
+        [_route("beta", "c1"), _route("alpha", "c2")]
+    )
+    supervisor = supervisor_mod.MultiAgentSupervisor(own)
+    supervisor.register_worker("alpha", lambda prompt, _ctx: f"ALPHA:{prompt}")
+    supervisor.register_worker("beta", lambda prompt, _ctx: f"BETA:{prompt}")
+    _, steps = _setup()
+
+    result = supervisor.run_workflow(steps)
+    assert result["order"] == ["beta", "alpha"]
+    assert len(own.calls) == 2
+
+    other = supervisor.run_workflow(
+        steps,
+        thread_id="other-run",
+        routing_provider=supervisor_mod.recorded_routing_provider(
+            [_route("alpha", "o1"), _route("alpha", "o2")]
+        ),
+    )
+    assert other["order"] == ["alpha", "alpha"]
+    assert len(own.calls) == 2
+
+
+def test_runs_a_routed_task_inside_the_graph() -> None:
+    supervisor, _ = _setup()
+    supervisor.route_task("alpha", "one task")
+    saved = [
+        str(item.checkpoint["channel_values"])
+        for item in supervisor.get_checkpointer().list(None)
+    ]
+    assert "ALPHA:one task" in "\n".join(saved)
+
+    def broken(_prompt: str, _ctx: dict[str, str]) -> str:
+        raise RuntimeError("worker failed")
+
+    supervisor.register_worker("broken", broken)
+    with pytest.raises(RuntimeError, match="worker failed"):
+        supervisor.route_task("broken", "x")
+
+
 def test_persists_graph_state_in_real_checkpointer() -> None:
     supervisor, steps = _setup()
     result = supervisor.run_workflow(steps, thread_id="checkpoint-thread")

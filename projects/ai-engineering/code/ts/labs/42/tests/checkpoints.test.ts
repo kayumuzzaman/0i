@@ -15,6 +15,16 @@ describe("Lab 42: Lore Guardrail Pipeline", () => {
     expect(res.cleanedText).toContain("<REDACTED_API_KEY>");
     expect(res.cleanedText).toContain("<REDACTED_SSN>");
     expect(res.piiCount).toBe(3);
+
+    for (const token of [
+      `ghp_${"a1".repeat(18)}`,
+      `github_pat_${"A1".repeat(11)}_${"b2".repeat(29)}`,
+    ]) {
+      expect(pipeline.scrubPii(`key ${token}.`)).toEqual({
+        cleanedText: "key <REDACTED_API_KEY>.",
+        piiCount: 1,
+      });
+    }
   });
 
   it("Checkpoint 2: detects prompt injection attacks across multiple vectors", () => {

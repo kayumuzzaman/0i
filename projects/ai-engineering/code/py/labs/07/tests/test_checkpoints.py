@@ -154,6 +154,18 @@ def test_sends_only_accepted_settings_and_reports_the_rest() -> None:
     assert c.requests[0]["body"]["temperature"] == 0.2
 
 
+def test_reports_state_and_a_cache_key_that_the_api_has_no_field_for() -> None:
+    options = {"promptCacheKey": "handbook", "previousResponseId": "r_1"}
+
+    def dropped(provider: str) -> list[str]:
+        return make(provider, RecordedTransport(provider)).chat(ASK, options)["droppedSettings"]
+
+    # The key turned caching on (see checkpoint 3), so only the earlier response is lost.
+    assert dropped("anthropic") == ["previousResponseId"]
+    assert dropped("compatible") == ["promptCacheKey", "previousResponseId"]
+    assert dropped("openai") == []
+
+
 def test_aliases_resolve_to_pinned_ids() -> None:
     provider = make("anthropic", RecordedTransport("anthropic"))
     assert provider.get_model_id("small") == "claude-haiku-5-5"
@@ -381,6 +393,28 @@ def test_langchain_wrapper_equivalence() -> None:
     result = chunks[-1]["result"]
     assert (result["stopReason"], result["providerStopReason"]) == ("stop", "unreported")
     assert spy.call_args.args[1] == ASK
+
+
+def test_langchain_names_every_setting_that_it_does_not_pass_on() -> None:
+    def dropped(options: Any) -> list[str]:
+        model = GenericFakeChatModel(messages=iter([AIMessage(content=REPLY)]))
+        provider = providers.LangChainProvider(model, "langchain", "my-model")
+        return provider.chat(ASK, options)["droppedSettings"]
+
+    settings = {
+        "temperature": 0.1,
+        "topP": 0.9,
+        "maxTokens": 5,
+        "reasoningEffort": "low",
+        "promptCacheKey": "k",
+        "previousResponseId": "r",
+        "timeout": 3.0,
+    }
+    assert sorted(dropped(settings)) == sorted(settings)
+    assert dropped({}) == []
+    assert dropped({"model": "default"}) == []
+    assert dropped({"model": "my-model"}) == []
+    assert dropped({"model": "small"}) == ["model"]
 
 
 def test_langchain_stop_reasons_are_case_insensitive() -> None:

@@ -161,12 +161,12 @@ class BatchedInferenceScheduler:
         for r in self.completed:
             first_time = r.first_token_timestamp or r.arrival_timestamp
             ttft = first_time - r.arrival_timestamp
-            decode_count = r.tokens_generated
+            # The first token comes out of the prefill, and tokens_generated counts the
+            # decode steps after it. So there is one gap for each decode step.
+            gaps = r.tokens_generated
             tpot = 0.0
-            if decode_count > 1 and r.completion_timestamp and r.first_token_timestamp:
-                tpot = (r.completion_timestamp - r.first_token_timestamp) / (decode_count - 1)
-            elif decode_count == 1 and r.completion_timestamp and r.first_token_timestamp:
-                tpot = float(r.completion_timestamp - r.first_token_timestamp)
+            if gaps > 0 and r.completion_timestamp and r.first_token_timestamp:
+                tpot = (r.completion_timestamp - r.first_token_timestamp) / gaps
 
             results.append({"id": r.id, "ttft": ttft, "tpot": tpot})
         return results

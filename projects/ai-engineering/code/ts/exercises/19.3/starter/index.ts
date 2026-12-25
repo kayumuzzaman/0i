@@ -2,9 +2,10 @@
  * Exercise 19.3 Starter: real index-free vs vector comparison in a graph.
  *
  * TODO:
- * 1. `vectorSearch` — embed the query and each document with shared/retrieval
- *    and rank by cosine similarity.
- * 2. `compareSearchStrategies` — compute measured recall for both strategies.
+ * 1. `vectorSearch` — embed the query and each document with shared/retrieval,
+ *    rank by cosine similarity and return the top k.
+ * 2. `compareSearchStrategies` — report whether each strategy found the target:
+ *    grep among its matches, vector search in its top k.
  * 3. `buildSearchGraph` — wire grep -> vector -> compare in a real graph.
  */
 
@@ -19,6 +20,7 @@ export interface SearchMatch {
   id: string;
   score: number;
 }
+/** One document is labelled, so each recall is 1 (found) or 0 (missed). */
 export interface ComparisonReport {
   grepRecall: number;
   vectorRecall: number;
@@ -84,9 +86,11 @@ export function indexFreeGrepSearch(
 export function vectorSearch(
   query: string,
   documents: readonly DocumentRecord[],
+  k = 1,
 ): SearchMatch[] {
   void query;
   void documents;
+  void k;
   void embed;
   void cosineSimilarity;
   throw new Error("TODO: implement vectorSearch in the starter");
@@ -96,10 +100,12 @@ export function compareSearchStrategies(
   query: string,
   documents: readonly DocumentRecord[],
   targetId: string,
+  k = 1,
 ): ComparisonReport {
   void query;
   void documents;
   void targetId;
+  void k;
   throw new Error("TODO: implement compareSearchStrategies in the starter");
 }
 

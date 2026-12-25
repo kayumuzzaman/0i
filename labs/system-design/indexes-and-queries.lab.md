@@ -326,7 +326,7 @@ CREATE INDEX photos_owner_created_idx ON photos (owner_id, created_at, id);
 INSERT INTO photos VALUES
   (880, 42, 'Night market', '2026-10-03 20:00:00+00'), (875, 42, 'Ferry', '2026-10-02 09:30:00+00'),
   (873, 42, 'Burst 4', '2026-10-01 18:04:00+00'), (871, 42, 'Burst 3', '2026-10-01 18:04:00+00'),
-  (870, 42, 'Burst 2', '2026-10-01 18:04:00+00'), (869, 42, 'Burst 1', '2026-10-01 18:04:00+00'),
+  (869, 42, 'Burst 1', '2026-10-01 18:04:00+00'), (870, 42, 'Burst 2', '2026-10-01 18:04:00+00'),
   (872, 57, 'Not hers', '2026-10-01 12:00:00+00'), (890, 42, 'Old scan, uploaded late', '2026-09-20 08:00:00+00'),
   (860, 42, 'Harbor', '2026-09-18 17:20:00+00'), (851, 42, 'Rain', '2026-09-11 07:45:00+00');
 ```
@@ -367,6 +367,10 @@ FROM photos
 WHERE owner_id = 42 AND created_at <= '2026-10-01 18:04:00+00' AND id < 871
 ORDER BY created_at DESC, id DESC
 LIMIT 4;
+```
+
+```sql wrong | Sorts by time alone, so the burst comes in any order
+SELECT id, caption FROM photos WHERE owner_id = 42 AND (created_at, id) < ('2026-10-01 18:04:00+00', 871) ORDER BY created_at DESC LIMIT 4;
 ```
 
 hint: The page after a row holds the rows that come later in the sort order, so compare with that row and do not count.

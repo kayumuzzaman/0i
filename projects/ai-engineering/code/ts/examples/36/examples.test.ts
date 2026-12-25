@@ -36,6 +36,14 @@ describe("Chapter 36 Example: Building AI Products & Human Handover", () => {
     expect(eco.paybackMonths).toBeLessThan(1.0);
   });
 
+  it("reports a loss and an infinite payback when the feature never pays back", () => {
+    const suite = new ProductScopingSuite();
+    const eco = suite.calculateEconomics(1000, 0.01, 10, 1200, 350);
+    expect(eco.monthlySavings).toBeCloseTo(1.67 - 256.5, 2);
+    expect(eco.roiPercentage).toBeLessThan(0);
+    expect(eco.paybackMonths).toBe(Number.POSITIVE_INFINITY);
+  });
+
   it("validates AI feature design doc against mandatory guardrails", () => {
     const suite = new ProductScopingSuite();
     const validDoc = {
@@ -111,6 +119,7 @@ describe("Chapter 36 Example: Building AI Products & Human Handover", () => {
       "Our user agent string is wrong",
       "Is this agentic workflow safe?",
       "How many people attend in person?",
+      "Do I need an operator for Kafka?",
     ]) {
       expect(asks(message), message).toBe(false);
     }

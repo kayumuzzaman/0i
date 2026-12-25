@@ -1,6 +1,6 @@
 """Lore Chapter 38 Example: Multi-Tenant RAG Pipeline.
 
-Demonstrates JWT user access control, a placeholder embedding, and cited response synthesis.
+Demonstrates tenant and group filtering, a placeholder embedding, and a fixed answer with citations.
 """
 
 from dataclasses import dataclass

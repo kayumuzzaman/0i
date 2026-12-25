@@ -102,6 +102,7 @@ const build = (float: CoinCounts = { 25: 4, 10: 5, 5: 5 }) => {
   machine.openService(); assert.equal(machine.state, "maintenance");
   machine.select("A2"); assert.equal(hw.last, "Out of service"); hw.returned = []; machine.insert(10); assert.deepEqual(hw.returned, [10]);
   machine.restock("A1", 10); assert.throws(() => machine.restock("Q1", 1), MachineError);
+  assert.throws(() => machine.collectCash({ 5: 99 }), /not enough 5-cent coins/); assert.equal(machine.cash.totalCents, 175); // a refusal leaves the money in the box
   const taken = machine.collectCash({ 25: 2, 10: 2, 5: 2 });
   assert.equal(total(taken), 175 - 80); assert.equal(machine.cash.totalCents, 80);
   machine.closeService(); machine.select("A1"); assert.equal(machine.state, "awaiting payment");

@@ -182,6 +182,19 @@ test('her other pages, and later visits, go to the replica again', () => {
   assert.equal(reader.read('ayesha', 'likes:3', 'show'), 41);
   assert.equal(cluster.primaryReads, 0, 'by now the replica has caught up');
 });
+test('two changes in a row are both remembered, and so is a second change to the same key', () => {
+  const { clock, reader } = start();
+  reader.write('ayesha', 'likes:3', 41); clock.tick(100); reader.write('ayesha', 'likes:5', 7); clock.tick(200);
+  assert.deepEqual([reader.read('ayesha', 'likes:3', 'show'), reader.read('ayesha', 'likes:5', 'show')], [41, 7], 'the second click must not make her first one look undone');
+  clock.tick(5000); reader.write('ayesha', 'likes:3', 40); clock.tick(300);
+  assert.equal(reader.read('ayesha', 'likes:3', 'show'), 40, 'she took her like back');
+});
+test('exactly maxLag after the write, the replica may answer', () => {
+  const { clock, cluster, reader } = start();
+  reader.write('ayesha', 'likes:3', 41); clock.tick(1000);
+  assert.equal(reader.read('ayesha', 'likes:3', 'show'), 41);
+  assert.equal(cluster.primaryReads, 0, '"less than maxLag ago" ends here');
+});
 ```
 
 ```ts solution
@@ -218,6 +231,22 @@ class Reader {
   read(user: string, key: string, purpose: 'show' | 'decide') {
     const fresh = this.clock.now() - (this.changedAt.get(key) ?? -Infinity) < this.maxLag;
     return purpose === 'decide' || fresh ? this.cluster.readPrimary(key) : this.cluster.readReplica(key);
+  }
+}
+```
+
+```ts wrong | Keeps one last change per user, so a second click makes the first one look undone
+class Reader {
+  private last = new Map<string, { key: string; at: number }>();
+  constructor(private cluster: Cluster, private clock: Clock, private maxLag: number) {}
+  write(user: string, key: string, value: number) {
+    this.cluster.write(key, value);
+    this.last.set(user, { key, at: this.clock.now() });
+  }
+  read(user: string, key: string, purpose: 'show' | 'decide'): number | undefined {
+    const last = this.last.get(user);
+    const mine = last !== undefined && last.key === key && this.clock.now() - last.at < this.maxLag;
+    return purpose === 'decide' || mine ? this.cluster.readPrimary(key) : this.cluster.readReplica(key);
   }
 }
 ```
@@ -284,6 +313,10 @@ test('another currency, zero, a fraction and null are refused', () => {
   const bad = [{ amount: 30, currency: 'USD' }, 0, 12.5, null].map((price, i) => ({ _id: i, name: 'x', price }));
   assert.deepEqual(readCatalog(bad), { products: [], rejected: [0, 1, 2, 3] });
 });
+test('an amount in BDT goes through the same checks', () => {
+  const bad = [{ amount: 0, currency: 'BDT' }, { amount: 12.5, currency: 'BDT' }, { currency: 'BDT' }].map((price, i) => ({ _id: i, name: 'x', price }));
+  assert.deepEqual(readCatalog(bad), { products: [], rejected: [0, 1, 2] });
+});
 test('one broken document does not take the catalog down', () => {
   const { products, rejected } = readCatalog([{ _id: 1, name: 'Router', price: 3200, stock: 14 }, { _id: 2, name: 'Earbuds' }, { _id: 3, name: 'Smartphone', price: '21500', stock: 6 }]);
   assert.deepEqual([products.map((p) => p.id), rejected], [[1, 3], [2]]);
@@ -307,6 +340,23 @@ function readCatalog(docs: Doc[]): { products: Product[]; rejected: number[] } {
   for (const doc of docs) {
     const price = priceOf(doc.price);
     if (price === null) rejected.push(doc._id);
+    else products.push({ id: doc._id, name: doc.name, price, stock: doc.stock ?? null });
+  }
+  return { products, rejected };
+}
+```
+
+```ts wrong | Trusts whatever stands in amount as soon as the currency is right
+function readCatalog(docs: Doc[]): { products: Product[]; rejected: number[] } {
+  const products: Product[] = [];
+  const rejected: number[] = [];
+  for (const doc of docs) {
+    const p = doc.price;
+    let price = NaN;
+    if (typeof p === 'number' && Number.isInteger(p) && p > 0) price = p;
+    if (typeof p === 'string' && /^\d+$/.test(p) && Number(p) > 0) price = Number(p);
+    if (p !== null && typeof p === 'object' && p.currency === 'BDT') price = p.amount;
+    if (Number.isNaN(price)) rejected.push(doc._id);
     else products.push({ id: doc._id, name: doc.name, price, stock: doc.stock ?? null });
   }
   return { products, rejected };

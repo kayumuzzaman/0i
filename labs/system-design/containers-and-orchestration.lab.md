@@ -115,9 +115,11 @@ test('twelve pods at 45% with a target of 75% want eight', () => {
 test('a small wobble inside the 10% tolerance changes nothing', () => {
   assert.equal(desiredPods(20, 63, 60, 2, 50), 20);
   assert.equal(desiredPods(20, 56, 60, 2, 50), 20);
+  assert.equal(desiredPods(5, 65, 60, 2, 50), 5, 'the tolerance is about the ratio, here 1.08, and not about the number of pods');
 });
 test('the maximum protects the database and the budget', () => {
   assert.equal(desiredPods(10, 300, 60, 2, 25), 25);
+  assert.equal(desiredPods(30, 60, 60, 2, 25), 25, 'somebody lowered the maximum to 25 while 30 pods are running exactly at the target');
 });
 test('quiet nights still keep the minimum', () => {
   assert.equal(desiredPods(10, 1, 60, 3, 25), 3);
@@ -142,6 +144,20 @@ function desiredPods(current: number, usage: number, target: number, min: number
 function desiredPods(current: number, usage: number, target: number, min: number, max: number): number {
   const ratio = usage / target;
   return Math.max(min, Math.abs(ratio - 1) <= 0.1 ? current : Math.ceil((current * usage) / target));
+}
+```
+
+```ts wrong | Returns early inside the tolerance and skips the limits
+function desiredPods(current: number, usage: number, target: number, min: number, max: number): number {
+  const ratio = usage / target; if (Math.abs(ratio - 1) <= 0.1) return current;
+  return Math.min(max, Math.max(min, Math.ceil(current * ratio)));
+}
+```
+
+```ts wrong | Applies the 10% to the number of pods, so a small service never gets the tolerance
+function desiredPods(current: number, usage: number, target: number, min: number, max: number): number {
+  let want = Math.ceil(current * usage / target); if (Math.abs(want - current) <= current * 0.1) want = current;
+  return Math.min(max, Math.max(min, want));
 }
 ```
 
@@ -198,14 +214,17 @@ function block(name: string): string {
   }
   return out.join('\n');
 }
-const memory = (name: string) => /memory:\s*["']?(\w+)/.exec(block(name))?.[1];
+const memory = (name: string) => { // in bytes, so that 1Gi and 1024Mi are the same
+  const m = /memory:\s*["']?([\d.]+)\s*(Ki|Mi|Gi|k|M|G)?/.exec(block(name));
+  return m ? Number(m[1]) * ({ Ki: 2 ** 10, Mi: 2 ** 20, Gi: 2 ** 30, k: 1e3, M: 1e6, G: 1e9 }[m[2]] ?? 1) : undefined;
+};
 
 test('the image has a unique tag, not latest', () => {
   assert.match(answer, /image:\s*\S*feed(:2026-10-10\.3|@sha256:[0-9a-f]+)/, 'two machines pulling latest an hour apart can run different code');
 });
 test('the memory limit equals the memory request', () => {
   assert.ok(memory('requests'), 'keep a memory request');
-  assert.equal(memory('limits'), memory('requests'), 'a limit above the request lets a node run out');
+  assert.equal(memory('limits'), memory('requests'), 'a limit above the request lets a node run out (both in bytes)');
 });
 test('liveness checks only the process itself', () => {
   assert.match(block('livenessProbe'), /path:\s*\/healthz/, 'a liveness probe that checks the database restarts every pod when the database slows down');
@@ -214,7 +233,7 @@ test('a readiness probe keeps traffic away until the pod can serve', () => {
   assert.match(block('readinessProbe'), /path:\s*\/ready/);
 });
 test('a preStop pause covers the time load balancers take to catch up', () => {
-  assert.match(block('preStop'), /sleep/, 'add lifecycle.preStop that sleeps for a few seconds');
+  assert.match(block('preStop'), /sleep\D*[1-9]/, 'add lifecycle.preStop that sleeps for a few seconds');
 });
 ```
 
@@ -272,6 +291,26 @@ containers:
       httpGet: { path: /ready, port: 8080 }
     livenessProbe:
       httpGet: { path: /healthz, port: 8080 }
+```
+
+```yaml wrong | Has a preStop hook that sleeps for 0 seconds
+containers:
+  - name: feed
+    image: registry.example/photos/feed:2026-10-10.3
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        memory: 1Gi
+    livenessProbe:
+      httpGet: { path: /healthz, port: 8080 }
+      periodSeconds: 10
+    readinessProbe:
+      httpGet: { path: /ready, port: 8080 }
+    lifecycle:
+      preStop:
+        sleep: { seconds: 0 }
 ```
 
 hint: Readiness controls traffic. Liveness controls restarts.

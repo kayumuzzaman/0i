@@ -163,17 +163,28 @@ def test_the_solution_never_puts_a_denied_document_in_the_request() -> None:
     """The denied document never reaches the request."""
     provider = RecordedProvider()
     service = DocsQaService(provider)
+    # A platform reader asks a question whose answer is in a security document.
+    reader = _user("kestrel-platform-reader")
+    question = _question("KES-QUESTION-067")
+
+    service.answer(question["text"], reader)
+
+    assert len(provider.requests) == 1
+    assert "KES-DOC-035" not in repr(provider.requests)
+
+
+def test_the_solution_asks_no_model_for_a_reader_who_may_read_nothing() -> None:
+    """Nothing was retrieved, so the service says so itself."""
+    provider = RecordedProvider()
+    service = DocsQaService(provider)
     guest = _user("kestrel-platform-guest")
     question = _question("KES-QUESTION-001")
 
     result = service.answer(question["text"], guest)
 
+    assert result["answer"] == service_module.NO_ANSWER
     assert result["citations"] == []
-    assert len(provider.requests) > 0
-    for request in provider.requests:
-        body = repr(request["messages"])
-        assert "KES-DOC-001" not in body
-        assert "Relay delivers webhooks" not in body
+    assert provider.requests == []
 
 
 def test_the_solution_honours_every_access_control_case() -> None:

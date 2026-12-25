@@ -200,8 +200,12 @@
     var max = num.max === '' ? niceMax(Number(num.value)) : Number(num.max);
     if (!(max > min)) return;
     var step = Number(num.step) || 1;
-    if ((max - min) / step < 10) step = (max - min) / 100;
+    // Only where the input gives no step: a count of replicas must stay a whole number.
+    var given = Number(num.step) > 0;
+    if (!given && (max - min) / step < 10) step = (max - min) / 100;
     var decimals = (String(step).split('.')[1] || '').length;
+    // On a short range the steps count from the lowest value (1, 3, 5), otherwise the slider stops at round numbers.
+    var base = given && (max - min) / step < 10 ? min : 0;
     var range = make('input');
     range.type = 'range';
     range.min = min; range.max = max; range.step = 'any';
@@ -209,8 +213,9 @@
     var label = num.closest('label');
     range.setAttribute('aria-label', (label ? label.firstChild.textContent.trim() : num.name) + ', slider');
     range.addEventListener('input', function () {
-      var v = Math.round(Number(range.value) / step) * step;
-      num.value = Math.min(max, Math.max(min, v)).toFixed(Math.min(decimals, 6));
+      var at = Number(range.value), v = base + Math.round((at - base) / step) * step;
+      // The ends are written as they are given: 0.1 must not become 0, nor 99.999 become 100.
+      num.value = at >= max || v >= max ? String(max) : at <= min || v <= min ? String(min) : v.toFixed(Math.min(decimals, 6));
     });
     num.addEventListener('input', function () { range.value = num.value; });
     num.insertAdjacentElement('afterend', range);

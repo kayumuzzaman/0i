@@ -22,6 +22,12 @@ const { DeepResearchAgent } = agentModule;
 const { RecordedResearchProvider, RECORDED_TOPICS } = providerModule;
 const { createResearchToolRegistry, createCorpusSearchTool } = toolsModule;
 
+/** An operator of the platform tenant: the recorded reports cite documents of two groups. */
+const reader = {
+  tenantId: "kestrel-platform",
+  accessGroups: ["engineering", "support", "security", "finance"],
+};
+
 let fetchSpy: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
@@ -40,6 +46,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
   it("test_research_agent_executes_plan_search_reflect_synthesize: end-to-end workflow runs successfully", async () => {
     const stepsSeen: string[] = [];
     const agent = new DeepResearchAgent({
+      reader,
       onStep: (e) => stepsSeen.push(e.step),
     });
 
@@ -61,7 +68,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
   });
 
   it("test_breaks_down_complex_question_into_subqueries: planning step generates structured subqueries", async () => {
-    const agent = new DeepResearchAgent();
+    const agent = new DeepResearchAgent({ reader });
     const question =
       "Analyze the Kestrel platform incident response procedures and webhook reliability architecture";
     const plan = await agent.plan(question);
@@ -73,7 +80,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
   });
 
   it("test_invokes_tools_via_tool_registry: tools execute safely through ToolRegistry", async () => {
-    const registry = createResearchToolRegistry();
+    const registry = createResearchToolRegistry(reader);
     expect(registry.has("corpus_search")).toBe(true);
     expect(registry.has("hosted_search")).toBe(true);
     expect(registry.has("fetch_document")).toBe(true);
@@ -92,7 +99,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
   });
 
   it("test_searches_cached_corpus_with_shared_retrieval: corpus search returns relevant Kestrel documents", async () => {
-    const searchTool = createCorpusSearchTool();
+    const searchTool = createCorpusSearchTool(reader);
     const hits = await searchTool.execute({
       query: "Relay webhook delivery contract",
       limit: 3,
@@ -106,8 +113,59 @@ describe("Project D: Deep Research Agent Acceptance", () => {
     expect(hits[0]?.source).toBe("corpus");
   });
 
+  it("test_tools_show_a_reader_only_their_own_documents: search and fetch apply the access rule of Project C", async () => {
+    const engineer = { ...reader, accessGroups: ["engineering"] };
+    const registry = createResearchToolRegistry(engineer);
+    const call = (name: string, args: Record<string, unknown>) =>
+      registry.execute({ id: "call-acl", name, arguments: args });
+
+    // The best matches are Commerce, finance and security documents. None of them is listed.
+    const found = await call("corpus_search", {
+      query: "Commerce finance settlement reconciliation",
+      limit: 10,
+    });
+    const ids = (found.result as TypesModule.SearchResult[]).map((h) => h.id);
+    expect(ids.length).toBeGreaterThan(0);
+    const allowed = toolsModule
+      .loadFullDocuments()
+      .filter(
+        (d) =>
+          d.tenant_id === "kestrel-platform" &&
+          d.access_groups.includes("engineering"),
+      )
+      .map((d) => d.id);
+    for (const id of ids) expect(allowed).toContain(id);
+
+    // Another tenant, another group: the same answer as for a document that does not exist.
+    for (const docId of ["KES-DOC-032", "KES-DOC-011"]) {
+      const denied = await call("fetch_document", { docId });
+      expect(denied.isError).toBe(true);
+      expect(denied.error).toContain("not found");
+    }
+    expect(
+      (await call("fetch_document", { docId: "KES-DOC-001" })).isError,
+    ).toBe(false);
+
+    // The quarantined document stays out, also for a reader who has its group.
+    const quarantined = await createResearchToolRegistry(reader).execute({
+      id: "call-quarantine",
+      name: "fetch_document",
+      arguments: { docId: "KES-DOC-025" },
+    });
+    expect(quarantined.isError).toBe(true);
+
+    // A report that cites a document this reader could not read is rejected.
+    const agent = new DeepResearchAgent({ reader: engineer });
+    const deletion = RECORDED_TOPICS.find((t) =>
+      t.report.sourcesUsed.includes("KES-DOC-011"),
+    );
+    await expect(agent.run(deletion?.plan.question ?? "")).rejects.toThrow(
+      /Citation verification failed/,
+    );
+  });
+
   it("test_compares_hosted_and_corpus_search: compares provider hosted search with corpus search", async () => {
-    const agent = new DeepResearchAgent();
+    const agent = new DeepResearchAgent({ reader });
     const query = "platform incident response protocols";
     const comparison = await agent.compareSearch(query);
 
@@ -120,7 +178,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
 
   it("test_reflection_identifies_gaps_and_triggers_followup: reflection triggers follow-up subqueries when evidence is incomplete", async () => {
     const provider = new RecordedResearchProvider();
-    const agent = new DeepResearchAgent({ provider });
+    const agent = new DeepResearchAgent({ reader, provider });
     const question =
       "Analyze the Kestrel platform incident response procedures and webhook reliability architecture";
     const plan = await agent.plan(question);
@@ -165,7 +223,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
   });
 
   it("test_synthesizes_report_with_valid_citations: report contains valid markdown citations", async () => {
-    const agent = new DeepResearchAgent();
+    const agent = new DeepResearchAgent({ reader });
     const question =
       "Analyze the Kestrel platform incident response procedures and webhook reliability architecture";
     const report = await agent.run(question);
@@ -179,7 +237,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
   });
 
   it("test_citation_verification_detects_hallucinations: flags doc IDs not present in evidence", () => {
-    const agent = new DeepResearchAgent();
+    const agent = new DeepResearchAgent({ reader });
     const evidence: TypesModule.EvidenceItem[] = [
       {
         docId: "KES-DOC-001",
@@ -246,7 +304,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
     }
 
     // 2. The verifier must reject a fabricated quote even when the doc ID is real.
-    const agent = new DeepResearchAgent();
+    const agent = new DeepResearchAgent({ reader });
     const evidence: TypesModule.EvidenceItem[] = [
       {
         docId: "KES-DOC-001",
@@ -302,7 +360,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
     expect(goldAnswers.length).toBeGreaterThan(50);
 
     const provider = new RecordedResearchProvider();
-    const agent = new DeepResearchAgent({ provider });
+    const agent = new DeepResearchAgent({ reader, provider });
     for (const topic of RECORDED_TOPICS) {
       await agent.run(topic.plan.question);
     }
@@ -344,7 +402,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
   });
 
   it("test_offline_mode_runs_without_network_or_keys: runs entirely offline", async () => {
-    const agent = new DeepResearchAgent();
+    const agent = new DeepResearchAgent({ reader });
     const question =
       "Compare document permission authorities between Atlas, Finch, and the primary database";
     const report = await agent.run(question);
@@ -356,7 +414,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
 
   it("MUTATION: an authored quote in a provider request is rejected by the verifier", async () => {
     const { authoredQuotes } = providerModule;
-    const agent = new DeepResearchAgent();
+    const agent = new DeepResearchAgent({ reader });
     const question =
       "Analyze the Kestrel platform incident response procedures and webhook reliability architecture";
     const report = await agent.run(question);
@@ -385,7 +443,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
   });
 
   it("MUTATION: hosted search fails closed for an unrecorded query", async () => {
-    const registry = createResearchToolRegistry();
+    const registry = createResearchToolRegistry(reader);
     const result = await registry.execute({
       id: "call-hosted-mutation",
       name: "hosted_search",
@@ -396,7 +454,7 @@ describe("Project D: Deep Research Agent Acceptance", () => {
   });
 
   it("test_handles_tool_errors_gracefully: tool errors are safely caught and reported", async () => {
-    const registry = createResearchToolRegistry();
+    const registry = createResearchToolRegistry(reader);
 
     // 1. Unknown tool
     const unknownRes = await registry.execute({

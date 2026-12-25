@@ -136,6 +136,15 @@ describe("Project G Acceptance Tests: Distilling and Serving", () => {
       expect(req.tpotMs).toBeGreaterThan(0);
       expect(req.tokensGenerated).toBe(5);
     }
+
+    // TTFT includes the computation of the first token. With one token that is nearly the
+    // whole latency, also for a model that is slow because it is large.
+    const large = new serviceMod.DistilAndServeService({
+      vocabSize: 4000,
+      hiddenDim: 500,
+    });
+    const single = large.serveRequest("one", 1);
+    expect(single.ttftMs).toBeGreaterThan(single.totalLatencyMs / 2);
   });
 
   it("test_training_tracking_and_recorded_provider: pins teacher responses and records real runs", () => {

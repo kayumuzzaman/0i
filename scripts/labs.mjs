@@ -59,7 +59,7 @@ export function readLabs() {
 const VIZ = {
   hnsw: ['A layered graph search in 3D', 'Points sit on three stacked layers. The search enters at the sparse top layer, walks to the closest neighbour it can see, drops a layer and repeats, so it reaches the right area after a few long hops and spends its effort only near the query.'],
   'embedding-space': ['A small embedding space in 3D', 'Thirty-six short phrases placed so that similar meanings sit close together. Picking a phrase draws lines to its nearest neighbours and shows the angle between them, which is what cosine similarity measures. The positions were set by hand; in a real model, unrelated phrases usually score near 0, not near -1.'],
-  layers: ['A page taken apart into layers', 'The page is drawn flat until you pull the layers apart. Some boxes have their own layer, so moving or fading them needs only the last step, compositing. The rest share one layer and must be painted again when they change.'],
+  layers: ['A page taken apart into layers', 'The page is drawn flat until you pull the layers apart. Some boxes have their own layer, so moving or fading them needs only the last step, compositing. The others are painted into the layer of the box they stand on, and a change to one repaints that whole layer.'],
   globe: ['How far light has to go', 'A globe with a reader and a set of data centres. Each arc shows the shortest path over the ground and the least round-trip time light in fibre could take, a limit no amount of engineering removes.'],
   ring: ['A hash ring with virtual nodes', 'Keys and servers sit on one ring. Each key belongs to the next server clockwise. Adding or removing a server moves only the keys next to its points, and more virtual nodes make the shares more even.'],
 };

@@ -47,7 +47,9 @@ class MetricDriftReport:
 
 
 class LoreEvalMonitor:
-    def __init__(self) -> None:
+    def __init__(self, window_size: int = 50) -> None:
+        # How many of the latest values of a metric count for drift.
+        self.window_size = window_size
         self.metric_history: dict[str, list[float]] = {}
 
     # Checkpoint 1: Evals
@@ -152,9 +154,9 @@ class LoreEvalMonitor:
 
     # Checkpoint 3: Metric Drift & Alerting
     def record_metric(self, name: str, value: float) -> None:
-        if name not in self.metric_history:
-            self.metric_history[name] = []
-        self.metric_history[name].append(value)
+        # Keep the window only: old good values would hide a new problem.
+        history = self.metric_history.get(name, [])
+        self.metric_history[name] = [*history, value][-self.window_size :]
 
     def check_metric_drift(
         self,
@@ -173,8 +175,10 @@ class LoreEvalMonitor:
             )
 
         current_mean = sum(history) / len(history)
+        # Higher is better, so only a fall is drift. The sign stays: a metric that
+        # got better has a negative drift.
         delta = baseline_mean - current_mean
-        drift_percentage = abs(delta) / baseline_mean if baseline_mean > 0 else 0.0
+        drift_percentage = delta / baseline_mean if baseline_mean > 0 else 0.0
         has_drift = drift_percentage >= threshold_percent
 
         alert_message: str | None = None

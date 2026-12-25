@@ -6,10 +6,21 @@ from __future__ import annotations
 import json
 import threading
 import time
+from typing import Any
 from urllib.request import urlopen
 
+from fastapi.testclient import TestClient
+
 from bookrun.target import load
-from capstone.tests._harness import TENANT, USER, auth, frames, prepare
+from capstone.tests._harness import (
+    NOW,
+    TENANT,
+    USER,
+    auth,
+    frames,
+    prepare,
+    session_for,
+)
 
 v0 = load("index")
 
@@ -46,6 +57,54 @@ def test_sse_stream_and_cursor_replay() -> None:
     assert parsed[3]["data"]["outputTokens"] == 2
     replay = prepared.client.get("/events?cursor=1", headers=auth(prepared.token))
     assert [e["id"] for e in replay.json()["events"]] == [2, 3, 4, 5]
+
+
+def test_replay_returns_only_the_callers_own_events() -> None:
+    prepared = prepare(v0, prompt="salary plan", tokens=["secret answer"])
+    prepared.client.post(
+        "/chat", headers=auth(prepared.token), json={"prompt": "salary plan"}
+    )
+
+    def replay(credential: str):
+        res = prepared.client.get("/events?cursor=0", headers=auth(credential))
+        assert res.status_code == 200
+        return res
+
+    assert "secret answer" in replay(prepared.token).text
+    for user_id, tenant_id in [
+        ("usr_bob", "team_other"),
+        # The same user id in another tenant is another person.
+        (USER, "team_other"),
+        ("usr_bob", TENANT),
+    ]:
+        other = session_for(prepared, user_id, tenant_id)
+        assert replay(other).json()["events"] == [], (user_id, tenant_id)
+
+
+def test_a_session_signed_with_a_key_from_the_source_code_is_refused() -> None:
+    def sign(manager: Any) -> str:
+        return manager.create_session_token(
+            USER, TENANT, scopes=["admin"], ttl_seconds=3600, now_seconds=NOW
+        )
+
+    unconfigured = v0.LoreService().auth
+    for signer in [
+        v0.LoreAuthManager("kestrel-secret-key-2026"),
+        v0.LoreAuthManager(),
+    ]:
+        assert unconfigured.verify_session_token(sign(signer), NOW) is None
+    own = unconfigured.verify_session_token(sign(unconfigured), NOW)
+    assert own is not None and own.user_id == USER
+
+
+def test_a_session_over_http_needs_the_development_flag() -> None:
+    def ask(service: Any) -> int:
+        body = {"userId": USER, "tenantId": TENANT, "scopes": ["admin"]}
+        client = TestClient(v0.create_app(service))
+        return client.post("/auth/session", json=body).status_code
+
+    assert ask(v0.create_service()) == 403
+    assert ask(v0.create_service(allow_dev_sessions=True)) == 200
 
 
 def test_access_denial() -> None:

@@ -73,6 +73,15 @@ test('a released sequence holds nothing, and releasing it again frees nothing', 
   assert.equal(p.grow('b', 32), true);
   assert.equal(p.grow('c', 16), false, 'two blocks exist, and both are taken');
 });
+test('a new sequence never lands on a block that is still in use', () => {
+  const p = pool(4, 16);
+  p.grow('a', 16);
+  p.grow('b', 16);
+  p.release('b');
+  p.grow('c', 32);
+  assert.equal(p.grow('d', 16), true);
+  assert.equal(new Set([...p.table('a'), ...p.table('c'), ...p.table('d')]).size, 4, 'two sequences share a block');
+});
 ```
 
 ```ts solution
@@ -109,6 +118,27 @@ function pool(total: number, blockSize: number): Pool {
     },
     release(id) {
       free.push(...(held.get(id) ?? []));
+      held.delete(id);
+    },
+    table: (id) => [...(held.get(id) ?? [])],
+  };
+}
+```
+
+```ts wrong | Counts upwards and wraps round, without looking at what is in use
+function pool(total: number, blockSize: number): Pool {
+  let next = 0;
+  const held = new Map<string, number[]>();
+  return {
+    grow(id, tokens) {
+      const mine = [...(held.get(id) ?? [])];
+      const need = Math.ceil(tokens / blockSize) - mine.length;
+      if (need > total - [...held.values()].flat().length) return false;
+      for (let i = 0; i < need; i++) mine.push(next++ % total);
+      held.set(id, mine);
+      return true;
+    },
+    release(id) {
       held.delete(id);
     },
     table: (id) => [...(held.get(id) ?? [])],

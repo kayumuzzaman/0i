@@ -23,6 +23,9 @@ export interface McpResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
+/** How long a client may reuse a list, and whether a shared cache may serve it to others. */
+const CACHE_HINTS = { ttlMs: 300_000, cacheScope: "public" };
+
 export class KestrelMcpServer {
   private serverInfo = { name: "kestrel-mcp-server", version: "1.0.0" };
 
@@ -92,6 +95,7 @@ export class KestrelMcpServer {
           supportedVersions: [...SUPPORTED_VERSIONS],
           capabilities: { tools: {} },
           _meta: { "io.modelcontextprotocol/serverInfo": this.serverInfo },
+          ...CACHE_HINTS,
         },
       };
     }
@@ -100,7 +104,11 @@ export class KestrelMcpServer {
       return {
         jsonrpc: "2.0",
         id: req.id,
-        result: { resultType: "complete", tools: this.tools },
+        result: {
+          resultType: "complete",
+          tools: this.tools,
+          ...CACHE_HINTS,
+        },
       };
     }
 

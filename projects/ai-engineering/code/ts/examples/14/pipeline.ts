@@ -238,8 +238,8 @@ console.log("Answer");
 console.log("------");
 console.log(result.answer);
 console.log();
-console.log("Citations");
-console.log("---------");
+console.log("Chunks given to the model");
+console.log("-------------------------");
 for (const citation of result.citations) {
   console.log(`${citation.chunkId}\t${citation.text.slice(0, 60)}`);
 }

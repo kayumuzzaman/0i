@@ -143,7 +143,9 @@ def anthropic_request(messages: list[Message], options: ChatOptions) -> Built:
     # Automatic caching: one top-level marker; the API places and moves the breakpoint.
     if "promptCacheKey" in options:
         body["cache_control"] = {"type": "ephemeral"}
-    return Built(body, model, settings["dropped"])
+    # The Messages API keeps no conversation, so it has no field for an earlier response.
+    unsent = ["previousResponseId"] if options.get("previousResponseId") else []
+    return Built(body, model, [*settings["dropped"], *unsent])
 
 
 # endregion anthropic-build
@@ -181,7 +183,7 @@ class AnthropicTranslator:
             if data["index"] in self.tools and delta["type"] == "input_json_delta":
                 self.tools[data["index"]]["arguments"] += delta["partial_json"]
         elif kind == "content_block_stop" and data["index"] in self.tools:
-            # Only a finished block is a usable call; a cut-off one never reaches the caller.
+            # A cut-off call closes its block too: run it only if the stop reason is tool_use.
             tool = self.tools.pop(data["index"])
             return [{"type": "tool_call", "id": tool["id"], "name": tool["name"], "arguments": tool["arguments"] or "{}"}]
         elif kind == "message_delta":
@@ -374,7 +376,10 @@ def compatible_request(messages: list[Message], options: ChatOptions, model: str
         body["temperature"] = settings["temperature"]
     if "topP" in settings:
         body["top_p"] = settings["topP"]
-    return Built(body, model, settings["dropped"])
+    # Neither is sent: Chat Completions takes the whole history each time, and not every
+    # compatible server knows a cache key.
+    unsent = [name for name in ("promptCacheKey", "previousResponseId") if options.get(name)]
+    return Built(body, model, [*settings["dropped"], *unsent])
 
 
 class CompatibleTranslator:
@@ -574,9 +579,14 @@ class LangChainProvider:
         self, messages: list[Message], options: ChatOptions | None = None
     ) -> Iterator[ChatChunk]:
         refuse("langchain", options or {}, schema=False, tools=False)
-        return self._stream(messages)
+        return self._stream(messages, options or {})
 
-    def _stream(self, messages: list[Message]) -> Iterator[ChatChunk]:
+    def _dropped(self, options: ChatOptions) -> list[str]:
+        """The built model has its own settings: none is passed on to it."""
+        ours = options.get("model") in ("default", self.model_id)
+        return [key for key in options if not (key == "model" and ours)]
+
+    def _stream(self, messages: list[Message], options: ChatOptions) -> Iterator[ChatChunk]:
         usage = empty_usage()
         stop = ""
         for chunk in self.model.stream([{"role": m["role"], "content": m["content"]} for m in messages]):
@@ -603,7 +613,7 @@ class LangChainProvider:
                 "providerStopReason": stop or "unreported",
                 "usage": usage,
                 "model": self.model_id,
-                "droppedSettings": [],
+                "droppedSettings": self._dropped(options),
             },
         }
 

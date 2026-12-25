@@ -43,6 +43,10 @@ test('the protocol version travels with the request', () => {
 test('the client capabilities travel with it too', () => {
   assert.deepEqual(msg().params._meta?.['io.modelcontextprotocol/clientCapabilities'], {});
 });
+test('it is still a JSON-RPC 2.0 request', () => {
+  assert.equal(msg().jsonrpc, '2.0');
+  assert.ok(msg().id !== undefined && msg().id !== null, 'without an id it is a notification');
+});
 ```
 
 ```json solution
@@ -125,12 +129,17 @@ test('an unknown tool is a protocol error', () => {
 test('a tool that fails is still a result', () => {
   assert.deepEqual(answer(reader, 'flaky_query', 1), { http: 200, isError: true });
 });
+test('the scope comes from the tool, whatever it is', () => {
+  const r = answer({ scopes: ['tools:admin'], expires: 100 }, 'read_runbook', 1);
+  assert.equal(r.http, 403, 'admin does not include read here');
+  assert.equal(r.challenge, 'Bearer error="insufficient_scope", scope="tools:read"');
+});
 ```
 
 ```ts solution
 function answer(token: Token | null, tool: string, now: number): Reply {
   if (!token || now > token.expires) return { http: 401 };
-  const entry = tools[tool];
+  const entry = Object.hasOwn(tools, tool) ? tools[tool] : undefined;
   if (!entry) return { http: 200, code: -32602 };
   if (!token.scopes.includes(entry.scope)) {
     return { http: 403, challenge: `Bearer error="insufficient_scope", scope="${entry.scope}"` };
@@ -142,7 +151,7 @@ function answer(token: Token | null, tool: string, now: number): Reply {
 ```ts wrong | Reports a failing tool as a protocol error, so the model never sees what went wrong
 function answer(token: Token | null, tool: string, now: number): Reply {
   if (!token || now > token.expires) return { http: 401 };
-  const entry = tools[tool];
+  const entry = Object.hasOwn(tools, tool) ? tools[tool] : undefined;
   if (!entry) return { http: 200, code: -32602 };
   if (!token.scopes.includes(entry.scope)) {
     return { http: 403, challenge: `Bearer error="insufficient_scope", scope="${entry.scope}"` };
@@ -176,6 +185,14 @@ test('next Monday is a new run', () => {
 test('two jobs in the same minute do not collide', () => {
   assert.notEqual(digestKey('digest', mon, mon), digestKey('cleanup', mon, mon));
 });
+test('a retry after midnight is still the same run', () => {
+  assert.equal(digestKey('digest', mon, mon), digestKey('digest', mon, '2026-12-22T00:10:00Z'));
+});
+test('the same week a year later is a new run', () => {
+  for (const later of ['2027-12-20T08:00:00Z', '2027-12-27T08:00:00Z']) {
+    assert.notEqual(digestKey('digest', mon, mon), digestKey('digest', later, later), 'a week number needs its year');
+  }
+});
 ```
 
 ```ts solution
@@ -187,6 +204,12 @@ function digestKey(job: string, scheduledAt: string, now: string): string {
 ```ts wrong | Uses a fixed key, which suppresses every run after the first
 function digestKey(job: string, scheduledAt: string, now: string): string {
   return job;
+}
+```
+
+```ts wrong | Uses the date on which the attempt runs
+function digestKey(job: string, scheduledAt: string, now: string): string {
+  return job + ':' + now.slice(0, 10);
 }
 ```
 

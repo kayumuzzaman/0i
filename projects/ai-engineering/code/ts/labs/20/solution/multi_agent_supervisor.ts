@@ -117,13 +117,9 @@ export class MultiAgentSupervisor {
   private readonly workers = new Map<string, WorkerHandler>();
   private readonly sharedBlackboard = new Map<string, string>();
   private readonly checkpointer = new MemorySaver();
-  private readonly routingProvider: RoutingSeam;
 
-  constructor(routingProvider?: RoutingSeam) {
-    // The default recorded provider emits the steps in order; callers and
-    // tests may inject a different recording to prove routing is data-driven.
-    this.routingProvider = routingProvider ?? recordedRoutingProvider([]);
-  }
+  /** Without a provider, `runWorkflow` records one that follows the steps in order. */
+  constructor(private readonly routingProvider?: RoutingSeam) {}
 
   registerWorker(role: string, handler: WorkerHandler): void {
     this.workers.set(role, handler);
@@ -145,23 +141,25 @@ export class MultiAgentSupervisor {
     return this.checkpointer;
   }
 
-  /** Run a single worker through a real one-node graph with a checkpointer. */
-  routeTask(role: string, prompt: string): string {
+  /** Run a single worker inside a real one-node graph with a checkpointer. */
+  async routeTask(role: string, prompt: string): Promise<string> {
     const worker = this.workers.get(role);
     if (!worker) throw new Error(`Worker with role "${role}" not registered`);
     const graph = new StateGraph(supervisorState)
       .addNode("worker", () => ({
         order: [role],
+        results: { [role]: worker(prompt, this.getAllContext()) },
       }))
       .addEdge(START, "worker")
       .addEdge("worker", END)
       .compile({ checkpointer: this.checkpointer });
     const threadId = `route-${role}-${prompt.length}`;
-    graph.invoke(
+    // Await the graph: the checkpoint exists, and a failing worker rejects here.
+    const final = await graph.invoke(
       { steps: [], results: {}, order: [], stepIndex: 0, route: role },
       { configurable: { thread_id: threadId } },
     );
-    return worker(prompt, this.getAllContext());
+    return final.results[role];
   }
 
   /** Run a multi-step workflow as a real StateGraph with conditional routing. */
@@ -169,10 +167,11 @@ export class MultiAgentSupervisor {
     steps: WorkflowStep[],
     options: { threadId?: string; routingProvider?: RoutingSeam } = {},
   ): Promise<WorkflowResult> {
-    // Default recording follows the supplied steps; a caller can inject a
-    // different recording to prove the graph routes on provider data.
+    // The provider of this run, else that of the supervisor, else a recording that
+    // follows the steps. Another recording proves that the graph routes on its data.
     const provider =
       options.routingProvider ??
+      this.routingProvider ??
       recordedRoutingProvider(
         steps.map((step, index) => [
           {

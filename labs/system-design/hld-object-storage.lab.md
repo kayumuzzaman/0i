@@ -21,7 +21,7 @@ why: The wider code saves 500 disks and survives one more lost piece, and every 
 ## code | place | Place a stripe across racks
 see: placement
 
-Write `place(racks, pieces)`. `racks` is a list of racks, each a list of healthy disk names. Return `pieces` **different** disks such that the racks are used as evenly as possible: no rack holds two pieces while another rack with a free disk holds none, and so on for three and two. If there are fewer disks than pieces, throw.
+Write `place(racks, pieces)`. `racks` is a list of racks, each a list of healthy disk names. Return `pieces` **different** disks such that the racks are used as evenly as possible: no rack holds two pieces while another rack with a free disk holds none, and so on for three and two. If there are fewer disks than pieces, throw. Leave `racks` as you found it: it is the cluster map, and the next stripe needs it too.
 
 ```ts starter
 function place(racks: string[][], pieces: number): string[] {
@@ -45,7 +45,7 @@ test('with twelve racks, nine pieces go to nine racks', () => {
 test('with four racks left, no rack holds more than three of nine', () => {
   const chosen = place(cluster(4, 10), 9);
   assert.equal(new Set(chosen).size, 9);
-  assert.equal(Math.max(...perRack(chosen)), 3);
+  assert.deepEqual(perRack(chosen).sort(), [2, 2, 2, 3], 'nine over four racks is 3, 2, 2, 2: no rack stays empty while another holds three');
 });
 test('a rack with few disks does not stop the others being used', () => {
   const chosen = place([['r0d0'], ...cluster(4, 10).slice(1)], 9);
@@ -54,6 +54,11 @@ test('a rack with few disks does not stop the others being used', () => {
 });
 test('too few disks is an error, not a short stripe', () => {
   assert.throws(() => place(cluster(2, 3), 9));
+});
+test('the cluster map is still whole for the next stripe', () => {
+  const map = cluster(4, 3);
+  place(map, 9);
+  assert.equal(place(map, 9).length, 9, 'the first stripe used up disks in the map itself');
 });
 ```
 
@@ -79,6 +84,17 @@ function place(racks: string[][], pieces: number): string[] {
     if (disk) chosen.push(disk);
   }
   return chosen;
+}
+```
+
+```ts wrong | Fills each rack to its share and leaves the last rack empty
+function place(racks: string[][], pieces: number): string[] {
+  const all = racks.flat();
+  if (all.length < pieces) throw new Error('not enough disks');
+  const share = Math.ceil(pieces / racks.length);
+  const chosen = racks.flatMap((rack) => rack.slice(0, share));
+  for (const disk of all) if (chosen.length < pieces && !chosen.includes(disk)) chosen.push(disk);
+  return chosen.slice(0, pieces);
 }
 ```
 
@@ -125,6 +141,9 @@ test('a put that has not committed yet keeps its pieces', () => {
 });
 test('every committed version keeps its pieces, old ones too', () => {
   assert.deepEqual(collect(pieces, committed, 10_000, 3600), ['crashed-put']);
+});
+test('a piece is kept until it is older than the grace period', () => {
+  assert.deepEqual(collect([{ id: 'exactly', writtenAt: 6_400 }, { id: 'one-more', writtenAt: 6_399 }], [], 10_000, 3600), ['one-more'], 'more than grace seconds ago, not exactly grace');
 });
 ```
 
@@ -173,12 +192,15 @@ const make = (): Bucket => new Map([
   ['cats/gone-before.jpg', [data(3), marker(10)]],
   ['cats/both.jpg', [data(4), marker(10), marker(53)]],
   ['cats/reuploaded.jpg', [data(5), marker(54), data(60)]],
+  ['cats/first.jpg', [data(7), marker(40)]],
   ['dogs/rex.jpg', [data(6), marker(55)]],
+  ['old/cats/rex.jpg', [data(8), marker(56)]],
 ]);
 const run = () => { const b = make(); const keys = undelete(b, 'cats/', 40); return { b, keys }; };
 
 test('a deleted key comes back', () => {
   assert.deepEqual(run().b.get('cats/tom.jpg'), [data(1)]);
+  assert.deepEqual(run().b.get('cats/first.jpg'), [data(7)], 'the first delete happened at exactly since');
 });
 test('a key the script deleted twice comes back too', () => {
   assert.deepEqual(run().b.get('cats/twice.jpg'), [data(2)]);
@@ -192,7 +214,8 @@ test('a newer upload and other prefixes are left alone', () => {
   const { b, keys } = run();
   assert.equal(b.get('cats/reuploaded.jpg')!.length, 3);
   assert.equal(b.get('dogs/rex.jpg')!.length, 2);
-  assert.deepEqual(keys, ['cats/both.jpg', 'cats/tom.jpg', 'cats/twice.jpg']);
+  assert.equal(b.get('old/cats/rex.jpg')!.length, 2, 'this key contains cats/ and does not start with it');
+  assert.deepEqual(keys, ['cats/both.jpg', 'cats/first.jpg', 'cats/tom.jpg', 'cats/twice.jpg']);
 });
 ```
 

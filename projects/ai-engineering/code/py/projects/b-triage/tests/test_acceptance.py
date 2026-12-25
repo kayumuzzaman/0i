@@ -156,6 +156,8 @@ def test_structured_output_is_parsed_into_separate_fields_a_bad_answer_is_refuse
         '{"category":"bug","priority":"P9","route":"support","confidence":0.5}',
         '{"category":"bug","priority":"P2","route":"nobody","confidence":0.5}',
         '{"category":"bug","priority":"P2","route":"support","confidence":"high"}',
+        '{"category":"bug","priority":"P2","route":"support","confidence":NaN}',
+        '{"category":"bug","priority":"P2","route":"support","confidence":1e999}',
         '["bug","P2","support"]',
     ):
         with pytest.raises(TriageError):

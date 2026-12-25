@@ -250,6 +250,14 @@ function markLines(html) {
 // "@ text" names the chip that travels along the arrow when its label is long. "## a: b; c: d" is the state shown after the step.
 // Each scene becomes its own drawing in the same frame; the player swaps between them.
 const SEQ = { W: 760, top: 46, row: 32, char: 6.4 };
+// Width of a header name in the bold 14px label font, by kind of letter (a little too wide rather than too narrow).
+const seqNameW = (s) => [...s].reduce((w, c) => w + (/[iljtfrI.,'’()\-/ ]/.test(c) ? 5 : /[mwMW]/.test(c) ? 11.5 : /[A-Z]/.test(c) ? 9.3 : 8), 0);
+// A name too wide for its box goes on two lines: broken at its last space, or before the last dot of a host name.
+function seqName(s, boxW) {
+  if (seqNameW(s) + 6 <= boxW) return [s];
+  const i = s.includes(' ') ? s.lastIndexOf(' ') : s.lastIndexOf('.');
+  return i > 0 ? [s.slice(0, i), s.slice(i).trim()] : [s];
+}
 function seqWrap(text, cap) {
   const words = text.split(' '); const lines = []; let cur = '';
   for (const w of words) { if (cur && (cur + ' ' + w).length > cap) { lines.push(cur); cur = w; } else cur = cur ? cur + ' ' + w : w; }
@@ -299,12 +307,15 @@ function renderSeq(attrStr, spec, doc) {
   const xs = n === 1 ? [SEQ.W / 2] : actors.map((_, i) => 80 + i * (SEQ.W - 160) / (n - 1));
   const X = Object.fromEntries(actors.map((x, i) => [x, xs[i]]));
   const r1 = (v) => Number(v.toFixed(1));
+  const boxW = Math.min(150, (SEQ.W - 160) / Math.max(1, n - 1) - 12);
+  const names = actors.map((x) => seqName(x, boxW));
+  const extra = names.some((l) => l.length > 1) ? 15 : 0;   // two-line names make every header box taller
   let maxY = 0;
   const groups = []; const lists = [];
   scenes.forEach((sc, si) => {
     const mine = steps.filter((s) => !s.paths || !sc.id || s.paths.has(sc.id));
     if (!mine.length) throw new Error(`${doc.slug}: scene "${sc.id}" in ${a.id} has no steps`);
-    let y = SEQ.top + 8;
+    let y = SEQ.top + extra + 8;
     const parts = [];
     const items = [];
     let k = 0;
@@ -361,8 +372,11 @@ function renderSeq(attrStr, spec, doc) {
     lists.push(`<ol class="steps"${sc.id ? ` data-scene="${sc.id}" data-label="${escAttr(sc.label)}"` : ''}>\n${items.join('\n')}\n</ol>`);
   });
   const H = maxY + 18;
-  const head = actors.map((x) => `<rect class="n${stores.has(x) ? ' store' : ''}" x="${r1(X[x] - Math.min(150, (SEQ.W - 160) / Math.max(1, n - 1) - 12) / 2)}" y="4" width="${r1(Math.min(150, (SEQ.W - 160) / Math.max(1, n - 1) - 12))}" height="28" rx="6"/><text class="tb mid" x="${r1(X[x])}" y="23">${esc(x)}</text><line class="axis" x1="${r1(X[x])}" y1="32" x2="${r1(X[x])}" y2="${H - 6}"/>`).join('\n');
-  const bnd = bounds.map((b) => { const i = actors.indexOf(b); if (i < 0 || i === n - 1) throw new Error(`${doc.slug}: bad boundary in ${a.id}`); const bx = r1((xs[i] + xs[i + 1]) / 2); return `<line class="grp bnd" x1="${bx}" y1="36" x2="${bx}" y2="${H}"/><text class="ts bnd-t" x="${bx + 5}" y="${H - 4}">trust boundary</text>`; }).join('\n');
+  const head = actors.map((x, i) => {
+    const at = r1(X[x]); const lines = names[i]; const y0 = 23 + (extra ? (lines.length > 1 ? -1 : 7) : 0);
+    return `<rect class="n${stores.has(x) ? ' store' : ''}" x="${r1(X[x] - boxW / 2)}" y="4" width="${r1(boxW)}" height="${28 + extra}" rx="6"/>${lines.map((ln, j) => `<text class="tb mid" x="${at}" y="${y0 + j * 15}">${esc(ln)}</text>`).join('')}<line class="axis" x1="${at}" y1="${32 + extra}" x2="${at}" y2="${H - 6}"/>`;
+  }).join('\n');
+  const bnd = bounds.map((b) => { const i = actors.indexOf(b); if (i < 0 || i === n - 1) throw new Error(`${doc.slug}: bad boundary in ${a.id}`); const bx = r1((xs[i] + xs[i + 1]) / 2); return `<line class="grp bnd" x1="${bx}" y1="${36 + extra}" x2="${bx}" y2="${H}"/><text class="ts bnd-t" x="${bx + 5}" y="${H - 4}">trust boundary</text>`; }).join('\n');
   const tid = `${a.id}-t`, did = `${a.id}-d`;
   const descText = `A sequence between ${actors.join(', ')}. ` + steps.filter((s, i, all) => all.findIndex((t) => t.label === s.label && t.from === s.from) === i).map((s) => (s.kind === 'msg' ? `${s.from} to ${s.to}: ${s.label}.` : `${s.from}: ${s.label}.`)).join(' ');
   return `<figure class="fig wide${scenes.length > 1 ? ' swap' : ''}" id="${a.id}">

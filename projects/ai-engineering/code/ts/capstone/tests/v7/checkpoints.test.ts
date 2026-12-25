@@ -5,7 +5,10 @@ import type { LoreService, ScopedCache } from "../../v7/index.ts";
 import {
   authHeader,
   capabilities,
+  NOW,
   prepare,
+  response,
+  sessionFor,
   TENANT,
   USER,
 } from "../_harness.ts";
@@ -16,7 +19,7 @@ const tenant = (zeroRetention: boolean) => ({
   tenantId: TENANT,
   monthlyTokenQuota: 1000,
   tokenRatePer1kUsd: 0.002,
-  allowedProviders: ["ollama_local"],
+  allowedProviders: ["ollama_local", "openai", "cloud_in_our_rack"],
   requireLocalInference: true,
   zeroRetention,
 });
@@ -32,6 +35,11 @@ async function setup(zeroRetention = true) {
     body: JSON.stringify(tenant(zeroRetention)),
   });
   expect(configure.status).toBe(201);
+  // A hosted provider that keeps prompts, whatever its name suggests.
+  v7.opsOf(prepared.service).providers.set("openai", {
+    local: false,
+    retainsData: true,
+  });
   return prepared;
 }
 
@@ -69,14 +77,7 @@ describe("Capstone v7 = v6 + operating the cumulative service", () => {
       allowed: boolean;
     };
     expect(over.allowed).toBe(false);
-
-    const route = (await (
-      await post("/ops/route", {
-        provider: "ollama_local",
-        retained: true,
-      })
-    ).json()) as { routeApproved: boolean };
-    expect(route.routeApproved).toBe(false);
+    expect((await post("/ops/usage", { tokens: -600 })).status).toBe(400);
 
     await post("/ops/canary", {
       primaryModel: "primary",
@@ -122,18 +123,14 @@ describe("Capstone v7 = v6 + operating the cumulative service", () => {
       app.request(`/ops/retention-receipt?${query}`, {
         headers: authHeader(token),
       });
-    const blocked = (await (
-      await get("provider=ollama_local&retained=true")
-    ).json()) as {
+    const blocked = (await (await get("provider=openai")).json()) as {
       routeApproved: boolean;
       verifiedZeroCopies: boolean;
     };
     expect(blocked.routeApproved).toBe(false);
     expect(blocked.verifiedZeroCopies).toBe(false);
 
-    const clean = (await (
-      await get("provider=ollama_local&retained=false")
-    ).json()) as {
+    const clean = (await (await get("provider=ollama_local")).json()) as {
       routeApproved: boolean;
       verifiedZeroCopies: boolean;
       userCopies: number;
@@ -142,16 +139,131 @@ describe("Capstone v7 = v6 + operating the cumulative service", () => {
     expect(clean.userCopies).toBe(0);
 
     // Mutation: a surviving gateway-cache copy invalidates the receipt.
-    v6Cache(service).set("gw:survivor", "raw prompt", USER);
-    const dirty = (await (
-      await get("provider=ollama_local&retained=false")
-    ).json()) as {
+    const owner = v7.ownerKey(TENANT, USER);
+    v6Cache(service).set("gw:survivor", "raw prompt", owner);
+    const dirty = (await (await get("provider=ollama_local")).json()) as {
       verifiedZeroCopies: boolean;
       userCopies: number;
     };
     expect(dirty.userCopies).toBeGreaterThan(0);
     expect(dirty.verifiedZeroCopies).toBe(false);
-    v6Cache(service).deleteUser(USER);
+    v6Cache(service).deleteOwner(owner);
+  });
+
+  it("judges a provider by its stored facts, not by its name", async () => {
+    const { service } = await setup();
+    const ops = v7.opsOf(service);
+    ops.providers.set("cloud_in_our_rack", { local: true, retainsData: false });
+    const approved = (provider: string) =>
+      ops.validateRouting(TENANT, provider).routeApproved;
+    expect(approved("ollama_local")).toBe(true);
+    expect(approved("cloud_in_our_rack")).toBe(true);
+    expect(approved("openai")).toBe(false);
+    ops.configureTenant({
+      ...tenant(false),
+      allowedProviders: ["not_registered"],
+    });
+    expect(approved("not_registered")).toBe(false);
+  });
+
+  /** A tenant's service with a provider that notes the models it is asked for. */
+  async function operated(
+    config: Partial<ReturnType<typeof tenant>>,
+    reply: (model: string) => V7Module.ProviderResponse = (model) =>
+      response(["ok"], { model, usage: { inputTokens: 60, outputTokens: 40 } }),
+  ) {
+    const models: string[] = [];
+    const service = v7.createService({
+      clock: () => NOW,
+      provider: {
+        complete: async ({ model }) => {
+          models.push(model);
+          return reply(model);
+        },
+      },
+    });
+    const ops = v7.opsOf(service) as V7Module.LoreOperatingCore;
+    ops.configureTenant({ ...tenant(true), ...config });
+    const app = v7.createApp({ service });
+    const post = async (
+      path: string,
+      prompt: string,
+      user: Parameters<typeof sessionFor>[1] = {},
+    ) => {
+      const res = await app.request(path, {
+        method: "POST",
+        headers: {
+          ...authHeader(sessionFor({ service }, user)),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ prompt }),
+      });
+      await res.text();
+      return res.status;
+    };
+    return { ops, models, post };
+  }
+
+  it("refuses a chat or an agent turn before the provider is called", async () => {
+    const quota = await operated({ monthlyTokenQuota: 150 });
+    expect(await quota.post("/chat", "first question")).toBe(200);
+    // The real count replaced the estimate: 60 + 40 of 150 tokens are used.
+    expect(quota.ops.tenantTokens.get(TENANT)).toBe(100);
+    const long = "x".repeat(4 * 51);
+    expect(await quota.post("/chat", long)).toBe(429);
+    expect(await quota.post("/agent/turn", long)).toBe(429);
+    expect(quota.ops.tenantTokens.get(TENANT)).toBe(100);
+    expect(quota.models).toHaveLength(1);
+
+    const policy = await operated({ allowedProviders: ["openai"] });
+    expect(await policy.post("/chat", "question")).toBe(403);
+    expect(await policy.post("/agent/turn", "question")).toBe(403);
+    const stranger = { tenantId: "not_configured" };
+    expect(await policy.post("/chat", "question", stranger)).toBe(403);
+    expect(policy.models).toEqual([]);
+  });
+
+  it("gives the tokens back when the provider fails", async () => {
+    const { ops, post } = await operated({}, () => {
+      throw new Error("provider down");
+    });
+    expect(await post("/chat", "question")).toBe(502);
+    expect(ops.tenantTokens.get(TENANT)).toBe(0);
+  });
+
+  it("sends a share of the users to the canary until its breaker trips", async () => {
+    let broken = false;
+    const { ops, models, post } = await operated(
+      { monthlyTokenQuota: 1_000_000 },
+      (model) => {
+        if (broken && model === "lore-canary") throw new Error("canary down");
+        return response(["ok"], { model });
+      },
+    );
+    ops.configureCanary({
+      primaryModel: "lore-local",
+      canaryModel: "lore-canary",
+      canaryWeightPercent: 25,
+      maxConsecutiveErrors: 2,
+    });
+    const users = Array.from({ length: 200 }, (_, i) => ({ userId: `u${i}` }));
+    // Each user asks something else, or the cache of v6 would answer.
+    for (const user of users) await post("/chat", `for ${user.userId}`, user);
+    const share = models.filter((m) => m === "lore-canary").length;
+    expect(share).toBeGreaterThan(30);
+    expect(share).toBeLessThan(70);
+
+    // The same user stays on the same model.
+    const first = users[models.indexOf("lore-canary")];
+    await post("/chat", "another question", first);
+    expect(models.at(-1)).toBe("lore-canary");
+
+    broken = true;
+    expect(await post("/chat", "third question", first)).toBe(502);
+    expect(await post("/chat", "fourth question", first)).toBe(502);
+    expect(ops.isCircuitBreakerTripped).toBe(true);
+    expect(await post("/chat", "fifth question", first)).toBe(200);
+    expect(models.at(-1)).toBe("lore-local");
   });
 
   it("closes the feedback loop pseudonymously and honours flags/shadow mode", async () => {

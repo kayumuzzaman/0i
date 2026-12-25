@@ -37,13 +37,21 @@ ORDER BY customer_id, at, id;
 
 ```sql variant
 INSERT INTO wallet VALUES (9, 2, '2026-10-21 18:00+06', 100), (8, 2, '2026-10-21 18:00+06', -300), (7, 3, '2026-10-19 08:00+06', 700),
-  (10, 3, '2026-10-19 09:00+06', 500), (11, 3, '2026-10-19 09:00+06', -200);
+  (10, 3, '2026-10-19 09:00+06', 500), (11, 3, '2026-10-19 09:00+06', -200),
+  (12, 3, '2026-10-18 20:00+06', 150); -- a line typed in a day late: the highest id, the earliest time
 ```
 
 ```sql wrong | Adds ROWS and no tie-breaker, so two lines booked together may be added in either order
 SELECT id, customer_id, amount,
        sum(amount) OVER (PARTITION BY customer_id ORDER BY at
                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS balance
+FROM wallet
+ORDER BY customer_id, at, id;
+```
+
+```sql wrong | Adds the lines in id order, but a line typed in late has a high id and an early time
+SELECT id, customer_id, amount,
+       sum(amount) OVER (PARTITION BY customer_id ORDER BY id) AS balance
 FROM wallet
 ORDER BY customer_id, at, id;
 ```
@@ -133,6 +141,12 @@ test('without ORDER BY, every row gets the total of its partition', () => {
 test('ranks start again in each partition', () => {
   assert.deepEqual(named(sold, { partitionBy: 'category', orderBy: [['product', 'ASC']] }, 'row_number'),
     { 'Frying pan': 1, 'Rice cooker': 2, Panjabi: 1, Charger: 1, Dictionary: 1, Speaker: 1 });
+  assert.deepEqual(named(sold, { partitionBy: 'category', orderBy: [['units', 'DESC']] }, 'dense_rank'),
+    { 'Frying pan': 1, 'Rice cooker': 1, Panjabi: 1, Charger: 1, Dictionary: 1, Speaker: 1 }, 'dense_rank starts at 1 again too');
+});
+test('peers are equal in every ORDER BY column, not only in the first', () => {
+  assert.deepEqual(named(sold, { orderBy: [['units', 'DESC'], ['category', 'ASC']] }, 'rank'),
+    { Charger: 1, Dictionary: 2, Panjabi: 3, Speaker: 4, 'Frying pan': 5, 'Rice cooker': 5 });
 });
 test('the input keeps its order', () => {
   over(sold, best, 'rank');
@@ -197,6 +211,27 @@ function over(rows: Row[], spec: Spec, fn: Fn): number[] {
 }
 ```
 
+```ts wrong | Calls two rows peers when only the first ORDER BY column is equal
+function over(rows: Row[], spec: Spec, fn: Fn): number[] {
+  const out: number[] = rows.map(() => 0);
+  const parts = new Map<string | number, number[]>();
+  rows.forEach((r, i) => { const k = spec.partitionBy ? r[spec.partitionBy] : ''; parts.set(k, [...(parts.get(k) ?? []), i]); });
+  const first = spec.orderBy?.[0]?.[0];
+  const peers = (a: number, b: number) => first === undefined || rows[a][first] === rows[b][first];
+  for (const part of parts.values()) {
+    part.sort((a, b) => compareBy(rows[a], rows[b], spec.orderBy));
+    let rank = 0; let dense = 0; let total = 0;
+    part.forEach((at, i) => {
+      if (i === 0 || !peers(part[i - 1], at)) { rank = i + 1; dense += 1; }
+      if (typeof fn === 'object') { total += Number(rows[at][fn.sum]); out[at] = total; }
+      else out[at] = fn === 'row_number' ? i + 1 : fn === 'rank' ? rank : dense;
+    });
+    if (typeof fn === 'object' && fn.frame === 'RANGE') for (let i = part.length - 2; i >= 0; i -= 1) if (peers(part[i], part[i + 1])) out[part[i]] = out[part[i + 1]];
+  }
+  return out;
+}
+```
+
 hint: Work with positions. Sort the list `[0, 1, 2, …]` of each partition, and write to `out[position]`.
 hint: `rank` changes only when a row is not a peer of the row before it, and it then jumps to the row's own number. `dense_rank` goes up by one at the same moment.
 hint: For `'RANGE'`, compute the `ROWS` totals first. Then walk backwards and copy each total to the peer in front of it.
@@ -244,7 +279,7 @@ ORDER BY c.name, n.place;
 ```
 
 ```sql variant
-INSERT INTO products (id, sku, name, category_id, price, stock, active) VALUES (17, 'LAB-04', 'Lab anchor', 9, 500, 5, true), (18, 'LAB-02', 'Lab torch', 9, 700, 5, true), (19, 'LAB-03', 'Lab wok', 5, 5000, 5, true);
+INSERT INTO products (id, sku, name, category_id, price, stock, active) VALUES (17, 'LAB-04', 'Lab torch', 9, 500, 5, true), (18, 'LAB-02', 'Lab anchor', 9, 700, 5, true), (19, 'LAB-03', 'Lab wok', 5, 5000, 5, true);
 INSERT INTO orders (id, customer_id, status, placed_at, ship_city) VALUES (2001, 11, 'placed', '2026-10-28 10:00+06', 'Dhaka');
 INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (2001, 17, 2, 700), (2001, 18, 2, 700), (2001, 19, 3, 5000);
 INSERT INTO products (id, sku, name, category_id, price, stock, active) VALUES (20, 'LAB-01', 'Lab candle', 9, 100, 5, true);

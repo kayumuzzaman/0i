@@ -44,7 +44,7 @@ class AgentSecurityPipeline:
     """Multi-layer security defense pipeline for autonomous agents."""
 
     def spotlight(self, raw_input: str) -> str:
-        # TODO: Enclose input in XML tags and escape boundary tokens
+        # TODO: Enclose input in <untrusted_content> tags and escape every < and > in it
         return raw_input
 
     def quarantined_extract(self, fenced_input: str) -> TicketPayload:

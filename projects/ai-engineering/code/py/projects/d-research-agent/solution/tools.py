@@ -15,7 +15,13 @@ from typing import Any
 from contracts import SearchResult
 
 from shared.agents import ToolDefinition, ToolRegistry
-from shared.retrieval import build_corpus_index, embed, search_index
+from shared.retrieval import (
+    RetrievalUser,
+    access_predicate,
+    build_corpus_index,
+    embed,
+    search_index,
+)
 
 DOCUMENTS_JSONL = (
     Path(__file__).resolve().parents[4]
@@ -78,12 +84,32 @@ STOP_WORDS = {
 }
 
 
-def create_corpus_search_tool() -> ToolDefinition:
+def _readable_documents(reader: RetrievalUser) -> list[dict[str, Any]]:
+    """The documents this reader may read, by Project C's rule: retrievable, same tenant
+    and at least one shared access group. Filter before the scoring, so that a denied
+    document is never scored, listed or fetched."""
+    may_read = access_predicate(reader)
+    return [
+        doc
+        for doc in load_full_documents()
+        if doc["default_retrievable"]
+        and may_read(
+            {
+                "id": doc["id"],
+                "vector": [],
+                "tenantId": doc["tenant_id"],
+                "accessGroups": doc["access_groups"],
+            }
+        )
+    ]
+
+
+def create_corpus_search_tool(reader: RetrievalUser) -> ToolDefinition:
     """Searches the cached Kestrel corpus using semantic retrieval from shared.retrieval
 
-    and keyword relevance across the full documents corpus.
+    and keyword relevance across the documents that the reader may read.
     """
-    docs = load_full_documents()
+    docs = _readable_documents(reader)
     index = build_corpus_index()
 
     def execute_corpus_search(
@@ -96,7 +122,7 @@ def create_corpus_search_tool() -> ToolDefinition:
 
         # 1. Vector similarity search via shared.retrieval
         query_vec = embed(query)
-        vector_hits = search_index(index, query_vec, 15)
+        vector_hits = search_index(index, query_vec, 15, access_predicate(reader))
 
         # 2. Keyword relevance scoring across title and full body
         terms = [
@@ -274,9 +300,11 @@ def create_hosted_search_tool() -> ToolDefinition:
     }
 
 
-def create_fetch_document_tool() -> ToolDefinition:
-    """Fetches the full text and metadata for a specific document from the corpus."""
-    docs = load_full_documents()
+def create_fetch_document_tool(reader: RetrievalUser) -> ToolDefinition:
+    """Fetches the full text and metadata for a specific document from the corpus. A
+    document that the reader may not read is "not found", so the answer does not reveal
+    that it exists."""
+    docs = _readable_documents(reader)
 
     def execute_fetch_document(
         docId: str = "", doc_id: str = ""
@@ -316,10 +344,11 @@ def create_fetch_document_tool() -> ToolDefinition:
     }
 
 
-def create_research_tool_registry() -> ToolRegistry:
-    """Creates and registers all research tools in a ToolRegistry from shared.agents."""
+def create_research_tool_registry(reader: RetrievalUser) -> ToolRegistry:
+    """Creates and registers all research tools in a ToolRegistry from shared.agents. The
+    reader comes from the login, never from the model's tool arguments."""
     registry = ToolRegistry()
-    registry.register(create_corpus_search_tool())
+    registry.register(create_corpus_search_tool(reader))
     registry.register(create_hosted_search_tool())
-    registry.register(create_fetch_document_tool())
+    registry.register(create_fetch_document_tool(reader))
     return registry

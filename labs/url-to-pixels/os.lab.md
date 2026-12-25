@@ -62,6 +62,12 @@ test('the second key arrives too', () => {
   m.press(0x22); m.press(0x1c);
   assert.deepEqual(m.keys, [0x22, 0x1c], 'the controller waits for endOfInterrupt before it signals again');
 });
+test('a signal that arrives while the handler runs waits until it is done', () => {
+  const pc = new Pc(onInterrupt); const log: string[] = [];
+  pc.idt[33] = () => { log.push('start'); if (log.length === 1) pc.signal(1); log.push('end'); };
+  pc.signal(1);
+  assert.deepEqual(log, ['start', 'end', 'start', 'end'], 'endOfInterrupt was called before the handler had finished, so the second signal broke into the first');
+});
 test('a vector without a handler is counted, and the next key still works', () => {
   const m = machine();
   m.pc.signal(7);
@@ -95,6 +101,16 @@ function onInterrupt(irq: number, pc: Pc): void {
   if (!handler) { pc.spurious += 1; return; }
   handler();
   pc.endOfInterrupt(vector);
+}
+```
+
+```ts wrong | Lets go of the interrupt first and runs the handler afterwards
+function onInterrupt(irq: number, pc: Pc): void {
+  const vector = 32 + irq;
+  pc.endOfInterrupt(vector);
+  const handler = pc.idt[vector];
+  if (handler) handler();
+  else pc.spurious += 1;
 }
 ```
 
@@ -215,6 +231,7 @@ test('a held Enter keeps sending messages, and the page loads only once', () => 
 test('a slow program gets several repeats in one message', () => {
   assert.equal(readKeyDown(0x47, 0x40220005).repeat, 5);
   assert.equal(readKeyDown(0x47, 0x40220005).scanCode, 0x22);
+  assert.equal(readKeyDown(0x47, 0x4022012c).repeat, 300, 'the count has 16 bits, not 8');
 });
 test('the letter G does not load a page', () => {
   assert.equal(readKeyDown(0x47, 0x00220001).navigate, false);
@@ -295,6 +312,9 @@ test('typing g, o and Enter gives three codes in order', () => {
 test('repeats of a held key are not new presses', () => {
   assert.deepEqual(keyPresses(stream(KEY(28, 1), SYNC, KEY(28, 2), SYNC, KEY(28, 2), SYNC, KEY(28, 0), SYNC)), [28]);
 });
+test('the Caps Lock light going on is not a key', () => {
+  assert.deepEqual(keyPresses(stream(KEY(58, 1), SYNC, record(17, 1, 1), SYNC, KEY(58, 0), SYNC)), [58], 'type 17 is a light on the keyboard; look at the type before you look at the value');
+});
 test('codes above 255 use both bytes', () => {
   assert.deepEqual(keyPresses(stream(KEY(0x161, 1), SYNC)), [0x161], 'the code is a 16-bit number');
 });
@@ -332,6 +352,17 @@ function keyPresses(bytes: Uint8Array): number[] {
   const codes: number[] = [];
   for (let at = 0; at + RECORD <= bytes.length; at += RECORD) {
     if (view.getUint16(at + 16) === 1 && view.getInt32(at + 20) === 1) codes.push(view.getUint16(at + 18));
+  }
+  return codes;
+}
+```
+
+```ts wrong | Never looks at the type, so a light that goes on counts as a key
+function keyPresses(bytes: Uint8Array): number[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const codes: number[] = [];
+  for (let at = 0; at + RECORD <= bytes.length; at += RECORD) {
+    if (view.getInt32(at + 20, true) === 1) codes.push(view.getUint16(at + 18, true));
   }
   return codes;
 }

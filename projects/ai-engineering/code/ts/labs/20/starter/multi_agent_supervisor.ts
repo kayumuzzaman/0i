@@ -55,6 +55,9 @@ export function routeDecisionFrom(_items: readonly ResponsesItem[]): string {
 }
 
 export class MultiAgentSupervisor {
+  // TODO: runWorkflow uses this provider when its options do not name one.
+  constructor(readonly routingProvider?: RoutingSeam) {}
+
   registerWorker(_role: string, _handler: WorkerHandler): void {
     throw new Error("TODO: registerWorker");
   }
@@ -70,8 +73,10 @@ export class MultiAgentSupervisor {
   getCheckpointer(): MemorySaver {
     throw new Error("TODO: getCheckpointer");
   }
-  routeTask(_role: string, _prompt: string): string {
-    throw new Error("TODO: routeTask - invoke a real graph node");
+  async routeTask(_role: string, _prompt: string): Promise<string> {
+    throw new Error(
+      "TODO: routeTask - run the worker inside a real graph node",
+    );
   }
   async runWorkflow(
     _steps: WorkflowStep[],

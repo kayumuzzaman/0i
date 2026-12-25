@@ -10,7 +10,7 @@ see: envelope
 
 The search indexer receives the thin event below, calls the photo service for the details, and stops working whenever that service is down. Replace the event with one that carries its state. Write JSON in the CloudEvents envelope, with the business content in `data`.
 
-These are the facts. Ana (user 42, ana@example.com) changed photo 871 at 09:14:03 UTC on 10 October 2026. The broker received the event 40 seconds later. The caption is now "Sunrise" and the tags are `sea` and `dawn`. It is the seventh version of this photo. The publisher is `/photo-service`.
+These are the facts. Ana (user 42, ana@example.com) changed her own photo 871 at 09:14:03 UTC on 10 October 2026. The broker received the event 40 seconds later. The caption is now "Sunrise" and the tags are `sea` and `dawn`. It is the seventh version of this photo. The publisher is `/photo-service`. In `data`, use the names of the chapter's example: `photoId`, `ownerId`, `caption` and `version`, and add `tags`.
 
 Put a schema version at the end of `type`. Events live for years, so refer to a person by ID only.
 
@@ -205,6 +205,11 @@ test('a withdrawal with no rival is one new event', () => {
   withdraw(s, 'w42', 30);
   assert.deepEqual(s.read('w42'), [{ type: 'Deposited', amount: 100 }, { type: 'Withdrawn', amount: 30 }]);
 });
+test('the whole balance can be withdrawn', () => {
+  const s = wallet();
+  withdraw(s, 'w42', 100);
+  assert.equal(balance(s), 0);
+});
 test('more than the balance is refused, and nothing is stored', () => {
   const s = wallet();
   assert.throws(() => withdraw(s, 'w42', 101), /insufficient funds/);
@@ -265,6 +270,17 @@ function withdraw(store: EventStore, walletId: string, amount: number): void {
 }
 ```
 
+```ts wrong | Refuses to empty the wallet
+function withdraw(store: EventStore, walletId: string, amount: number): void {
+  for (let attempt = 1; ; attempt++) {
+    const history = store.read(walletId);
+    if (amount >= balanceOf(history)) throw new Error('insufficient funds');
+    try { store.append(walletId, history.length, [{ type: 'Withdrawn', amount }]); return; }
+    catch (e) { if (attempt === 5) throw e; }
+  }
+}
+```
+
 hint: Put the read, the balance check and the append inside one loop.
 hint: The event was decided from an old stream. After a conflict it may be wrong, so throw it away and decide again.
 why: The expected version turns "nobody has changed this since I looked" into a condition that the store checks. It only protects the rule if the retry repeats the whole decision. Retrying just the append is a common bug, and it passes every test that has a single user.
@@ -305,6 +321,10 @@ test('flow puts every cause before its effect, whatever the clocks say', () => {
   const ids = flow(log, '4bf9').map((e) => e.id);
   assert.equal(ids[0], 'e1', 'the first event of the flow');
   assert.ok(ids.indexOf('e2') < ids.indexOf('e3') && ids.indexOf('e2') < ids.indexOf('e4'), `order was ${ids.join(', ')}`);
+});
+test('the first event may name a cause that is not in the log, such as the HTTP request', () => {
+  const fromRequest = [ev('h2', 'payment.captured', '99cc', 'h1'), ev('h1', 'order.placed', '99cc', 'request-7')];
+  assert.deepEqual(flow(fromRequest, '99cc').map((e) => e.id), ['h1', 'h2']);
 });
 test('stuck finds the order that was paid an hour ago and not shipped', () => {
   assert.deepEqual(stuck(log, 1000 + HOUR), ['77aa']);
@@ -365,6 +385,18 @@ function flow(events: Event[], correlationId: string): Event[] {
 function stuck(events: Event[], now: number): string[] {
   const shipped = new Set(events.filter((e) => e.type === 'shipment.created').map((e) => e.correlationId));
   return [...new Set(events.filter((e) => e.type === 'payment.captured' && now - e.at >= HOUR && !shipped.has(e.correlationId)).map((e) => e.correlationId))];
+}
+```
+
+```ts wrong | Starts only from events without a cause, so a flow that began with a request comes out empty
+function flow(events: Event[], correlationId: string): Event[] {
+  const mine = [...new Map(events.filter((e) => e.correlationId === correlationId).map((e) => [e.id, e])).values()]; const out: Event[] = [];
+  const add = (id: string | null) => { for (const e of mine) if (e.causationId === id) { out.push(e); add(e.id); } };
+  add(null); return out;
+}
+function stuck(events: Event[], now: number): string[] {
+  const shipped = new Set(events.filter((e) => e.type === 'shipment.created').map((e) => e.causationId));
+  return [...new Set(events.filter((e) => e.type === 'payment.captured' && now - e.at >= HOUR && !shipped.has(e.id)).map((e) => e.correlationId))];
 }
 ```
 

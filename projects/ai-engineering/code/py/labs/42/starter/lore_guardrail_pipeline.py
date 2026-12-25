@@ -31,7 +31,8 @@ class LoreGuardrailPipeline:
         self.allowed_image_hosts = list(allowed_image_hosts)
 
     def scrub_pii(self, _input_text: str) -> PiiScrubResult:
-        # TODO: Scrub emails, API keys, and SSNs
+        # TODO: Scrub emails, SSNs and API keys (sk-..., and GitHub's ghp_... and
+        # github_pat_...) into <REDACTED_EMAIL>, <REDACTED_SSN> and <REDACTED_API_KEY>
         return PiiScrubResult(cleaned_text="", pii_count=0)
 
     def scan_prompt_injection(self, _text: str) -> SecurityScanResult:

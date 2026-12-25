@@ -4,12 +4,28 @@
  * Demonstrates:
  * - Real-time ROI and unit economics projections (human cost vs token + infra cost, payback period).
  * - Interactive design-doc criteria validator.
- * - Live confidence-gated and keyword-triggered human handover simulation.
+ * - Live human handover simulation: a request for a person, or confidence below the gate.
  */
 
 (function () {
   const container = document.getElementById("ai-product-scoping-calculator");
   if (!container) return;
+
+  // The same phrases as code/ts/examples/36/product_scoping.ts: change both together.
+  // A request for a person is a phrase. A bare "agent" also matches "user agent".
+  // "need an operator" is left out: it may be a Kubernetes one.
+  const PERSON = String.raw`(?:(?:a|an|the|your) )?(?:(?:real|live|actual|human) )?(?:human|person|agent|representative|operator|someone|somebody)\b`;
+  const HUMAN_REQUEST = [
+    String.raw`\b(?:talk|speak|chat)(?:ing)? (?:to|with) ${PERSON}`,
+    String.raw`\b(?:transfer|connect|escalate|put) me (?:to|with|through to) ${PERSON}`,
+    String.raw`\bget me (?:a|an) (?:(?:real|live|actual) )?(?:human|person|agent|representative|operator)\b`,
+    String.raw`\b(?:want|need) (?:a |an )?(?:(?:real|live|actual) )?(?:human|person|representative)\b`,
+    String.raw`\b(?:real|live|actual) (?:person|human)\b|\b(?:human|live) agent\b`,
+    String.raw`^\W*(?:human|agent|representative|operator)(?:,? please)?\W*$`,
+  ].map((pattern) => new RegExp(pattern, "i"));
+
+  const dollars = (amount) =>
+    `${amount < 0 ? "-" : ""}$${Math.abs(amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
   container.innerHTML = `
     <div class="playground-card" style="border: 1px solid var(--color-border); border-radius: 8px; padding: 1rem; background: var(--color-surface); margin: 1.5rem 0; box-sizing: border-box; max-width: 100%;">
@@ -23,7 +39,7 @@
           <label for="scoping-queries-input" style="display: block; font-weight: 600; font-size: 0.85rem; margin-bottom: 0.25rem;">
             Monthly Queries: <span id="queries-val" style="font-family: var(--font-mono, monospace);">10,000</span>
           </label>
-          <input type="range" id="scoping-queries-input" min="1000" max="50000" step="1000" value="10000" style="width: 100%;">
+          <input type="range" id="scoping-queries-input" min="100" max="50000" step="100" value="10000" style="width: 100%;">
         </div>
 
         <div>
@@ -114,18 +130,21 @@
     const tokenCost = (queries * avgInTokens * inPricePerM) / 1000000 + (queries * avgOutTokens * outPricePerM) / 1000000;
     const monthlyAiCost = tokenCost + 250; // $250 infra/DB
 
-    const monthlySavings = Math.max(0, monthlyHumanCost - monthlyAiCost);
+    // Negative when the feature costs more than the work it replaces.
+    const monthlySavings = monthlyHumanCost - monthlyAiCost;
     const annualSavings = monthlySavings * 12;
     const implCost = 15000;
     const roiPercentage = implCost > 0 ? (annualSavings / implCost) * 100 : 0;
-    const paybackMonths = monthlySavings > 0 ? implCost / monthlySavings : 0;
+    const paybackMonths = monthlySavings > 0 ? implCost / monthlySavings : Infinity;
+    const payback = Number.isFinite(paybackMonths) ? `${paybackMonths.toFixed(1)} months` : "never";
+    const savingsColour = monthlySavings > 0 ? "var(--fig-store-ink)" : "var(--warn)";
 
     ecoDisplay.innerHTML = `
-      <div><strong>Human Baseline:</strong> $${monthlyHumanCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/mo</div>
-      <div><strong>AI Cost:</strong> $${monthlyAiCost.toFixed(2)}/mo (Tokens: $${tokenCost.toFixed(2)})</div>
-      <div style="color: var(--fig-store-ink); font-weight: 600;"><strong>Net Monthly Savings:</strong> $${monthlySavings.toFixed(2)}/mo</div>
-      <div><strong>ROI:</strong> ${roiPercentage.toFixed(0)}%</div>
-      <div><strong>Payback:</strong> ${paybackMonths.toFixed(1)} months</div>
+      <div><strong>Human Baseline:</strong> ${dollars(monthlyHumanCost)}/mo</div>
+      <div><strong>AI Cost:</strong> ${dollars(monthlyAiCost)}/mo (Tokens: ${dollars(tokenCost)})</div>
+      <div style="color: ${savingsColour}; font-weight: 600;"><strong>Net Monthly Savings:</strong> ${dollars(monthlySavings)}/mo</div>
+      <div><strong>ROI:</strong> ${Math.round(roiPercentage) || 0}%</div>
+      <div><strong>Payback:</strong> ${payback}</div>
     `;
   }
 
@@ -134,7 +153,7 @@
     const simConf = parseFloat(simConfInput.value) || 0;
     const threshold = parseFloat(confSlider.value);
 
-    const isExplicit = /\b(human|agent|operator|representative|person|talk to someone)\b/i.test(message);
+    const isExplicit = HUMAN_REQUEST.some((pattern) => pattern.test(message));
 
     if (isExplicit) {
       handoffDisplay.innerHTML = `

@@ -87,6 +87,7 @@ export interface VoiceAssistantOptions {
   llm?: LlmProvider;
   tts?: TtsProvider;
   tools?: Record<string, (args: Record<string, unknown>) => VoiceToolResult>;
+  /** Without one, make a random secret: a fixed default is a secret that everybody knows. */
   secret?: string;
 }
 
@@ -134,7 +135,7 @@ export class VoiceAssistantService {
   }
 
   handleRealtimeEvent(_event: RealtimeEvent): RealtimeEventResult {
-    // TODO: barge-in and interrupt state machine.
+    // TODO: barge-in and interrupt state machine. An audio_chunk never stops playback.
     throw new Error("not implemented");
   }
 
@@ -158,7 +159,7 @@ export class VoiceAssistantService {
     _token: string,
     _nowSeconds?: number,
   ): TokenValidationResult {
-    // TODO: verify signature and expiry before accepting claims.
+    // TODO: verify signature and expiry before accepting claims. Accept each jti once.
     throw new Error("not implemented");
   }
 }

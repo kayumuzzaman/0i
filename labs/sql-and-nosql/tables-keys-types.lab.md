@@ -124,6 +124,10 @@ test('a comparison with NULL is unknown, even NULL = NULL', () => {
   assert.equal(eq('a', 'a'), true);
   assert.equal(eq('a', 'b'), false);
 });
+test('0 and empty text are values, not NULL', () => {
+  assert.equal(eq(0, 0), true, 'eq(0, 0)');
+  assert.equal(eq('', 'a'), false, `eq('', 'a')`);
+});
 test('NOT unknown is still unknown', () => {
   assert.deepEqual(all.map(not), [false, true, null]);
 });
@@ -178,6 +182,14 @@ function not(x: Truth): Truth { return x === null ? null : !x; }
 function and(x: Truth, y: Truth): Truth { return x === false || y === false ? false : x === null || y === null ? null : true; }
 function or(x: Truth, y: Truth): Truth { return x === true || y === true ? true : x === null || y === null ? null : false; }
 function where<T>(rows: T[], test: (row: T) => Truth): T[] { return rows.filter((row) => test(row) !== false); }
+```
+
+```ts wrong | Tests with !a, so 0 and empty text count as unknown too
+function eq(a: Value, b: Value): Truth { return !a || !b ? null : a === b; }
+function not(x: Truth): Truth { return x === null ? null : !x; }
+function and(x: Truth, y: Truth): Truth { return x === false || y === false ? false : x === null || y === null ? null : true; }
+function or(x: Truth, y: Truth): Truth { return x === true || y === true ? true : x === null || y === null ? null : false; }
+function where<T>(rows: T[], test: (row: T) => Truth): T[] { return rows.filter((row) => test(row) === true); }
 ```
 
 hint: Read `null` as "could be either". Would the answer be the same whichever it turned out to be? Then that is the answer, and otherwise it is unknown.

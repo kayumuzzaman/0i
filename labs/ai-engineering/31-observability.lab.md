@@ -3,7 +3,7 @@ title: Find the stage that broke the answer
 minutes: 35
 goal: Total a trace, blame the earliest failing stage and raise a drift alert from a day of query vectors.
 ---
-A user asked the copilot how to reset their SSO password. The server returned 200 OK in 420 ms and the answer was wrong. All you have is the trace.
+A user asked the copilot how to reset their SSO password. The server returned 200 OK, no alarm fired, and the answer was wrong. All you have is the trace.
 
 The spans are small hand-written objects using the GenAI names from this chapter. No collector or model is involved.
 
@@ -60,6 +60,16 @@ test('tokens are summed across both model calls', () => {
 test('a failed tool is reported even though the request succeeded', () => {
   assert.deepEqual(summarise(trace).failed, ['tool']);
 });
+test('the root is found by its missing parent, wherever it is in the list', () => {
+  const late = [span('audit', 'write_audit_log', 2500), span('root', 'POST /agent/solve', 1840, {}, 'ERROR')];
+  assert.equal(summarise(late).durationMs, 1840, 'spans arrive as they finish, and a background span can outlast the root');
+  assert.deepEqual(summarise(late).failed, ['root'], 'the root can fail too');
+});
+test('every span with usage counts, not only the chat spans', () => {
+  const s = summarise([...trace, span('emb', 'embeddings text-embedding-3-small', 40, { 'gen_ai.usage.input_tokens': 12 })]);
+  assert.equal(s.inputTokens, 1872);
+  assert.equal(s.outputTokens, 420);
+});
 ```
 
 ```ts solution
@@ -79,6 +89,18 @@ function summarise(spans: Span[]) {
   const sum = (key: string) => spans.reduce((total, s) => total + (s.attributes[key] ?? 0), 0);
   return {
     durationMs: spans.reduce((total, s) => total + s.durationMs, 0),
+    inputTokens: sum('gen_ai.usage.input_tokens'),
+    outputTokens: sum('gen_ai.usage.output_tokens'),
+    failed: spans.filter((s) => s.status === 'ERROR').map((s) => s.id),
+  };
+}
+```
+
+```ts wrong | Takes the first span in the list for the root
+function summarise(spans: Span[]) {
+  const sum = (key: string) => spans.reduce((total, s) => total + (s.attributes[key] ?? 0), 0);
+  return {
+    durationMs: spans[0]?.durationMs ?? 0,
     inputTokens: sum('gen_ai.usage.input_tokens'),
     outputTokens: sum('gen_ai.usage.output_tokens'),
     failed: spans.filter((s) => s.status === 'ERROR').map((s) => s.id),
@@ -133,6 +155,9 @@ test('a model error comes before a later tool error', () => {
 test('a guardrail alone is stage 7, and a search that fails is stage 2', () => {
   assert.equal(diagnose([s('retrieval', 'OK', 3), s('chat m'), s('guardrail egress', 'ERROR')]), 7);
   assert.equal(diagnose([s('retrieval', 'ERROR'), s('chat m', 'ERROR')]), 2);
+});
+test('a search that did not record its hits is not an empty search', () => {
+  assert.equal(diagnose([s('retrieval'), s('execute_tool a', 'ERROR')]), 5, 'missing is not 0');
 });
 ```
 
@@ -197,6 +222,10 @@ test('take the centroid first, then one distance', () => {
 });
 test('an empty window raises no alarm', () => {
   assert.equal(drift([1, 0], []), 0);
+});
+test('the length of the baseline does not matter', () => {
+  assert.close(drift([3, 4], [[3, 4], [6, 8]]), 0, 1e-9);
+  assert.close(drift([0, 5], [[1, 0]]), 1, 1e-9);
 });
 ```
 

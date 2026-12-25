@@ -39,6 +39,9 @@ export interface MetricDriftReport {
 export class LoreEvalMonitor {
   private metricHistory = new Map<string, number[]>();
 
+  /** `windowSize`: how many of the latest values of a metric count for drift. */
+  constructor(private readonly windowSize = 50) {}
+
   // Checkpoint 1: Evals
   computeRecallAtK(
     retrievedPerQuery: string[][],
@@ -155,10 +158,9 @@ export class LoreEvalMonitor {
 
   // Checkpoint 3: Metric Drift & Alerting
   recordMetric(name: string, value: number): void {
-    if (!this.metricHistory.has(name)) {
-      this.metricHistory.set(name, []);
-    }
-    this.metricHistory.get(name)?.push(value);
+    // Keep the window only: old good values would hide a new problem.
+    const history = this.metricHistory.get(name) ?? [];
+    this.metricHistory.set(name, [...history, value].slice(-this.windowSize));
   }
 
   checkMetricDrift(
@@ -178,9 +180,10 @@ export class LoreEvalMonitor {
     }
 
     const currentMean = history.reduce((sum, v) => sum + v, 0) / history.length;
+    // Higher is better, so only a fall is drift. The sign stays: a metric that
+    // got better has a negative drift.
     const delta = baselineMean - currentMean;
-    const driftPercentage =
-      baselineMean > 0 ? Math.abs(delta) / baselineMean : 0;
+    const driftPercentage = baselineMean > 0 ? delta / baselineMean : 0;
     const hasDrift = driftPercentage >= thresholdPercent;
 
     let alertMessage: string | undefined;

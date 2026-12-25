@@ -35,6 +35,8 @@ export interface FaithfulnessResult {
 
 export interface TraceSpan {
   traceId: string;
+  /** Whose call this was: `GET /telemetry` shows a tenant only its own spans. */
+  tenantId: string;
   spanId: string;
   parentId?: string;
   name: string;
@@ -74,7 +76,11 @@ export class LoreEvalSuite {
   faithfulness(claims: string[], context: string): FaithfulnessResult {
     if (claims.length === 0) return { score: 1, ungroundedClaims: [] };
     const lower = context.toLowerCase();
+    const numbersInContext: string[] = context.match(/\b\d+\b/g) ?? [];
     const ungrounded = claims.filter((claim) => {
+      // "500 records" is not grounded in a text that says 200, however similar it is.
+      const numbers: string[] = claim.match(/\b\d+\b/g) ?? [];
+      if (!numbers.every((n) => numbersInContext.includes(n))) return true;
       const words = claim
         .toLowerCase()
         .replace(/[^a-z0-9 ]/g, "")
@@ -116,10 +122,18 @@ export class LoreTelemetryCollector {
     return this.spans.filter((s) => s.traceId === traceId);
   }
 
+  forTenant(tenantId: string): TraceSpan[] {
+    return this.spans.filter((s) => s.tenantId === tenantId);
+  }
+
   all(): readonly TraceSpan[] {
     return this.spans;
   }
 
+  /**
+   * `driftPercentage` is the drop below the baseline as a fraction of it. It is negative
+   * when the metric got better, and an improvement is never drift.
+   */
   drift(
     baseline: number,
     recent: number[],
@@ -136,7 +150,7 @@ export class LoreTelemetryCollector {
     }
     const currentMean = recent.reduce((a, b) => a + b, 0) / recent.length;
     const delta = baseline - currentMean;
-    const driftPercentage = baseline !== 0 ? Math.abs(delta) / baseline : 0;
+    const driftPercentage = baseline > 0 ? delta / baseline : 0;
     return {
       hasDrift: driftPercentage >= threshold,
       baseline,
@@ -163,29 +177,40 @@ export function createService(options: ServiceOptions = {}): LoreService {
   // Wrap the inherited provider call: all routes (chat, agent, media, digest) now
   // emit the same GenAI-attributed span shape.
   const complete = service.complete.bind(service);
-  service.complete = async (request) => {
-    const traceId = `tr_${service.state.spanCount ?? 0}`;
-    service.state.spanCount = (service.state.spanCount as number) + 1;
+  let traceCount = 0;
+  service.complete = async (request, caller) => {
+    const traceId = `tr_${traceCount++}`;
     const started = Date.now();
-    const response = await complete(request);
-    telemetry.record({
-      traceId,
-      name: "gen_ai.chat",
-      attributes: {
-        "gen_ai.operation.name": "chat",
+    const record = (outcome: Record<string, unknown>) =>
+      telemetry.record({
+        traceId,
+        tenantId: request.tenantId,
+        name: "gen_ai.chat",
+        attributes: {
+          "gen_ai.operation.name": "chat",
+          "gen_ai.request.model": request.model,
+          "gen_ai.request.purpose": request.purpose,
+          ...outcome,
+        },
+        durationMs: Date.now() - started,
+      });
+    try {
+      const response = await complete(request, caller);
+      record({
         "gen_ai.provider.name": response.provider,
-        "gen_ai.request.model": request.model,
         "gen_ai.response.model": response.model,
         "gen_ai.usage.input_tokens": response.usage.inputTokens,
         "gen_ai.usage.output_tokens": response.usage.outputTokens,
-        "gen_ai.request.purpose": request.purpose,
         "gen_ai.data_retention": response.retained
           ? "retained"
           : "zero-retention",
-      },
-      durationMs: Date.now() - started,
-    });
-    return response;
+      });
+      return response;
+    } catch (error) {
+      // A call that failed is the one you will look for, so it gets a span as well.
+      record({ "error.type": (error as Error).name });
+      throw error;
+    }
   };
   return service;
 }
@@ -231,10 +256,9 @@ export function createApp(
 
       app.get("/telemetry", requireScope(svc, "telemetry:read"), (c) => {
         const traceId = c.req.query("traceId");
+        const own = telemetryOf(svc).forTenant(c.get("session").tenantId);
         return c.json({
-          spans: traceId
-            ? telemetryOf(svc).forTrace(traceId)
-            : telemetryOf(svc).all(),
+          spans: traceId ? own.filter((s) => s.traceId === traceId) : own,
         });
       });
 

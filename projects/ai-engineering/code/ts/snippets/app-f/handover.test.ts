@@ -27,12 +27,16 @@ describe("Appendix F · handover drill", () => {
     });
   });
 
-  it("escalates on two recent low-confidence turns", () => {
-    const history = [turn("maybe", 0.4), turn("not sure", 0.5)];
-    expect(handover(history, turn("thanks", 0.9))).toEqual({
+  it("escalates on two low-confidence turns in a row, the current one included", () => {
+    expect(handover([turn("maybe", 0.4)], turn("not sure", 0.5))).toEqual({
       escalate: true,
       reason: "low_confidence",
     });
+    // A sure answer now ends the row.
+    const history = [turn("maybe", 0.4), turn("not sure", 0.5)];
+    expect(handover(history, turn("thanks", 0.9))).toEqual({ escalate: false });
+    // One low turn is not two.
+    expect(handover([], turn("maybe", 0.4))).toEqual({ escalate: false });
   });
 
   it("stays with the agent otherwise", () => {

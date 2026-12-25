@@ -82,6 +82,12 @@ test('coarsening 5-minute rows gives the same hour as the raw points', () => {
     { start: 3600, min: 1, max: 40, avg: second, count: 360 },
   ], 'two full hours');
 });
+test('points that arrive late or lie below zero are handled like the others', () => {
+  const freezer = [{ at: 700, value: -18 }, { at: 100, value: -20 }, { at: 650, value: -16 }];
+  const rows = rollup(freezer, 300);
+  same(rows, [{ start: 0, min: -20, max: -20, avg: -20, count: 1 }, { start: 600, min: -18, max: -16, avg: -17, count: 2 }], 'a freezer, with one point that came late');
+  same(coarsen([...rows].reverse(), 600), [{ start: 0, min: -20, max: -20, avg: -20, count: 1 }, { start: 600, min: -18, max: -16, avg: -17, count: 2 }], 'the same rows, newest first');
+});
 test('it still does when the host was down for part of the hour', () => {
   // Busy for five minutes, then only one quiet reading in each of two later buckets.
   const gappy = [...flat(0, 300, 90), { at: 1800, value: 10 }, { at: 2400, value: 10 }];
@@ -142,6 +148,32 @@ function coarsen(rows: Row[], width: number): Row[] {
 function rollup(points: Point[], width: number): Row[] {
   const rows = coarsen(points.map((p) => ({ start: p.at, min: p.value, max: p.value, avg: p.value, count: 1 })), width);
   return rows;
+}
+```
+
+```ts wrong | Returns the buckets in the order in which they were first seen
+function rollup(points: Point[], width: number): Row[] {
+  const m = new Map<number, number[]>();
+  for (const p of points) { const s = Math.floor(p.at / width) * width; m.set(s, [...(m.get(s) ?? []), p.value]); }
+  return [...m].map(([start, v]) => ({ start, min: Math.min(...v), max: Math.max(...v), avg: v.reduce((a, b) => a + b, 0) / v.length, count: v.length }));
+}
+function coarsen(rows: Row[], width: number): Row[] {
+  const m = new Map<number, Row[]>();
+  for (const r of rows) { const s = Math.floor(r.start / width) * width; m.set(s, [...(m.get(s) ?? []), r]); }
+  return [...m].map(([start, v]) => ({ start, min: Math.min(...v.map((r) => r.min)), max: Math.max(...v.map((r) => r.max)), avg: v.reduce((a, r) => a + r.avg * r.count, 0) / v.reduce((a, r) => a + r.count, 0), count: v.reduce((a, r) => a + r.count, 0) }));
+}
+```
+
+```ts wrong | Starts the maximum at 0, so a freezer never shows its real one
+function rollup(points: Point[], width: number): Row[] {
+  const m = new Map<number, number[]>();
+  for (const p of points) { const s = Math.floor(p.at / width) * width; m.set(s, [...(m.get(s) ?? []), p.value]); }
+  return [...m].sort((a, b) => a[0] - b[0]).map(([start, v]) => ({ start, min: Math.min(...v), max: v.reduce((a, b) => Math.max(a, b), 0), avg: v.reduce((a, b) => a + b, 0) / v.length, count: v.length }));
+}
+function coarsen(rows: Row[], width: number): Row[] {
+  const m = new Map<number, Row[]>();
+  for (const r of rows) { const s = Math.floor(r.start / width) * width; m.set(s, [...(m.get(s) ?? []), r]); }
+  return [...m].sort((a, b) => a[0] - b[0]).map(([start, v]) => ({ start, min: Math.min(...v.map((r) => r.min)), max: v.reduce((a, r) => Math.max(a, r.max), 0), avg: v.reduce((a, r) => a + r.avg * r.count, 0) / v.reduce((a, r) => a + r.count, 0), count: v.reduce((a, r) => a + r.count, 0) }));
 }
 ```
 
@@ -290,7 +322,7 @@ see: vector
 
 `index.nearest(query, n)` returns the `n` vectors closest to the query over all users, nearest first, and knows nothing about owners. The starter asks for `k` and then filters, so a user who owns 1 document in 100 usually gets nothing.
 
-Write `searchMine(index, query, owner, k)`. It returns the owner's `k` nearest documents, nearest first, or all of them if the owner has fewer than `k`. Ask for more candidates when the first request does not contain enough, and do not fetch the whole index for a user who owns half of it.
+Write `searchMine(index, query, owner, k)`. It returns the owner's `k` nearest documents, nearest first, or all of them if the owner has fewer than `k`. When the first request does not contain enough, ask for several times as many candidates, not for a few more. And do not fetch the whole index for a user who owns half of it.
 
 ```ts setup
 interface Doc { id: number; owner: string; vector: number[] }
@@ -345,6 +377,11 @@ test('a user who owns half the index does not pay for all of it', () => {
   searchMine(index, query, 'big', 10);
   assert.ok(index.fetched <= 500, `fetched ${index.fetched} candidates to find 10 that make up half the index`);
 });
+test('a user who owns little does not cost a hundred requests', () => {
+  const { index, query } = build();
+  searchMine(index, query, 'small', 10);
+  assert.ok(index.fetched <= 15000, `fetched ${index.fetched} candidates in all, from an index of 5,000: grow by a factor, not by a step`);
+});
 ```
 
 ```ts solution
@@ -367,6 +404,12 @@ function searchMine(index: VectorIndex, query: number[], owner: string, k: numbe
 ```ts wrong | Fetches the whole index for every user
 function searchMine(index: VectorIndex, query: number[], owner: string, k: number): Doc[] {
   return index.nearest(query, index.size).filter((d) => d.owner === owner).slice(0, k);
+}
+```
+
+```ts wrong | Asks for ten more each time
+function searchMine(index: VectorIndex, query: number[], owner: string, k: number): Doc[] {
+  for (let n = k; ; n += k) { const mine = index.nearest(query, n).filter((d) => d.owner === owner); if (mine.length >= k || n >= index.size) return mine.slice(0, k); }
 }
 ```
 

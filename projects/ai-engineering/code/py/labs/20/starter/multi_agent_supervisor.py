@@ -47,6 +47,7 @@ def route_decision_from(items: list[ResponsesItem]) -> str:
 
 class MultiAgentSupervisor:
     def __init__(self, routing_provider: RoutingSeam | None = None) -> None:
+        # run_workflow uses this provider when its caller does not name one.
         raise NotImplementedError("TODO: MultiAgentSupervisor.__init__")
 
     def register_worker(self, role: str, handler: Any) -> None:
@@ -65,7 +66,7 @@ class MultiAgentSupervisor:
         raise NotImplementedError("TODO: get_checkpointer")
 
     def route_task(self, role: str, prompt: str) -> str:
-        raise NotImplementedError("TODO: route_task - invoke a real graph node")
+        raise NotImplementedError("TODO: route_task - run the worker inside a real graph node")
 
     def run_workflow(
         self,

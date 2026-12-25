@@ -37,7 +37,7 @@
 <p>Cron on a single server works until something happens that it has no answer for.</p>
 <ul>
   <li><b>The machine is down at the scheduled time.</b> The run is skipped and nothing records that it was.</li>
-  <li><b>The job fails.</b> Cron does not retry and, by default, tells nobody.</li>
+  <li><b>The job fails.</b> Cron does not retry and does not look at the exit code. By default it mails what the job printed to a local mailbox, which on most servers nobody reads.</li>
   <li><b>The job overruns.</b> A job scheduled every five minutes that takes seven starts a second copy on top of the first, and then a third.</li>
   <li><b>There is no history.</b> Did last Tuesday’s run happen? How long did it take? Cron cannot say.</li>
   <li><b>Everyone picks the top of the hour.</b> If a thousand jobs across a company run at <code>0 * * * *</code>, shared databases see a spike at minute zero of every hour. Spread schedules out, and add a random delay of a few seconds or minutes to anything that does not need precision.</li>
@@ -87,7 +87,7 @@
 
 <figure class="fig wide" id="fig-dcron">
 <div class="frame">
-<svg class="dg" viewBox="0 0 720 250" role="img" aria-labelledby="f392t f392d">
+<svg class="dg" viewBox="0 0 720 266" role="img" aria-labelledby="f392t f392d">
 <title id="f392t">A distributed scheduler: a leader inserts a unique run record, a queue carries it, and one worker executes it</title>
 <desc id="f392d">Three scheduler instances exist, one of which is the leader. At 02:00 the leader inserts a row into a job runs table, keyed uniquely by job and due time. The run goes onto a queue, and one of three workers executes it. If the leader dies just before 02:00, a standby takes over and inserts the run a few seconds late. If two leaders both try, the unique key lets only one insert succeed.</desc>
 <rect class="n sig" x="10" y="20" width="130" height="40" rx="6"/>
@@ -132,7 +132,8 @@
 </g>
 <g data-s="4">
 <text class="ts" x="10" y="212">If the leader dies at 01:59:59, a standby takes over and inserts the 02:00 run a few seconds late. If both the old and new</text>
-<text class="ts" x="10" y="228">leader try, the unique key lets only one insert succeed. The job may still execute twice if a worker crashes, so it must be idempotent.</text>
+<text class="ts" x="10" y="228">leader try, the unique key lets only one insert succeed. The job may still execute twice if a worker crashes, so it</text>
+<text class="ts" x="10" y="244">must be idempotent.</text>
 </g>
 </svg>
 </div>
@@ -203,12 +204,12 @@
 </g>
 <g data-s="4">
 <path class="e fault" d="M330 104C330 150 240 150 215 106"/>
-<text class="ts" x="140" y="146">failed, or the lock expired:</text>
-<text class="ts" x="140" y="161">retry later, with backoff</text>
+<text class="ts" x="140" y="158">failed, or the lock expired:</text>
+<text class="ts" x="140" y="173">retry later, with backoff</text>
 </g>
 <g data-s="5">
 <path class="e fault" d="M400 104C400 150 440 172 480 172"/>
-<text class="ts" x="374" y="196">failed too many times</text>
+<text class="ts" x="352" y="196">failed too many times</text>
 </g>
 <g data-s="6">
 <text class="ts" x="598" y="60">Each transition is</text>
@@ -225,7 +226,7 @@
   <li>If the work succeeds, the job is done.</li>
   <li data-msg="failure">If it fails, or the worker dies and the lock expires, the job goes back to pending and is retried later, after a delay that grows each time.</li>
   <li>After too many failures it is marked dead, and waits for a person.</li>
-  <li>Every transition is a single guarded update in the database, which is why two workers can never both claim the same job.</li>
+  <li>Every transition is a single guarded update in the database, which is why two workers cannot claim the same job at the same moment. Only after a lock has expired can a second worker claim it.</li>
 </ol>
 <figcaption>A job’s life. The same shape appears in every job library, whatever the states are called.</figcaption>
 </figure>
@@ -260,8 +261,10 @@ UPDATE jobs
     FOR UPDATE SKIP LOCKED)
 RETURNING id, kind, payload, attempts;
 
--- A sweeper returns jobs whose worker went silent.
-UPDATE jobs SET status = 'pending'
+-- A sweeper returns jobs whose worker went silent: later each time, and not forever.
+UPDATE jobs
+   SET status = CASE WHEN attempts >= 10 THEN 'dead' ELSE 'pending' END,
+       run_at = now() + interval '1 minute' * power(2, attempts)
  WHERE status = 'running' AND locked_until < now();
 </pre>
 <p>The <code>locked_until</code> column is a lease, with the property leases always have (<x-ref to="membership-and-coordination#locks"></x-ref>): a slow worker can still be running when its lease expires and another worker takes the job. The job runs twice. Long jobs should extend their lease as they go, and every job should be idempotent regardless.</p>
@@ -276,10 +279,11 @@ UPDATE jobs SET status = 'pending'
 
 <figure class="fig wide" id="fig-wheel">
 <div class="frame">
-<svg class="dg" viewBox="0 0 720 250" role="img" aria-labelledby="f394t f394d">
+<svg class="dg" viewBox="0 -16 720 266" role="img" aria-labelledby="f394t f394d">
 <title id="f394t">A timing wheel with twelve one-second slots</title>
 <desc id="f394d">Twelve slots numbered 0 to 11 are arranged in a ring, shown unrolled, with a pointer at slot 3 marking now. The pointer moves one slot each second and fires whatever is in the slot. Timer A, due in 2 seconds, is in slot 5. Timer B, due in 9 seconds, is in slot 0, after the wrap-around. Timer C, due in 14 seconds, is also in slot 5 with one lap remaining. Adding a timer is one calculation: the slot is now plus delay, modulo 12.</desc>
-<text class="tb" x="10" y="18">A timing wheel with 12 one-second slots. The pointer moves one slot each second and fires whatever is in it.</text>
+<text class="tb" x="10" y="2">A timing wheel with 12 one-second slots.</text>
+<text class="tb" x="10" y="18">The pointer moves one slot each second and fires whatever is in it.</text>
 <rect class="n" x="40" y="64" width="52" height="32" rx="0"/>
 <text class="ts mid" x="66" y="85">0</text>
 <rect class="n" x="92" y="64" width="52" height="32" rx="0"/>

@@ -10,6 +10,9 @@ export type PermissionMode = "auto" | "ask" | "deny";
 export class PermissionClassifier {
   /**
    * Classify a shell command or SQL query into auto, ask, or deny.
+   *
+   * Look at every word: `cat README.md /etc/passwd` and `git branch -D main` start
+   * like read-only commands and are not.
    */
   classify(_action: string): PermissionMode {
     // TODO: implement classification rules

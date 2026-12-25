@@ -468,11 +468,6 @@ export class DistilAndServeService {
 
     // 2. Decode iteration across all admitted requests
     for (const req of this.runningQueue) {
-      const isFirstToken = req.generatedTokens.length === 0;
-      if (isFirstToken) {
-        req.firstTokenTime = performance.now();
-      }
-
       // Check if current token length requires an additional block
       const totalTokens =
         req.promptTokens.length + req.generatedTokens.length + 1;
@@ -502,6 +497,8 @@ export class DistilAndServeService {
       const seq = [...req.promptTokens, ...req.generatedTokens];
       const nextToken = this.predictNextToken(seq);
       req.generatedTokens.push(nextToken);
+      // Read the clock after the first token exists: TTFT is the wait plus its computation.
+      req.firstTokenTime ??= performance.now();
       req.decodeSteps++;
 
       // Check for completion
@@ -510,10 +507,7 @@ export class DistilAndServeService {
         this.blockManager.freeRequest(req.id);
 
         const completionTime = performance.now();
-        const ttftMs = Math.max(
-          0.1,
-          (req.firstTokenTime ?? completionTime) - req.arrivalTime,
-        );
+        const ttftMs = Math.max(0.1, req.firstTokenTime - req.arrivalTime);
         const totalLatencyMs = Math.max(
           ttftMs,
           completionTime - req.arrivalTime,

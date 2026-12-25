@@ -49,6 +49,12 @@ test('the split is 80/20 and repeatable', () => {
   assert.deepEqual([train.length, val.length], [4, 1]);
   assert.deepEqual(val, [ROWS[8]]);
 });
+test('the first complete copy is kept, and the cut is rounded down', () => {
+  const rows = [row('sso fails', '  '), row('sso fails', 'check the certificate'), row('SSO fails', 'try again'), ...['a', 'b', 'c', 'd', 'e', 'f'].map((u) => row(u))];
+  const { train, val } = curate(rows);
+  assert.equal(train[0]?.assistant, 'check the certificate', 'drop the empty row first, then keep the first of the copies');
+  assert.deepEqual([train.length, val.length], [5, 2], '80% of 7 is 5.6, rounded down');
+});
 ```
 
 ```ts solution
@@ -78,6 +84,20 @@ function curate(rows: Row[]) {
   };
   const cut = Math.floor(rows.length * 0.8);
   return { train: dedupe(rows.slice(0, cut)), val: dedupe(rows.slice(cut)) };
+}
+```
+
+```ts wrong | Marks a question as seen before it looks for an answer, so the good copy is lost
+function curate(rows: Row[]) {
+  const seen = new Set<string>();
+  const clean = rows.filter((r) => {
+    const key = r.user.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return r.assistant.trim() !== '';
+  });
+  const cut = Math.floor(clean.length * 0.8);
+  return { train: clean.slice(0, cut), val: clean.slice(cut) };
 }
 ```
 
@@ -128,6 +148,9 @@ test('the soft term carries the T squared', () => {
 });
 test('both terms are weighted', () => {
   assert.close(loss(STUDENT, TEACHER, 0, 2, 0.5), 1.2449, 5e-4);
+});
+test('the label picks the answer to score', () => {
+  assert.close(loss(STUDENT, TEACHER, 1, 5, 0), 0.4076059, 1e-6);
 });
 ```
 

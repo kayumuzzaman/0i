@@ -42,7 +42,7 @@ const SOURCES: ContextSource[] = [
 
 // #region pack
 // The system section is 31 tokens, so a budget of 60 leaves room for the
-// question (8 tokens) and one source.
+// question (8 tokens) and two sources.
 for (const budget of [100, 60, 45]) {
   const result = packContext(SOURCES, budget);
   console.log(`budget ${budget}: ${result.tokens} tokens used`);

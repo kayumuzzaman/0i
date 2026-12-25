@@ -20,6 +20,8 @@ def test_checkpoint_1_scans_and_redacts_pii() -> None:
     assert "<REDACTED_SSN>" in result.sanitized
     assert "<REDACTED_API_KEY>" in result.sanitized
     assert result.pii_types == ["API_KEY", "SSN", "EMAIL"]
+    for token in ["ghp_" + "a1" * 18, "github_pat_" + "A1" * 11 + "_" + "b2" * 29]:
+        assert pipeline.redact(f"Token {token} leaked.").sanitized == "Token <REDACTED_API_KEY> leaked."
     pipeline.close()
 
 
@@ -40,9 +42,30 @@ def test_checkpoint_2_evaluates_counterfactual_fairness() -> None:
         return "Jane" not in text and "Roberta" not in text
 
     fair = pipeline.audit_fairness(baseline, counterfactual, fair_classifier)
-    assert (fair.ratio, fair.fair) == (1.0, True)
+    assert (fair.ratio, fair.flipped_pairs, fair.fair) == (1.0, 0, True)
     biased = pipeline.audit_fairness(baseline, counterfactual, biased_classifier)
-    assert (biased.ratio, biased.fair) == (0.0, False)
+    assert (biased.ratio, biased.flipped_pairs, biased.fair) == (0.0, 2, False)
+    pipeline.close()
+
+
+def test_checkpoint_2_a_changed_decision_fails_the_audit_even_when_the_ratio_is_fine() -> None:
+    pipeline = lab.ForgetThisUserPipeline()
+
+    # The name alone decides, once for each group: the rates are equal.
+    def by_name(name: str) -> bool:
+        return name in ("John", "Michelle")
+
+    opposite = pipeline.audit_fairness(["John", "Michael"], ["Jane", "Michelle"], by_name)
+    assert (opposite.ratio, opposite.flipped_pairs, opposite.fair) == (1.0, 2, False)
+
+    # One flip in ten pairs: 90% against 100% passes the four-fifths line.
+    def all_but_one(name: str) -> bool:
+        return name != "B7"
+
+    one = pipeline.audit_fairness(
+        [f"A{i}" for i in range(10)], [f"B{i}" for i in range(10)], all_but_one
+    )
+    assert (one.ratio, one.flipped_pairs, one.fair) == (0.9, 1, False)
     pipeline.close()
 
 

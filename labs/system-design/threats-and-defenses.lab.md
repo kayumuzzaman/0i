@@ -196,7 +196,7 @@ type Reply = { status: number; location?: string; body?: string };
 type Net = { resolve(name: string): string[]; get(url: URL, ip: string): Reply };
 
 function isInternal(ip: string): boolean {
-  if (ip.includes(':')) return /^(::1?$|::ffff:|f[cd]|fe[89ab]|ff)/i.test(ip);
+  if (ip.includes(':')) return /^(::|64:ff9b:|2002:|f[cd]|fe[89ab]|ff)/i.test(ip); // the first three can carry an IPv4 address inside
   const [a, b] = ip.split('.').map(Number);
   return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b < 128) ||
     (a === 169 && b === 254) || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168);

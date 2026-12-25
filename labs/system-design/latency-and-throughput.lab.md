@@ -10,7 +10,7 @@ see: percentiles
 
 Each server keeps a histogram: `counts[i]` is the number of requests that took between `i * 25` and `(i + 1) * 25` milliseconds. Write two functions.
 
-`merge(a, b)` returns one histogram for both servers. The two arrays may have different lengths.
+`merge(a, b)` returns one new histogram for both servers and leaves `a` and `b` as they are. The two arrays may have different lengths.
 
 `percentile(counts, p)` returns the upper edge, in milliseconds, of the first band at which at least `p` percent of all requests have been counted. It returns 0 for a histogram without requests.
 
@@ -56,6 +56,9 @@ test('the p99 of a busy fast server and a quiet slow one is not the average of t
 test('merging adds the counts, whichever histogram is longer', () => {
   assert.deepEqual(merge([1, 2], [10, 20, 30]), [11, 22, 30]);
   assert.deepEqual(merge([10, 20, 30], [1, 2]), [11, 22, 30]);
+  const a = [1, 2]; const b = [10, 20, 30];
+  merge(a, b);
+  assert.deepEqual([a, b], [[1, 2], [10, 20, 30]], 'the counts of server A and B must not change');
 });
 test('no requests, no percentile', () => { assert.equal(percentile([], 99), 0); assert.equal(percentile([0, 0], 50), 0); });
 ```
@@ -104,6 +107,17 @@ function percentile(counts: number[], p: number): number {
 }
 ```
 
+```ts wrong | Adds B's counts into A's own histogram
+function merge(a: number[], b: number[]): number[] { b.forEach((n, i) => { a[i] = (a[i] ?? 0) + n; }); return a; }
+function percentile(counts: number[], p: number): number {
+  const total = counts.reduce((x, y) => x + y, 0);
+  if (!total) return 0;
+  let seen = 0;
+  for (let i = 0; i < counts.length; i++) { seen += counts[i]; if (seen / total * 100 >= p) return (i + 1) * BAND; }
+  return counts.length * BAND;
+}
+```
+
 hint: Walk through the bands and add up the counts. Stop at the first band where the sum reaches `p` percent of the total.
 hint: Compare `seen * 100 >= p * total` instead of dividing, and you avoid rounding trouble at the exact limit.
 hint: In `merge`, make the result as long as the longer histogram and count a missing band as 0.
@@ -114,7 +128,7 @@ see: saturation
 
 One worker needs 20 ms per request on average, and requests arrive at random moments. Write `simulate(gaps, work)`. Request `i` arrives `gaps[i]` ms after the one before it (the first one `gaps[0]` ms after time 0) and needs `work[i]` ms. The worker serves them in the order of arrival, one at a time. Return the average response time, which is waiting plus service.
 
-Then write `maxRate(limitMs, serviceMs)`. It uses the chapter's formula to return the highest number of requests **per second** at which the average response time stays at `limitMs`.
+Then write `maxRate(limitMs, serviceMs)`. It uses the chapter's formula to return the highest number of requests **per second** at which the average response time stays at `limitMs`. If one request alone takes longer than the limit, no rate will do: return 0.
 
 ```ts setup
 /** n random values with the given average, spread the way arrivals and service times are in the simple model. */
@@ -233,6 +247,10 @@ function pageTime(calls: number[]): number {
 const script = (...times: number[]) => { const queue = [...times]; return () => queue.shift() ?? 9999; };
 test('a fast answer needs no second request', () => {
   assert.deepEqual(hedged(script(8, 3), 10), { ms: 8, sent: 1 });
+  assert.deepEqual(hedged(script(10, 3), 10), { ms: 10, sent: 1 }, 'an answer at exactly 10 ms is still in time');
+  let started = 0;
+  hedged(() => { started += 1; return 8; }, 10);
+  assert.equal(started, 1, 'requests that were really started');
 });
 test('the second request starts at 10 ms, so its answer comes at 14', () => {
   assert.deepEqual(hedged(script(1000, 4), 10), { ms: 14, sent: 2 });
@@ -283,6 +301,24 @@ function hedged(call: () => number, waitMs: number): { ms: number; sent: number 
   const first = call();
   if (first <= waitMs) return { ms: first, sent: 1 };
   return { ms: waitMs + call(), sent: 2 };
+}
+function pageTime(calls: number[]): number { return Math.max(...calls); }
+```
+
+```ts wrong | Starts the second request in any case and does not report it
+function hedged(call: () => number, waitMs: number): { ms: number; sent: number } {
+  const first = call(), second = call();
+  if (first <= waitMs) return { ms: first, sent: 1 };
+  return { ms: Math.min(first, waitMs + second), sent: 2 };
+}
+function pageTime(calls: number[]): number { return Math.max(...calls); }
+```
+
+```ts wrong | Hedges an answer that arrived exactly in time
+function hedged(call: () => number, waitMs: number): { ms: number; sent: number } {
+  const first = call();
+  if (first < waitMs) return { ms: first, sent: 1 };
+  return { ms: Math.min(first, waitMs + call()), sent: 2 };
 }
 function pageTime(calls: number[]): number { return Math.max(...calls); }
 ```

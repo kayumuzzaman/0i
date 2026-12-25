@@ -60,6 +60,7 @@ class HandoffDecision:
 
 
 # A request for a person is a phrase. A bare "agent" also matches "user agent".
+# "need an operator" is left out: it may be a Kubernetes one.
 _PERSON = (
     r"(?:(?:a|an|the|your) )?(?:(?:real|live|actual|human) )?"
     r"(?:human|person|agent|representative|operator|someone|somebody)\b"
@@ -70,7 +71,7 @@ _HUMAN_REQUEST = re.compile(
             rf"\b(?:talk|speak|chat)(?:ing)? (?:to|with) {_PERSON}",
             rf"\b(?:transfer|connect|escalate|put) me (?:to|with|through to) {_PERSON}",
             r"\bget me (?:a|an) (?:(?:real|live|actual) )?(?:human|person|agent|representative|operator)\b",
-            r"\b(?:want|need) (?:a |an )?(?:(?:real|live|actual) )?(?:human|person|representative|operator)\b",
+            r"\b(?:want|need) (?:a |an )?(?:(?:real|live|actual) )?(?:human|person|representative)\b",
             r"\b(?:real|live|actual) (?:person|human)\b|\b(?:human|live) agent\b",
             r"^\W*(?:human|agent|representative|operator)(?:,? please)?\W*$",
         )
@@ -99,9 +100,10 @@ class ProductHandoffPipeline:
             + (monthly_queries * avg_output_tokens * output_price_per_m) / 1_000_000.0
         )
         monthly_ai_cost = token_cost + fixed_overhead
-        monthly_savings = max(0.0, monthly_human_cost - monthly_ai_cost)
+        # Negative when the feature costs more than the work it replaces.
+        monthly_savings = monthly_human_cost - monthly_ai_cost
         roi_percentage = (monthly_savings * 12.0 / impl_cost * 100.0) if impl_cost > 0 else 0.0
-        payback_months = impl_cost / monthly_savings if monthly_savings > 0 else 0.0
+        payback_months = impl_cost / monthly_savings if monthly_savings > 0 else math.inf
         return RoiBreakdown(
             monthly_human_cost=monthly_human_cost,
             monthly_ai_cost=monthly_ai_cost,

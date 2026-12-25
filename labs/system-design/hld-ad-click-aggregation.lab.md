@@ -60,6 +60,9 @@ test('an old click does not turn the watermark back, and a closed minute is writ
   assert.deepEqual(aggregate([c('a', 5), c('b', 200), c('y', 10), c('z', 12)], 10, 7200).map((w) => w.total), [1, 2, 3]);
   assert.deepEqual(aggregate([c('a', 5), c('b', 200), c('d', 201)], 10, 7200), [{ minute: 0, total: 1 }]);
 });
+test('two minutes that close together are written oldest first', () => {
+  assert.deepEqual(aggregate([c('a', 65), c('b', 5), c('d', 300)], 10, 7200), [{ minute: 0, total: 1 }, { minute: 60, total: 1 }], 'the click of the later minute arrived first');
+});
 ```
 
 ```ts solution
@@ -99,6 +102,30 @@ function aggregate(clicks: Click[], delay: number, lateness: number): Write[] {
     const minute = c.at - (c.at % 60);
     if (watermark >= minute + 60) continue;
     counts.set(minute, (counts.get(minute) ?? 0) + 1);
+    watermark = Math.max(watermark, c.at - delay);
+    for (const [m, total] of counts) {
+      if (!closed.has(m) && watermark >= m + 60) { closed.add(m); out.push({ minute: m, total }); }
+    }
+  }
+  return out;
+}
+```
+
+```ts wrong | Writes minutes that close together in the order their clicks arrived
+function aggregate(clicks: Click[], delay: number, lateness: number): Write[] {
+  const counts = new Map<number, number>();
+  const closed = new Set<number>();
+  const seen = new Set<string>();
+  const out: Write[] = [];
+  let watermark = -Infinity;
+  for (const c of clicks) {
+    if (seen.has(c.id)) continue;
+    seen.add(c.id);
+    const minute = c.at - (c.at % 60);
+    const late = watermark >= minute + 60;
+    if (late && watermark - (minute + 60) > lateness) continue;
+    counts.set(minute, (counts.get(minute) ?? 0) + 1);
+    if (late) { closed.add(minute); out.push({ minute, total: counts.get(minute) as number }); }
     watermark = Math.max(watermark, c.at - delay);
     for (const [m, total] of counts) {
       if (!closed.has(m) && watermark >= m + 60) { closed.add(m); out.push({ minute: m, total }); }
@@ -199,6 +226,7 @@ test('a thousand clicks on one ad in one second are one message', () => {
 test('ads and seconds stay apart', () => {
   const out = combine([{ ad: 7, id: 'a', at: 1.2 }, { ad: 3, id: 'b', at: 1.5 }, { ad: 7, id: 'c', at: 2.1 }, { ad: 7, id: 'd', at: 1.9 }]);
   assert.deepEqual(out.map((m) => [m.ad, m.second, m.count]), [[7, 1, 2], [3, 1, 1], [7, 2, 1]]);
+  assert.equal(combine([{ ad: 1, id: 'a', at: 23 }, { ad: 12, id: 'b', at: 3 }]).length, 2, 'ad 1 at second 23 and ad 12 at second 3 are not the same thing: keep a separator in the key');
 });
 test('a repeat inside the second is counted once', () => {
   const out = combine([{ ad: 7, id: 'a', at: 1.2 }, { ad: 7, id: 'a', at: 1.4 }]);
@@ -229,6 +257,20 @@ function combine(clicks: Raw[]): Message[] {
     const m = groups.get(key) ?? { ad: c.ad, second, count: 0, ids: [] };
     m.ids.push(c.id);
     m.count += 1;
+    groups.set(key, m);
+  }
+  return [...groups.values()];
+}
+```
+
+```ts wrong | Joins the ad and the second without a separator, so 1 and 23 meet 12 and 3
+function combine(clicks: Raw[]): Message[] {
+  const groups = new Map<string, Message>();
+  for (const c of clicks) {
+    const second = Math.floor(c.at);
+    const key = `${c.ad}${second}`;
+    const m = groups.get(key) ?? { ad: c.ad, second, count: 0, ids: [] };
+    if (!m.ids.includes(c.id)) { m.ids.push(c.id); m.count += 1; }
     groups.set(key, m);
   }
   return [...groups.values()];

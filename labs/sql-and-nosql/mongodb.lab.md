@@ -229,7 +229,7 @@ function aggregate(docs: Doc[], pipeline: Doc[]): Doc[] {
       const id = value(d, arg._id); const key = JSON.stringify(id) ?? 'null'; if (!groups.has(key)) groups.set(key, { _id: id ?? null });
       const g = groups.get(key)!; for (const [out, acc] of Object.entries<any>(arg)) if (out !== '_id') { const v = value(d, acc.$sum); g[out] = (g[out] ?? 0) + (typeof v === 'number' ? v : 0); }
     }
-    return [...groups.values()].reverse(); // MongoDB promises no order after $group
+    return [...groups.values()]; // as they came up. MongoDB promises no order after $group
   }, docs);
 }
 ```
@@ -287,6 +287,18 @@ function topProducts(n: number): Doc[] {
     { $match: { status: { $ne: 'cancelled' } } }, { $unwind: '$items' },
     { $group: { _id: '$items.product_id', units: { $sum: '$items.quantity' }, revenue: { $sum: '$total' } } },
     { $sort: { revenue: -1, _id: 1 } }, { $limit: n },
+  ];
+}
+```
+
+```ts wrong | Sorts by revenue alone, so products with equal revenue come in any order
+function topProducts(n: number): Doc[] {
+  return [
+    { $match: { status: { $ne: 'cancelled' } } },
+    { $unwind: '$items' },
+    { $group: { _id: '$items.product_id', units: { $sum: '$items.quantity' }, revenue: { $sum: { $multiply: ['$items.quantity', '$items.unit_price'] } } } },
+    { $sort: { revenue: -1 } },
+    { $limit: n },
   ];
 }
 ```

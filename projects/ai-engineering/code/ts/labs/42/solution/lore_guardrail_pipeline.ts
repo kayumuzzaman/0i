@@ -45,13 +45,14 @@ export class LoreGuardrailPipeline {
     let cleaned = input;
     let piiCount = 0;
 
-    const emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/g;
+    const emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
     cleaned = cleaned.replace(emailRegex, () => {
       piiCount++;
       return "<REDACTED_EMAIL>";
     });
 
-    const keyRegex = /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b/g;
+    const keyRegex =
+      /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b/g;
     cleaned = cleaned.replace(keyRegex, () => {
       piiCount++;
       return "<REDACTED_API_KEY>";

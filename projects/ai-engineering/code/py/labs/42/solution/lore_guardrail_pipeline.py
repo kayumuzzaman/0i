@@ -58,11 +58,11 @@ class LoreGuardrailPipeline:
         cleaned = input_text
         pii_count = 0
 
-        email_regex = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b")
+        email_regex = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
         cleaned, n_emails = email_regex.subn("<REDACTED_EMAIL>", cleaned)
         pii_count += n_emails
 
-        key_regex = re.compile(r"\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b")
+        key_regex = re.compile(r"\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b")
         cleaned, n_keys = key_regex.subn("<REDACTED_API_KEY>", cleaned)
         pii_count += n_keys
 

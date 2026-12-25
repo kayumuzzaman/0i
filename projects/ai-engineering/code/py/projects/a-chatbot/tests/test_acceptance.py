@@ -503,7 +503,7 @@ def test_project_a_offline_acceptance() -> None:
 # server hygiene
 
 
-def test_body_over_the_limit_is_refused_and_the_largest_history_fits() -> None:
+def test_body_over_the_limit_is_refused_and_a_full_history_fits() -> None:
     client, log = setup()
     big = json.dumps({"message": "x" * server.MAX_BODY_BYTES, "messages": []})
     for path in ("/api/chat", "/api/history", "/api/providers/select"):
@@ -520,11 +520,11 @@ def test_body_over_the_limit_is_refused_and_the_largest_history_fits() -> None:
     chunked = client.post("/api/chat", content=chunks(), headers={"content-type": "application/json"})
     assert chunked.status_code == 413, chunked.text
     assert log == []
-    largest = [
+    full = [
         {"role": "user" if i % 2 == 0 else "assistant", "content": "é" * 8000} for i in range(server.MAX_TURNS)
     ]
     # Sent as the page sends it: JSON.stringify writes UTF-8, not \u escapes.
-    raw = json.dumps({"messages": largest}, ensure_ascii=False).encode()
+    raw = json.dumps({"messages": full}, ensure_ascii=False).encode()
     assert client.post("/api/history", content=raw, headers={"content-type": "application/json"}).status_code == 200
 
 
@@ -541,11 +541,19 @@ def test_a_message_over_the_limit_is_refused_and_one_of_exactly_the_limit_is_acc
     assert over.json()["error"] == f"message is longer than {server.MAX_MESSAGE} characters"
     assert len(log) == 1
 
-    # The same limit applies to a restored history message.
+    # The same limit applies to a user turn in a restored history.
     history = post(client, "/api/history", {"messages": [{"role": "user", "content": "x" * (server.MAX_MESSAGE + 1)}]})
     assert history.status_code == 400, history.text
     assert isinstance(history.json()["error"], str)
     assert post(client, "/api/history", {"messages": [{"role": "user", "content": "x" * server.MAX_MESSAGE}]}).status_code == 200
+    # A model's reply has no such limit, so a conversation with a long one comes back.
+    long_reply = [
+        {"role": "user", "content": "Explain it in detail"},
+        {"role": "assistant", "content": "x" * (server.MAX_MESSAGE + 1)},
+    ]
+    restored = post(client, "/api/history", {"messages": long_reply})
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["messages"] == long_reply
 
 
 def test_the_limit_counts_characters_not_utf16_code_units() -> None:

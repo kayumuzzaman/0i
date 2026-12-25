@@ -199,12 +199,21 @@ test('departing later meets the rush from the start', () => {
 });
 test('a slow segment near the start is believed almost completely', () => {
   assert.close(travelMinutes([1], 0, () => 60, [20]), 3, 1e-9);
+  assert.close(travelMinutes([1], 480, () => 60, [20]), 3, 1e-9, 'at 08:00 as well: the fading counts minutes since departure, not since midnight');
 });
 test('far ahead, the live speed is all but forgotten', () => {
   const route = [90, 1];
   const live = [60, 6];
   const minutes = travelMinutes(route, 0, () => 60, live);
   assert.close(minutes, 91, 0.02, 'a jam seen now on a road 90 minutes away should have faded');
+});
+test('a quarter of an hour ahead, the live speed has faded by the formula', () => {
+  // w = e^-1 at minute 15, so the last kilometer takes 4^w minutes
+  assert.close(travelMinutes([15, 1], 0, () => 60, [60, 15]), 15 + 4 ** Math.exp(-1), 1e-9);
+});
+test('every segment has a typical speed of its own', () => {
+  const streetThenMotorway: Typical = (i) => (i === 0 ? 30 : 120);
+  assert.close(travelMinutes([5, 10], 0, streetThenMotorway, [30, 120]), 15, 1e-9, '10 minutes in the street and 5 on the motorway');
 });
 ```
 
@@ -237,6 +246,18 @@ function travelMinutes(route: number[], depart: number, typical: Typical, live: 
   let t = depart;
   route.forEach((km, i) => {
     const speed = typical(i, t) * (live[i] / typical(i, depart));
+    t += (km / speed) * 60;
+  });
+  return t - depart;
+}
+```
+
+```ts wrong | Fades with the clock time instead of the time since departure
+function travelMinutes(route: number[], depart: number, typical: Typical, live: number[]): number {
+  let t = depart;
+  route.forEach((km, i) => {
+    const w = Math.exp(-t / 15);
+    const speed = typical(i, t) * (live[i] / typical(i, depart)) ** w;
     t += (km / speed) * 60;
   });
   return t - depart;

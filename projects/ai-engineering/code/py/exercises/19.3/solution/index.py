@@ -4,7 +4,9 @@
 
 Both strategies are genuinely executed: grep scans the caller's documents;
 vector search embeds with the shared retrieval layer and ranks by cosine
-similarity. The report measures recall against the labelled target.
+similarity. The report says whether each strategy found the labelled target: grep
+among the documents that match, vector search in its top k. A vector search has a
+score for every document, so without a k it would always "find" the target.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ class SearchMatch(TypedDict):
 
 
 class ComparisonReport(TypedDict):
+    # One document is labelled, so each recall is 1 (found) or 0 (missed).
     grepRecall: float
     vectorRecall: float
     exactIdentifierFound: bool
@@ -66,7 +69,9 @@ def index_free_grep_search(
     return sorted(matches, key=lambda m: m["score"], reverse=True)
 
 
-def vector_search(query: str, documents: list[DocumentRecord]) -> list[SearchMatch]:
+def vector_search(
+    query: str, documents: list[DocumentRecord], k: int = 1
+) -> list[SearchMatch]:
     query_vector = embed(query)
     matches = [
         SearchMatch(
@@ -75,14 +80,14 @@ def vector_search(query: str, documents: list[DocumentRecord]) -> list[SearchMat
         )
         for doc in documents
     ]
-    return sorted(matches, key=lambda m: m["score"], reverse=True)
+    return sorted(matches, key=lambda m: m["score"], reverse=True)[:k]
 
 
 def compare_search_strategies(
-    query: str, documents: list[DocumentRecord], target_id: str
+    query: str, documents: list[DocumentRecord], target_id: str, k: int = 1
 ) -> ComparisonReport:
     grep_matches = index_free_grep_search(query, documents)
-    vector_matches = vector_search(query, documents)
+    vector_matches = vector_search(query, documents, k)
     found_grep = any(m["id"] == target_id for m in grep_matches)
     found_vector = any(m["id"] == target_id for m in vector_matches)
     exact_id = bool(re.match(r"^[A-Z]{3}-[A-Z0-9-]+$", query.strip(), re.IGNORECASE))

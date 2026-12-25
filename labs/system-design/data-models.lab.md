@@ -73,7 +73,10 @@ test('no comment is lost, and each one knows its photo', () => {
   assert.ok(comments.every((c) => c.photoId === 871), 'each comment document needs photoId, or nobody can find the older ones');
 });
 test('another photo is not touched', () => {
-  assert.equal(withComments(3).photos.get(872).commentCount, 0);
+  const db = withComments(3);
+  assert.equal(db.photos.get(872).commentCount, 0);
+  addComment(db, 872, { _id: 4, by: 'chi', body: 'Nice' });
+  assert.equal(db.photos.get(872).commentCount, 1, 'the total of photo 872 counts its own comments, not all comments in the store');
 });
 ```
 
@@ -102,6 +105,13 @@ function addComment(db: Db, photoId: number, comment: Comment): void {
   const photo = db.photos.get(photoId);
   photo.commentCount += 1;
   db.photos.put(photo);
+}
+```
+
+```ts wrong | Counts every comment in the store
+function addComment(db: Db, photoId: number, comment: Comment): void {
+  db.comments.put({ ...comment, photoId });
+  const p = db.photos.get(photoId); p.recent = [comment, ...p.recent].slice(0, 20); p.commentCount = db.comments.all().length; db.photos.put(p);
 }
 ```
 
@@ -198,6 +208,12 @@ test('two messages in the same millisecond are both kept', () => {
 test('everything Ana wrote in a month, from all channels', () => {
   const { history, sent } = chat();
   assert.deepEqual(history.writtenBy('Ana', '2026-09').map((m) => m.id), newest(sent.filter((m) => m.author === 'Ana' && m.month === '2026-09')));
+  assert.deepEqual(history.writtenBy('Ben', '2026-09').map((m) => m.id), newest(sent.filter((m) => m.author === 'Ben' && m.month === '2026-09')), 'Ben writes in channels 7 and 9, and wants one list, newest first');
+});
+test('a message sent to two channels in the same millisecond is two messages', () => {
+  const history = new History();
+  for (const [id, channel] of [[1, 7], [2, 9]]) history.save({ id, channel, author: 'Ana', month: '2026-07', sentAt: 5, body: 'hello all' });
+  assert.deepEqual(history.writtenBy('Ana', '2026-07').map((m) => m.id), [2, 1]);
 });
 test('a month without messages is an empty list', () => {
   assert.deepEqual(chat().history.last(7, '2025-01', 50), []);
@@ -240,6 +256,26 @@ class History {
   private byAuthor = new Table(['author', 'month'], ['sentAt', 'id']);
   save(m: Message): void { this.byChannel.insert(m); this.byAuthor.insert(m); }
   last(channel: number, month: string, limit: number): Message[] { return this.byChannel.read({ channel }).filter((m) => m.month === month).slice(0, limit); }
+  writtenBy(author: string, month: string): Message[] { return this.byAuthor.read({ author, month }); }
+}
+```
+
+```ts wrong | Forgets the id in the clustering key of the second table
+class History {
+  private byChannel = new Table(['channel', 'month'], ['sentAt', 'id']);
+  private byAuthor = new Table(['author', 'month'], ['sentAt']);
+  save(m: Message): void { this.byChannel.insert(m); this.byAuthor.insert(m); }
+  last(channel: number, month: string, limit: number): Message[] { return this.byChannel.read({ channel, month }, limit); }
+  writtenBy(author: string, month: string): Message[] { return this.byAuthor.read({ author, month }); }
+}
+```
+
+```ts wrong | Sorts an author's messages by channel first
+class History {
+  private byChannel = new Table(['channel', 'month'], ['sentAt', 'id']);
+  private byAuthor = new Table(['author', 'month'], ['channel', 'sentAt', 'id']);
+  save(m: Message): void { this.byChannel.insert(m); this.byAuthor.insert(m); }
+  last(channel: number, month: string, limit: number): Message[] { return this.byChannel.read({ channel, month }, limit); }
   writtenBy(author: string, month: string): Message[] { return this.byAuthor.read({ author, month }); }
 }
 ```

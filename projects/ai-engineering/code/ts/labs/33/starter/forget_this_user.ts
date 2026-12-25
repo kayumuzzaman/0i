@@ -10,6 +10,8 @@ export interface PiiScanResult {
 
 export interface FairnessReport {
   ratio: number;
+  /** Pairs in which the decision changed with the demographic marker. */
+  flippedPairs: number;
   fair: boolean;
 }
 
@@ -61,7 +63,8 @@ export class ForgetThisUserPipeline {
   }
 
   redact(_text: string): PiiScanResult {
-    // TODO: detect and redact API keys, SSNs and emails.
+    // TODO: detect and redact API keys (sk-..., and GitHub's ghp_... and
+    // github_pat_...), SSNs and emails.
     return { sanitized: "", piiTypes: [] };
   }
 
@@ -70,8 +73,9 @@ export class ForgetThisUserPipeline {
     _counterfactualInputs: string[],
     _classifier: (txt: string) => boolean,
   ): FairnessReport {
-    // TODO: compare paired outcomes and compute the four-fifths ratio.
-    return { ratio: 0, fair: false };
+    // TODO: count the pairs whose decision changed and compute the four-fifths ratio.
+    // The audit is fair only if no pair flipped and the ratio is at least 0.8.
+    return { ratio: 0, flippedPairs: 0, fair: false };
   }
 
   forgetUser(_userId: string): DeletionAuditResult {

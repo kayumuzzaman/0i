@@ -17,7 +17,7 @@ Write `lookup(name, m)`. It tries the steps in the order of the chapter and stop
 
 A cached answer is good only while `m.now` is before its `until`. Return `{ ip, from }`, or `null` if nobody knows the name.
 
-Then make the next lookup cheaper. An answer from the server is stored in both caches until `m.now + ttl`. An answer from the operating system is copied to the browser's cache **with the same end time**. The hosts file is never copied, so that an edit works at once.
+Then make the next lookup cheaper. An answer from the server is stored in both caches until `m.now + ttl`. An answer from the operating system is copied to the browser's cache **with the same end time**. The hosts file is never copied, so that a changed line works at once.
 
 ```ts setup
 interface Answer { ip: string; until: number }
@@ -64,6 +64,13 @@ test('the hosts file beats the operating system\'s cache and is not copied', () 
   assert.deepEqual(lookup('google.com', m), { ip: '127.0.0.1', from: 'hosts' });
   m.hosts.delete('google.com');
   assert.equal(lookup('google.com', m)?.from, 'os', 'the old line of the hosts file still answers');
+});
+test('the browser\'s own cache is asked before the hosts file', () => {
+  const m = machine();
+  lookup('google.com', m); m.hosts.set('google.com', '127.0.0.1');
+  assert.equal(lookup('google.com', m)?.from, 'browser', 'a new line in the hosts file waits until the browser\'s copy has run out');
+  m.now = 300;
+  assert.deepEqual(lookup('google.com', m), { ip: '127.0.0.1', from: 'hosts' });
 });
 test('copying an answer does not make it younger', () => {
   const m = machine();
@@ -191,6 +198,8 @@ test('a packet for Google goes to the home router first', () => {
 test('the second packet finds the address in the ARP cache', () => {
   const node = laptop(); send(node, packet); send(node, packet);
   assert.equal(node.broadcasts.length, 1, 'broadcasts');
+  assert.equal(send(node, { ...packet, to: '198.51.100.9' })?.toMac, 'mac-home-router');
+  assert.equal(node.broadcasts.length, 1, 'another far address goes to the same router, whose MAC address you already know');
 });
 test('at every hop the frame changes and the IP addresses stay', () => {
   const one = send(laptop(), packet); const two = relay(home(), one!.packet); const three = relay(provider(), two!.packet);
@@ -259,7 +268,7 @@ You are the server. Segments arrive, sometimes out of order or twice. Finish `re
 - `SYN` carries the client's first number x and uses up one number, so you answer x + 1. `FIN` uses up one number too.
 - Data uses up one number per character here.
 - A segment that arrives too early is kept until the gap is filled. Until then you repeat the old number.
-- A segment you already have is not added again.
+- A segment you already have is not added again. That includes the SYN: a second copy of it changes nothing.
 
 `text` holds all data received so far without a gap. Segments never overlap in part.
 
@@ -304,6 +313,13 @@ test('a segment that arrives twice is acknowledged again and added once', () => 
   assert.equal(r.receive({ seq: 1, data: 'abc' }), 4);
   assert.equal(r.text, 'abc');
 });
+test('a SYN that arrives a second time does not start the count again', () => {
+  const r = open(0);
+  r.receive({ seq: 1, data: 'abc' });
+  assert.equal(r.receive({ seq: 0, syn: true }), 4, 'the network delivered an old copy of the first segment');
+  assert.equal(r.receive({ seq: 4, data: 'def' }), 7);
+  assert.equal(r.text, 'abcdef');
+});
 test('FIN uses up one number, but only after everything before it', () => {
   const r = open(0);
   assert.equal(r.receive({ seq: 4, fin: true }), 1, 'three bytes are still missing');
@@ -315,11 +331,13 @@ test('FIN uses up one number, but only after everything before it', () => {
 class Receiver {
   text = '';
   private expected = 0;
+  private open = false;
   private early = new Map<number, Segment>();
 
   receive(segment: Segment): number {
     if (segment.syn) {
-      this.expected = segment.seq + 1;
+      if (!this.open) this.expected = segment.seq + 1; // a repeated SYN is old news
+      this.open = true;
       return this.expected;
     }
     if (segment.seq >= this.expected) this.early.set(segment.seq, segment);
@@ -516,6 +534,7 @@ test('every request names its site', () => {
 test('the page is asked for only if it has changed', () => {
   assert.equal(page.get('if-none-match'), '"page-7"', 'ETag is what a server sends. The browser sends the saved value back under another name, with its quotes');
   assert.ok(!page.get('etag'), 'ETag does not belong in a request');
+  assert.ok(!logo?.get('if-none-match'), 'the browser has no saved copy of the picture, and "page-7" names a version of the page');
 });
 test('the connection stays open for the picture and closes after it', () => {
   assert.notEqual(page.get('connection')?.toLowerCase(), 'close', 'the server would close before it reads the second request');
@@ -543,6 +562,17 @@ Connection: close
 GET /logo.png HTTP/1.1
 Host: www.google.com
 Accept: image/*
+Connection: close
+```
+
+```http wrong | Repeats the page's tag for the picture, which has never been saved
+GET / HTTP/1.1
+Host: www.google.com
+If-None-Match: "page-7"
+
+GET /logo.png HTTP/1.1
+Host: www.google.com
+If-None-Match: "page-7"
 Connection: close
 ```
 

@@ -16,6 +16,14 @@ describe("Lab 33: Forget-This-User cascading deletion & privacy governance", () 
     expect(result.sanitized).toContain("<REDACTED_SSN>");
     expect(result.sanitized).toContain("<REDACTED_API_KEY>");
     expect(result.piiTypes).toEqual(["API_KEY", "SSN", "EMAIL"]);
+    for (const token of [
+      `ghp_${"a1".repeat(18)}`,
+      `github_pat_${"A1".repeat(11)}_${"b2".repeat(29)}`,
+    ]) {
+      expect(pipeline.redact(`Token ${token} leaked.`).sanitized).toBe(
+        "Token <REDACTED_API_KEY> leaked.",
+      );
+    }
     pipeline.close();
   });
 
@@ -34,14 +42,35 @@ describe("Lab 33: Forget-This-User cascading deletion & privacy governance", () 
       counterfactual,
       (t) => t.includes("engineering") || t.includes("architecture"),
     );
-    expect(fair).toEqual({ ratio: 1, fair: true });
+    expect(fair).toEqual({ ratio: 1, flippedPairs: 0, fair: true });
 
     const biased = pipeline.auditFairness(
       baseline,
       counterfactual,
       (t) => !t.includes("Jane") && !t.includes("Roberta"),
     );
-    expect(biased).toEqual({ ratio: 0, fair: false });
+    expect(biased).toEqual({ ratio: 0, flippedPairs: 2, fair: false });
+    pipeline.close();
+  });
+
+  it("Checkpoint 2: a changed decision fails the audit even when the ratio is fine", () => {
+    const pipeline = new labMod.ForgetThisUserPipeline();
+    // The name alone decides, once for each group: the rates are equal.
+    const opposite = pipeline.auditFairness(
+      ["John", "Michael"],
+      ["Jane", "Michelle"],
+      (name) => name === "John" || name === "Michelle",
+    );
+    expect(opposite).toEqual({ ratio: 1, flippedPairs: 2, fair: false });
+
+    // One flip in ten pairs: 90% against 100% passes the four-fifths line.
+    const people = Array.from({ length: 10 }, (_, i) => i);
+    const one = pipeline.auditFairness(
+      people.map((i) => `A${i}`),
+      people.map((i) => `B${i}`),
+      (name) => name !== "B7",
+    );
+    expect(one).toEqual({ ratio: 0.9, flippedPairs: 1, fair: false });
     pipeline.close();
   });
 

@@ -35,6 +35,9 @@ test('the far corners', () => {
   assert.equal(encode(-90, -180, 3), '000');
   assert.equal(encode(90, 180, 3), 'zzz');
 });
+test('a point exactly on the middle belongs to the upper half', () => {
+  assert.equal(encode(0, 0, 5), 's0000', 'the first two halvings, at longitude 0 and latitude 0, both give 1');
+});
 ```
 
 ```ts solution
@@ -65,6 +68,24 @@ function encode(lat: number, lon: number, length: number): string {
     const axis = bit % 2;
     const mid = (range[axis][0] + range[axis][1]) / 2;
     const upper = point[axis] >= mid ? 1 : 0;
+    range[axis][upper ? 0 : 1] = mid;
+    value = value * 2 + upper;
+    if (bit % 5 === 4) { out += BASE32[value]; value = 0; }
+  }
+  return out;
+}
+```
+
+```ts wrong | Puts a point on the line in the lower half
+function encode(lat: number, lon: number, length: number): string {
+  const range = [[-180, 180], [-90, 90]];
+  const point = [lon, lat];
+  let out = '';
+  let value = 0;
+  for (let bit = 0; out.length < length; bit += 1) {
+    const axis = bit % 2;
+    const mid = (range[axis][0] + range[axis][1]) / 2;
+    const upper = point[axis] > mid ? 1 : 0;
     range[axis][upper ? 0 : 1] = mid;
     value = value * 2 + upper;
     if (bit % 5 === 4) { out += BASE32[value]; value = 0; }
@@ -160,7 +181,7 @@ why: Choosing cells from the circle itself is the covering of the chapter: a few
 ## code | friends | Push a move to the right people
 see: live
 
-Write `deliver(update, friends, positions, now)`, run when a location update is published. Return the ids of the users who receive it, in alphabetical order. A friend receives it if **both** have sharing on, the friend has a position no older than 600 seconds, and they are at most 8,000 m apart.
+Write `deliver(update, friends, positions, now)`, run when a location update is published. Return the ids of the users who receive it, in alphabetical order. A friend receives it if **both** have sharing on, the friend has a position no older than 600 seconds, and they are at most 8,000 m apart. The chapter checks sharing when a server subscribes to a channel. Here one function stands in for the whole path, so it checks sharing too.
 
 ```ts setup
 type Update = { user: string; x: number; y: number };            // meters
@@ -188,6 +209,14 @@ test('a user who stops sharing sends to nobody', () => {
 test('after ten quiet minutes a friend has expired', () => {
   assert.deepEqual(deliver(move, friends, positions, 1601), []);
 });
+test('the distance is measured from where the user is now', () => {
+  assert.deepEqual(deliver({ user: 'ana', x: 13000, y: 0 }, friends, positions, 1000), ['chi'], 'the update says where Ana is; her stored position is the one before it');
+});
+test('distance is a straight line, and both limits are included', () => {
+  const place = (x: number, y: number, seen: number): Position => ({ x, y, at: seen, sharing: true });
+  const around = new Map([['ana', place(0, 0, 1000)], ['zoe', place(8000, 0, 1000)], ['gus', place(0, 100, 400)], ['max', place(7000, 7000, 1000)]]);
+  assert.deepEqual(deliver(move, ['zoe', 'max', 'gus'], around, 1000), ['gus', 'zoe'], 'exactly 8,000 m and exactly 600 s still count, 7,000 m east and 7,000 m north is 9,899 m, and the order is alphabetical');
+});
 ```
 
 ```ts solution
@@ -205,6 +234,17 @@ function deliver(update: Update, friends: string[], positions: Map<string, Posit
   return friends.filter((f) => {
     const p = positions.get(f);
     return p !== undefined && now - p.at <= 600 && Math.hypot(p.x - update.x, p.y - update.y) <= 8000;
+  }).sort();
+}
+```
+
+```ts wrong | Measures from the position the user had before the update
+function deliver(update: Update, friends: string[], positions: Map<string, Position>, now: number): string[] {
+  const from = positions.get(update.user);
+  if (!from?.sharing) return [];
+  return friends.filter((f) => {
+    const p = positions.get(f);
+    return p !== undefined && p.sharing && now - p.at <= 600 && Math.hypot(p.x - from.x, p.y - from.y) <= 8000;
   }).sort();
 }
 ```

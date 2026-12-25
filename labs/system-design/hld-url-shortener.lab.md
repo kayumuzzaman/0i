@@ -22,7 +22,7 @@ see: redirects
 
 The code `aZ3kQ9x` points to `https://example.com/reports/q3`. Write the response to `GET /aZ3kQ9x` that meets all of these:
 
-- A browser that clicks again within a few seconds does **not** ask the server again.
+- A browser that clicks again within five seconds does **not** ask the server again.
 - A deleted link stops working in every browser within one minute.
 - A CDN or other shared cache never stores the redirect.
 
@@ -41,15 +41,16 @@ const directives = header('cache-control').toLowerCase().split(',').map((d) => d
 const maxAge = Number(directives.find((d) => d.startsWith('max-age='))?.slice(8) ?? NaN);
 
 test('it is a redirect to the long URL', () => {
-  assert.ok([301, 302, 307, 308].includes(status), 'the status line needs a redirect code');
+  assert.ok([301, 302, 303, 307, 308].includes(status), 'the status line needs a redirect code');
   assert.equal(header('location'), 'https://example.com/reports/q3');
 });
 test('a repeat click is answered by the browser itself', () => {
   assert.ok(!directives.includes('no-store') && !directives.includes('no-cache'), 'this sends every click back to the server');
-  assert.ok(maxAge > 0, 'say how long the browser may reuse the answer');
+  assert.ok(maxAge >= 5, 'say how long the browser may reuse the answer: five seconds or more');
 });
 test('a deleted link stops within a minute', () => {
   assert.ok(maxAge <= 60, 'with no max-age, or a long one, browsers keep following a deleted link');
+  assert.ok(!directives.some((d) => d.startsWith('stale-')), 'this lets the browser follow the link after its minute is over');
 });
 test('shared caches may not store it', () => {
   assert.ok(directives.includes('private'), 'a CDN could store this and keep serving it after a delete');
@@ -149,8 +150,8 @@ test('the spare is one range, not a hoard', () => {
 });
 test('no spare is taken while plenty is left', () => {
   const c = new Coordinator(100);
-  take(new CodeServer(c, 20), 50);
-  assert.equal(c.leases, 1);
+  take(new CodeServer(c, 20), 80);
+  assert.equal(c.leases, 1, 'exactly 20 values are left, and 20 is not fewer than 20');
 });
 test('a failed early lease is tried again once the coordinator is back', () => {
   const c = new Coordinator(100);
@@ -312,6 +313,13 @@ test('running again with nothing new changes nothing', () => {
   aggregate(log, store, 100);
   assert.equal(total(store), 1000);
 });
+test('a short last batch does not skip the clicks that come next', () => {
+  const store = new CountStore();
+  aggregate(log.slice(0, 250), store, 100);
+  assert.equal(total(store), 250);
+  aggregate(log.slice(0, 330), store, 100);
+  assert.equal(total(store), 330, 'the offset must end at the last click read, not a whole batch further on');
+});
 ```
 
 ```ts solution
@@ -339,6 +347,19 @@ function aggregate(log: Click[], store: CountStore, batch: number) {
     }
     store.write(add);
     store.write(new Map(), store.offset + part.length);
+  }
+}
+```
+
+```ts wrong | Moves the offset by a whole batch even when the last one was short
+function aggregate(log: Click[], store: CountStore, batch: number) {
+  while (store.offset < log.length) {
+    const add = new Map<string, number>();
+    for (const click of log.slice(store.offset, store.offset + batch)) {
+      const key = `${click.code}@${Math.floor(click.at / 60)}`;
+      add.set(key, (add.get(key) ?? 0) + 1);
+    }
+    store.write(add, store.offset + batch);
   }
 }
 ```

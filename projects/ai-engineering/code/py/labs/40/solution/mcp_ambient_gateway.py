@@ -1,10 +1,20 @@
 """Lab 40 Solution: Model Context Protocol (MCP) Server with OAuth & Ambient Gateway."""
 
 import hashlib
+import json
+import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
+
+CHALLENGE = (
+    'resource_metadata="https://lore.example/.well-known/oauth-protected-resource"'
+)
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 @dataclass
@@ -26,6 +36,7 @@ class AmbientIncidentEvent:
 class McpAmbientGateway:
     def __init__(self) -> None:
         self._clients: dict[str, dict[str, Any]] = {}
+        # Keyed by the SHA-256 of the token: a leaked store holds no usable token.
         self._tokens: dict[str, dict[str, Any]] = {}
         self._tools: dict[str, McpToolDeclaration] = {}
         self._ambient_store: dict[str, dict[str, Any]] = {}
@@ -33,9 +44,8 @@ class McpAmbientGateway:
     def register_client(
         self, client_id: str, client_secret: str, allowed_scopes: list[str]
     ) -> None:
-        sec_hash = hashlib.sha256(client_secret.encode("utf-8")).hexdigest()
         self._clients[client_id] = {
-            "secret_hash": sec_hash,
+            "secret_hash": _sha256(client_secret),
             "allowed_scopes": set(allowed_scopes),
         }
 
@@ -54,20 +64,16 @@ class McpAmbientGateway:
         if not client:
             raise KeyError("Unknown client")
 
-        sec_hash = hashlib.sha256(client_secret.encode("utf-8")).hexdigest()
-        if sec_hash != client["secret_hash"]:
+        if _sha256(client_secret) != client["secret_hash"]:
             raise ValueError("Invalid credentials")
 
         scopes = requested_scope.split()
         if not all(s in client["allowed_scopes"] for s in scopes):
             raise PermissionError(f"Unauthorized scope request: {requested_scope}")
 
-        h = hashlib.sha256(
-            f"{client_id}:{now_seconds}:{requested_scope}".encode()
-        ).hexdigest()[:16]
-        token = f"mcp_access_{client_id}_{h}"
-
-        self._tokens[token] = {
+        # 32 random bytes. A hash of the client id and the time can be guessed.
+        token = f"mcp_access_{secrets.token_urlsafe(32)}"
+        self._tokens[_sha256(token)] = {
             "client_id": client_id,
             "scopes": set(scopes),
             "expires_at": now_seconds + ttl_seconds,
@@ -86,11 +92,39 @@ class McpAmbientGateway:
         if now_seconds is None:
             now_seconds = int(time.time())
 
+        # The transport checks the token before anyone reads the message.
+        if not bearer_token:
+            return {"status": 401, "wwwAuthenticate": f"Bearer {CHALLENGE}"}
+        record = self._tokens.get(_sha256(bearer_token))
+        if not record or now_seconds >= record["expires_at"]:
+            return {
+                "status": 401,
+                "wwwAuthenticate": f'Bearer error="invalid_token", {CHALLENGE}',
+            }
+
         req_id = request.get("id")
         method = request.get("method")
 
+        def ok(**result: Any) -> dict[str, Any]:
+            body = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"resultType": "complete", **result},
+            }
+            return {"status": 200, "body": body}
+
+        def fail(status: int, code: int, message: str) -> dict[str, Any]:
+            error = {"code": code, "message": message}
+            return {
+                "status": status,
+                "body": {"jsonrpc": "2.0", "id": req_id, "error": error},
+            }
+
+        if request.get("jsonrpc") != "2.0" or not isinstance(method, str):
+            return fail(400, -32600, "Invalid JSON-RPC request")
+
         if method == "tools/list":
-            tool_summaries = [
+            tools = [
                 {
                     "name": t.name,
                     "description": t.description,
@@ -98,61 +132,37 @@ class McpAmbientGateway:
                 }
                 for t in self._tools.values()
             ]
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tool_summaries}}
+            return ok(tools=tools, ttlMs=300_000, cacheScope="private")
 
         if method == "tools/call":
             params = cast(dict[str, Any], request.get("params") or {})
             tool_name = str(params.get("name") or "")
             tool = self._tools.get(tool_name)
             if not tool:
+                return fail(200, -32602, f"Unknown tool: {tool_name}")
+
+            if tool.required_scope and tool.required_scope not in record["scopes"]:
                 return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"Tool not found: {tool_name}"},
+                    "status": 403,
+                    "wwwAuthenticate": (
+                        f'Bearer error="insufficient_scope", '
+                        f'scope="{tool.required_scope}", {CHALLENGE}'
+                    ),
                 }
 
-            if tool.required_scope:
-                if not bearer_token or bearer_token not in self._tokens:
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32001,
-                            "message": "Missing or invalid Bearer token",
-                        },
-                    }
-                token_record = self._tokens[bearer_token]
-                if now_seconds >= token_record["expires_at"]:
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {"code": -32001, "message": "Token expired"},
-                    }
-                if tool.required_scope not in token_record["scopes"]:
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32003,
-                            "message": f"Forbidden: requires scope {tool.required_scope}",
-                        },
-                    }
-
             args = cast(dict[str, Any], params.get("arguments") or {})
-            output = tool.handler(args)
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"content": [{"type": "text", "text": output}]},
-            }
+            try:
+                text = tool.handler(args)
+                return ok(content=[{"type": "text", "text": text}], isError=False)
+            except Exception as error:  # noqa: BLE001
+                # The tool ran and failed: a result the model can act on, not an error.
+                text = f"Tool failed: {error}"
+                return ok(content=[{"type": "text", "text": text}], isError=True)
 
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32601, "message": f"Unsupported method: {method}"},
-        }
+        return fail(404, -32601, f"Method not found: {method}")
 
     def transcribe_voice_audio(self, audio_base64: str) -> dict[str, Any]:
+        # A stand-in for a speech model: any audio gives the same recorded sentence.
         if not audio_base64:
             raise ValueError("Empty audio buffer")
         return {
@@ -166,15 +176,17 @@ class McpAmbientGateway:
         events: list[AmbientIncidentEvent],
         idempotency_key: str,
     ) -> dict[str, Any]:
-        if idempotency_key in self._ambient_store:
-            cached = self._ambient_store[idempotency_key]
+        # Every team may use the same key for the same hour, so the team is part of it.
+        lookup = json.dumps([team_id, idempotency_key], separators=(",", ":"))
+        if lookup in self._ambient_store:
+            cached = self._ambient_store[lookup]
             return {
                 "digestId": cached["digestId"],
                 "summary": cached["summary"],
                 "isCached": True,
             }
 
-        key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest()[:10]
+        key_hash = _sha256(lookup)[:10]
         digest_id = f"digest_{team_id}_{key_hash}"
         critical_count = sum(
             1 for e in events if e.severity in ("HIGH", "CRITICAL")
@@ -184,7 +196,7 @@ class McpAmbientGateway:
             f"{critical_count} critical issues noted."
         )
 
-        self._ambient_store[idempotency_key] = {
+        self._ambient_store[lookup] = {
             "digestId": digest_id,
             "summary": summary,
         }

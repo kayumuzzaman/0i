@@ -26,7 +26,7 @@ class EphemeralCredentialManager:
         self.tokens: dict[str, CredentialScope] = {}
 
     def issue_token(self, scope: CredentialScope) -> str:
-        # TODO: generate token and save scope
+        # TODO: make a token of 32 random bytes and save the scope under its SHA-256
         return "token_placeholder"
 
     def validate_query(self, token: str, query: str, now_ms: int) -> QueryValidationResult:

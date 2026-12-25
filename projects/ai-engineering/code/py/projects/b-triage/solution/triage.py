@@ -32,6 +32,7 @@ difference between two versions is measurable.
 from __future__ import annotations
 
 import json
+import math
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -378,7 +379,12 @@ def parse_triage(text: str) -> Triage:
             f"the model's route {json.dumps(route)} is not one of "
             f"{', '.join(ROUTES)}",
         )
-    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+    # json.loads reads NaN and Infinity as numbers, so the type check alone lets them in.
+    if (
+        isinstance(confidence, bool)
+        or not isinstance(confidence, (int, float))
+        or not math.isfinite(confidence)
+    ):
         raise TriageError(502, "the model's confidence is not a number")
     return {
         "category": category,

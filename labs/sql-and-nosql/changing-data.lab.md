@@ -45,6 +45,8 @@ UPDATE products SET active = false WHERE id = 16; -- off sale, with 15 still on 
 SELECT product_id, quantity, unit_price FROM order_items WHERE order_id = 1031 ORDER BY product_id;
 -- The old order keeps the prices it was sold at
 SELECT product_id, quantity, unit_price FROM order_items WHERE order_id = 1007 ORDER BY product_id;
+-- The products are untouched: you were asked for the lines only
+SELECT id, price, stock, active FROM products ORDER BY id;
 ```
 
 ```sql wrong | Uses today's price and still sells a discontinued product

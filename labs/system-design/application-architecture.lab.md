@@ -46,6 +46,9 @@ test('another feature is reached only through its index', () => {
   assert.equal(run('billing/application/invoice.ts', 'orders/domain/order.ts').length, 1);
   assert.equal(run('billing/adapters/sql.ts', 'orders/adapters/sqlite.ts').length, 1);
   assert.equal(run('billing/domain/invoice.ts', 'orders/index.ts').length, 1, 'a domain file reaches into another feature');
+  assert.equal(run('billing/application/invoice.ts', 'orders/domain/index.ts').length, 1, 'orders/domain/index.ts is inside the feature: its one door is orders/index.ts');
+  assert.deepEqual(run('billing/index.ts', 'orders/index.ts'), []);
+  assert.equal(run('billing/index.ts', 'orders/domain/order.ts').length, 1, 'an index may import its own layers, not those of another feature');
 });
 test('every bad import is reported, and only the bad ones', () => {
   const found = violations({
@@ -98,6 +101,25 @@ function violations(files: Record<string, string[]>): string[] {
 }
 ```
 
+```ts wrong | Accepts any file called index.ts as the door of a feature
+const allowed: Record<string, string[]> = { domain: ['domain'], application: ['application', 'domain'], adapters: ['adapters', 'application', 'domain'] };
+function violations(files: Record<string, string[]>): string[] {
+  const bad: string[] = [];
+  for (const [from, imports] of Object.entries(files)) {
+    if (from === 'main.ts') continue;
+    const [feature, layer] = from.split('/');
+    for (const to of imports) {
+      const [other, target] = to.split('/');
+      const ok = other === feature
+        ? layer === 'index.ts' || (allowed[layer] ?? []).includes(target)
+        : to.endsWith('index.ts') && layer !== 'domain';
+      if (!ok) bad.push(`${from} -> ${to}`);
+    }
+  }
+  return bad;
+}
+```
+
 hint: Splitting a path on `/` gives the feature first and the layer second. For `orders/index.ts` the second part is `index.ts`.
 hint: Handle two cases apart: same feature, and a different feature.
 why: A rule in a wiki lasts until the first convenient import. A rule that fails the build lasts as long as the build does.
@@ -138,6 +160,7 @@ test('a placed order is acknowledged, after it was placed', async () => {
 test('a version conflict or an outage is tried again', async () => {
   assert.equal(await handle(failing(new ConflictError()), '{"orderId":"o1"}'), 'retry');
   assert.equal(await handle(failing(new Error('database is down')), '{"orderId":"o1"}'), 'retry');
+  assert.equal(await handle(failing(new TypeError('fetch failed')), '{"orderId":"o1"}'), 'retry', 'fetch reports a lost connection as a TypeError: judge the message on its own, before the call');
 });
 test('a broken rule or a missing order is not tried again', async () => {
   assert.equal(await handle(failing(new DomainError('empty order')), '{"orderId":"o1"}'), 'dead-letter');
@@ -182,6 +205,20 @@ async function handle(app: OrderApp, message: string): Promise<Verdict> {
 }
 ```
 
+```ts wrong | Tells a bad message from an outage by the type of the error
+async function handle(app: OrderApp, message: string): Promise<Verdict> {
+  try {
+    const { orderId } = JSON.parse(message);
+    if (typeof orderId !== 'string') return 'dead-letter';
+    await app.placeOrder({ orderId });
+    return 'ack';
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof TypeError) return 'dead-letter';
+    return error instanceof DomainError || error instanceof NotFoundError ? 'dead-letter' : 'retry';
+  }
+}
+```
+
 hint: Parse first, in its own `try`. `JSON.parse('null')` succeeds, so use `?.` on the result.
 hint: Without `await`, a rejected call escapes your `catch`, and the message is acknowledged before the work is done.
 why: The use case did not change. The same errors become a status code over HTTP, text on a command line and a queue decision here, each in its own adapter.
@@ -189,7 +226,7 @@ why: The use case did not change. The same errors become a status code over HTTP
 ## code | fake | Make the fake keep the promises of the real one
 see: hexagon
 
-The in-memory repository passes the tests of the use cases, yet production behaves differently: a use case that forgets to call `save` still works in the tests. A contract test catches this. Fix the fake so that, like a database, it changes only when `save` is called and accepts a save only from the latest version.
+The in-memory repository passes the tests of the use cases, yet production behaves differently: a use case that forgets to call `save` still works in the tests. A contract test catches this. Fix the fake so that, like a database, it changes only when `save` is called and accepts a save only from the latest version. Any other save throws a `ConflictError` and leaves both the stored order and the one you passed as they were.
 
 ```ts setup
 type Order = { id: string; lines: string[]; version: number };
@@ -252,6 +289,20 @@ test('a second new order with a taken id is refused', () => {
   const { repo } = saved();
   assert.throws(() => repo.save({ id: 'o1', lines: [], version: 0 }));
 });
+test('the refusal is a ConflictError, which is what the use cases retry on', () => {
+  const { repo } = saved();
+  let error: unknown;
+  try { repo.save({ id: 'o1', lines: [], version: 0 }); } catch (e) { error = e; }
+  assert.ok(error instanceof ConflictError, 'throw a ConflictError');
+  assert.throws(() => repo.save({ id: 'never-saved', lines: [], version: 3 }), undefined, 'there is no version 3 of this order to follow');
+});
+test('a refused save stays refused', () => {
+  const { repo } = saved();
+  const stale = repo.get('o1')!;
+  repo.save(repo.get('o1')!);
+  assert.throws(() => repo.save(stale));
+  assert.throws(() => repo.save(stale), undefined, 'the refusal raised the version, so the second try overwrote newer work');
+});
 ```
 
 ```ts solution
@@ -283,6 +334,22 @@ class InMemoryOrders implements OrderRepository {
     if ((this.rows.get(order.id)?.version ?? 0) !== order.version) throw new ConflictError(order.id);
     order.version += 1;
     this.rows.set(order.id, order);
+  }
+}
+```
+
+```ts wrong | Raises the version before it knows whether the save is allowed
+class InMemoryOrders implements OrderRepository {
+  private rows = new Map<string, Order>();
+  get(id: string): Order | null {
+    const row = this.rows.get(id);
+    return row ? structuredClone(row) : null;
+  }
+  save(order: Order): void {
+    const stored = this.rows.get(order.id)?.version ?? 0;
+    order.version += 1;
+    if (order.version !== stored + 1) throw new ConflictError(order.id);
+    this.rows.set(order.id, structuredClone(order));
   }
 }
 ```

@@ -10,7 +10,7 @@ see: lost-update
 
 `buyNaively` is the checkout from the chapter. It has a transaction, and one saree is left (product 8, stock 1). Return a timeline that makes **both** buyers order it.
 
-A timeline is a list of `'A'` and `'B'`. Each letter lets that buyer run one statement: begin, read, write, insert the order, commit.
+A timeline is a list of `'A'` and `'B'`. Each letter lets that buyer run one statement: begin, read, write, insert the order, commit. When your list ends, A runs its remaining statements, and then B runs its own.
 
 ```ts setup
 type Buyer = 'A' | 'B';
@@ -32,14 +32,15 @@ function* buyNaively(me: Buyer): Generator<string, string> {
   return 'bought';
 }
 
-// Plays a timeline, then lets both buyers finish. Returns what the shop ends up with.
+// Plays a timeline. Then A runs to the end, and after A, B does. Returns what the shop ends up with.
 function play(timeline: Buyer[]): { stock: number; orders: number; log: string[] } {
   committed = { stock: 1, orders: 0 }; lockedBy = null;
   const run = { A: buyNaively('A'), B: buyNaively('B') };
   const log: string[] = [];
   const step = (who: Buyer) => { const s = run[who].next(); if (!s.done) log.push(`${who}> ${s.value}`); return !s.done; };
   for (const who of timeline) step(who);
-  for (let i = 0; i < 20; i += 1) { step('A'); step('B'); }
+  const finish = (who: Buyer) => { while (step(who) && !log[log.length - 1].includes('waits')); };
+  finish('A'); finish('B'); finish('A'); // A goes twice, in case it had to wait for B's lock
   return { ...committed, log };
 }
 ```
@@ -71,6 +72,12 @@ test('the stock still looks right, which is why nobody notices', () => {
 function timeline(): Buyer[] {
   // Both have read "1" before either of them writes.
   return ['A', 'A', 'B', 'B', 'A', 'A', 'A', 'B', 'B', 'B'];
+}
+```
+
+```ts wrong | Overlaps only the two BEGINs, and thinks that this is enough
+function timeline(): Buyer[] {
+  return ['A', 'B'];
 }
 ```
 
@@ -187,6 +194,15 @@ test('two buyers, one saree: one order in every timing', async () => {
   });
   console.log(`${runs} timings tried`);
 });
+test('the stock and the order become permanent in the same COMMIT', async () => {
+  const saved: number[] = [];
+  await everyTiming(() => new Shop({ 8: 1 }), [(tx) => {
+    const commit = tx.commit.bind(tx);
+    tx.commit = async () => { await commit(); saved.push(tx.shop.stock.get(8)! + tx.shop.orders.length); };
+    return checkout(tx, 8, 1);
+  }], () => {});
+  assert.ok(saved.every((sarees) => sarees === 1), 'after one of your COMMITs the saree was off the shelf without an order, or ordered and still on the shelf: a crash at that moment would leave it so');
+});
 test('four bottles and three bottles, five in stock', async () => {
   await everyTiming(() => new Shop({ 10: 5 }), [(tx) => checkout(tx, 10, 4), (tx) => checkout(tx, 10, 3)], (shop, results) => {
     assert.deepEqual(sorted(results), ['ordered', 'sold out']);
@@ -222,6 +238,19 @@ async function checkout(tx: Tx, productId: number, quantity: number): Promise<st
   const stock = await tx.select(productId);
   if (stock < quantity) { await tx.rollback(); return 'sold out'; }
   await tx.takeIfEnough(productId, quantity);
+  await tx.insertOrder(productId, quantity);
+  await tx.commit();
+  return 'ordered';
+}
+```
+
+```ts wrong | Commits the stock first and writes the order in a second transaction
+async function checkout(tx: Tx, productId: number, quantity: number): Promise<string> {
+  await tx.begin();
+  const rows = await tx.takeIfEnough(productId, quantity);
+  await tx.commit();
+  if (rows === 0) return 'sold out';
+  await tx.begin();
   await tx.insertOrder(productId, quantity);
   await tx.commit();
   return 'ordered';

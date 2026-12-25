@@ -111,10 +111,11 @@ class SupervisorState(TypedDict):
 
 class MultiAgentSupervisor:
     def __init__(self, routing_provider: RoutingSeam | None = None) -> None:
+        """Without a provider, run_workflow records one that follows the steps in order."""
         self._workers: dict[str, WorkerHandler] = {}
         self._blackboard: dict[str, str] = {}
         self._checkpointer = MemorySaver()
-        self._routing_provider = routing_provider or recorded_routing_provider([])
+        self._routing_provider = routing_provider
 
     def register_worker(self, role: str, handler: WorkerHandler) -> None:
         self._workers[role] = handler
@@ -132,16 +133,24 @@ class MultiAgentSupervisor:
         return self._checkpointer
 
     def route_task(self, role: str, prompt: str) -> str:
-        if role not in self._workers:
+        """Run a single worker inside a real one-node graph with a checkpointer."""
+        worker = self._workers.get(role)
+        if worker is None:
             raise KeyError(f'Worker with role "{role}" not registered')
         graph = (
             StateGraph(SupervisorState)
-            .add_node("worker", lambda state: {"order": [role]})
+            .add_node(
+                "worker",
+                lambda state: {
+                    "order": [role],
+                    "results": {role: worker(prompt, self.get_all_context())},
+                },
+            )
             .add_edge(START, "worker")
             .add_edge("worker", END)
             .compile(checkpointer=self._checkpointer)
         )
-        graph.invoke(
+        final = graph.invoke(
             {
                 "steps": [],
                 "results": {},
@@ -152,7 +161,7 @@ class MultiAgentSupervisor:
             },
             {"configurable": {"thread_id": f"route-{role}-{len(prompt)}"}},
         )
-        return self._workers[role](prompt, self.get_all_context())
+        return final["results"][role]
 
     def run_workflow(
         self,
@@ -160,18 +169,24 @@ class MultiAgentSupervisor:
         thread_id: str | None = None,
         routing_provider: RoutingSeam | None = None,
     ) -> WorkflowResult:
-        provider = routing_provider or recorded_routing_provider(
-            [
+        # The provider of this run, else that of the supervisor, else a recording that
+        # follows the steps. Another recording proves that the graph routes on its data.
+        provider = (
+            routing_provider
+            or self._routing_provider
+            or recorded_routing_provider(
                 [
-                    {
-                        "type": "function_call",
-                        "call_id": f"route_{index}",
-                        "name": "route_to_worker",
-                        "arguments": json.dumps({"role": step["role"]}),
-                    }
+                    [
+                        {
+                            "type": "function_call",
+                            "call_id": f"route_{index}",
+                            "name": "route_to_worker",
+                            "arguments": json.dumps({"role": step["role"]}),
+                        }
+                    ]
+                    for index, step in enumerate(steps)
                 ]
-                for index, step in enumerate(steps)
-            ]
+            )
         )
 
         def supervisor(state: SupervisorState) -> dict[str, Any]:

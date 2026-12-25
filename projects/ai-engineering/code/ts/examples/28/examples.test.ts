@@ -38,4 +38,15 @@ describe("Chapter 28 Examples: Serving & Inference Scheduler", () => {
       logs.some((l) => l.includes("active_requests=1, free_blocks=62/64")),
     ).toBe(true);
   });
+
+  it("reports one TPOT for one request, and counts every token", () => {
+    const logs = new InferenceScheduler(16, 64).run();
+    // req_002 is the only finished request, so the mean is its own TPOT.
+    const step = logs.find((l) => l.includes("Decode output req_002"));
+    const stats = logs.find((l) => l.includes("[Metrics]"));
+    expect(step).toContain("[TPOT: 10.0ms]");
+    expect(stats).toContain("mean_tpot=10.0ms");
+    // Four tokens in 30 ms.
+    expect(stats).toContain("throughput=133.3 tok/s");
+  });
 });

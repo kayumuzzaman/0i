@@ -22,7 +22,8 @@ export class LoreGuardrailPipeline {
   constructor(readonly allowedImageHosts: string[] = []) {}
 
   scrubPii(_input: string): PiiScrubResult {
-    // TODO: Scrub emails, API keys, and SSNs
+    // TODO: Scrub emails, SSNs and API keys (sk-..., and GitHub's ghp_... and
+    // github_pat_...) into <REDACTED_EMAIL>, <REDACTED_SSN> and <REDACTED_API_KEY>
     return { cleanedText: "", piiCount: 0 };
   }
 

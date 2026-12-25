@@ -154,7 +154,7 @@ window.CHAPTER_06_MODELS = [
       "priceIn": 16.0,
       "priceOut": 60.0,
       "priceCachedIn": 0.8,
-      "scope": "unconfirmed"
+      "scope": "request"
     },
     "contextWindow": 1050000,
     "maxOutput": 128000,
@@ -191,7 +191,7 @@ window.CHAPTER_06_MODELS = [
       "priceIn": 4.0,
       "priceOut": 15.0,
       "priceCachedIn": 0.2,
-      "scope": "unconfirmed"
+      "scope": "request"
     },
     "contextWindow": 1050000,
     "maxOutput": 128000,
@@ -228,7 +228,7 @@ window.CHAPTER_06_MODELS = [
       "priceIn": 2.0,
       "priceOut": 7.5,
       "priceCachedIn": 0.1,
-      "scope": "unconfirmed"
+      "scope": "request"
     },
     "contextWindow": 1050000,
     "maxOutput": 128000,
@@ -265,7 +265,7 @@ window.CHAPTER_06_MODELS = [
       "priceIn": 0.2,
       "priceOut": 0.75,
       "priceCachedIn": 0.02,
-      "scope": "unconfirmed"
+      "scope": "request"
     },
     "contextWindow": 1050000,
     "maxOutput": 128000,

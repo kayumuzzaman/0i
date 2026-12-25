@@ -3,7 +3,9 @@
 """Exercise 19.3 Starter: real index-free vs vector comparison in a graph.
 
 TODO: implement ``vector_search``, ``compare_search_strategies`` and
-``build_search_graph`` with the shared retrieval layer.
+``build_search_graph`` with the shared retrieval layer. ``vector_search`` returns
+the top k; the report says whether each strategy found the target: grep among its
+matches, vector search in its top k.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ class SearchMatch(TypedDict):
 
 
 class ComparisonReport(TypedDict):
+    # One document is labelled, so each recall is 1 (found) or 0 (missed).
     grepRecall: float
     vectorRecall: float
     exactIdentifierFound: bool
@@ -63,12 +66,14 @@ def index_free_grep_search(
     return sorted(matches, key=lambda m: m["score"], reverse=True)
 
 
-def vector_search(query: str, documents: list[DocumentRecord]) -> list[SearchMatch]:
+def vector_search(
+    query: str, documents: list[DocumentRecord], k: int = 1
+) -> list[SearchMatch]:
     raise NotImplementedError("TODO: implement vector_search in the starter")
 
 
 def compare_search_strategies(
-    query: str, documents: list[DocumentRecord], target_id: str
+    query: str, documents: list[DocumentRecord], target_id: str, k: int = 1
 ) -> ComparisonReport:
     raise NotImplementedError("TODO: implement compare_search_strategies in the starter")
 

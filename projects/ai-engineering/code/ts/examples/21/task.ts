@@ -4,7 +4,7 @@
  * A local journal gives AT-LEAST-ONCE delivery: if the process dies after the
  * side effect but before the checkpoint commit, the replay invokes the action
  * again. Exactly-once needs the downstream API to deduplicate on the key (an
- * Idempotency-Key header) or a transactional outbox. This example passes the
+ * Idempotency-Key header); an outbox alone can still send twice. This example passes the
  * key to a small downstream ledger that deduplicates, and says so plainly.
  */
 

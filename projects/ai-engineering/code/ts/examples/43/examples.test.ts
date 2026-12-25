@@ -42,16 +42,27 @@ describe("Chapter 43 Example: Lore Operations (Capstone v7 Operations Core)", ()
 
   it("enforces data locality policies", () => {
     const ops = new LoreOperationsExample();
+    ops.registerProvider("local_engine", true);
+    ops.registerProvider("cloud_in_our_rack", true);
+    ops.registerProvider("openai", false);
     ops.configureTenant({
       tenantId: "t_gov",
       monthlyQuota: 1000,
       tokenRatePer1k: 0.002,
-      allowedProviders: ["local_engine", "cloud_remote"],
+      allowedProviders: [
+        "local_engine",
+        "cloud_in_our_rack",
+        "openai",
+        "not_registered",
+      ],
       requireLocal: true,
     });
 
     expect(ops.checkPolicy("t_gov", "local_engine")).toBe(true);
-    expect(ops.checkPolicy("t_gov", "cloud_remote")).toBe(false);
+    // The stored flag decides, not the name.
+    expect(ops.checkPolicy("t_gov", "cloud_in_our_rack")).toBe(true);
+    expect(ops.checkPolicy("t_gov", "openai")).toBe(false);
+    expect(ops.checkPolicy("t_gov", "not_registered")).toBe(false);
   });
 
   it("produces deterministic output matching snapshot", () => {

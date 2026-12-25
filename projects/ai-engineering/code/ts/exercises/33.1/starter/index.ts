@@ -4,7 +4,8 @@
 
 export class PiiMasker {
   mask(_text: string): string {
-    // TODO: Mask API keys, SSNs, phone numbers, and emails
+    // TODO: Mask API keys (sk-..., and GitHub's ghp_... and github_pat_...), SSNs,
+    // phone numbers, and emails
     return "";
   }
 }

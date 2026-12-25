@@ -30,7 +30,7 @@ export class Suggester {
       this.requests += 1;
       this.fetch(prefix, seq).then((r) => {
         this.cache.set(prefix, r.suggestions);
-        this.show(r.seq, r.suggestions);
+        this.show(seq, r.suggestions);
       }, () => {}); // a failed lookup leaves the box working, without suggestions
     }, this.waitMs);
   }

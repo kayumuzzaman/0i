@@ -76,7 +76,7 @@ why: The cost moved from every keystroke to the hourly build. That is the whole 
 ## code | decay | Let old searches count for less
 see: freshness
 
-Write `score(times, now, halfLife)`: each search at time `t` (in hours) counts for 1 when new and loses half its weight every `halfLife` hours. Then pick the half-life: set `HALF_LIFE` so that the new query overtakes the old favorite within 6 hours of taking off, and the favorite is back on top 5 days after the new one stops.
+Write `score(times, now, halfLife)`: each search at time `t` (in hours) counts for 1 when new and loses weight smoothly, half of it every `halfLife` hours. Then pick the half-life: set `HALF_LIFE` so that the new query overtakes the old favorite within 6 hours of taking off, and the favorite is back on top 5 days after the new one stops.
 
 ```ts setup
 // An old favorite: 100 searches an hour for 30 days.
@@ -97,6 +97,7 @@ function score(times: number[], now: number, halfLife: number): number {
 test('one search is worth a half after one half-life', () => {
   assert.close(score([0], 10, 10), 0.5, 1e-9);
   assert.close(score([0, 10], 10, 10), 1.5, 1e-9);
+  assert.close(score([0], 5, 10), Math.SQRT1_2, 1e-9, 'after half a half-life the weight is already down to 0.707: it falls all the time, not in steps');
 });
 test('searches in the future do not count', () => {
   assert.close(score([0, 20], 10, 10), 0.5, 1e-9);
@@ -132,6 +133,15 @@ const HALF_LIFE = 720;
 function score(times: number[], now: number, halfLife: number): number {
   let sum = 0;
   for (const t of times) if (t <= now) sum += 0.5 ** ((now - t) / halfLife);
+  return sum;
+}
+```
+
+```ts wrong | Halves the weight in steps, once each half-life
+const HALF_LIFE = 12;
+function score(times: number[], now: number, halfLife: number): number {
+  let sum = 0;
+  for (const t of times) if (t <= now) sum += 0.5 ** Math.floor((now - t) / halfLife);
   return sum;
 }
 ```

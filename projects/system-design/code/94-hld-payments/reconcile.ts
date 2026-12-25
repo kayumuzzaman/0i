@@ -37,9 +37,8 @@ export function reconcile(ours: Ours[], theirs: Theirs[], day: number): Map<Find
   const add = (f: Finding) => out.set(f, (out.get(f) ?? 0) + 1);
   const byPayment = new Map<string, Theirs[]>();
   for (const t of theirs) if (t.day === day || t.day === day + 1) byPayment.set(t.payment, [...(byPayment.get(t.payment) ?? []), t]);
-  const seen = new Set<string>();
+  const known = new Set(ours.map((o) => o.payment)); // the records of every day: yesterday's late payments are in today's file
   for (const o of ours.filter((x) => x.day === day)) {
-    seen.add(o.payment);
     const lines = byPayment.get(o.payment) ?? [];
     if (lines.length === 0) { add("in ours, not in their file"); continue; }
     if (lines.length > 1) { add("charged twice"); continue; }
@@ -48,6 +47,6 @@ export function reconcile(ours: Ours[], theirs: Theirs[], day: number): Map<Find
     else if (t.fee !== fee(t.gross)) add("fee differs");
     else add(t.day === day ? "matched" : "matched a day late");
   }
-  for (const [payment, lines] of byPayment) if (!seen.has(payment) && lines.some((l) => l.day === day)) add("in their file, not in ours");
+  for (const [payment, lines] of byPayment) if (!known.has(payment) && lines.some((l) => l.day === day)) add("in their file, not in ours");
   return out;
 }

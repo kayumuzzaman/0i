@@ -102,6 +102,7 @@ test('ten calls you can check by hand', () => {
   const times = [9, 100, 12, 11, 10, 8, 14, 13, 15, 7];
   assert.equal(chooseTimeout(times, 0.1), 15, 'one call in ten may be cut off');
   assert.equal(chooseTimeout(times, 0), 100, 'no call may be cut off');
+  assert.equal(chooseTimeout([9.4, 30.6, 12.2], 0), 31, 'with 30 ms, the healthy call of 30.6 ms would be cut off');
 });
 test('at most 1 healthy call in 100 is given up on', () => { check(record(10000, 4), 0.01); });
 test('it works for other limits too', () => {
@@ -118,7 +119,7 @@ test('your list of measurements is left as it was', () => {
 function chooseTimeout(times: number[], allowed: number): number {
   const sorted = [...times].sort((a, b) => a - b);
   const mayFail = Math.floor(allowed * sorted.length);
-  return sorted[sorted.length - 1 - mayFail];
+  return Math.ceil(sorted[sorted.length - 1 - mayFail]);
 }
 ```
 
@@ -132,6 +133,12 @@ function chooseTimeout(times: number[], allowed: number): number {
 ```ts wrong | Uses the slowest call, whatever share was allowed
 function chooseTimeout(times: number[], allowed: number): number {
   return Math.max(...times);
+}
+```
+
+```ts wrong | Rounds down, and cuts off the call it was measured from
+function chooseTimeout(times: number[], allowed: number): number {
+  const s = [...times].sort((a, b) => a - b); const cut = Math.floor(allowed * s.length); return Math.floor(s[s.length - 1 - cut]);
 }
 ```
 
@@ -192,6 +199,11 @@ test('a received message brings its counters with it', () => {
   assert.deepEqual(f.b3, { A: 2, B: 2 }, 'B after receiving from A');
   assert.deepEqual(f.c5, { A: 2, B: 3, C: 2 }, 'C after receiving from B');
   assert.deepEqual(f.a7, { A: 4, B: 3, C: 3 }, 'A after receiving from C');
+});
+test('older news about a third machine does not overwrite newer news', () => {
+  const a = new VectorClock('A');
+  a.receive({ C: 5 });
+  assert.deepEqual(a.receive({ B: 1, C: 2 }), { A: 2, B: 1, C: 5 }, 'B had last heard of C at 2, and A already knows of 5');
 });
 test('what was returned earlier does not change later', () => {
   assert.deepEqual(figure().a1, { A: 1 }, 'return a copy, not the live object');
@@ -275,6 +287,20 @@ function relation(a: Vector, b: Vector): Relation {
 }
 ```
 
+```ts wrong | Copies the counters of the message over its own
+class VectorClock {
+  private counts: Vector = {};
+  constructor(private me: string) {}
+  tick(): Vector { this.counts[this.me] = (this.counts[this.me] ?? 0) + 1; return { ...this.counts }; }
+  receive(remote: Vector): Vector { this.counts = { ...this.counts, ...remote, [this.me]: Math.max(this.counts[this.me] ?? 0, remote[this.me] ?? 0) }; return this.tick(); }
+}
+function relation(a: Vector, b: Vector): Relation {
+  let less = false, more = false;
+  for (const n of new Set([...Object.keys(a), ...Object.keys(b)])) { const x = a[n] ?? 0, y = b[n] ?? 0; if (x < y) less = true; if (x > y) more = true; }
+  return less && more ? 'concurrent' : less ? 'before' : more ? 'after' : 'same';
+}
+```
+
 hint: In `receive`, take `Math.max` for each name in `remote`, then let `tick()` do the rest.
 hint: For `relation`, ask two questions: is any counter larger in `a`, and is any counter larger in `b`? The four answers are the four results.
 hint: Collect the names from both vectors first, and read a missing one as `?? 0`.
@@ -327,6 +353,12 @@ test('a version that merges both replaces both', () => {
   const merged = { text: 'Sunset at dusk', stamp: 90, clock: { n1: 3, n2: 1 } };
   assert.deepEqual(texts([ana, merged, ben]), ['Sunset at dusk']);
 });
+test('three versions: one is replaced, two are in conflict', () => {
+  const ana = { text: 'Sunset', stamp: 150, clock: { n1: 2 } };
+  const ben = { text: 'Dusk', stamp: 100, clock: { n1: 1, n2: 1 } };
+  const anaAgain = { text: 'Sunset!', stamp: 160, clock: { n1: 3 } };
+  assert.deepEqual(texts([ana, ben, anaAgain]), ['Dusk', 'Sunset!'], 'compare each version with every other one, not only with its neighbor');
+});
 test('a single version stays', () => { assert.deepEqual(texts([start]), ['Beach']); });
 ```
 
@@ -346,6 +378,14 @@ function keep(versions: Version[]): Version[] {
 function keep(versions: Version[]): Version[] {
   const latest = versions.filter((v) => !versions.some((other) => relation(v.clock, other.clock) === 'before'));
   return [latest.reduce((a, b) => (b.stamp > a.stamp ? b : a))];
+}
+```
+
+```ts wrong | Compares each version only with the last one it kept
+function keep(versions: Version[]): Version[] {
+  let out: Version[] = [];
+  for (const v of versions) { if (out.length && relation(out[out.length - 1].clock, v.clock) === 'before') out = [v]; else if (!out.length || relation(v.clock, out[out.length - 1].clock) === 'concurrent') out.push(v); }
+  return out;
 }
 ```
 

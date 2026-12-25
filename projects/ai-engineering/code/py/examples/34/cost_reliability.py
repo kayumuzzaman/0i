@@ -1,10 +1,10 @@
 """Chapter 34: Cost, Latency and Reliability Example.
 
 Demonstrates:
-1. Two-layer caching (exact-match hash cache and semantic cosine cache).
+1. Exact answer cache, keyed by query, tenant and access groups.
 2. Three-state circuit breaker (Closed -> Open -> Half-Open -> Closed).
-3. Adaptive model routing with latency SLO fallbacks.
-4. Batch job queueing with token cost accounting.
+3. Fallback from the primary model to a second model.
+4. Cost estimates per request.
 """
 
 from __future__ import annotations
@@ -263,7 +263,7 @@ def run_demo() -> None:
         f"Req 5 (Circuit Open): {r5.served_by} | Latency: {r5.latency_ms}ms | Circuit: {router.primary_breaker.state}"
     )
 
-    # Request 6: After recovery timeout (1000ms later at t=2500), breaker probes in HALF_OPEN
+    # Request 6: At t=2500 the 500ms recovery timeout is over, so the breaker probes in HALF_OPEN
     r6 = ask("Generate SQL schema for billing", False, 2500)
     print(
         f"Req 6 (Probe Recovery): {r6.served_by} | Circuit: {router.primary_breaker.state}"

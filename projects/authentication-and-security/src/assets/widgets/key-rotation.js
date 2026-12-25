@@ -24,7 +24,7 @@
     if (X(c.plan) - x0 > 40) el('text', { 'class': 'ts mid', x: H.r1((x0 + X(c.plan)) / 2), y: 39 }, 'signs');
     el('rect', { 'class': 'n ghost', x: X(c.plan), y: 24, width: H.r1(X(c.total) - X(c.plan)), height: 22, rx: 3 });
     el('rect', { 'class': 'n store', x: x0, y: 64, width: H.r1(X(c.plan) - x0), height: 22, rx: 3 });
-    if (X(c.plan) - x0 > 120) el('text', { 'class': 'ts mid', x: H.r1((x0 + X(c.plan)) / 2), y: 79 }, 'published, waiting');
+    if (X(c.plan) - x0 > 120) el('text', { 'class': 'ts', x: x0 + 10, y: 79 }, 'published, waiting');
     el('rect', { 'class': 'n sig', x: X(c.plan), y: 64, width: H.r1(x0 + w - X(c.plan)), height: 22, rx: 3 });
     if (x0 + w - X(c.plan) > 40) el('text', { 'class': 'ts mid', x: H.r1((X(c.plan) + x0 + w) / 2), y: 79 }, 'signs');
     el('rect', { 'class': 'n fault', x: x0, y: 104, width: H.r1(X(c.stale) - x0), height: 22, rx: 3 });

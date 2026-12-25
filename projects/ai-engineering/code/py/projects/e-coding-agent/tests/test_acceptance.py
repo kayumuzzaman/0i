@@ -126,6 +126,13 @@ async def test_enforces_package_allowlist_rejects_unapproved(sandbox: Any) -> No
     with pytest.raises(ValueError, match="violates dependency allowlist"):
         await agent.install_package("malicious-crypto-miner")
 
+    # An empty allowlist forbids every package. It does not mean "use the defaults".
+    closed = agent_mod.MiniCodingAgent(
+        sandbox=sandbox, provider=provider(CORRECT_REPLY), allowed_packages=[]
+    )
+    with pytest.raises(ValueError, match="violates dependency allowlist"):
+        await closed.install_package("ruff")
+
 
 @pytest.mark.anyio
 async def test_requires_human_approval_for_risky_actions(sandbox: Any) -> None:

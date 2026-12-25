@@ -2,8 +2,11 @@
  * Lore Capstone v2 = v1 + an agent loop with real tool execution.
  *
  * Planning comes from the inherited recorded-provider seam; tool calls go through the
- * shared ToolRegistry. Write tools pause for approval and are idempotent by key.
+ * shared ToolRegistry. Write tools pause until a person of the same tenant approves, and
+ * an approval that is sent twice returns the stored observation instead of acting twice.
+ * Nothing about a turn lives in a shared field: two users can run turns at the same time.
  */
+import { createHash, randomUUID } from "node:crypto";
 import {
   type ToolCall,
   type ToolDefinition,
@@ -12,6 +15,7 @@ import {
   validateArguments,
 } from "../../shared/agents/index.ts";
 import {
+  AccessDeniedError,
   type AppOptions,
   type ChatContext,
   type ChatContextInput,
@@ -19,7 +23,7 @@ import {
   createService as createV1Service,
   type LoreService,
   type LoreSession,
-  providerKey,
+  ownerKey,
   requireScope,
   retrieverOf,
   type ServiceOptions,
@@ -34,8 +38,11 @@ export const V2_CAPABILITIES = [
   "agent.idempotency",
 ] as const;
 
-export interface AgentTool extends ToolDefinition {
+export interface AgentTool extends Omit<ToolDefinition, "execute"> {
   requiresApproval: boolean;
+  requiredScope?: string;
+  /** The session is that of the turn, so a tool can only see what this user may see. */
+  execute: (args: Record<string, unknown>, session: LoreSession) => unknown;
 }
 
 export interface AgentStep {
@@ -63,30 +70,79 @@ export const agentPlanRequest = (prompt: string, tenantId: string) => ({
   messages: [{ role: "user" as const, content: prompt }],
 });
 
-export class LoreAgentRuntime {
-  readonly tools: ToolRegistry;
-  private readonly idempotency = new Map<string, string>();
-  status: "idle" | "running" | "paused_for_approval" | "completed" | "error" =
-    "idle";
-  pending: { callId: string; call: ToolCall; tool: AgentTool } | null = null;
-  steps: AgentStep[] = [];
+/** A write call that waits for a person's decision, or has had it. */
+interface ApprovalCase {
+  call: ToolCall;
+  /** Whose turn it was. Only this tenant may decide, and the tool runs as this user. */
+  session: LoreSession;
+  decision: "waiting" | "rejected" | "approved";
+  /** The key the call was approved with. */
+  key?: string;
+}
 
+/** `observation` stays unset while the call runs, or if its outcome was lost. */
+interface IdempotencyRecord {
+  payloadHash: string;
+  observation?: string;
+}
+
+export class ApprovalError extends Error {
+  override name = "ApprovalError";
   constructor(
-    private readonly service: LoreService,
-    tools?: ToolRegistry,
+    readonly status: 400 | 409 | 422,
+    message: string,
   ) {
-    this.tools = tools ?? new ToolRegistry();
+    super(message);
   }
+}
+
+function hashPayload(payload: unknown): string {
+  const sortKeys = (_: string, value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort())
+      : value;
+  return createHash("sha256")
+    .update(JSON.stringify(payload, sortKeys))
+    .digest("hex");
+}
+
+export class LoreAgentRuntime {
+  readonly tools = new Map<string, AgentTool>();
+  private readonly approvals = new Map<string, ApprovalCase>();
+  private readonly idempotency = new Map<string, IdempotencyRecord>();
+  private readonly lastResults = new Map<string, string[]>();
+
+  constructor(private readonly service: LoreService) {}
 
   registerTool(tool: AgentTool): this {
-    this.tools.register(tool);
+    this.tools.set(tool.name, tool);
     return this;
   }
 
+  /** Run one call through the shared registry, bound to the user of the turn. */
+  private execute(call: ToolCall, session: LoreSession): Promise<ToolResult> {
+    const registry = new ToolRegistry();
+    const tool = this.tools.get(call.name);
+    if (tool) {
+      registry.register({
+        ...tool,
+        execute: (args: Record<string, unknown>) => tool.execute(args, session),
+      });
+    }
+    return registry.execute(call);
+  }
+
+  /** What the last approved call of this user returned; later chats may use it. */
+  lastResultsFor(session: LoreSession): string[] {
+    const key = ownerKey(session.tenantId, session.userId);
+    return this.lastResults.get(key) ?? [];
+  }
+
   /** The plan is a recorded provider completion, parsed as JSON. No canned answer. */
-  async plan(prompt: string, tenantId: string): Promise<AgentPlan> {
+  async plan(prompt: string, session: LoreSession): Promise<AgentPlan> {
     const response = await this.service.complete(
-      agentPlanRequest(prompt, tenantId),
+      agentPlanRequest(prompt, session.tenantId),
+      session,
     );
     const parsed = JSON.parse(response.tokens.join("")) as Partial<AgentPlan>;
     if (typeof parsed.tool !== "string" || !parsed.arguments) {
@@ -99,87 +155,133 @@ export class LoreAgentRuntime {
     };
   }
 
+  /** Check a call against its tool and the user's scopes. Nothing runs here. */
+  private prepare(
+    name: string,
+    args: Record<string, unknown>,
+    session: LoreSession,
+  ): ToolCall {
+    const tool = this.tools.get(name);
+    if (!tool) throw new Error(`unknown tool ${name}`);
+    const validation = validateArguments(tool.parameters, args);
+    if (!validation.valid) throw new Error(validation.errors.join("; "));
+    if (tool.requiredScope) {
+      this.service.assertScope(session, tool.requiredScope);
+    }
+    return { id: `call_${randomUUID()}`, name, arguments: args };
+  }
+
+  /** Queue a write call. It runs when a person of the same tenant approves it. */
+  requestApproval(
+    name: string,
+    args: Record<string, unknown>,
+    session: LoreSession,
+  ): ToolCall {
+    const call = this.prepare(name, args, session);
+    this.approvals.set(call.id, { call, session, decision: "waiting" });
+    return call;
+  }
+
   async runTurn(
     prompt: string,
     session: LoreSession,
     plan?: AgentPlan,
   ): Promise<AgentTurn> {
-    this.status = "running";
-    this.steps = [];
-    this.pending = null;
     try {
-      const decided = plan ?? (await this.plan(prompt, session.tenantId));
-      const tool = this.tools.get(decided.tool) as AgentTool | undefined;
-      if (!tool) throw new Error(`unknown tool ${decided.tool}`);
-      const validation = validateArguments(tool.parameters, decided.arguments);
-      if (!validation.valid) throw new Error(validation.errors.join("; "));
-      const call: ToolCall = {
-        id: `call_${providerKey(agentPlanRequest(prompt, session.tenantId))}`,
-        name: tool.name,
-        arguments: decided.arguments,
-      };
-      const scope = String(
-        (tool as ToolDefinition & { requiredScope?: unknown }).requiredScope ??
-          "",
-      );
-      if (scope) this.service.assertScope(session, scope);
-      if (tool.requiresApproval) {
-        this.status = "paused_for_approval";
-        this.pending = { callId: call.id, call, tool };
-        this.steps.push({ thought: decided.thought, toolCall: call });
-        return { status: this.status, steps: this.steps };
+      const decided = plan ?? (await this.plan(prompt, session));
+      const { thought, tool: name, arguments: args } = decided;
+      if (this.tools.get(name)?.requiresApproval) {
+        const toolCall = this.requestApproval(name, args, session);
+        return {
+          status: "paused_for_approval",
+          steps: [{ thought, toolCall }],
+        };
       }
-      const result = await this.tools.execute(call);
-      this.steps.push({ thought: decided.thought, toolCall: call, result });
-      this.status = result.isError ? "error" : "completed";
-      return { status: this.status, steps: this.steps };
+      const call = this.prepare(name, args, session);
+      const result = await this.execute(call, session);
+      return {
+        status: result.isError ? "error" : "completed",
+        steps: [{ thought, toolCall: call, result }],
+      };
     } catch (error) {
-      this.status = "error";
-      this.steps.push({
-        thought: (error as Error).message,
-        finalAnswer: "error",
-      });
-      return { status: "error", steps: this.steps };
+      // A refusal keeps its HTTP status; any other failure ends the turn as an error.
+      if (error instanceof AccessDeniedError) throw error;
+      const thought = (error as Error).message;
+      return { status: "error", steps: [{ thought, finalAnswer: "error" }] };
     }
   }
 
   async resolveApproval(
     callId: string,
     approved: boolean,
+    approver: LoreSession,
     idempotencyKey?: string,
   ): Promise<AgentStep> {
-    if (!this.pending || this.pending.callId !== callId) {
-      throw new Error(`no pending approval matching ${callId}`);
+    const found = this.approvals.get(callId);
+    // The same answer for an unknown call and for a call of another tenant.
+    if (!found || found.session.tenantId !== approver.tenantId) {
+      throw new ApprovalError(409, `no pending approval matching ${callId}`);
     }
-    const { call } = this.pending;
-    this.pending = null;
-    this.status = "completed";
+    const { call, session } = found;
+    const owner = ownerKey(session.tenantId, session.userId);
     if (!approved) {
-      const step: AgentStep = { thought: "Operator rejected the tool call." };
-      this.steps.push(step);
-      return step;
+      if (found.decision !== "waiting") {
+        throw new ApprovalError(409, `the call was already ${found.decision}`);
+      }
+      found.decision = "rejected";
+      this.lastResults.set(owner, []);
+      return { thought: "Operator rejected the tool call." };
     }
-    const result = idempotencyKey
-      ? await this.executeIdempotent(idempotencyKey, () =>
-          this.tools.execute(call),
-        )
-      : await this.tools.execute(call);
-    const step: AgentStep = {
-      thought: "Operator approved the tool call.",
-      result,
-    };
-    this.steps.push(step);
-    return step;
+
+    if (!idempotencyKey) {
+      throw new ApprovalError(400, "an approval needs an idempotencyKey");
+    }
+    // Two tenants may choose the same key.
+    const key = JSON.stringify([session.tenantId, idempotencyKey]);
+    const repeated = found.decision === "approved" && found.key === key;
+    if (found.decision !== "waiting" && !repeated) {
+      throw new ApprovalError(409, `the call was already ${found.decision}`);
+    }
+    const approve = () => Object.assign(found, { decision: "approved", key });
+    const result = await this.executeIdempotent(
+      key,
+      [call.name, call.arguments],
+      () => {
+        // Before the tool runs, so that a second key cannot start it again.
+        approve();
+        return this.execute(call, session);
+      },
+    );
+    approve();
+    this.lastResults.set(
+      owner,
+      result.result ? [JSON.stringify(result.result)] : [],
+    );
+    return { thought: "Operator approved the tool call.", result };
   }
 
+  /** Act once per key. A key that comes back with another payload is refused. */
   async executeIdempotent<T>(
     key: string,
+    payload: unknown,
     action: () => Promise<T>,
   ): Promise<T> {
-    const cached = this.idempotency.get(key);
-    if (cached !== undefined) return JSON.parse(cached) as T;
+    const payloadHash = hashPayload(payload);
+    const record = this.idempotency.get(key);
+    if (record) {
+      if (record.payloadHash !== payloadHash) {
+        throw new ApprovalError(422, "key was used with a different payload");
+      }
+      if (record.observation === undefined) {
+        throw new ApprovalError(409, "still running, or its result was lost");
+      }
+      return JSON.parse(record.observation) as T;
+    }
+    // Claim the key before acting, so that a second request cannot act as well.
+    this.idempotency.set(key, { payloadHash });
     const value = await action();
-    this.idempotency.set(key, JSON.stringify(value));
+    const observation = JSON.stringify(value);
+    this.idempotency.set(key, { payloadHash, observation });
     return value;
   }
 }
@@ -201,12 +303,12 @@ export function createService(options: ServiceOptions = {}): LoreService {
       required: ["query"],
     },
     requiresApproval: false,
-    execute: (args) =>
+    execute: (args, session) =>
       retrieverOf(service)
         .retrieve(
           String(args.query ?? ""),
-          (service.state.lastSession as LoreSession).tenantId,
-          (service.state.lastSession as LoreSession).accessGroups,
+          session.tenantId,
+          session.accessGroups,
         )
         .map((r) => r.docId),
   });
@@ -228,12 +330,12 @@ export function createService(options: ServiceOptions = {}): LoreService {
   service.chatContext = async (
     input: ChatContextInput,
   ): Promise<ChatContext> => {
-    // v1 retrieval still runs; the agent's approved tool results are appended by the
-    // HTTP route below through `lastToolResults` rather than replacing the base context.
+    // v1 retrieval still runs; what this user's last approved tool call returned is added
+    // to the base context and does not replace it.
     const base = await createV1Context(service, input);
-    const extra = service.state.lastToolResults as string[] | undefined;
+    const extra = agent.lastResultsFor(input.session);
     return {
-      context: extra?.length
+      context: extra.length
         ? `${base.context ?? ""}\n${extra.join("\n")}`
         : base.context,
       citations: base.citations,
@@ -268,7 +370,6 @@ export function createApp(options: AppOptions): ReturnType<typeof createV1App> {
         if (typeof body.prompt !== "string") {
           return c.json({ error: "prompt must be a string" }, 400);
         }
-        svc.state.lastSession = session;
         const turn = await agentOf(svc).runTurn(body.prompt, session);
         return c.json({ status: turn.status, steps: turn.steps });
       });
@@ -288,14 +389,13 @@ export function createApp(options: AppOptions): ReturnType<typeof createV1App> {
             const step = await agentOf(svc).resolveApproval(
               body.callId,
               body.approved,
+              c.get("session"),
               body.idempotencyKey,
             );
-            svc.state.lastToolResults = step.result?.result
-              ? [JSON.stringify(step.result.result)]
-              : [];
             return c.json({ step });
           } catch (error) {
-            return c.json({ error: (error as Error).message }, 409);
+            if (!(error instanceof ApprovalError)) throw error;
+            return c.json({ error: error.message }, error.status);
           }
         },
       );

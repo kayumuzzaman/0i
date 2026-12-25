@@ -240,6 +240,21 @@ buildHome();
 }
 writeRootFiles();
 
+// One icon for every page, so that browsers do not ask the server for /favicon.ico.
+{
+  const add = (dir, up) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) add(p, `${up}../`);
+      else if (e.name.endsWith('.html')) {
+        const html = fs.readFileSync(p, 'utf8');
+        if (html.includes('</head>') && !html.includes('rel="icon"')) fs.writeFileSync(p, html.replace('</head>', `<link rel="icon" href="${up}shared/icon.svg" type="image/svg+xml">\n</head>`));
+      }
+    }
+  };
+  add(PUBLIC, '');
+}
+
 // NAV3 search index — after every project is built, before check-site.mjs.
 {
   const result = spawnSync(process.execPath, ['scripts/build-search-index.mjs'], {

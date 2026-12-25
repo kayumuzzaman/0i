@@ -69,6 +69,8 @@ test('case, accents, plurals and punctuation do not matter in the query either',
 });
 test('every word has to match, and stop words do not count', () => {
   assert.deepEqual(captions().search('beach night'), []);
+  assert.deepEqual(captions().search('beach volcano'), [], 'no caption has the word "volcano", so no caption has every word');
+  assert.deepEqual(captions().search('bea'), [], 'part of a word is another term');
   assert.deepEqual(captions().search('night at the city'), [3]);
   assert.deepEqual(captions().search('at the'), [], 'a query of stop words only');
 });
@@ -122,6 +124,24 @@ class Index {
   postings = new Map<string, number[]>();
   add(id: number, text: string): void { for (const t of new Set(analyze(text))) this.postings.set(t, [...(this.postings.get(t) ?? []), id]); }
   search(query: string): number[] { return [...new Set(analyze(query).flatMap((t) => this.postings.get(t) ?? []))].sort((a, b) => a - b); }
+}
+```
+
+```ts wrong | Ignores a query word that the index has never seen
+function analyze(text: string): string[] { return text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').split(/[^\p{L}\p{N}]+/u).filter((w) => w && !STOP.has(w)).map(stem); }
+class Index {
+  postings = new Map<string, number[]>();
+  add(id: number, text: string): void { for (const t of new Set(analyze(text))) this.postings.set(t, [...(this.postings.get(t) ?? []), id]); }
+  search(query: string): number[] { const lists = analyze(query).map((t) => this.postings.get(t)).filter((l) => l !== undefined); return lists.length ? lists[0].filter((id) => lists.every((l) => l.includes(id))) : []; }
+}
+```
+
+```ts wrong | Compares the query with the start of every term, which reads the whole index
+function analyze(text: string): string[] { return text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').split(/[^\p{L}\p{N}]+/u).filter((w) => w && !STOP.has(w)).map(stem); }
+class Index {
+  postings = new Map<string, number[]>();
+  add(id: number, text: string): void { for (const t of new Set(analyze(text))) this.postings.set(t, [...(this.postings.get(t) ?? []), id]); }
+  search(query: string): number[] { const lists = analyze(query).map((t) => [...new Set([...this.postings].filter(([k]) => k.startsWith(t)).flatMap(([, v]) => v))].sort((a, b) => a - b)); return lists.length ? lists[0].filter((id) => lists.every((l) => l.includes(id))) : []; }
 }
 ```
 

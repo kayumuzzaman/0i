@@ -675,10 +675,10 @@
           d('text', { x: W - R - 4, y: r1(y(server) - 7), 'class': 'ts end' }, 'always on: ' + money(server).replace('.00', ''));
         }
         d('path', { d: pathOf([[x(0), y(0)], [x(maxReq), y(per * maxReq)]]), 'class': 'line', style: 'stroke:var(--async)' });
-        d('text', { x: r1(x(maxReq * 0.62) - 6), y: r1(y(per * maxReq * 0.62) - 8), 'class': 'ts end' }, 'function');
+        d('text', { x: r1(x(maxReq * 0.45) - 6), y: r1(y(per * maxReq * 0.45) - 8), 'class': 'ts end' }, 'function');
         if (server > 0 && isFinite(even) && even <= maxReq) {
           d('line', { x1: r1(x(even)), x2: r1(x(even)), y1: r1(y(server)), y2: H - B, 'class': 'axis', 'stroke-dasharray': '4 4' });
-          d('text', { x: r1(x(even)), y: H - B + 17, 'class': 'ts mid' }, 'break-even');
+          d('text', { x: r1(Math.max(x(even), L + 52)), y: H - B + 17, 'class': 'ts mid' }, 'break-even');
         }
         var rx = x(req), near = rx > W - R - 170;
         d('circle', { cx: r1(rx), cy: r1(y(cost)), r: 5.5, 'class': 'dot' });
@@ -789,7 +789,7 @@
       out(root, 'time', duration(secs));
       out(root, 'exposed', count(extra));
       out(root, 'everyone', count(all));
-      var text = 'To tell an error rate of ' + sig(p1 * 100) + '% from the usual ' + sig(p0 * 100) + '%, with a 5% chance of a false alarm and a 90% chance of catching it, the canary needs about ' + compact(n) + ' requests. With ' + sig(share) + '% of ' + compact(rps) +
+      var text = 'To tell an error rate of ' + sig(p1 * 100) + '% from the usual ' + sig(p0 * 100) + '%, with a 5% chance of a false alarm and a 90% chance of catching it, the canary needs about ' + compact(n) + ' requests, if the usual rate is well known. Compared with a baseline group of its own size, it needs two to three times as many. With ' + sig(share) + '% of ' + compact(rps) +
         (rps === 1 ? ' request' : ' requests') + ' a second it receives ' + (crps >= 1000 ? compact(crps) : sig(crps)) + ' a second, so that takes ' + duration(secs) + '. If the new version is bad, about ' + count(extra) + ' extra requests fail during the test. Released to everyone for the same time, about ' + count(all) + ' would have.';
       if (secs > 86400) text += ' That is too long to wait. Give the canary more traffic, or watch a signal that shows a difference sooner, such as latency.';
       else if (secs < 60) text += ' The statistics are satisfied quickly at this traffic. Keep the canary running for several minutes anyway, because some faults, such as memory leaks and slow queries, take time to appear.';
@@ -977,7 +977,7 @@
       var refresh = clients / (life * 60), requests = clients * rpm / 60, per = rpm * life;
       var d = paper(root, 640, 230);
       if (d) {
-        var L = 64, R = 620, T = 20, B = 186, maxX = life <= 60 ? 60 : Math.ceil(life / 60) * 60;
+        var L = 90, R = 620, T = 20, B = 186, maxX = life <= 60 ? 60 : Math.ceil(life / 60) * 60;
         var at = function (m) { return clients / (m * 60); }, top = at(1);
         var x = function (m) { return L + (m - 1) / (maxX - 1) * (R - L); };
         var y = function (v) { return B - Math.min(1, v / top) * (B - T); };
@@ -985,7 +985,7 @@
           d('line', { x1: L, x2: R, y1: r1(y(top * g)), y2: r1(y(top * g)), 'class': g ? 'grid' : 'axis' });
           d('text', { x: L - 8, y: r1(y(top * g) + 4), 'class': 'ts end' }, compact(sig(top * g)));
         });
-        [1, maxX / 4, maxX / 2, maxX * 3 / 4, maxX].forEach(function (m) { d('text', { x: r1(x(m)), y: B + 17, 'class': 'ts mid' }, sig(m) + ' min'); });
+        [1, maxX / 4, maxX / 2, maxX * 3 / 4, maxX].forEach(function (m) { d('text', { x: m === maxX ? 636 : r1(x(m)), y: B + 17, 'class': m === maxX ? 'ts end' : 'ts mid' }, sig(m) + ' min'); });
         d('text', { x: (L + R) / 2, y: 224, 'class': 'ts mid' }, 'Access token lifetime. The curve is refresh requests a second at the issuer.');
         var pts = [];
         for (var i = 0; i <= 120; i++) { var m = 1 + (maxX - 1) * Math.pow(i / 120, 2); pts.push([x(m), y(at(m))]); }
@@ -1055,7 +1055,7 @@
         d('text', { x: (L + R) / 2, y: 212, 'class': 'ts mid' }, 'Messages encrypted under one key since it was created');
         d('path', { d: pathOf([[L, y(LIMIT)], [R, y(LIMIT)]]), 'class': 'e none dash' });
         if (y(LIMIT) < B - 14) d('text', { x: L - 8, y: r1(y(LIMIT) + 4), 'class': 'ts end' }, '4.29 bn');
-        var left = over && cross > days / 2;
+        var left = !over || cross > days / 2;
         d('text', { x: left ? L + 8 : R, y: r1(y(LIMIT) - 7), 'class': left ? 'ts' : 'ts end' }, 'limit for random nonces: 2³² messages');
         d('path', { d: pathOf([[x(0), y(0)], [x(days), y(total)]]), 'class': 'line', style: over ? 'stroke:var(--fault)' : 'stroke:var(--store)' });
         if (over) {
@@ -1065,7 +1065,7 @@
           d('text', { x: early ? L + 10 : r1(x(cross) + 10), y: early ? T + 14 : r1(y(LIMIT) + 20), 'class': 'tb' }, 'limit reached after ' + duration(cross * 86400));
         } else {
           d('circle', { cx: r1(x(days)), cy: r1(y(total)), r: 5.5, 'class': 'dot fill-store' });
-          d('text', { x: r1(x(days) - 10), y: r1(y(total) - 10), 'class': 'tb end' }, compact(sig(total)) + ' when the key is retired');
+          d('text', { x: r1(x(days) - 10), y: r1(y(total) - y(LIMIT) < 24 ? y(LIMIT) - 7 : y(total) - 10), 'class': 'tb end' }, compact(sig(total)) + ' when the key is retired');
         }
       }
       out(root, 'total', compact(sig(total)));
@@ -1395,11 +1395,13 @@
       if (d) {
         var row = function (y, label, cs, cls, note) {
           d('text', { x: 10, y: y + 4, 'class': 'ts' }, label);
-          cs.slice(0, 16).forEach(function (c, i) {
-            d('circle', { cx: 190 + i * 27, cy: y, r: c >= 25 ? 12 : 10, 'class': 'n ' + cls });
-            d('text', { x: 190 + i * 27, y: y + 4, 'class': 'ts mid' }, String(c));
+          var shown = cs.length > (note ? 9 : 15) ? 7 : cs.length, gap = cs[0] >= 100 ? 30 : 27;
+          cs.slice(0, shown).forEach(function (c, i) {
+            d('circle', { cx: 190 + i * gap, cy: y, r: c >= 100 ? 14 : c >= 25 ? 12 : 10, 'class': 'n ' + cls });
+            d('text', { x: 190 + i * gap, y: y + 4, 'class': 'ts mid' }, String(c));
           });
-          if (note) d('text', { x: 190 + Math.min(cs.length, 16) * 27 + (cs.length ? 4 : -12), y: y + 4, 'class': 'ts tb' }, note);
+          if (cs.length > shown) note = 'and ' + (cs.length - shown) + ' more' + (note ? ', ' + note : '');
+          if (note) d('text', { x: 190 + shown * gap + (cs.length ? 4 : -12), y: y + 4, 'class': 'ts tb' }, note);
         };
         row(26, 'Largest coin first', greedy, left === 0 ? 'store' : 'fault', left === 0 ? (greedy.length ? '' : 'nothing to give') : 'then stuck, ' + left + ' short');
         row(66, 'Every reachable amount', exact || [], 'store', exact ? (exact.length ? '' : 'nothing to give') : 'no combination adds up to ' + amount);
@@ -1439,7 +1441,7 @@
       out(root, 'hit', pct(hit));
       out(root, 'need', need.toLocaleString('en-US') + ' (' + pct(need / items) + ')');
       out(root, 'verdict', capacity >= items ? 'The cache can hold every item, so nothing is ever evicted and every request after the first for each item is a hit.'
-        : 'A cache holding the ' + held.toLocaleString('en-US') + ' most popular of ' + items.toLocaleString('en-US') + ' items, ' + pct(share) + ' of them, would answer ' + pct(hit) + ' of requests. No eviction policy can do better on this pattern of popularity, and a real one does somewhat worse because it has to discover which items are popular. ' +
+        : 'A cache holding the ' + held.toLocaleString('en-US') + ' most popular of ' + items.toLocaleString('en-US') + ' items, ' + pct(share) + ' of them, would answer ' + pct(hit) + ' of requests. No eviction policy that cannot see the coming requests does better on this pattern of popularity, and a real one does somewhat worse because it has to discover which items are popular. ' +
           (skew < 0.5 ? 'With so little skew, popularity is nearly even, and a cache helps only in proportion to its size.' : hit > 3 * share ? 'The gap between ' + pct(share) + ' of the items and ' + pct(hit) + ' of the requests is what makes caching worthwhile.' : 'The cache already holds a large share of the items, so the benefit of skew is small.'));
     });
   });
@@ -1532,18 +1534,26 @@
       var d = paper(root, 640, 258);
       if (d) {
         var pos = names.map(function (_, i) { var a = -Math.PI / 2 + i * Math.PI / 3; return [320 + 190 * Math.cos(a), 116 + 84 * Math.sin(a)]; });
-        f.forEach(function (t) {
+        var taken = [];
+        f.map(function (t) {
           var a = pos[t[0]], b = pos[t[1]], L = Math.hypot(b[0] - a[0], b[1] - a[1]), ux = (b[0] - a[0]) / L, uy = (b[1] - a[1]) / L;
-          var p = [a[0] + ux * 27, a[1] + uy * 27], q = [b[0] - ux * 29, b[1] - uy * 29];
+          var p = [a[0] + ux * 29, a[1] + uy * 29], q = [b[0] - ux * 31, b[1] - uy * 31];
           d('path', { d: pathOf([p, q]), 'class': 'e store' });
-          var mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2, label = money(t[2]);
+          return [p, q, money(t[2])];
+        }).forEach(function (t) { // labels after all arrows, so that no arrow crosses one
+          var p = t[0], q = t[1], label = t[2], mx, my, hw = label.length * 3.4 + 5;
+          [0.5, 0.34, 0.66].some(function (s) { // the first place where the label covers no other label
+            mx = p[0] + (q[0] - p[0]) * s; my = p[1] + (q[1] - p[1]) * s;
+            return taken.every(function (o) { return Math.abs(o[0] - mx) > o[2] + hw || Math.abs(o[1] - my) > 19; });
+          });
+          taken.push([mx, my, hw]);
           d('rect', { x: r1(mx - label.length * 3.4 - 5), y: r1(my - 10), width: r1(label.length * 6.8 + 10), height: 18, rx: 4, 'class': 'n' });
           d('text', { x: r1(mx), y: r1(my + 4), 'class': 'ts mid tb' }, label);
         });
         pos.forEach(function (p, i) {
-          d('circle', { cx: r1(p[0]), cy: r1(p[1]), r: 24, 'class': 'n ' + (bal[i] > 0 ? 'store' : bal[i] < 0 ? 'fault' : '') });
+          d('circle', { cx: r1(p[0]), cy: r1(p[1]), r: 26, 'class': 'n ' + (bal[i] > 0 ? 'store' : bal[i] < 0 ? 'fault' : '') });
           d('text', { x: r1(p[0]), y: r1(p[1] - 2), 'class': 'ts mid tb' }, names[i]);
-          d('text', { x: r1(p[0]), y: r1(p[1] + 12), 'class': 'ts mid' }, (bal[i] > 0 ? '+' : '') + money(bal[i]));
+          d('text', { x: r1(p[0]), y: r1(p[1] + 12), 'class': 'ts mid' }, (bal[i] > 0 ? '+' : '') + (Math.abs(bal[i]) >= 1e5 ? money(bal[i]).replace(/\.00$/, '') : money(bal[i])));
         });
         d('text', { x: 10, y: 250, 'class': 'ts' }, 'Arrows: the fewest payments, from the person who owes to the person owed.');
       }
@@ -1601,7 +1611,7 @@
           p('path', { d: pathOf([[x(d), y(m)], [x(deeper), y(m)]]), 'class': 'e none dash' });
           p('path', { d: pathOf([[x(deeper), y(m)], [x(deeper), y(best(b, deeper))]]), 'class': 'e none dash' });
           p('circle', { cx: r1(x(deeper)), cy: r1(y(best(b, deeper))), r: 4.5, 'class': 'dot', style: 'fill:var(--store)' });
-          p('text', { x: r1((x(d) + x(deeper)) / 2), y: r1(y(m) - 7), 'class': 'ts mid' }, 'same work: depth ' + deeper);
+          p('text', { x: r1(x(deeper)), y: r1(y(m) - 7), 'class': 'ts end' }, 'same work: depth ' + deeper);
         }
         p('circle', { cx: r1(x(d)), cy: r1(y(m)), r: 5, 'class': 'dot', style: 'fill:var(--fault)' });
         p('circle', { cx: r1(x(d)), cy: r1(y(a)), r: 5, 'class': 'dot', style: 'fill:var(--store)' });
@@ -1680,7 +1690,7 @@
       var x = function (ms) { return L + ms / last * (W - L - R); };
       var p = paper(root, W, H);
       if (p) {
-        [['no jitter', 1, 30, 'fault'], ['full jitter, on average', 0.5, 66, 'store']].forEach(function (row) {
+        [['no jitter', 1, 30, 'fault'], ['full jitter, average', 0.5, 66, 'store']].forEach(function (row) {
           p('text', { x: L - 10, y: row[2] + 4, 'class': 'ts end' }, row[0]);
           p('line', { x1: L, x2: W - R, y1: row[2], y2: row[2], 'class': 'axis' });
           times.forEach(function (ms) { p('circle', { cx: r1(x(ms * row[1])), cy: row[2], r: 4, 'class': 'dot', style: 'fill:var(--' + row[3] + ')' }); });
@@ -1736,7 +1746,7 @@
       ];
       var d = paper(root, 640, 176);
       if (d) {
-        var X0 = 190, X1 = 490, lo = -3, hi = 1;
+        var X0 = 160, X1 = 450, lo = -3, hi = 1;
         var x = function (share) {
           var e = Math.log10(Math.max(share, 1e-12));
           return X0 + (Math.min(Math.max(e, lo), hi) - lo) / (hi - lo) * (X1 - X0);
@@ -1796,7 +1806,7 @@
       out(root, 'attempts', fill < 1 ? String(sig(attempts, 3)) : 'no code left');
       var d = paper(root, 640, 200);
       if (d) {
-        var X0 = 58, X1 = 480, Y0 = 156, Y1 = 30, ends = [];
+        var X0 = 58, X1 = 440, Y0 = 156, Y1 = 30, ends = [];
         var x = function (t) { return X0 + t / years * (X1 - X0); };
         var y = function (f) { return Y0 - Math.min(f, 1) * (Y0 - Y1); };
         [0, 0.25, 0.5, 0.75, 1].forEach(function (f) {
@@ -1810,7 +1820,7 @@
         [len - 1, len, len + 1].forEach(function (L) {
           if (L < 1) return;
           var S = Math.pow(62, L), full = S / (perDay * 365), pts = [], i, t;
-          for (i = 0; i <= 60; i++) { t = years * i / 60; pts.push([x(t), y(perDay * 365 * t / S)]); if (t >= full) break; }
+          for (i = 0; i <= 60; i++) { t = years * i / 60; pts.push([x(Math.min(t, full)), y(perDay * 365 * t / S)]); if (t >= full) break; }
           var mine = L === len;
           d('path', { d: pathOf(pts), 'class': 'line', style: mine ? '' : 'stroke:var(--ink-3);stroke-width:1.5' });
           var last = pts[pts.length - 1], label = L + ' characters' + (full <= years ? ', full after ' + duration(full * 365 * 86400) : ', ' + sig(Math.min(perDay * 365 * years / S, 1) * 100, 2) + '% used');
@@ -1820,6 +1830,9 @@
         ends.sort(function (a, b) { return a[0] - b[0]; });
         ends.forEach(function (e, i) {
           if (i && e[0] - ends[i - 1][0] < 14) e[0] = ends[i - 1][0] + 14;
+        });
+        for (var q = ends.length - 1, low = Y0 + 4; q >= 0; q--) { ends[q][0] = Math.min(ends[q][0], low); low = ends[q][0] - 14; } // stay above the axis labels
+        ends.forEach(function (e) {
           d('text', { x: X1 + 8, y: r1(e[0]), 'class': e[2] ? 'ts tb' : 'ts' }, e[1]);
         });
         d('circle', { cx: r1(x(years)), cy: r1(y(fill)), r: 5, 'class': fill >= 1 ? 'dot fill-fault' : 'dot' });
@@ -1864,9 +1877,9 @@
         var y = function (load) { return Y0 - Math.min(load / cap, top) / top * (Y0 - Y1); };
         var w = (X1 - X0) / shown;
         d('text', { x: 10, y: 14, 'class': 'ts' }, 'Commands on each shard, as a share of what one shard can run' + (n > shown ? ' (first 40 of ' + n + ')' : ''));
-        [[1, '100%'], [use, sig(use * 100, 3) + '% target']].forEach(function (t) {
+        [[1, '100%'], [use, sig(use * 100, 3) + '% target']].forEach(function (t, i) {
           d('line', { x1: X0, y1: r1(y(t[0] * cap)), x2: X1, y2: r1(y(t[0] * cap)), 'class': t[0] === 1 ? 'axis' : 'grid', style: t[0] === 1 ? 'stroke-dasharray:4 3' : '' });
-          d('text', { x: X0 - 6, y: r1(y(t[0] * cap) + 4), 'class': 'ts end' }, t[1]);
+          if (i === 0 || y(t[0] * cap) - y(cap) >= 13) d('text', { x: X0 - 6, y: r1(y(t[0] * cap) + 4), 'class': 'ts end' }, t[1]);
         });
         for (var i = 0; i < shown; i++) {
           var load = i === 0 ? busiest : others, over = load > cap;
@@ -2004,9 +2017,13 @@
         [[1, '1 h'], [24, '1 day'], [168, '1 week'], [720, '30 days']].forEach(function (a) { d('text', { x: r1(lx(a[0])), y: Y0 + 16, 'class': 'ts mid' }, a[1]); });
         d('path', { d: pathOf(hs.map(function (h, i) { return [lx(h), ly(all[i][1])]; })), 'class': 'line', style: 'stroke:var(--ink-3);stroke-width:1.5' });
         d('path', { d: pathOf(hs.map(function (h, i) { return [lx(h), ly(all[i][0])]; })), 'class': 'line' });
-        var endMine = all[all.length - 1][0], endCopies = all[all.length - 1][1], close = Math.abs(ly(endMine) - ly(endCopies)) < 14;
-        d('text', { x: X1 + 8, y: r1(ly(endMine) + (close && endMine < endCopies ? 12 : 4)), 'class': 'ts tb' }, k + ' + ' + m);
-        if (!(k === 1 && m === 2)) d('text', { x: X1 + 8, y: r1(ly(endCopies) + (close && endCopies <= endMine ? 12 : 4)), 'class': 'ts' }, '3 copies');
+        var endMine = all[all.length - 1][0], endCopies = all[all.length - 1][1], yMine = ly(endMine) + 4, yCopies = ly(endCopies) + 4;
+        if (Math.abs(yMine - yCopies) < 13) {
+          var upper = Math.min(yMine, yCopies, Y0 - 9);
+          yMine = upper + (endMine < endCopies ? 13 : 0); yCopies = upper + (endMine < endCopies ? 0 : 13);
+        }
+        d('text', { x: X1 + 8, y: r1(yMine), 'class': 'ts tb' }, k + ' + ' + m);
+        if (!(k === 1 && m === 2)) d('text', { x: X1 + 8, y: r1(yCopies), 'class': 'ts' }, '3 copies');
         var hh = Math.min(Math.max(hours, 1), 720);
         d('circle', { cx: r1(lx(hh)), cy: r1(ly(-Math.log10(loss(k, m, afr, hh)))), r: 5, 'class': 'dot' });
         d('text', { x: 10, y: 196, 'class': 'ts' }, 'Each piece on its own disk, disks failing independently at the rate given. Correlated failures are not in the model.');
@@ -2258,7 +2275,7 @@
         var X0 = 110, W = 400, rows = [['Push', push, 'bar'], ['Email', email, 'bar store'], ['SMS', sms, 'bar fault'], ['In-app only', inApp, 'bar mute']];
         g('text', { x: 10, y: 16, 'class': 'ts' }, 'Notifications a day by channel, and what SMS costs');
         rows.forEach(function (row, i) {
-          var y = 28 + i * 28, n = perDay * row[1] / 100, w = Math.max(W * row[1] / 100, 0.5);
+          var y = 28 + i * 28, n = perDay * row[1] / 100, w = Math.max(perDay ? W * row[1] / 100 : 0, 0.5);
           g('text', { x: X0 - 10, y: y + 14, 'class': 'ts end' }, row[0]);
           g('rect', { x: X0, y: y, width: r1(w), height: 18, rx: 2, 'class': row[2] });
           g('text', { x: r1(X0 + w + 8), y: y + 14, 'class': 'ts tb' }, compact(n) + (row[0] === 'SMS' ? ', $' + compact(cost) : ''));
@@ -2454,7 +2471,7 @@
       var span = Math.max(60, soldOut ? end * 1.4 + 20 : t);
       var d = paper(root, 640, 230);
       if (d) {
-        var L = 64, R = 500, T = 16, B = 190, top = Math.max(longest, tickets) * 1.08;
+        var L = 100, R = 500, T = 16, B = 190, top = Math.max(longest, tickets) * 1.08;
         var X = function (s) { return L + (R - L) * Math.min(s, span) / span; }, Y = function (v) { return B - (B - T) * v / top; };
         [0, 0.5, 1].forEach(function (f) {
           d('line', { x1: L, y1: r1(Y(top * f / 1.08)), x2: R, y2: r1(Y(top * f / 1.08)), 'class': 'grid' });
@@ -2469,9 +2486,9 @@
         var peakAt = line.reduce(function (m, p) { return p[1] > m[1] ? p : m; }, [0, 0]);
         d('text', { x: r1(X(peakAt[0]) + 6), y: r1(Y(peakAt[1]) - 6), 'class': 'ts tb' }, 'people waiting: ' + compact(peakAt[1]));
         if (soldOut) {
-          d('line', { x1: r1(X(end)), y1: T, x2: r1(X(end)), y2: B, 'class': 'axis', style: 'stroke-dasharray:4 3' });
+          d('line', { x1: r1(X(end)), y1: T + 14, x2: r1(X(end)), y2: B, 'class': 'axis', style: 'stroke-dasharray:4 3' });
           d('circle', { cx: r1(X(end)), cy: r1(Y(0)), r: 4, 'class': 'dot' });
-          d('text', { x: r1(X(end) + 6), y: T + 12, 'class': 'ts' }, 'sold out: the rest are told');
+          d('text', { x: r1(X(end) + 6), y: T + 46, 'class': 'ts' }, 'sold out: the rest are told');
         }
         d('text', { x: 10, y: 222, 'class': 'ts' }, 'Seconds after the opening.');
       }
@@ -2717,7 +2734,7 @@
       out(root, 'online', compact(Math.round(online)));
       var d = paper(root, 640, 200);
       if (d) {
-        var X0 = 60, X1 = 600, Y0 = 170, Y1 = 14, maxN = Math.max(20, Math.min(100, Math.ceil(n / 10) * 10 + 10));
+        var X0 = 100, X1 = 600, Y0 = 170, Y1 = 26, maxN = Math.max(20, Math.min(100, Math.ceil(n / 10) * 10 + 10));
         var maxY = fanout(maxN, edits + cursors) || 1;
         var px = function (k) { return X0 + (k - 1) / (maxN - 1) * (X1 - X0); }, py = function (v) { return Y0 - v / maxY * (Y0 - Y1); };
         [0, 0.5, 1].forEach(function (f) {
@@ -2728,7 +2745,7 @@
         for (var k = 1; k <= maxN; k++) { pts.push([px(k), py(fanout(k, edits + cursors))]); ops.push([px(k), py(fanout(k, edits))]); }
         d('path', { d: pathOf(pts), 'class': 'line' });
         d('path', { d: pathOf(ops), 'class': 'e none store' });
-        d('text', { x: X1, y: r1(pts[pts.length - 1][1] - 8), 'class': 'ts end' }, 'with presence');
+        if (cursors > 0) d('text', { x: X1, y: r1(pts[pts.length - 1][1] - 8), 'class': 'ts end' }, 'with presence');
         d('text', { x: X1, y: r1(ops[ops.length - 1][1] - 8), 'class': 'ts end' }, 'edits only');
         if (n <= maxN) d('circle', { cx: r1(px(n)), cy: r1(py(fanout(n, edits + cursors))), r: 5, 'class': 'dot' });
         d('text', { x: X0, y: 192, 'class': 'ts' }, 'Messages a second sent by one document’s server, by people in the document: 1 to ' + maxN + '.');
@@ -2764,8 +2781,8 @@
         parts.forEach(function (p, i) {
           var w = per > 0 ? p[0] / per * W : 0;
           d('rect', { x: r1(x), y: 20, width: r1(Math.max(w, 0)), height: 20, rx: 2, 'class': p[1] });
-          d('rect', { x: 130 + i * 150, y: 52, width: 12, height: 12, rx: 3, 'class': p[1] });
-          d('text', { x: 148 + i * 150, y: 62, 'class': 'ts' }, p[2] + ' ' + money(p[0]));
+          d('rect', { x: 130 + i * 170, y: 52, width: 12, height: 12, rx: 3, 'class': p[1] });
+          d('text', { x: 148 + i * 170, y: 62, 'class': 'ts' }, p[2] + ' ' + money(p[0]));
           x += w;
         });
         d('text', { x: L + W + 8, y: 35, 'class': 'ts tb' }, money(per));
@@ -2803,7 +2820,7 @@
       var usable = ram * 1e9 * 0.75, machines = Math.ceil(total / usable);
       var d = paper(root, 640, 112);
       if (d) {
-        var L = 10, W = 560, span = Math.max(total, machines * usable) * 1.02, sx = function (b) { return L + b / span * W; };
+        var L = 10, W = 560, span = Math.max(total, machines * usable) * 1.02, end = -99, sx = function (b) { return L + b / span * W; };
         d('rect', { x: L, y: 30, width: r1(Math.max(sx(vec) - L, 1)), height: 24, rx: 2, 'class': 'bar store' });
         d('rect', { x: r1(sx(vec)), y: 30, width: r1(Math.max(sx(total) - sx(vec), 1)), height: 24, rx: 2, 'class': 'bar' });
         d('circle', { cx: r1(sx(total)), cy: 42, r: 5, 'class': 'dot' });
@@ -2811,7 +2828,9 @@
         for (var k = 1; k * usable <= span && k <= 12; k++) {
           var x = r1(sx(k * usable));
           d('line', { x1: x, y1: 24, x2: x, y2: 66, 'class': 'grid', style: 'stroke:var(--ink-3);stroke-dasharray:3 3' });
-          d('text', { x: x, y: 80, 'class': 'ts mid' }, k === 1 ? '1 machine' : String(k));
+          var half = k === 1 ? 30 : 3.6 * String(k).length, at = Math.max(x, L + half);
+          if (at - half < end + 5) continue; // no room for this number
+          d('text', { x: at, y: 80, 'class': 'ts mid' }, k === 1 ? '1 machine' : String(k)); end = at + half;
         }
         d('text', { x: L, y: 104, 'class': 'ts' }, 'Dashed lines: what each machine can hold, three quarters of its ' + compact(ram) + ' GB.');
       }

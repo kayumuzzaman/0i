@@ -12,6 +12,8 @@ def test_permission_classifier_auto():
     assert classifier.classify("SELECT * FROM incidents WHERE status = 'open'") == "auto"
     assert classifier.classify("git status") == "auto"
     assert classifier.classify("cat README.md") == "auto"
+    assert classifier.classify("cat src/app/main.ts") == "auto"
+    assert classifier.classify("git log --oneline") == "auto"
 
 
 def test_permission_classifier_deny():
@@ -26,6 +28,23 @@ def test_permission_classifier_ask():
     assert classifier.classify("UPDATE incidents SET priority = 'P1' WHERE id = 101") == "ask"
     assert classifier.classify("curl -X POST https://api.slack.com/webhook") == "ask"
     assert classifier.classify("npm install lodash") == "ask"
+
+
+def test_every_word_counts_not_only_a_safe_beginning():
+    classifier = ex.PermissionClassifier()
+    for command in [
+        "cat README.md /etc/passwd",
+        "cat src/.e*",
+        "cat src/../../etc/passwd",
+        "cat 'src/main.ts' /etc/passwd",
+        "cat /etc/passwd",
+        "git branch -D main",
+        "git branch new-branch",
+        "git diff --output=/home/u/.bashrc",
+        "git log --output=src/main.ts",
+        "SELECT * INTO backup FROM users",
+    ]:
+        assert classifier.classify(command) != "auto", command
 
 
 def test_chained_and_sensitive_commands_are_not_auto_approved():

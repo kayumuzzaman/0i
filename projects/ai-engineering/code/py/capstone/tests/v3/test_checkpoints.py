@@ -3,10 +3,17 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from bookrun.target import load
-from capstone.tests._harness import TENANT, auth, capabilities, prepare
+from capstone.tests._harness import (
+    TENANT,
+    auth,
+    capabilities,
+    prepare,
+    session_for,
+)
 
 v3 = load("index")
 
@@ -31,26 +38,35 @@ def setup():
     return prepared, issued.json()["accessToken"]
 
 
-def rpc(method: str, params: dict[str, object] | None = None) -> dict[str, object]:
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+
+
+def rpc(
+    method: str,
+    params: dict[str, Any] | None = None,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if meta is None:
+        meta = {VERSION_KEY: v3.MCP_PROTOCOL_VERSION, CAPABILITIES_KEY: {}}
     return {
         "jsonrpc": "2.0",
         "id": 1,
         "method": method,
-        "params": params or {},
-        "_meta": {"io.modelcontextprotocol/protocolVersion": v3.MCP_PROTOCOL_VERSION},
+        "params": {**(params or {}), "_meta": meta},
     }
 
 
-def post(client: Any, token: str, body: dict[str, object]):
-    return client.post(
-        "/mcp",
-        headers={
-            **auth(token),
-            "Content-Type": "application/json",
-            "MCP-Protocol-Version": v3.MCP_PROTOCOL_VERSION,
-        },
-        json=body,
-    )
+def post(
+    client: Any,
+    token: str,
+    body: dict[str, Any],
+    header_version: str | None = v3.MCP_PROTOCOL_VERSION,
+) -> Any:
+    headers = {**auth(token), "Content-Type": "application/json"}
+    if header_version is not None:
+        headers["MCP-Protocol-Version"] = header_version
+    return client.post("/mcp", headers=headers, json=body)
 
 
 def test_capabilities_and_discovery() -> None:
@@ -58,50 +74,158 @@ def test_capabilities_and_discovery() -> None:
     assert {"agent.approval", "mcp.streamable-http", "mcp.scoped-oauth"}.issubset(
         set(capabilities(prepared.client))
     )
-    discover = post(prepared.client, token, rpc("server/discover")).json()
-    assert discover["result"]["supportedVersions"] == [v3.MCP_PROTOCOL_VERSION]
-    listed = post(prepared.client, token, rpc("tools/list")).json()
-    assert [t["name"] for t in listed["result"]["tools"]] == [
-        "search_docs",
-        "draft_ticket",
-    ]
+    discover = post(prepared.client, token, rpc("server/discover")).json()["result"]
+    assert discover["resultType"] == "complete"
+    assert discover["supportedVersions"] == [v3.MCP_PROTOCOL_VERSION]
+    info = discover["_meta"]["io.modelcontextprotocol/serverInfo"]
+    assert info["name"] == "lore-capstone"
+    assert discover["ttlMs"] >= 0
+    assert discover["cacheScope"] == "public"
+
+    listed = post(prepared.client, token, rpc("tools/list")).json()["result"]
+    assert listed["resultType"] == "complete"
+    assert [t["name"] for t in listed["tools"]] == ["search_docs", "draft_ticket"]
+    assert listed["tools"][0]["inputSchema"]["required"] == ["query"]
+    assert listed["ttlMs"] >= 0
+    assert listed["cacheScope"] == "private"
 
 
-def test_http_scope_denial_and_protocol_errors() -> None:
+def test_search_uses_the_tenant_and_the_groups_of_the_token() -> None:
     prepared, token = setup()
-    denied = post(
-        prepared.client,
-        token,
-        rpc("tools/call", {"name": "draft_ticket", "arguments": {"title": "x"}}),
+    search = rpc(
+        "tools/call", {"name": "search_docs", "arguments": {"query": "runbook"}}
     )
-    assert denied.status_code == 403
-    assert "insufficient_scope" in denied.headers["WWW-Authenticate"]
-    assert post(prepared.client, "bad", rpc("tools/list")).status_code == 401
-    unknown = post(prepared.client, token, rpc("tools/call", {"name": "nope"})).json()
-    assert unknown["error"]["code"] == -32602
-    old = post(
+    found = post(prepared.client, token, search)
+    assert found.status_code == 200
+    result = found.json()["result"]
+    assert result["resultType"] == "complete"
+    assert result["isError"] is False
+    assert "doc_1" in result["content"][0]["text"]
+
+    oauth = prepared.service.state["oauth"]
+    oauth.register_client("other", "other-secret", ["tools:read"], "team_other")
+    other = oauth.issue_token("other", "other-secret", "tools:read")["accessToken"]
+    nothing = post(prepared.client, other, search).json()["result"]
+    assert nothing["content"][0]["text"] == "[]"
+
+
+def test_a_ticket_waits_for_a_person_of_the_tenant() -> None:
+    prepared, _token = setup()
+    oauth = prepared.service.state["oauth"]
+    oauth.register_client("writer", "writer-secret", ["tools:execute"], TENANT)
+    writer = oauth.issue_token("writer", "writer-secret", "tools:execute")
+    ticket = {"title": "Follow up", "body": "Details"}
+    asked = post(
         prepared.client,
-        token,
-        {
-            **rpc("tools/list"),
-            "_meta": {"io.modelcontextprotocol/protocolVersion": "2025-11-25"},
-        },
-    ).json()
-    assert old["error"]["code"] == -32022
+        writer["accessToken"],
+        rpc("tools/call", {"name": "draft_ticket", "arguments": ticket}),
+    ).json()["result"]
+    assert asked["isError"] is False
+    waiting = json.loads(asked["content"][0]["text"])
+    assert waiting["status"] == "paused_for_approval"
+
+    def approve(credential: str) -> Any:
+        return prepared.client.post(
+            "/agent/approve",
+            headers=auth(credential),
+            json={
+                "callId": waiting["callId"],
+                "approved": True,
+                "idempotencyKey": "k1",
+            },
+        )
+
+    assert approve(session_for(prepared, tenant_id="team_other")).status_code == 409
+    approved = approve(prepared.token)
+    assert approved.status_code == 200
+    assert approved.json()["step"]["result"]["result"] == "ticket:Follow up"
+
+
+def test_issues_random_tokens_and_stores_only_their_hash() -> None:
+    prepared, token = setup()
+    oauth = prepared.service.state["oauth"]
+
+    def issue() -> str:
+        return oauth.issue_token("reader", "reader-secret", "tools:read", 60, 1)[
+            "accessToken"
+        ]
+
+    # Same client, same scope, same second: still two different tokens.
+    assert issue() != issue()
+    # 32 bytes are 43 characters of base64url.
+    assert len(token) >= 43
+    assert token not in f"{vars(oauth)}"
+
+
+def test_scopes_are_enforced_at_http() -> None:
+    prepared, token = setup()
+    draft = rpc("tools/call", {"name": "draft_ticket", "arguments": {"title": "x"}})
+    denied = post(prepared.client, token, draft)
+    assert denied.status_code == 403
+    assert 'error="insufficient_scope"' in denied.headers["WWW-Authenticate"]
+    assert 'scope="tools:execute"' in denied.headers["WWW-Authenticate"]
+    assert "code" not in denied.json()["error"]
+    anonymous = post(prepared.client, "bad", draft)
+    assert anonymous.status_code == 401
+    assert anonymous.headers["WWW-Authenticate"].startswith("Bearer ")
+
+
+def test_each_protocol_error_has_its_code_and_its_http_status() -> None:
+    prepared, token = setup()
+
+    def outcome(
+        body: dict[str, Any], header: str | None = v3.MCP_PROTOCOL_VERSION
+    ) -> tuple[int, int]:
+        res = post(prepared.client, token, body, header)
+        return res.status_code, res.json()["error"]["code"]
+
+    old: dict[str, Any] = {VERSION_KEY: "2025-11-25", CAPABILITIES_KEY: {}}
+    malformed = {"jsonrpc": "1.0", "id": 1, "method": "tools/list"}
+    assert outcome(malformed) == (400, -32600)
+    assert outcome(rpc("tools/delete")) == (404, -32601)
+    assert outcome(rpc("tools/call", {"name": "nope"})) == (200, -32602)
+    assert outcome(rpc("tools/list", {}, old), "2025-11-25") == (400, -32022)
+
+
+def test_requires_both_meta_fields_and_a_header_that_says_the_same() -> None:
+    prepared, token = setup()
+
+    def outcome(
+        body: dict[str, Any], header: str | None = v3.MCP_PROTOCOL_VERSION
+    ) -> tuple[int, int]:
+        res = post(prepared.client, token, body, header)
+        return res.status_code, res.json()["error"]["code"]
+
+    missing = (400, -32602)
+    assert outcome(rpc("tools/list", {}, {})) == missing
+    version = {VERSION_KEY: v3.MCP_PROTOCOL_VERSION}
+    assert outcome(rpc("tools/list", {}, version)) == missing
+    # _meta next to params instead of inside it does not count.
+    body = rpc("tools/list")
+    body["_meta"] = body.pop("params")["_meta"]
+    assert outcome(body) == missing
+
+    mismatch = (400, -32020)
+    old: dict[str, Any] = {VERSION_KEY: "2025-11-25", CAPABILITIES_KEY: {}}
+    assert outcome(rpc("tools/list", {}, old)) == mismatch
+    assert outcome(rpc("tools/list"), "2025-11-25") == mismatch
+    assert outcome(rpc("tools/list"), None) == mismatch
 
 
 def test_tool_failures_are_iserror_results() -> None:
     prepared, token = setup()
     tool = prepared.service.state["mcp"].tools["search_docs"]
 
-    def failing_handler(args: dict[str, Any]) -> None:
+    def failing_handler(_args: dict[str, Any], _record: Any) -> None:
         raise RuntimeError("backend offline")
 
     tool["handler"] = failing_handler
-    body = post(
+    failed = post(
         prepared.client,
         token,
         rpc("tools/call", {"name": "search_docs", "arguments": {"query": "x"}}),
-    ).json()
+    )
+    assert failed.status_code == 200
+    body = failed.json()
     assert body["result"]["isError"] is True
     assert "backend offline" in body["result"]["content"][0]["text"]

@@ -104,7 +104,7 @@ see: delivery
 
 Write the class `Inbox`, what Ben's phone does with what arrives. `receive(seq)` is called when message `seq` arrives. `ping(newest)` is called when the server's ping names the newest number in the conversation.
 
-Both return `{ show, resumeAfter }`. `show` lists the numbers to put on screen now, in order. `resumeAfter` is the number after which the phone should ask the store for messages, or `null` if nothing is missing. A message is never shown twice and never shown before every number below it. The phone starts with everything up to `lastShown`.
+Both return `{ show, resumeAfter }`. `show` lists the numbers to put on screen now, in order. `resumeAfter` is the number after which the phone should ask the store for messages, or `null` if nothing is missing. A message stays missing until it arrives, so remember the newest number you have heard of, from a message or a ping. A message is never shown twice and never shown before every number below it. The phone starts with everything up to `lastShown`.
 
 ```ts setup
 type Step = { show: number[]; resumeAfter: number | null };
@@ -142,14 +142,22 @@ test('a copy of something already shown is ignored', () => {
 test('a ping reveals that the last message was lost', () => {
   const inbox = new Inbox(4105);
   assert.deepEqual(inbox.ping(4106), { show: [], resumeAfter: 4105 });
-  assert.deepEqual(inbox.ping(4105), { show: [], resumeAfter: null });
+  assert.deepEqual(new Inbox(4105).ping(4105), { show: [], resumeAfter: null }, 'nothing newer exists, so nothing is missing');
+});
+test('what a ping revealed stays missing until it arrives', () => {
+  const inbox = new Inbox(4105);
+  inbox.ping(4107);
+  assert.deepEqual(inbox.receive(4106), { show: [4106], resumeAfter: 4106 }, 'the ping said that 4107 exists, and it has not arrived');
+  assert.deepEqual(inbox.ping(4106), { show: [], resumeAfter: 4106 }, 'an older ping that arrives late does not make 4107 any less missing');
+  assert.deepEqual(inbox.receive(4107), { show: [4107], resumeAfter: null });
 });
 ```
 
 ```ts solution
 class Inbox {
   private early = new Set<number>();
-  constructor(private lastShown: number) {}
+  private newest: number;
+  constructor(private lastShown: number) { this.newest = lastShown; }
 
   receive(seq: number): Step {
     if (seq > this.lastShown) this.early.add(seq);
@@ -158,11 +166,16 @@ class Inbox {
       this.lastShown += 1;
       show.push(this.lastShown);
     }
-    return { show, resumeAfter: this.early.size > 0 ? this.lastShown : null };
+    return { show, resumeAfter: this.missing(seq) };
   }
 
   ping(newest: number): Step {
-    return { show: [], resumeAfter: newest > this.lastShown ? this.lastShown : null };
+    return { show: [], resumeAfter: this.missing(newest) };
+  }
+
+  private missing(heardOf: number): number | null {
+    this.newest = Math.max(this.newest, heardOf);
+    return this.newest > this.lastShown ? this.lastShown : null;
   }
 }
 ```
@@ -193,8 +206,24 @@ class Inbox {
 }
 ```
 
+```ts wrong | Forgets what the ping said as soon as another message arrives
+class Inbox {
+  private early = new Set<number>();
+  constructor(private lastShown: number) {}
+  receive(seq: number): Step {
+    if (seq > this.lastShown) this.early.add(seq);
+    const show: number[] = [];
+    while (this.early.delete(this.lastShown + 1)) show.push(++this.lastShown);
+    return { show, resumeAfter: this.early.size > 0 ? this.lastShown : null };
+  }
+  ping(newest: number): Step {
+    return { show: [], resumeAfter: newest > this.lastShown ? this.lastShown : null };
+  }
+}
+```
+
 hint: Put arrivals above `lastShown` into a set, then take out `lastShown + 1` for as long as it is there.
-hint: If anything is still in the set, there is a hole below it.
+hint: Keep the newest number you have heard of. If it is above `lastShown` after showing what you can, something is missing.
 why: The phone never has to trust the connection. The numbers tell it what is missing, the store has it, and the ping covers the one case no later message can reveal.
 
 ## code | ticks | Compute ticks from positions
@@ -203,7 +232,7 @@ see: receipts
 Receipts are positions. Write the class `Receipts` for one conversation.
 
 - `received(member, device, upTo)` and `read(member, upTo)` record a receipt. Receipts can arrive late or out of order, and a position never moves backwards.
-- `status(sender, seq)` returns `{ deliveredTo, readBy }`: how many members **other than the sender** have message `seq` on at least one device, and how many have read it.
+- `status(sender, seq)` returns `{ deliveredTo, readBy }`: how many members **other than the sender** have message `seq` on at least one device, and how many have read it. Whoever has read a message has it, even if the other receipt is still on its way.
 
 ```ts starter
 class Receipts {
@@ -240,6 +269,11 @@ test('a late, older receipt changes nothing', () => {
 test('a member with two devices counts once', () => {
   assert.equal(figure().status('ana', 4105).deliveredTo, 1, 'Ben has 4105 twice, Chi does not have it');
 });
+test('a read receipt that overtakes the other one counts as delivered too', () => {
+  const r = new Receipts();
+  r.read('ben', 4112);
+  assert.deepEqual(r.status('ana', 4112), { deliveredTo: 1, readBy: 1 }, 'nobody can read a message they do not have');
+});
 ```
 
 ```ts solution
@@ -262,8 +296,9 @@ class Receipts {
       const [member] = JSON.parse(key) as [string, string];
       if (member !== sender && upTo >= seq) delivered.add(member);
     }
-    const readBy = [...this.seen].filter(([member, upTo]) => member !== sender && upTo >= seq).length;
-    return { deliveredTo: delivered.size, readBy };
+    const readers = [...this.seen].filter(([member, upTo]) => member !== sender && upTo >= seq);
+    for (const [member] of readers) delivered.add(member);
+    return { deliveredTo: delivered.size, readBy: readers.length };
   }
 }
 ```

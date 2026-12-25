@@ -172,6 +172,8 @@ describe("Project B acceptance", () => {
       '{"category":"bug","priority":"P9","route":"support","confidence":0.5}',
       '{"category":"bug","priority":"P2","route":"nobody","confidence":0.5}',
       '{"category":"bug","priority":"P2","route":"support","confidence":"high"}',
+      '{"category":"bug","priority":"P2","route":"support","confidence":NaN}',
+      '{"category":"bug","priority":"P2","route":"support","confidence":1e999}',
       '["bug","P2","support"]',
     ]) {
       expect(() => parseTriage(bad)).toThrow(TriageError);

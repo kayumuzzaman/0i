@@ -8,7 +8,9 @@ spans, a recorded eval gate, feedback, shadow mode and flags sit around that cal
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import json
 import re
 import sys
 import time
@@ -22,7 +24,7 @@ for _path in (str(_CODE), str(_A)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from chatbot import ChatService
+from chatbot import ChatService, RequestError
 from registry import PROVIDERS, RecordedConnections
 
 from shared.metrics import accuracy
@@ -52,6 +54,10 @@ class ChatRequest:
     provider: str
     model: str
     user_id: str | None = None
+    # Continues this user's conversation. Without it (or a user_id) a request stands alone.
+    conversation_id: str | None = None
+    # The reader's groups: a cached answer is only for readers with the same ones.
+    access_groups: list[str] | None = None
     simulated_confidence: float | None = None
     provider_retains_data: bool = False
 
@@ -91,14 +97,49 @@ class EvalCase:
     marker: str
 
 
+def _offers(provider: str, model: str) -> bool:
+    return any(e.id == provider and model in e.models for e in PROVIDERS)
+
+
+def _require_known_model(model: str) -> None:
+    """An experiment with a model that no provider offers would test the stable model again."""
+    if not any(model in e.models for e in PROVIDERS):
+        raise ValueError(f"Unknown model: no provider offers '{model}'.")
+
+
+# Chapter 36's phrases for a person. A bare "operator" or "agent" is an ordinary word in
+# an engineering chatbot ("a Kubernetes operator"), so "need an operator" is left out too.
+_PERSON = (
+    r"(?:(?:a|an|the|your) )?(?:(?:real|live|actual|human) )?"
+    r"(?:human|person|agent|representative|operator|someone|somebody)\b"
+)
+_HUMAN_REQUEST = re.compile(
+    "|".join(
+        (
+            rf"\b(?:talk|speak|chat)(?:ing)? (?:to|with) {_PERSON}",
+            rf"\b(?:transfer|connect|escalate|put) me (?:to|with|through to) {_PERSON}",
+            r"\bget me (?:a|an) (?:(?:real|live|actual) )?(?:human|person|agent|representative|operator)\b",
+            r"\b(?:want|need) (?:a |an )?(?:(?:real|live|actual) )?(?:human|person|representative)\b",
+            r"\b(?:real|live|actual) (?:person|human)\b|\b(?:human|live) agent\b",
+            r"^\W*(?:human|agent|representative|operator)(?:,? please)?\W*$",
+        )
+    ),
+    re.IGNORECASE,
+)
+
+
 class ProductionChatbotService:
-    def __init__(self) -> None:
+    def __init__(self, connections: RecordedConnections | None = None) -> None:
+        """The tests pass connections that fail; the default replays the recordings."""
         self.tenant_policies: dict[str, TenantPolicy] = {}
         self.tenant_usage: dict[str, int] = {}
-        self.response_cache: dict[str, str] = {}
+        self.response_cache: dict[str, dict[str, str]] = {}
         self.traces: list[TraceSpan] = []
-        self.connections = RecordedConnections()
-        self.upstream = ChatService(connections=self.connections)
+        self.connections = connections or RecordedConnections()
+        # One Project A service per tenant, user and conversation. A ChatService resends
+        # its whole history, so a shared one would send one tenant's messages with
+        # another's. In production, keep them in a session store with an expiry.
+        self.conversations: dict[tuple[str, str, str], ChatService] = {}
         self.eval_cases: list[EvalCase] = []
         self.feedback: list[dict[str, Any]] = []
         self.shadow_comparisons: list[dict[str, Any]] = []
@@ -128,6 +169,7 @@ class ProductionChatbotService:
         self.response_cache.clear()
 
     def configure_canary(self, canary_model: str, split_percentage: int) -> None:
+        _require_known_model(canary_model)
         self.canary_model = canary_model
         self.canary_split_percentage = split_percentage
         self.canary_error_count = 0
@@ -201,6 +243,7 @@ class ProductionChatbotService:
         return list(self.feedback)
 
     def configure_shadow(self, enabled: bool, model: str) -> None:
+        _require_known_model(model)
         self.shadow = {"enabled": enabled, "model": model}
 
     def get_shadow_comparisons(self) -> list[dict[str, Any]]:
@@ -215,7 +258,7 @@ class ProductionChatbotService:
     @staticmethod
     def _redact_pii(text: str) -> str:
         out = re.sub(
-            r"\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b",
+            r"\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b",
             "<REDACTED_API_KEY>",
             text,
         )
@@ -237,50 +280,29 @@ class ProductionChatbotService:
             )
         )
 
-    def _semconv(
-        self, model: str, prompt_tokens: int, completion_tokens: int
+    def _conversation(self, req: ChatRequest) -> ChatService:
+        fresh = ChatService(connections=self.connections)
+        if not req.user_id or not req.conversation_id:
+            return fresh
+        key = (req.tenant_id, req.user_id, req.conversation_id)
+        return self.conversations.setdefault(key, fresh)
+
+    @staticmethod
+    def _cache_key(req: ChatRequest) -> str:
+        """The original text, not the redacted one, which would merge "tickets of alice@…"
+        with "tickets of bob@…". The hash keeps that text out of the cache keys."""
+        groups = sorted(set(req.access_groups or []))
+        parts = [req.tenant_id, groups, req.provider, req.model, req.user_message]
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+    @staticmethod
+    def _call_upstream(
+        conversation: ChatService, message: str, provider: str, model: str
     ) -> dict[str, Any]:
-        return {
-            "gen_ai.operation.name": "chat",
-            "gen_ai.provider.name": self.upstream.providers()["provider"],
-            "gen_ai.request.model": model,
-            "gen_ai.response.model": model,
-            "gen_ai.usage.input_tokens": prompt_tokens,
-            "gen_ai.usage.output_tokens": completion_tokens,
-        }
-
-    def _block(
-        self, trace_id: str, span_id: str, tenant: str, model: str, message: str
-    ) -> None:
-        self.traces.append(
-            TraceSpan(
-                trace_id,
-                span_id,
-                None,
-                int(time.time() * 1000),
-                tenant,
-                model,
-                0,
-                0,
-                0.0,
-                "BLOCKED",
-                False,
-                self._semconv(model, 0, 0),
-            )
-        )
-        raise ValueError(message)
-
-    def _call_upstream(self, message: str, provider: str, model: str) -> dict[str, Any]:
-        entry = next((e for e in PROVIDERS if e.id == provider), None)
-        if entry is None:
-            raise ValueError(f"no such provider: {provider}")
-        self.upstream.select(
-            {
-                "provider": entry.id,
-                "model": model if model in entry.models else entry.models[0],
-            }
-        )
-        events = list(self.upstream.chat(message))
+        """One real Project A turn: recorded transport, real deltas and real usage."""
+        # select refuses an unknown provider or model.
+        conversation.select({"provider": provider, "model": model})
+        events = list(conversation.chat(message))
         error = next((e for e in events if e["event"] == "error"), None)
         if error:
             raise ValueError(str(error["data"].get("message")))
@@ -296,179 +318,189 @@ class ProductionChatbotService:
             "model": data["model"],
         }
 
+    @staticmethod
+    def _semconv(provider: str, span: TraceSpan) -> dict[str, Any]:
+        return {
+            "gen_ai.operation.name": "chat",
+            "gen_ai.provider.name": provider,
+            "gen_ai.request.model": span.model,
+            "gen_ai.response.model": span.model,
+            "gen_ai.usage.input_tokens": span.prompt_tokens,
+            "gen_ai.usage.output_tokens": span.completion_tokens,
+        }
+
+    @staticmethod
+    def _blocked(span: TraceSpan, message: str) -> ValueError:
+        span.status = "BLOCKED"
+        return ValueError(message)
+
+    @staticmethod
+    def _respond(span: TraceSpan, reply: str) -> ChatResponse:
+        return ChatResponse(
+            reply=reply,
+            cached=span.cached,
+            model_used=span.model,
+            prompt_tokens=span.prompt_tokens,
+            completion_tokens=span.completion_tokens,
+            trace_id=span.trace_id,
+        )
+
     def chat(self, req: ChatRequest) -> ChatResponse:
+        """Every request leaves exactly one span, also when it is blocked or fails."""
         self.sequence += 1
-        trace_id = f"tr_{self.sequence}"
-        span_id = f"sp_{self.sequence}"
         started = time.time()
-        started_ms = int(started * 1000)
+        span = TraceSpan(
+            trace_id=f"tr_{self.sequence}",
+            span_id=f"sp_{self.sequence}",
+            parent_span_id=None,
+            start_time_ms=int(started * 1000),
+            tenant_id=req.tenant_id,
+            model=req.model,
+            prompt_tokens=0,
+            completion_tokens=0,
+            duration_ms=0.0,
+            status="OK",
+            cached=False,
+            attributes={},
+        )
+        try:
+            return self._answer(req, span)
+        except Exception:
+            if span.status != "BLOCKED":
+                span.status = "ERROR"
+            raise
+        finally:
+            span.duration_ms = (time.time() - started) * 1000
+            span.attributes = self._semconv(req.provider, span)
+            self.traces.append(span)
+
+    def _answer(self, req: ChatRequest, span: TraceSpan) -> ChatResponse:
         policy = self.tenant_policies.get(req.tenant_id)
-        if not policy:
-            self._block(
-                trace_id,
-                span_id,
-                req.tenant_id,
-                req.model,
-                f"Unauthorized tenant: '{req.tenant_id}' has no configured policy.",
-            )
         if policy is None:
-            raise ValueError(
-                f"Unauthorized tenant: '{req.tenant_id}' has no configured policy."
+            raise self._blocked(
+                span, f"Unauthorized tenant: '{req.tenant_id}' has no configured policy."
             )
-        active = policy
-        if req.provider not in active.allowed_providers:
-            self._block(
-                trace_id,
-                span_id,
-                req.tenant_id,
-                req.model,
+        if req.provider not in policy.allowed_providers:
+            raise self._blocked(
+                span,
                 f"Provider '{req.provider}' violates tenant '{req.tenant_id}' data locality policy. "
-                f"Allowed: {', '.join(active.allowed_providers)}",
+                f"Allowed: {', '.join(policy.allowed_providers)}",
             )
-        if not active.allow_retention and req.provider_retains_data:
-            self._block(
-                trace_id,
-                span_id,
-                req.tenant_id,
-                req.model,
+        if not policy.allow_retention and req.provider_retains_data:
+            raise self._blocked(
+                span,
                 f"Provider '{req.provider}' retains data, which tenant '{req.tenant_id}' policy forbids.",
             )
-        used = self.tenant_usage.get(req.tenant_id, 0)
+        used = self.get_tenant_usage(req.tenant_id)
         estimated = max(10, len(req.user_message) // 4)
-        if used + estimated > active.monthly_token_quota:
-            self._block(
-                trace_id,
-                span_id,
-                req.tenant_id,
-                req.model,
+        if used + estimated > policy.monthly_token_quota:
+            raise self._blocked(
+                span,
                 f"Monthly token quota exceeded for tenant '{req.tenant_id}' "
-                f"({used}/{active.monthly_token_quota}).",
+                f"({used}/{policy.monthly_token_quota}).",
             )
         if self._check_prompt_injection(req.user_message):
-            self._block(
-                trace_id,
-                span_id,
-                req.tenant_id,
-                req.model,
-                "Security violation: Prompt injection attempt detected.",
+            raise self._blocked(
+                span, "Security violation: Prompt injection attempt detected."
             )
 
         sanitized = self._redact_pii(req.user_message)
-        cache_key = f"{req.tenant_id}:{sanitized}"
-        if cache_key in self.response_cache:
-            cached = self.response_cache[cache_key]
-            self.traces.append(
-                TraceSpan(
-                    trace_id,
-                    span_id,
-                    None,
-                    started_ms,
-                    req.tenant_id,
-                    req.model,
-                    0,
-                    0,
-                    (time.time() - started) * 1000,
-                    "OK",
-                    True,
-                    self._semconv(req.model, 0, 0),
-                )
+        conversation = self._conversation(req)
+        history = conversation.history()
+        # Only a first question is cached: a follow-up means something else in each conversation.
+        cache_key = self._cache_key(req) if not history else None
+        hit = self.response_cache.get(cache_key) if cache_key else None
+        if hit:
+            conversation.replace_history(
+                [
+                    {"role": "user", "content": sanitized},
+                    {"role": "assistant", "content": hit["text"]},
+                ]
             )
-            return ChatResponse(cached, True, req.model, 0, 0, trace_id)
+            span.cached = True
+            span.model = hit["model"]
+            return self._respond(span, hit["text"])
 
-        explicit_human = bool(
-            re.search(
-                r"\b(human|operator|representative|agent|talk to someone)\b",
-                req.user_message,
-                re.IGNORECASE,
-            )
-        )
+        explicit_human = _HUMAN_REQUEST.search(req.user_message) is not None
         confidence = (
             req.simulated_confidence if req.simulated_confidence is not None else 0.92
         )
         if explicit_human or confidence < 0.7:
-            reason = "EXPLICIT_USER_REQUEST" if explicit_human else "LOW_CONFIDENCE"
-            self.traces.append(
-                TraceSpan(
-                    trace_id,
-                    span_id,
-                    None,
-                    started_ms,
-                    req.tenant_id,
-                    req.model,
-                    50,
-                    15,
-                    (time.time() - started) * 1000,
-                    "OK",
-                    False,
-                    self._semconv(req.model, 50, 15),
-                )
+            span.prompt_tokens = 50  # placeholders: no model was called
+            span.completion_tokens = 15
+            response = self._respond(
+                span, "Your inquiry has been escalated to an on-call human operator."
             )
-            return ChatResponse(
-                "Your inquiry has been escalated to an on-call human operator.",
-                False,
-                req.model,
-                50,
-                15,
-                trace_id,
-                True,
-                reason,
+            response.handoff_triggered = True
+            response.handoff_reason = (
+                "EXPLICIT_USER_REQUEST" if explicit_human else "LOW_CONFIDENCE"
             )
+            return response
 
-        selected_model = req.model
+        canary = self._route_to_canary(req, sanitized)
+        if canary:
+            span.model = canary
+        try:
+            completion = self._call_upstream(
+                conversation, sanitized, req.provider, span.model
+            )
+        except Exception as error:
+            # A request that Project A refuses (too long, say) is not the canary's fault.
+            if canary and not isinstance(error, RequestError):
+                self.record_canary_outcome(False)
+            raise
+        if canary:
+            self.record_canary_outcome(True)
+
         if (
-            self.canary_model
-            and not self.circuit_breaker_tripped
-            and self.canary_split_percentage > 0
+            self.shadow
+            and self.shadow["enabled"]
+            and self.flag("shadow")
+            and _offers(req.provider, self.shadow["model"])
         ):
-            hash_value = 2166136261
-            for char in f"{req.tenant_id}:{req.user_id or 'anon'}:{sanitized}":
-                hash_value ^= ord(char)
-                hash_value = (hash_value * 16777619) & 0xFFFFFFFF
-            if hash_value % 100 < self.canary_split_percentage:
-                selected_model = self.canary_model
-
-        completion = self._call_upstream(sanitized, req.provider, selected_model)
-        if self.shadow and self.shadow.get("enabled") and self.flag("shadow"):
-            shadow = self._call_upstream(
-                sanitized, req.provider, str(self.shadow.get("model"))
-            )
-            self.shadow_comparisons.append(
-                {
-                    "traceId": trace_id,
-                    "primaryTokens": completion["outputTokens"],
-                    "shadowTokens": shadow["outputTokens"],
-                    "sameText": shadow["text"] == completion["text"],
-                }
-            )
+            # The shadow answers a copy of the conversation, so its reply never joins the real one.
+            copy = ChatService(connections=self.connections)
+            copy.replace_history(history)
+            # The user has a good answer already: a failing shadow must not take it away.
+            with contextlib.suppress(Exception):
+                shadow = self._call_upstream(
+                    copy, sanitized, req.provider, self.shadow["model"]
+                )
+                self.shadow_comparisons.append(
+                    {
+                        "traceId": span.trace_id,
+                        "primaryTokens": completion["outputTokens"],
+                        "shadowTokens": shadow["outputTokens"],
+                        "sameText": shadow["text"] == completion["text"],
+                    }
+                )
+        span.model = completion["model"]
+        span.prompt_tokens = completion["inputTokens"]
+        span.completion_tokens = completion["outputTokens"]
         self.tenant_usage[req.tenant_id] = (
-            used + completion["inputTokens"] + completion["outputTokens"]
+            self.get_tenant_usage(req.tenant_id)
+            + completion["inputTokens"]
+            + completion["outputTokens"]
         )
-        self.response_cache[cache_key] = completion["text"]
-        self.traces.append(
-            TraceSpan(
-                trace_id,
-                span_id,
-                None,
-                started_ms,
-                req.tenant_id,
-                completion["model"],
-                completion["inputTokens"],
-                completion["outputTokens"],
-                (time.time() - started) * 1000,
-                "OK",
-                False,
-                self._semconv(
-                    completion["model"],
-                    completion["inputTokens"],
-                    completion["outputTokens"],
-                ),
-            )
-        )
-        return ChatResponse(
-            completion["text"],
-            False,
-            completion["model"],
-            completion["inputTokens"],
-            completion["outputTokens"],
-            trace_id,
-        )
+        if cache_key:
+            self.response_cache[cache_key] = {
+                "text": completion["text"],
+                "model": completion["model"],
+            }
+        return self._respond(span, completion["text"])
+
+    def _route_to_canary(self, req: ChatRequest, sanitized: str) -> str | None:
+        """The canary model for this request, or None. A hash, so a repeat is routed the same way."""
+        if (
+            not self.canary_model
+            or self.circuit_breaker_tripped
+            or not _offers(req.provider, self.canary_model)
+        ):
+            return None
+        hash_value = 2166136261
+        for char in f"{req.tenant_id}:{req.user_id or 'anon'}:{sanitized}":
+            hash_value ^= ord(char)
+            hash_value = (hash_value * 16777619) & 0xFFFFFFFF
+        if hash_value % 100 < self.canary_split_percentage:
+            return self.canary_model
+        return None

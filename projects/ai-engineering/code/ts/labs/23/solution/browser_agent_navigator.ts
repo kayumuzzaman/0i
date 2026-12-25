@@ -76,7 +76,7 @@ export class BrowserAgentNavigator {
       };
     }
 
-    // Safety Gate: Submissions and destructive mutations require explicit approval
+    // Safety Gate: submissions require explicit approval (by action, or by "submit" in the name)
     const isSensitive =
       plan.action === "submit" ||
       (plan.action === "click" && target.name.toLowerCase().includes("submit"));

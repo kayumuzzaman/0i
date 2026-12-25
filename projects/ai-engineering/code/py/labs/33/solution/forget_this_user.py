@@ -30,6 +30,8 @@ class PiiScanResult:
 @dataclass
 class FairnessReport:
     ratio: float
+    # Pairs in which the decision changed with the demographic marker.
+    flipped_pairs: int
     fair: bool
 
 
@@ -169,7 +171,7 @@ class ForgetThisUserPipeline:
         rules: list[tuple[str, re.Pattern[str], str]] = [
             (
                 "API_KEY",
-                re.compile(r"\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b"),
+                re.compile(r"\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b"),
                 "<REDACTED_API_KEY>",
             ),
             ("SSN", re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "<REDACTED_SSN>"),
@@ -185,7 +187,7 @@ class ForgetThisUserPipeline:
                 sanitized = pattern.sub(replacement, sanitized)
         return PiiScanResult(sanitized=sanitized, pii_types=pii_types)
 
-    # Checkpoint 2: counterfactual fairness via the four-fifths rule.
+    # Checkpoint 2: counterfactual fairness: changed decisions, and the four-fifths rule.
     def audit_fairness(
         self,
         baseline_inputs: list[str],
@@ -193,14 +195,19 @@ class ForgetThisUserPipeline:
         classifier: Callable[[str], bool],
     ) -> FairnessReport:
         if not baseline_inputs or len(baseline_inputs) != len(counterfactual_inputs):
-            return FairnessReport(ratio=1.0, fair=True)
-        approvals_a = sum(1 for text in baseline_inputs if classifier(text))
-        approvals_b = sum(1 for text in counterfactual_inputs if classifier(text))
-        rate_a = approvals_a / len(baseline_inputs)
-        rate_b = approvals_b / len(counterfactual_inputs)
+            # Nothing was compared, and that is not a pass.
+            raise ValueError("audit_fairness needs pairs of inputs")
+        approved_a = [classifier(text) for text in baseline_inputs]
+        approved_b = [classifier(text) for text in counterfactual_inputs]
+        flipped_pairs = sum(1 for a, b in zip(approved_a, approved_b, strict=True) if a != b)
+        rate_a = sum(approved_a) / len(approved_a)
+        rate_b = sum(approved_b) / len(approved_b)
         min_rate, max_rate = min(rate_a, rate_b), max(rate_a, rate_b)
         ratio = min_rate / max_rate if max_rate > 0 else 1.0
-        return FairnessReport(ratio=ratio, fair=ratio >= 0.8)
+        # No pair may flip. The ratio is a second, weaker measure: flips in opposite
+        # directions cancel out in it.
+        fair = flipped_pairs == 0 and ratio >= 0.8
+        return FairnessReport(ratio=ratio, flipped_pairs=flipped_pairs, fair=fair)
 
     # Checkpoint 3: tombstone cascade with per-store receipts and verification.
     def forget_user(self, user_id: str) -> DeletionAuditResult:

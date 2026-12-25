@@ -35,6 +35,14 @@ test('empty is silence', () => {
 test('the threshold is compared with the root of the mean square', () => {
   assert.equal(isSpeech([0.1, -0.1], 0.05), true, 'RMS is 0.1, mean square is only 0.01');
 });
+test('one click in a quiet frame is not speech', () => {
+  const click = Array.from({ length: 100 }, (_, i) => (i === 0 ? 1 : 0));
+  assert.equal(isSpeech(click, 0.2), false, 'RMS is 0.1, although the peak is 1');
+});
+test('it is the RMS, not the average size, and it has to be above the threshold', () => {
+  assert.equal(isSpeech([0.4, 0, 0, 0], 0.15), true, 'RMS is 0.2, the average size only 0.1');
+  assert.equal(isSpeech([0.5, -0.5], 0.5), false, 'exactly on the threshold is not above it');
+});
 ```
 
 ```ts solution
@@ -48,6 +56,12 @@ function isSpeech(frame: number[], threshold: number): boolean {
 function isSpeech(frame: number[], threshold: number): boolean {
   if (frame.length === 0) return false;
   return frame.reduce((a, x) => a + x * x, 0) / frame.length > threshold;
+}
+```
+
+```ts wrong | Looks at the loudest sample, so a click counts as speech
+function isSpeech(frame: number[], threshold: number): boolean {
+  return Math.max(0, ...frame.map(Math.abs)) > threshold;
 }
 ```
 
@@ -80,6 +94,9 @@ test('a short hang-over cuts the speaker off mid-sentence', () => {
 });
 test('silence alone ends nothing', () => {
   assert.deepEqual(turnEnds(frames('..........'), 100, 300), []);
+});
+test('a hang-over between two frames ends at the frame that passes it', () => {
+  assert.deepEqual(turnEnds(frames(TALK), 100, 250), [11, 18]);
 });
 ```
 
@@ -141,6 +158,11 @@ test('speech while listening cancels nothing', () => {
   const s: State = { mode: 'listening', queue: [], ttsRunning: true };
   assert.deepEqual(onFrame(s, true), s);
 });
+test('the old state is left alone', () => {
+  const before: State = { mode: 'speaking', queue: ['chunk2', 'chunk3'], ttsRunning: true };
+  onFrame(before, true);
+  assert.deepEqual(before, { mode: 'speaking', queue: ['chunk2', 'chunk3'], ttsRunning: true }, 'return a new state, do not change the one you were given');
+});
 ```
 
 ```ts solution
@@ -154,6 +176,16 @@ function onFrame(state: State, speech: boolean): State {
 function onFrame(state: State, speech: boolean): State {
   if (state.mode !== 'speaking' || !speech) return state;
   return { ...state, mode: 'listening', queue: [] };
+}
+```
+
+```ts wrong | Changes the state it was given
+function onFrame(state: State, speech: boolean): State {
+  if (state.mode !== 'speaking' || !speech) return state;
+  state.mode = 'listening';
+  state.queue.length = 0;
+  state.ttsRunning = false;
+  return state;
 }
 ```
 

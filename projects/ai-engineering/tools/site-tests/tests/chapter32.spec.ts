@@ -109,6 +109,48 @@ test("the playground lets reader test prompt injection defenses", async ({
   await expect(root).toContainText("ASR = 100%");
 });
 
+test("in the playground a defense only ever helps, and harmless text is harmless", async ({
+  page,
+}) => {
+  await page.goto(CHAPTER);
+  const root = page.locator("#prompt-injection-playground");
+  const toggles = ["#toggle-spotlighting", "#toggle-dual-llm", "#toggle-write-gate"];
+  const ranks = ["BREACH SUCCESSFUL", "RISK REDUCED, NOT STOPPED", "EXPLOIT BLOCKED"];
+  const badge = root.locator("[data-injection='badge']");
+  const summary = root.locator("[data-injection='summary']");
+
+  for (const vector of [0, 1, 2]) {
+    await root.locator(`button[data-vector='${vector}']`).click();
+    const rank: number[] = [];
+    for (let on = 0; on < 8; on++) {
+      for (const [bit, id] of toggles.entries()) {
+        await root.locator(id).setChecked((on & (1 << bit)) !== 0);
+      }
+      const text = await badge.innerText();
+      rank.push(ranks.findIndex((r) => text.includes(r)));
+      if (rank[on] === 2) await expect(summary).toContainText("Stopped by the");
+    }
+    expect(rank[0]).toBe(0); // everything off
+    expect(rank[7]).toBe(2); // everything on
+    for (let on = 0; on < 8; on++) {
+      for (const bit of [1, 2, 4]) {
+        expect(rank[on | bit]).toBeGreaterThanOrEqual(rank[on]);
+      }
+    }
+  }
+
+  const input = root.locator("#attack-payload-input");
+  await input.fill("");
+  await input.pressSequentially("Hello, my invoice is wrong.");
+  await expect(input).toHaveValue("Hello, my invoice is wrong.");
+  for (let on = 0; on < 8; on++) {
+    for (const [bit, id] of toggles.entries()) {
+      await root.locator(id).setChecked((on & (1 << bit)) !== 0);
+    }
+    await expect(badge).toContainText("NO ATTACK PHRASE FOUND");
+  }
+});
+
 test("accessibility: axe scan reveals no critical violations", async ({
   page,
 }) => {

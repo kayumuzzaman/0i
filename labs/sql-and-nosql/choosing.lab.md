@@ -195,7 +195,7 @@ UPDATE customers AS c SET points = c.points + e.points FROM earned AS e WHERE c.
 hint: Only the first report finds the order in status `shipped`. Make everything else depend on the row that this `UPDATE` returns.
 hint: `WITH a AS (UPDATE … RETURNING …), b AS (INSERT … SELECT … FROM a RETURNING …) UPDATE … FROM b` is one statement, so it is one transaction.
 hint: `sum(quantity * unit_price) / 100` divides whole numbers and drops the rest, which is "every full 100 taka".
-why: With points in MongoDB or Redis, no statement could do this, and you would be writing the next task by hand for every delivery. The ledger is not decoration either: when a customer asks why the balance is 95, it has the answer.
+why: Three guarded statements in a row pass here too, but only because this page sends your whole text at once, and PostgreSQL treats one text as one transaction. An application that sends them one by one needs `BEGIN` and `COMMIT`, or the single statement of the hint. With points in MongoDB or Redis, no statement could do this, and you would be writing the next task by hand for every delivery. The ledger is not decoration either: when a customer asks why the balance is 95, it has the answer.
 
 ## code | outbox | Crash it anywhere
 see: together

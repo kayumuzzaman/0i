@@ -446,9 +446,8 @@ const inversionCount = (seen: string[]) => {
   assert.equal(byKind.processed, 1);
   console.log(`s16 non-retryable broken ID: ${kindDlq.entries[0]!.attempts} delivery then DLQ; timeout: ${byKind.retries} retry then processed`);
 
-  const replayQ = new FifoQueue();
   const replayed: string[] = [];
-  const result = await replay(capDlq, replayQ, {
+  const result = await replay(capDlq, {
     handler: (m) => { replayed.push(m.product!); },
     nowMs: 5000,
     fix: (m) => ({ ...m, product: "p07" }),
@@ -464,9 +463,8 @@ const inversionCount = (seen: string[]) => {
 
   const staleDlq = new Dlq();
   staleDlq.entries.push({ message: broken, error: "no such product p99", attempts: 5, at: 0 });
-  const staleQ = new FifoQueue();
   const flags: string[] = [];
-  const stale = await replay(staleDlq, staleQ, {
+  const stale = await replay(staleDlq, {
     handler: () => { throw new Error("should not run"); },
     nowMs: 10_000,
     processedIds: new Set(["o1:ReserveStock"]),

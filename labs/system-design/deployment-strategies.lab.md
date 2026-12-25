@@ -12,7 +12,7 @@ Write `evaluate(flag, userId)`:
 
 - a killed flag is off for everyone, staff included
 - a user in `flag.allow` is on
-- otherwise the user is on when their bucket is below `flag.percent` of the 10,000 buckets
+- otherwise the user is on when their bucket is below `flag.percent` of the 10,000 buckets. A percentage may be a fraction, such as 0.5
 
 `hash(text)` is given. A user's answer must be stable, raising the percentage must only add users, and two flags must not pick the same users.
 
@@ -48,6 +48,7 @@ test('staff see the feature at 0% and nobody else does', () => {
 test('10% means about one user in ten', () => {
   assert.close(on(flag(10)).length / users.length, 0.1, 0.01);
   assert.equal(on(flag(100)).length, users.length);
+  assert.close(on(flag(0.5)).length / users.length, 0.005, 0.002, 'a careful first step of half a percent');
 });
 test('raising the percentage only adds users', () => {
   const later = new Set(on(flag(50)));
@@ -81,6 +82,10 @@ function evaluate(flag: Flag, userId: string): boolean {
   if (flag.allow.has(userId)) return true;
   return !flag.killed && hash(`${flag.key}:${userId}`) % 10000 < flag.percent * 100;
 }
+```
+
+```ts wrong | Uses 100 buckets, so half a percent becomes a whole one
+function evaluate(flag: Flag, userId: string): boolean { return !flag.killed && (flag.allow.has(userId) || hash(`${flag.key}:${userId}`) % 100 < flag.percent); }
 ```
 
 hint: Check the kill switch first, then the allow list, then the bucket.
@@ -120,6 +125,7 @@ test('the new code reads entries written by the old code', () => {
 });
 test('the new code also reads the new form, for the release after this one', () => {
   assert.equal(readLikes('{"count":9,"updatedBy":"v2"}'), 9);
+  assert.equal(readLikes('{"count":0,"updatedBy":"v2"}'), 0, 'a new photo has no likes yet');
 });
 test('the old code, still running, reads what the new code writes', () => {
   assert.equal(oldRead(writeLikes(12)), 12);
@@ -156,6 +162,11 @@ function writeLikes(count: number): string {
 }
 ```
 
+```ts wrong | Takes a count of 0 for a missing one
+function readLikes(raw: string): number { const v = JSON.parse(raw); return v.count || v; }
+function writeLikes(count: number): string { return JSON.stringify(count); }
+```
+
 hint: `typeof value === 'number'` tells the two forms apart.
 hint: The old code is still reading. What may you write while that is true?
 why: Once this release is everywhere, the next one can start writing objects, because every running copy can already read them. One risky change became two dull ones, and each can be rolled back.
@@ -185,6 +196,9 @@ test('too little traffic means wait, however bad it looks', () => {
 });
 test('five times the error rate is rolled back', () => {
   assert.equal(judge(c(1268, 1), c(1268, 7), 1268), 'rollback');
+});
+test('the rates are pooled by requests, not averaged', () => {
+  assert.equal(judge(c(20000, 20), c(1268, 4), 1268), 'rollback', 'pooled, z is 2.2. The plain average of the two rates gives 1.63 and lets it through');
 });
 test('one extra error is chance, not a regression', () => {
   assert.equal(judge(c(1268, 1), c(1268, 2), 1268), 'promote');
@@ -225,6 +239,15 @@ function judge(baseline: Counts, canary: Counts, minRequests: number): Verdict {
   const se = Math.sqrt(p * (1 - p) * (1 / baseline.requests + 1 / canary.requests));
   const z = (canary.errors / canary.requests - baseline.errors / baseline.requests) / se;
   return Math.abs(z) > 1.645 ? 'rollback' : 'promote';
+}
+```
+
+```ts wrong | Averages the two error rates, so a small canary weighs as much as a large baseline
+function judge(baseline: Counts, canary: Counts, minRequests: number): Verdict {
+  if (baseline.requests < minRequests || canary.requests < minRequests) return 'wait';
+  const p = (baseline.errors / baseline.requests + canary.errors / canary.requests) / 2;
+  const se = Math.sqrt(p * (1 - p) * (1 / baseline.requests + 1 / canary.requests)); if (!se) return 'promote';
+  return (canary.errors / canary.requests - baseline.errors / baseline.requests) / se > 1.645 ? 'rollback' : 'promote';
 }
 ```
 

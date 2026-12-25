@@ -29,19 +29,36 @@ describe("Exercise 19.3: index-free vs vector search", () => {
   });
 
   it("embeds and ranks documents with the shared retrieval layer", () => {
-    const results = ex.vectorSearch("webhook retry", corpus);
+    const results = ex.vectorSearch("webhook retry", corpus, 3);
     expect(results).toHaveLength(3);
     expect(results[0].id).toBe("KES-DOC-002");
+    // k is 1 unless the caller asks for more.
+    expect(ex.vectorSearch("webhook retry", corpus)).toEqual([results[0]]);
+  });
+
+  it("reports a miss when the target is not in the top k of the vector search", () => {
+    const id = "KES-DOC-002";
+    // An embedding does not see an identifier as one: another document is nearer.
+    expect(ex.vectorSearch(id, corpus)[0].id).not.toBe(id);
+    const report = ex.compareSearchStrategies(id, corpus, id);
+    expect(report.vectorRecall).toBe(0);
+    expect(report.grepRecall).toBe(1);
+    expect(report.recommendedApproach).toBe("grep");
+    // With k as large as the corpus, no search can miss.
+    expect(
+      ex.compareSearchStrategies(id, corpus, id, corpus.length).vectorRecall,
+    ).toBe(1);
   });
 
   it("measured report prefers grep for exact identifiers", async () => {
     const report = await ex.runComparison("KES-DOC-002", corpus, "KES-DOC-002");
     expect(report.exactIdentifierFound).toBe(true);
     expect(report.grepRecall).toBe(1);
+    expect(report.vectorRecall).toBe(0);
     expect(report.recommendedApproach).toBe("grep");
   });
 
-  it("MUTATION: a query the vector ranker finds but grep misses changes the recommendation", async () => {
+  it("MUTATION: a query that both strategies find changes the recommendation", async () => {
     const report = await ex.runComparison(
       "webhook retry failure",
       corpus,

@@ -25,3 +25,29 @@ def test_tracks_metric_drift_and_triggers_alarms() -> None:
     assert degraded.has_drift is True
     assert pytest.approx(degraded.drift_percent, 0.1) == 22.22
     assert degraded.severity == "CRITICAL"
+
+
+def test_does_not_report_an_improvement_as_drift() -> None:
+    detector = ex.MetricDriftDetector(0.80)
+    for _ in range(30):
+        detector.record(0.95)
+    better = detector.evaluate_drift()
+    assert better.current_mean == pytest.approx(0.95)
+    assert better.has_drift is False
+    assert better.severity == "NONE"
+
+
+def test_evaluates_a_window_so_a_long_good_history_hides_nothing() -> None:
+    detector = ex.MetricDriftDetector(0.92)
+    for _ in range(1000):
+        detector.record(0.92)
+    for _ in range(50):
+        detector.record(0.1)
+    status = detector.evaluate_drift()
+    assert status.current_mean == pytest.approx(0.1)
+    assert status.severity == "CRITICAL"
+
+    small = ex.MetricDriftDetector(0.90, 3)
+    for value in (0.1, 0.9, 0.9, 0.9):
+        small.record(value)
+    assert small.evaluate_drift().current_mean == pytest.approx(0.9)

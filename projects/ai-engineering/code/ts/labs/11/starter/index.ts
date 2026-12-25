@@ -98,7 +98,7 @@ export type DroppedItem = {
   origin: string;
   text: string;
   tokens: number;
-  /** Why it was dropped: "budget", "reserve", or "policy". */
+  /** Why it was dropped: "required", "reserve", or "budget". */
   reason: string;
 };
 

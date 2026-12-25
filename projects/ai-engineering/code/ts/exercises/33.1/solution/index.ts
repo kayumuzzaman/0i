@@ -7,7 +7,7 @@ export class PiiMasker {
     let result = text;
     // API Keys
     result = result.replace(
-      /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b/g,
+      /\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b/g,
       "<REDACTED_API_KEY>",
     );
     // SSN

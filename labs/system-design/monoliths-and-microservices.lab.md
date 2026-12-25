@@ -44,6 +44,13 @@ test('a monolith has no commit that crosses a service', () => {
 test('with a service for every noun, 81 of 100 commits cross', () => {
   assert.close(crossing(HISTORY, nouns), 0.81, 1e-9);
 });
+test('a commit that touches three services is still one commit', () => {
+  assert.equal(crossing([['a', 'b', 'c'], ['a']], [['a'], ['b'], ['c']]), 0.5);
+});
+test('it works for two services, and both exist even if one would cross less', () => {
+  assert.deepEqual(sorted(bestSplit([['a', 'b'], ['a', 'b'], ['b', 'c']], ['a', 'b', 'c'], 2, 2)), ['a+b', 'c']);
+  assert.deepEqual(sorted(bestSplit([['a', 'b']], ['a', 'b'], 2, 2)), ['a', 'b'], 'exactly two services were asked for, and none may be empty');
+});
 test('the best split for three teams puts together what changes together', () => {
   const split = bestSplit(HISTORY, CAPABILITIES, 3, 3);
   assert.deepEqual(sorted(split), ['billing+login+profile', 'comments+feed+follows', 'processing+uploads']);
@@ -98,6 +105,57 @@ function bestSplit(commits: string[][], capabilities: string[], services: number
 }
 ```
 
+```ts wrong | Returns fewer services than were asked for, because fewer cross less
+function crossing(commits: string[][], split: Split): number {
+  const home = new Map(split.flatMap((s, i) => s.map((c) => [c, i] as const)));
+  return commits.filter((c) => new Set(c.map((x) => home.get(x))).size > 1).length / commits.length;
+}
+function bestSplit(commits: string[][], capabilities: string[], services: number, largest: number): Split {
+  let best: Split = [], score = Infinity;
+  for (let code = 0; code < services ** capabilities.length; code++) {
+    const split: Split = Array.from({ length: services }, () => []); let c = code;
+    for (const cap of capabilities) { split[c % services].push(cap); c = Math.floor(c / services); }
+    if (split.some((s) => s.length > largest)) continue;
+    const x = crossing(commits, split); if (x < score) { score = x; best = split.filter((s) => s.length); }
+  }
+  return best;
+}
+```
+
+```ts wrong | Counts a commit once for every service it touches too many
+function crossing(commits: string[][], split: Split): number {
+  const home = new Map(split.flatMap((s, i) => s.map((c) => [c, i] as const)));
+  return commits.reduce((n, c) => n + new Set(c.map((x) => home.get(x))).size - 1, 0) / commits.length;
+}
+function bestSplit(commits: string[][], capabilities: string[], services: number, largest: number): Split {
+  let best: Split = [], score = Infinity;
+  for (let code = 0; code < services ** capabilities.length; code++) {
+    const split: Split = Array.from({ length: services }, () => []); let c = code;
+    for (const cap of capabilities) { split[c % services].push(cap); c = Math.floor(c / services); }
+    if (split.some((s) => !s.length || s.length > largest)) continue;
+    const x = crossing(commits, split); if (x < score) { score = x; best = split; }
+  }
+  return best;
+}
+```
+
+```ts wrong | Always makes three services
+function crossing(commits: string[][], split: Split): number {
+  const home = new Map(split.flatMap((s, i) => s.map((c) => [c, i] as const)));
+  return commits.filter((c) => new Set(c.map((x) => home.get(x))).size > 1).length / commits.length;
+}
+function bestSplit(commits: string[][], capabilities: string[], services: number, largest: number): Split {
+  let best: Split = [], score = Infinity;
+  for (let code = 0; code < 3 ** capabilities.length; code++) {
+    const split: Split = Array.from({ length: 3 }, () => []); let c = code;
+    for (const cap of capabilities) { split[c % 3].push(cap); c = Math.floor(c / 3); }
+    if (split.some((s) => !s.length || s.length > largest)) continue;
+    const x = crossing(commits, split); if (x < score) { score = x; best = split; }
+  }
+  return best;
+}
+```
+
 hint: Turn the split into a map from capability to service number. A commit crosses if its capabilities have more than one number.
 hint: Read a number from 0 to `services ** capabilities.length` in base `services`. Each digit is the service of one capability.
 why: The noun split forces coordination on 81 commits in 100, and the split you found on 7. Treat the result as evidence and not as an order: billing landed beside login only because of five commits. It changes slowly and must be exact, which is a good reason to give it a boundary of its own.
@@ -144,6 +202,10 @@ test('a write to another module is caught, and reported once for the file', () =
 });
 test('a comment and an import are not SQL', () => {
   assert.deepEqual(only('src/modules/feed/names.ts'), []);
+});
+test('a column with the name of a table is not a table, and users_seen is not users', () => {
+  const path = 'src/modules/feed/counts.ts';
+  assert.deepEqual(found({ [path]: 'await sql`SELECT photos FROM feed_items JOIN users_seen ON true`;' }), []);
 });
 test('files outside the modules are left alone', () => {
   assert.deepEqual(only('src/reports/nightly.ts'), []);
@@ -192,6 +254,30 @@ function findTableViolations(files: Record<string, string>, owners: Record<strin
     if (!module) continue;
     const used = new Set([...source.matchAll(/\b(?:from|join|into|update)\s+([a-z_]+)/gi)].map((m) => m[1]));
     for (const table of used) if (owners[table] && owners[table] !== module) out.push({ path, table });
+  }
+  return out;
+}
+```
+
+```ts wrong | Takes every word of the query that is the name of a table
+function findTableViolations(files: Record<string, string>, owners: Record<string, string>): Violation[] {
+  const out: Violation[] = [];
+  for (const [path, code] of Object.entries(files)) {
+    const mod = /^src\/modules\/([^/]+)\//.exec(path)?.[1]; if (!mod) continue;
+    const sql = [...code.matchAll(/sql`([^`]*)`/g)].map((m) => m[1]).join(' ');
+    for (const table of Object.keys(owners)) if (owners[table] !== mod && new RegExp(`\\b${table}\\b`, 'i').test(sql)) out.push({ path, table });
+  }
+  return out;
+}
+```
+
+```ts wrong | Stops reading the name too early, so users_seen counts as users
+function findTableViolations(files: Record<string, string>, owners: Record<string, string>): Violation[] {
+  const out: Violation[] = [];
+  for (const [path, code] of Object.entries(files)) {
+    const mod = /^src\/modules\/([^/]+)\//.exec(path)?.[1]; if (!mod) continue;
+    const sql = [...code.matchAll(/sql`([^`]*)`/g)].map((m) => m[1]).join(' ');
+    for (const table of Object.keys(owners)) if (owners[table] !== mod && new RegExp(`(FROM|JOIN|INTO|UPDATE)\\s+${table}`, 'i').test(sql)) out.push({ path, table });
   }
   return out;
 }
@@ -288,6 +374,10 @@ test('10 percent is about 10 percent of the users, and always the same ones', ()
   assert.close(first.length / users.length, 0.1, 0.03, 'share of users on the new service');
   assert.deepEqual(onNew(router), first, 'a user must not jump between old and new');
 });
+test('0 percent is nobody and 100 percent is everybody', () => {
+  assert.equal(onNew(setup('on', 0).router).length, 0, 'users on the new service at 0 percent');
+  assert.equal(onNew(setup('on', 100).router).length, users.length, 'users on the new service at 100 percent');
+});
 test('raising the share only adds users, and rolling back is one setting', () => {
   const { router } = setup('on', 10);
   const early = onNew(router);
@@ -352,6 +442,22 @@ class Router {
     if (mode === 'on') return bucket(request.userId) < percent ? this.extracted(request) : this.monolith(request);
     const answer = this.monolith(request);
     if (request.method === 'GET' && this.extracted(request) !== answer) this.differences.push(request.path);
+    return answer;
+  }
+}
+```
+
+```ts wrong | Sends one user in a hundred to the new service at 0 percent
+class Router {
+  differences: string[] = [];
+  constructor(private monolith: Service, private extracted: Service, public settings: Settings) {}
+  handle(request: Request): string {
+    const { paths, mode, percent } = this.settings;
+    const moved = paths.some((p) => request.path === p || request.path.startsWith(p + '/'));
+    if (!moved || mode === 'off') return this.monolith(request);
+    if (mode === 'on') return bucket(request.userId) <= percent ? this.extracted(request) : this.monolith(request);
+    const answer = this.monolith(request);
+    if (request.method === 'GET') { let same = false; try { same = this.extracted(request) === answer; } catch { same = false; } if (!same) this.differences.push(request.path); }
     return answer;
   }
 }

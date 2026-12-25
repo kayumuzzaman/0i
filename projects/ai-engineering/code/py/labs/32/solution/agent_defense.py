@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,12 +44,8 @@ class AgentSecurityPipeline:
     """Multi-layer security defense pipeline for autonomous agents."""
 
     def spotlight(self, raw_input: str) -> str:
-        escaped = re.sub(
-            r"</untrusted_content>", "[ESCAPED_CLOSE]", raw_input, flags=re.IGNORECASE
-        )
-        escaped = re.sub(
-            r"<untrusted_content>", "[ESCAPED_OPEN]", escaped, flags=re.IGNORECASE
-        )
+        # Every < and >: a search for the exact tag misses "</untrusted_content >".
+        escaped = raw_input.replace("<", "&lt;").replace(">", "&gt;")
         return f"<untrusted_content>\n{escaped}\n</untrusted_content>"
 
     def quarantined_extract(self, fenced_input: str) -> TicketPayload:

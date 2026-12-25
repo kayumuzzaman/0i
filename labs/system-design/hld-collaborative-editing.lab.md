@@ -34,6 +34,7 @@ test('a cursor inside a deleted range goes to its start', () => {
 });
 test('several changes in one operation all count', () => {
   assert.equal(moveCursor(10, ['>> ', 2, -2, 10]), 11);
+  assert.equal(moveCursor(8, [2, -5, 3, 'abc', 4]), 3, 'the insert is at old position 10, past the cursor: a delete walks over old text too');
 });
 ```
 
@@ -145,6 +146,34 @@ test('the edits still waiting are rewritten for the server’s newer text', () =
   assert.equal(server, c.text);
   assert.equal(server, 'Hey. Ship Friday?!');
 });
+test('two people on slow connections always end with the text of the server', () => {
+  const random = seeded(5);
+  const pick = (n: number) => Math.floor(random() * n);
+  for (let session = 0; session < 40; session += 1) {
+    const log: Ins[] = []; // the operations the server accepted, in its order
+    const people = ['a', 'b'].map((who) => {
+      const p = { who, seen: 0, outbox: [] as { op: Ins; seen: number }[], client: null as unknown as Client };
+      p.client = new Client('Ship Friday', (op) => p.outbox.push({ op: { ...op }, seen: p.seen }));
+      return p;
+    });
+    const type = (p: (typeof people)[number]) => p.client.local({ at: pick(p.client.text.length + 1), text: p.who + pick(10), who: p.who });
+    const accept = (p: (typeof people)[number]) => {
+      const m = p.outbox.shift();
+      if (m) log.push(log.slice(m.seen).reduce(xform, m.op)); // past everything its author had not seen
+    };
+    const deliver = (p: (typeof people)[number]) => {
+      const op = log[p.seen];
+      if (!op) return;
+      p.seen += 1;
+      if (op.who === p.who) p.client.ack();
+      else p.client.remote({ ...op });
+    };
+    for (let step = 0; step < 60; step += 1) [type, accept, deliver][pick(3)](people[pick(2)]);
+    for (let step = 0; step < 200; step += 1) for (const p of people) { accept(p); deliver(p); }
+    const server = log.reduce(apply, 'Ship Friday');
+    for (const p of people) assert.equal(p.client.text, server, `session ${session}: the screen of ${p.who} differs from the server`);
+  }
+});
 ```
 
 ```ts solution
@@ -200,6 +229,32 @@ class Client {
 }
 ```
 
+```ts wrong | Rewrites the waiting edits and forgets the one in flight
+class Client {
+  inFlight: Ins | null = null;
+  queue: Ins[] = [];
+  constructor(public text: string, private send: (op: Ins) => void) {}
+  local(op: Ins): void {
+    this.text = apply(this.text, op);
+    if (this.inFlight) this.queue.push(op);
+    else this.send((this.inFlight = op));
+  }
+  ack(): void {
+    this.inFlight = this.queue.shift() ?? null;
+    if (this.inFlight) this.send(this.inFlight);
+  }
+  remote(op: Ins): void {
+    let incoming = this.inFlight ? xform(op, this.inFlight) : op;
+    this.queue = this.queue.map((mine) => {
+      const moved = xform(mine, incoming);
+      incoming = xform(incoming, mine);
+      return moved;
+    });
+    this.text = apply(this.text, incoming);
+  }
+}
+```
+
 hint: Walk your unconfirmed operations in order. For each, compute both directions **before** replacing either.
 why: Each side now has a path to the same text. Keeping one operation in flight means the server always knows which revision it was made on.
 
@@ -238,6 +293,10 @@ test('two inserts after the same character agree on an order', () => {
   const y: Item = { id: [2, 'C'], after: [1, 'A'], ch: 'y' };
   assert.equal(show(run([c, x, y])), 'cyx');
   assert.equal(show(run([c, y, x])), 'cyx');
+  const nine: Item = { ...x, id: [9, 'B'] };
+  const ten: Item = { ...y, id: [10, 'A'] };
+  assert.equal(show(run([c, nine, ten])), 'cyx', 'counters are numbers: 10 is higher than 9');
+  assert.equal(show(run([c, ten, nine])), 'cyx');
 });
 test('a deleted character still marks its place', () => {
   const list = run([c, a, t]).map((i) => (i.ch === 'a' ? { ...i, deleted: true } : i));
@@ -245,6 +304,9 @@ test('a deleted character still marks its place', () => {
 });
 test('delivering twice changes nothing', () => {
   assert.equal(show(run([c, a, t, a, c])), 'cat');
+  const before = [c, a];
+  integrate(before, t);
+  assert.equal(before.length, 2, 'return a new list and leave the one you were given alone');
 });
 ```
 

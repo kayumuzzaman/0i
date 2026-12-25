@@ -238,12 +238,18 @@ export class ChatService {
       const { role, content } = (m ?? {}) as Record<string, unknown>;
       if (
         (role !== "user" && role !== "assistant") ||
-        typeof content !== "string" ||
-        messageLength(content) > MAX_MESSAGE
+        typeof content !== "string"
       ) {
         throw new RequestError(
           400,
           "each message needs role user or assistant and string content",
+        );
+      }
+      // Only what a user types has a limit: a model's reply may be longer than that.
+      if (role === "user" && messageLength(content) > MAX_MESSAGE) {
+        throw new RequestError(
+          400,
+          `message is longer than ${MAX_MESSAGE} characters`,
         );
       }
       turns.push({ role, content });

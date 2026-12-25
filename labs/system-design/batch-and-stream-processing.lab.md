@@ -33,6 +33,10 @@ test('an event is in every window that covers it, earliest first', () => {
 test('the end of a window is not part of it', () => {
   assert.deepEqual(windowsOf(120, 120, 60), [60, 120]);
 });
+test('a length that is no multiple of the step gives some events more windows than others', () => {
+  assert.deepEqual([windowsOf(70, 90, 60), windowsOf(100, 90, 60)], [[0, 60], [60]], '90 seconds, every 60: second 70 lies in two windows, second 100 in one');
+  assert.deepEqual(windowsOf(50, 30, 60), [], '30 seconds, every 60: second 50 lies between two windows');
+});
 test('24 hours, refreshed every 5 minutes: 288 windows for each event', () => {
   assert.equal(windowsOf(1_000_000, 86_400, 300).length, 288);
 });
@@ -51,6 +55,13 @@ function windowsOf(eventTime: number, length: number, every: number): number[] {
   const starts: number[] = [];
   for (let s = Math.floor(eventTime / every) * every; s >= eventTime - length; s -= every) starts.unshift(s);
   return starts;
+}
+```
+
+```ts wrong | Returns length / every windows for every event
+function windowsOf(eventTime: number, length: number, every: number): number[] {
+  const last = Math.floor(eventTime / every) * every; const n = Math.ceil(length / every);
+  return Array.from({ length: n }, (_, i) => last - (n - 1 - i) * every);
 }
 ```
 
@@ -120,9 +131,11 @@ test('a phone whose clock is a year ahead changes nothing', () => {
   const r = run(10, [5], [31_536_000, 6], [20], [30]);
   assert.deepEqual(r.said, ['counted', 'rejected', 'counted', 'counted']);
   assert.deepEqual(r.emitted, [], 'no window should have closed');
+  assert.deepEqual([run(10, [65, 5]).said, run(10, [66, 5]).said], [['counted'], ['rejected']], 'exactly 60 seconds ahead is still accepted, 61 are not');
 });
 test('an old view does not pull the watermark back', () => {
   assert.deepEqual(run(10, [130], [125, 131], [30, 132]).said, ['counted', 'counted', 'late']);
+  assert.deepEqual(run(10, [130], [121, 131], [115, 132]).said, ['counted', 'counted', 'late'], 'the view at 2:10 closed the minute from 1:00 to 2:00, and the older view at 2:01 must not open it again');
 });
 ```
 
@@ -178,6 +191,22 @@ class ViewCounter {
     if (start + MINUTE <= this.watermark) { this.late.push(event); return 'late'; }
     this.open.set(start, (this.open.get(start) ?? 0) + 1);
     for (const s of [...this.open.keys()].sort((a, b) => a - b)) if (s + MINUTE <= this.watermark) { this.emit(s, this.open.get(s)!); this.open.delete(s); }
+    return 'counted';
+  }
+}
+```
+
+```ts wrong | Takes the time of the latest arrival for the newest event time
+class ViewCounter {
+  late: View[] = []; private open = new Map<number, number>(); private newest = -Infinity;
+  constructor(private allowance: number, private emit: Emit) {}
+  add(event: View): 'counted' | 'late' | 'rejected' {
+    if (event.eventTime > event.receivedAt + 60_000) return 'rejected';
+    const start = Math.floor(event.eventTime / MINUTE) * MINUTE;
+    if (start + MINUTE <= this.newest - this.allowance) { this.late.push(event); return 'late'; }
+    this.open.set(start, (this.open.get(start) ?? 0) + 1);
+    this.newest = event.eventTime;
+    for (const s of [...this.open.keys()].sort((a, b) => a - b)) if (s + MINUTE <= this.newest - this.allowance) { this.emit(s, this.open.get(s)!); this.open.delete(s); }
     return 'counted';
   }
 }

@@ -259,7 +259,7 @@ def _footer(book: Book, p: str, facts: dict[str, Fact]) -> str:
     return (f'<footer class="zi-foot">\n'
             f'  <div class="zi-foot-top">'
             f'<p class="zi-foot-brand">0i / AI Engineering · {_e(book.edition)} edition</p>'
-            f'<p class="zi-foot-tagline">Every claim cited, every version stamped.</p></div>\n'
+            f'<p class="zi-foot-tagline">Sources listed, versions stamped.</p></div>\n'
             f'  <p class="zi-foot-facts">{facts_line}'
             f'<a href="{p}appendix/a-roadmap-map.html#sources">Sources and acknowledgements</a>'
             f' · © Kayumuzzaman Robin</p>\n'

@@ -17,6 +17,11 @@ def test_checkpoint_1_scrubs_pii() -> None:
     assert "<REDACTED_SSN>" in res.cleaned_text
     assert res.pii_count == 3
 
+    for token in ["ghp_" + "a1" * 18, "github_pat_" + "A1" * 11 + "_" + "b2" * 29]:
+        scrubbed = pipeline.scrub_pii(f"key {token}.")
+        assert scrubbed.cleaned_text == "key <REDACTED_API_KEY>."
+        assert scrubbed.pii_count == 1
+
 
 def test_checkpoint_2_detects_prompt_injection() -> None:
     pipeline = lab.LoreGuardrailPipeline()

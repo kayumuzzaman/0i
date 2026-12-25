@@ -67,6 +67,8 @@ class ProductHandoffPipeline:
         fixed_overhead: float = 250.0,
         impl_cost: float = 15000.0,
     ) -> RoiBreakdown:
+        # TODO: compute human cost, AI token cost, savings, ROI and payback. Savings may be
+        # negative; the payback is math.inf when there is nothing to save.
         raise NotImplementedError
 
     def validate_design_doc(self, doc: DesignDoc) -> DesignDocValidation:

@@ -40,6 +40,9 @@ test('both resize steps apply to a tall scan', () => {
 test('a long strip is fitted to the square first', () => {
   assert.equal(imageTokens(1024, 4096), 765, '512 x 2048');
 });
+test('the other side is rounded down', () => {
+  assert.equal(imageTokens(800, 1067), 765, '768 x 1024.32 becomes 768 x 1024, which is 2 x 2 tiles');
+});
 ```
 
 ```ts solution
@@ -93,6 +96,10 @@ test('a box beyond the canvas is refused', () => {
 test('inverted and empty boxes are refused', () => {
   assert.equal(toPixels([80, 100, 50, 480], 800, 600), null);
   assert.equal(toPixels([50, 100, 80, 100], 800, 600), null);
+});
+test('a box may cover the whole page, and pixels are rounded', () => {
+  assert.deepEqual(toPixels([0, 0, 1000, 1000], 800, 600), { left: 0, top: 0, right: 800, bottom: 600 });
+  assert.deepEqual(toPixels([333, 333, 667, 667], 100, 100), { left: 33, top: 33, right: 67, bottom: 67 });
 });
 ```
 

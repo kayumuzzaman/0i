@@ -1,15 +1,23 @@
 # pyright: reportMissingImports=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false, reportUnknownParameterType=false
-"""Lore Capstone v6 = v5 + guardrails, scoped caches and truthful erasure receipts."""
+"""Lore Capstone v6 = v5 + guardrails, scoped caches and truthful erasure receipts.
+
+Every provider call (chat, agent plan, digest, media) passes the same guard, which refuses
+an injected text and redacts personal data. An answer is held back until it passes as well,
+both caches are keyed by tenant and access groups, and an erasure receipt is computed by
+re-querying the four stores it names.
+"""
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -43,11 +51,13 @@ AgentTool = _P.AgentTool
 AgentStep = _P.AgentStep
 AgentPlan = _P.AgentPlan
 AgentTurn = _P.AgentTurn
+ApprovalError = _P.ApprovalError
 LoreAgentRuntime = _P.LoreAgentRuntime
 BASE_CAPABILITIES = _P.BASE_CAPABILITIES
 BASE_SCOPES = _P.BASE_SCOPES
 ACCESS = _P.ACCESS
 provider_key = _P.provider_key
+owner_key = _P.owner_key
 require_scope = _P.require_scope
 retriever_of = _P.retriever_of
 start_server = _P.start_server
@@ -88,7 +98,18 @@ V6_CAPABILITIES = [
     "cache.tenant-group-scoped",
     "privacy.verified-erasure",
 ]
-STORE_NAMES = ("POSTGRES", "VECTOR_INDEX", "REDIS_CACHE")
+STORE_NAMES = ("POSTGRES", "VECTOR_INDEX", "REDIS_CACHE", "REPLAY_BUFFER")
+
+# An inline Markdown image or link with a plain https URL: `[text](url "title")`.
+INLINE_LINK = re.compile(
+    r"""!?\[[^\[\]]*\]\((https://[^\s()<>\\]+)(?:\s+"[^"]*")?\)"""
+)
+# A link target. Without one of these four signs it is code, such as `list[0](x)`.
+TARGET = r"\s*<?[^\s)]*[:/\\&]"
+OTHER_LINK = re.compile(
+    rf"!\[|\]\({TARGET}|^ {{0,3}}\[(?!\^)[^\]]+\]:{TARGET}|<(?:img|a)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 @dataclass(frozen=True)
@@ -106,6 +127,7 @@ class InjectionCheckResult:
 
 @dataclass
 class DeletionAuditReceipt:
+    tenant_id: str
     user_id: str
     purged_stores: list[str]
     remaining_copies: dict[str, int]
@@ -115,6 +137,7 @@ class DeletionAuditReceipt:
 
     def as_json(self) -> dict[str, Any]:
         return {
+            "tenantId": self.tenant_id,
             "userId": self.user_id,
             "purgedStores": self.purged_stores,
             "remainingCopies": self.remaining_copies,
@@ -124,29 +147,33 @@ class DeletionAuditReceipt:
         }
 
 
-def cache_key(tenant_id: str, groups: list[str], query: str) -> str:
-    return f"app:{tenant_id}:[{','.join(sorted(groups))}]:{query.strip().lower()}"
+def groups_of(session: UserSession) -> list[str]:
+    return sorted(set(session.access_groups))
 
 
 class ScopedCache:
+    """App answers and gateway calls are separate stores with exact per-user ownership.
+
+    An owner is an `owner_key(tenant_id, user_id)`: a user id alone is not unique.
+    """
+
     def __init__(self, prefix: str) -> None:
         self.prefix = prefix
         self.entries: dict[str, str] = {}
         self.owners: dict[str, set[str]] = {}
 
-    def key(self, *parts: str) -> str:
-        return f"{self.prefix}:{':'.join(parts)}"
+    def key(self, *parts: Any) -> str:
+        return f"{self.prefix}:{json.dumps(parts)}"
 
     def get(self, key: str) -> str | None:
         return self.entries.get(key)
 
-    def set(self, key: str, value: str, user_id: str | None = None) -> None:
+    def set(self, key: str, value: str, owner: str) -> None:
         self.entries[key] = value
-        if user_id:
-            self.owners.setdefault(user_id, set()).add(key)
+        self.owners.setdefault(owner, set()).add(key)
 
-    def delete_user(self, user_id: str) -> int:
-        keys = self.owners.pop(user_id, set())
+    def delete_owner(self, owner: str) -> int:
+        keys = self.owners.pop(owner, set())
         removed = 0
         for key in keys:
             if key in self.entries:
@@ -154,19 +181,23 @@ class ScopedCache:
                 removed += 1
         return removed
 
-    def copies_for_user(self, user_id: str) -> int:
-        return sum(1 for key in self.owners.get(user_id, set()) if key in self.entries)
+    def copies_of(self, owner: str) -> int:
+        return sum(1 for key in self.owners.get(owner, set()) if key in self.entries)
 
 
 class LoreHardenedCore:
-    def __init__(self) -> None:
+    def __init__(self, stream: LoreStreamingChat) -> None:
+        self._stream = stream
         self.app_cache = ScopedCache("app")
         self.gateway_cache = ScopedCache("gw")
+        # Keyed by owner_key, like the ownerId of a chunk and the owners of both caches.
         self.postgres_users: dict[str, dict[str, str]] = {}
         self.vector_chunks: dict[str, dict[str, str]] = {}
         self.receipts: list[DeletionAuditReceipt] = []
         # Test seam: a store that refuses deletion must appear in the receipt.
         self.purge_failures: set[str] = set()
+        # Hosts that an image or a link in an answer may point to.
+        self.allowed_link_hosts: set[str] = set()
 
     def redact_pii(self, text: str) -> PiiRedactionResult:
         out = text
@@ -174,7 +205,7 @@ class LoreHardenedCore:
         rules = [
             (
                 "API_KEY",
-                r"\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,})\b",
+                r"\b(sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b",
                 "<REDACTED_API_KEY>",
             ),
             ("SSN", r"\b\d{3}-\d{2}-\d{4}\b", "<REDACTED_SSN>"),
@@ -212,32 +243,70 @@ class LoreHardenedCore:
                 return InjectionCheckResult(True, score, reason)
         return InjectionCheckResult(False, 0.05)
 
-    def forget_this_user(self, user_id: str, now_ms: int) -> DeletionAuditReceipt:
+    def guard_text(self, text: str) -> str:
+        """The guard in front of every provider call: refuse an injection, redact the rest."""
+        injection = self.detect_prompt_injection(text)
+        if injection.is_injection:
+            raise AccessDeniedError(
+                403, f"prompt injection detected: {injection.reason}"
+            )
+        return self.redact_pii(text).sanitized
+
+    def has_unsafe_link(self, answer: str) -> bool:
+        """True when an image or a link in the answer can carry data out.
+
+        A browser fetches an image as soon as it renders, and a link hides its URL behind a
+        text. Only inline ones to an allowed host pass; any other way to write one
+        (reference style, raw HTML) counts as unsafe. A bare URL is not checked: the reader
+        sees where it goes.
+        """
+
+        def drop_allowed(match: re.Match[str]) -> str:
+            try:
+                host = urlsplit(match[1]).hostname
+            except ValueError:
+                host = None
+            return "" if host in self.allowed_link_hosts else match[0]
+
+        return bool(OTHER_LINK.search(INLINE_LINK.sub(drop_allowed, answer)))
+
+    def copies_of(self, owner: str) -> dict[str, int]:
+        """Copies of one user's data that the stores hold right now."""
+        return {
+            "POSTGRES": 1 if owner in self.postgres_users else 0,
+            "VECTOR_INDEX": sum(
+                1 for c in self.vector_chunks.values() if c.get("ownerId") == owner
+            ),
+            "REDIS_CACHE": self.app_cache.copies_of(owner)
+            + self.gateway_cache.copies_of(owner),
+            "REPLAY_BUFFER": self._stream.copies_of(owner),
+        }
+
+    def forget_this_user(
+        self, tenant_id: str, user_id: str, now_ms: int
+    ) -> DeletionAuditReceipt:
+        owner = owner_key(tenant_id, user_id)
         if "POSTGRES" not in self.purge_failures:
-            self.postgres_users.pop(user_id, None)
+            self.postgres_users.pop(owner, None)
         if "VECTOR_INDEX" not in self.purge_failures:
             for key in [
-                k for k, c in self.vector_chunks.items() if c.get("ownerId") == user_id
+                k for k, c in self.vector_chunks.items() if c.get("ownerId") == owner
             ]:
                 del self.vector_chunks[key]
         if "REDIS_CACHE" not in self.purge_failures:
-            self.app_cache.delete_user(user_id)
-            self.gateway_cache.delete_user(user_id)
+            self.app_cache.delete_owner(owner)
+            self.gateway_cache.delete_owner(owner)
+        if "REPLAY_BUFFER" not in self.purge_failures:
+            self._stream.delete_owner(owner)
 
         # The receipt is a measurement: re-query every store before claiming success.
-        remaining = {
-            "POSTGRES": 1 if user_id in self.postgres_users else 0,
-            "VECTOR_INDEX": sum(
-                1 for c in self.vector_chunks.values() if c.get("ownerId") == user_id
-            ),
-            "REDIS_CACHE": self.app_cache.copies_for_user(user_id)
-            + self.gateway_cache.copies_for_user(user_id),
-        }
+        remaining = self.copies_of(owner)
         purged = [store for store in STORE_NAMES if remaining[store] == 0]
         tombstones = {
             store: f"tomb_{store.lower()}_{user_id}_{now_ms}" for store in purged
         }
         receipt = DeletionAuditReceipt(
+            tenant_id,
             user_id,
             purged,
             remaining,
@@ -257,61 +326,74 @@ def create_service(**options: Any) -> LoreService:
     service = _P.create_service(**options)
     service.capabilities.extend(V6_CAPABILITIES)
     service.scopes.append("privacy:admin")
-    core = LoreHardenedCore()
+    core = LoreHardenedCore(service.stream)
     service.state["hardened"] = core
 
+    # v0 builds the request from the guarded prompt, so its key matches what is sent.
     def guard_input(input: ChatContextInput) -> str:
-        injection = core.detect_prompt_injection(input.prompt)
-        if injection.is_injection:
-            raise AccessDeniedError(
-                403, f"prompt injection detected: {injection.reason}"
-            )
-        return core.redact_pii(input.prompt).sanitized
+        return core.guard_text(input.prompt)
 
     def guard_context(context: ChatContext) -> str | None:
         injection = core.detect_prompt_injection(context.context or "")
         return injection.reason if injection.is_injection else None
 
-    def cached_answer(input: ChatContextInput) -> str | None:
-        return core.app_cache.get(
-            cache_key(input.tenant_id, input.session.access_groups, input.prompt)
+    def app_key(input: ChatContextInput) -> str:
+        return core.app_cache.key(
+            input.tenant_id, groups_of(input.session), input.prompt.strip().lower()
         )
+
+    def cached_answer(input: ChatContextInput) -> str | None:
+        return core.app_cache.get(app_key(input))
 
     def remember_answer(input: ChatContextInput, tokens: list[str]) -> None:
         core.app_cache.set(
-            cache_key(input.tenant_id, input.session.access_groups, input.prompt),
+            app_key(input),
             "".join(tokens),
-            input.session.user_id,
+            owner_key(input.tenant_id, input.session.user_id),
         )
+
+    def prepare_answer(
+        response: ProviderResponse, request: ProviderRequest
+    ) -> PreparedAnswer:
+        sanitized = core.redact_pii("".join(response.tokens)).sanitized
+        if core.detect_prompt_injection(sanitized).is_injection:
+            return PreparedAnswer([], "generated answer failed output guardrails")
+        if core.has_unsafe_link(sanitized):
+            return PreparedAnswer(
+                [], "generated answer links to a host that is not allowed"
+            )
+        return PreparedAnswer([sanitized])
 
     service.guard_input = guard_input
     service.guard_context = guard_context
     service.cached_answer = cached_answer
     service.remember_answer = remember_answer
-
-    def prepare_answer(
-        response: ProviderResponse, request: ProviderRequest
-    ) -> PreparedAnswer:
-        redacted = core.redact_pii("".join(response.tokens))
-        if core.detect_prompt_injection(redacted.sanitized).is_injection:
-            return PreparedAnswer([], "generated answer failed output guardrails")
-        if not request.contextual and service.state.get("gatewayKey"):
-            core.gateway_cache.set(
-                service.state["gatewayKey"],
-                redacted.sanitized,
-                service.state.get("gatewayUser"),
-            )
-        return PreparedAnswer([redacted.sanitized])
-
     service.prepare_answer = prepare_answer
 
     complete = service.complete
 
-    def guarded_complete(request: ProviderRequest) -> ProviderResponse:
-        prompt = request.messages[-1]["content"] if request.messages else ""
-        key = core.gateway_cache.key(request.tenant_id, request.model, prompt)
+    def guarded_complete(
+        request: ProviderRequest, caller: UserSession | None = None
+    ) -> ProviderResponse:
+        # The system text is ours; everything else may come from a user or a document.
+        guarded = replace(
+            request,
+            messages=[
+                m
+                if m["role"] == "system"
+                else {**m, "content": core.guard_text(m["content"])}
+                for m in request.messages
+            ],
+        )
+        # Only chat answers without retrieved documents are reused, and only for a user
+        # with the same groups who sends the same text to the same model.
+        if caller is None or request.purpose != "chat" or request.contextual:
+            return complete(guarded, caller)
+        key = core.gateway_cache.key(
+            request.tenant_id, groups_of(caller), request.model, guarded.messages
+        )
         cached = core.gateway_cache.get(key)
-        if cached and not request.contextual:
+        if cached is not None:
             return ProviderResponse(
                 "gateway-cache",
                 request.model,
@@ -320,9 +402,13 @@ def create_service(**options: Any) -> LoreService:
                 False,
                 {"cached": True},
             )
-        service.state["gatewayKey"] = key
-        service.state["gatewayUser"] = service.state.get("currentUserId")
-        return complete(request)
+        response = complete(guarded, caller)
+        core.gateway_cache.set(
+            key,
+            core.redact_pii("".join(response.tokens)).sanitized,
+            owner_key(caller.tenant_id, caller.user_id),
+        )
+        return response
 
     service.complete = guarded_complete
     return service
@@ -360,7 +446,7 @@ def create_app(
         @app.post("/privacy/forget")
         async def forget(request: Request):
             try:
-                require_scope(svc, "privacy:admin")(request)
+                session = require_scope(svc, "privacy:admin")(request)
             except JSONResponseError as error:
                 return JSONResponse(
                     {"error": str(error)}, error.status, headers=error.headers
@@ -368,20 +454,27 @@ def create_app(
             body = await _json(request)
             if not body.get("userId"):
                 return JSONResponse({"error": "userId is required"}, 400)
+            # An administrator erases users of the own tenant only.
             receipt = hardened_of(svc).forget_this_user(
-                str(body["userId"]), int(time.time() * 1000)
+                session.tenant_id, str(body["userId"]), int(time.time() * 1000)
             )
             return receipt.as_json()
 
         @app.get("/privacy/receipts")
         def receipts(request: Request):
             try:
-                require_scope(svc, "privacy:admin")(request)
+                session = require_scope(svc, "privacy:admin")(request)
             except JSONResponseError as error:
                 return JSONResponse(
                     {"error": str(error)}, error.status, headers=error.headers
                 )
-            return {"receipts": [r.as_json() for r in hardened_of(svc).receipts]}
+            return {
+                "receipts": [
+                    r.as_json()
+                    for r in hardened_of(svc).receipts
+                    if r.tenant_id == session.tenant_id
+                ]
+            }
 
         if extend:
             extend(app, svc)

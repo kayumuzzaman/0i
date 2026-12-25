@@ -65,7 +65,8 @@ export interface ChatOptions {
   /** Turn prompt caching on. OpenAI uses the value as prompt_cache_key; Claude uses
    * automatic caching; Gemini caches implicitly, so it needs no setting. */
   promptCacheKey?: string;
-  /** Continue server-side state: OpenAI previous_response_id, Gemini previous_interaction_id. */
+  /** Continue server-side state: OpenAI previous_response_id, Gemini previous_interaction_id.
+   * The other APIs have none, so their providers name it in droppedSettings. */
   previousResponseId?: string;
   /** Cancel the request: aborting stops the network read and rejects the stream. */
   signal?: AbortSignal;
@@ -98,7 +99,7 @@ export interface ChatResult {
   model: string;
   /** Server-side state handle: a response or interaction ID, when the API returns one. */
   responseId?: string;
-  /** Settings this model does not accept, left out of the request instead of causing a 400. */
+  /** Settings this model or API does not accept, left out instead of causing a 400. */
   droppedSettings: string[];
 }
 

@@ -102,6 +102,9 @@ test('a second turn also reuses the first question', () => {
 test('nothing is lost', () => {
   assert.equal(layout(turn('t', ['Q1', 'A1'], 'Q2')).length, 6);
 });
+test('parts with the same sharing keep their order', () => {
+  assert.deepEqual(layout(turn('t', ['Q1', 'A1'], 'Q2')), ['You are the help assistant.', 'Answer from the articles.', 'Q1', 'A1', 't', 'Q2']);
+});
 ```
 
 ```ts solution
@@ -158,6 +161,11 @@ test('a refusal by the tenant leaves the user untouched', () => {
   assert.equal(reserve(b, 2_500), false);
   assert.deepEqual(b, { user: 10_000, tenant: 1_000 });
 });
+test('a refusal by the user leaves the tenant untouched', () => {
+  const b = { user: 1_000, tenant: 10_000 };
+  assert.equal(reserve(b, 2_500), false);
+  assert.deepEqual(b, { user: 1_000, tenant: 10_000 }, 'one user in a loop would drain the budget of everyone in the tenant');
+});
 ```
 
 ```ts solution
@@ -180,6 +188,20 @@ function reserve(b: Budgets, tokens: number): boolean {
   b.user -= tokens;
   if (b.tenant < tokens) return false;
   b.tenant -= tokens;
+  return true;
+}
+function settle(b: Budgets, reserved: number, used: number): void {
+  b.user += reserved - used;
+  b.tenant += reserved - used;
+}
+```
+
+```ts wrong | Takes from the tenant before asking the user
+function reserve(b: Budgets, tokens: number): boolean {
+  if (b.tenant < tokens) return false;
+  b.tenant -= tokens;
+  if (b.user < tokens) return false;
+  b.user -= tokens;
   return true;
 }
 function settle(b: Budgets, reserved: number, used: number): void {

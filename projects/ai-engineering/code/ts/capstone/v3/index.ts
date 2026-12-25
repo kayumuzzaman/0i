@@ -1,16 +1,20 @@
 /**
  * Lore Capstone v3 = v2 + MCP over Streamable HTTP with scoped OAuth tokens.
  *
- * The MCP revision is stateless: each request carries its protocol version in _meta and
- * in the MCP-Protocol-Version header. Authorisation is enforced by the HTTP layer
- * (401 invalid token, 403 insufficient scope), not by JSON-RPC error codes.
+ * The MCP revision is stateless: each request carries its protocol version in
+ * params._meta and in the MCP-Protocol-Version header, and the two must be equal.
+ * Authorisation failures are HTTP statuses (401 invalid token, 403 insufficient scope),
+ * not JSON-RPC errors. Not checked here: the Mcp-Method and Mcp-Name headers, which the
+ * same revision also requires.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   type AppOptions,
+  agentOf,
   createApp as createV2App,
   createService as createV2Service,
   type LoreService,
+  retrieverOf,
   type ServiceOptions,
 } from "../v2/index.ts";
 
@@ -23,7 +27,9 @@ export const V3_CAPABILITIES = [
 ] as const;
 /** The pinned MCP revision used by every request in this build. */
 export const MCP_PROTOCOL_VERSION = "2026-07-28";
-const META_KEY = "io.modelcontextprotocol/protocolVersion";
+const VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities";
+const SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo";
 
 export interface McpClientRecord {
   clientId: string;
@@ -34,7 +40,6 @@ export interface McpClientRecord {
 }
 
 export interface McpTokenRecord {
-  token: string;
   clientId: string;
   scopes: string[];
   tenantId: string;
@@ -47,7 +52,8 @@ export interface McpToolDefinition {
   description: string;
   inputSchema: Record<string, unknown>;
   requiredScope?: string;
-  handler: (args: Record<string, unknown>) => unknown;
+  /** The token record says whose data the tool may read. */
+  handler: (args: Record<string, unknown>, record: McpTokenRecord) => unknown;
 }
 
 export interface JsonRpcRequest {
@@ -55,7 +61,6 @@ export interface JsonRpcRequest {
   id: string | number;
   method: string;
   params?: Record<string, unknown>;
-  _meta?: Record<string, unknown>;
 }
 
 export interface JsonRpcResponse {
@@ -65,8 +70,19 @@ export interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
+/** What goes back over HTTP: a refused scope has a challenge, the rest has a body. */
+export interface McpHttpResponse {
+  status: 200 | 400 | 403 | 404;
+  wwwAuthenticate?: string;
+  body?: JsonRpcResponse;
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 export class McpOAuthService {
   private readonly clients = new Map<string, McpClientRecord>();
+  /** Keyed by the SHA-256 of the token: a leaked store holds no usable token. */
   private readonly tokens = new Map<string, McpTokenRecord>();
 
   constructor(
@@ -108,12 +124,9 @@ export class McpOAuthService {
     if (!requested.every((s) => client.allowedScopes.includes(s))) {
       throw new Error(`Requested scopes not permitted: ${scope}`);
     }
-    const accessToken = `mcp_${clientId}_${createHash("sha256")
-      .update(`${clientId}:${nowSeconds}:${scope}:${this.tokens.size}`)
-      .digest("hex")
-      .slice(0, 24)}`;
-    this.tokens.set(accessToken, {
-      token: accessToken,
+    // 32 random bytes. A hash of the client id and the time can be guessed.
+    const accessToken = `mcp_${randomBytes(32).toString("base64url")}`;
+    this.tokens.set(this.hash(accessToken), {
       clientId,
       scopes: requested,
       tenantId: client.tenantId,
@@ -128,7 +141,7 @@ export class McpOAuthService {
     requiredScope?: string,
     nowSeconds = this.clock(),
   ): McpTokenRecord | null {
-    const record = this.tokens.get(token);
+    const record = this.tokens.get(this.hash(token));
     if (!record || nowSeconds >= record.expiresAt) return null;
     if (requiredScope && !record.scopes.includes(requiredScope)) return null;
     return record;
@@ -147,106 +160,103 @@ export class LoreMcpServer {
 
   handleMessage(
     request: JsonRpcRequest,
-    record: McpTokenRecord | null,
-    protocolVersion?: string,
-  ): JsonRpcResponse {
+    record: McpTokenRecord,
+    headerVersion?: string,
+  ): McpHttpResponse {
+    const ok = (result: Record<string, unknown>): McpHttpResponse => ({
+      status: 200,
+      body: {
+        jsonrpc: "2.0",
+        id: request.id,
+        result: { resultType: "complete", ...result },
+      },
+    });
+    const fail = (
+      status: McpHttpResponse["status"],
+      code: number,
+      message: string,
+      data?: unknown,
+    ): McpHttpResponse => ({
+      status,
+      body: {
+        jsonrpc: "2.0",
+        id: request.id ?? null,
+        error: { code, message, ...(data === undefined ? {} : { data }) },
+      },
+    });
+
     if (
       request.jsonrpc !== "2.0" ||
       typeof request.method !== "string" ||
       request.id === undefined
     ) {
-      return {
-        jsonrpc: "2.0",
-        id: request.id ?? null,
-        error: { code: -32600, message: "Invalid Request" },
-      };
+      return fail(400, -32600, "Invalid Request");
     }
-    const metaVersion = String(
-      (request._meta as Record<string, unknown> | undefined)?.[META_KEY] ??
-        protocolVersion ??
-        "",
-    );
-    if (metaVersion !== MCP_PROTOCOL_VERSION) {
-      return {
-        jsonrpc: "2.0",
-        id: request.id,
-        error: { code: -32022, message: "UnsupportedProtocolVersionError" },
-      };
+    const meta = isObject(request.params?._meta) ? request.params._meta : {};
+    const version = meta[VERSION_KEY];
+    if (typeof version !== "string" || !isObject(meta[CAPABILITIES_KEY])) {
+      return fail(400, -32602, "Invalid params: missing required _meta fields");
     }
+    // A proxy may route on the header, so header and body must say the same.
+    if (headerVersion !== version) {
+      return fail(
+        400,
+        -32020,
+        `Header mismatch: MCP-Protocol-Version is '${headerVersion ?? ""}', the body says '${version}'`,
+      );
+    }
+    if (version !== MCP_PROTOCOL_VERSION) {
+      return fail(400, -32022, "Unsupported protocol version", {
+        supported: [MCP_PROTOCOL_VERSION],
+        requested: version,
+      });
+    }
+
     if (request.method === "server/discover") {
-      return {
-        jsonrpc: "2.0",
-        id: request.id,
-        result: {
-          resultType: "complete",
-          supportedVersions: [MCP_PROTOCOL_VERSION],
-          capabilities: { tools: { listChanged: false } },
-          _meta: { serverInfo: { name: "lore-capstone", version: VERSION } },
+      return ok({
+        supportedVersions: [MCP_PROTOCOL_VERSION],
+        capabilities: { tools: { listChanged: false } },
+        _meta: {
+          [SERVER_INFO_KEY]: { name: "lore-capstone", version: VERSION },
         },
-      };
+        ttlMs: 3_600_000,
+        cacheScope: "public",
+      });
     }
     if (request.method === "tools/list") {
-      return {
-        jsonrpc: "2.0",
-        id: request.id,
-        result: {
-          tools: [...this.tools.values()].map((t) => ({
-            name: t.name,
-            description: t.description,
-            inputSchema: t.inputSchema,
-          })),
-        },
-      };
+      return ok({
+        tools: [...this.tools.values()].map((t) => ({
+          name: t.name,
+          description: t.description,
+          inputSchema: t.inputSchema,
+        })),
+        // Clients may cache the list for five minutes, but not share it between tokens.
+        ttlMs: 300_000,
+        cacheScope: "private",
+      });
     }
     if (request.method === "tools/call") {
       const name = String(request.params?.name ?? "");
       const tool = this.tools.get(name);
-      if (!tool) {
+      if (!tool) return fail(200, -32602, `Unknown tool: ${name}`);
+      if (tool.requiredScope && !record.scopes.includes(tool.requiredScope)) {
         return {
-          jsonrpc: "2.0",
-          id: request.id,
-          error: { code: -32602, message: `Unknown tool: ${name}` },
+          status: 403,
+          wwwAuthenticate: `Bearer error="insufficient_scope", scope="${tool.requiredScope}"`,
         };
       }
-      if (tool.requiredScope && !record?.scopes.includes(tool.requiredScope)) {
-        return {
-          jsonrpc: "2.0",
-          id: request.id,
-          error: { code: -32600, message: "insufficient_scope" },
-        };
-      }
+      const args = isObject(request.params?.arguments)
+        ? request.params.arguments
+        : {};
       try {
-        const value = tool.handler(
-          (request.params?.arguments ?? {}) as Record<string, unknown>,
-        );
-        return {
-          jsonrpc: "2.0",
-          id: request.id,
-          result: {
-            content: [{ type: "text", text: JSON.stringify(value) }],
-          },
-        };
+        const text = JSON.stringify(tool.handler(args, record));
+        return ok({ content: [{ type: "text", text }], isError: false });
       } catch (error) {
-        return {
-          jsonrpc: "2.0",
-          id: request.id,
-          result: {
-            content: [
-              {
-                type: "text",
-                text: `Tool execution failed: ${(error as Error).message}`,
-              },
-            ],
-            isError: true,
-          },
-        };
+        const text = `Tool execution failed: ${(error as Error).message}`;
+        return ok({ content: [{ type: "text", text }], isError: true });
       }
     }
-    return {
-      jsonrpc: "2.0",
-      id: request.id,
-      error: { code: -32601, message: `Method not found: ${request.method}` },
-    };
+    return fail(404, -32601, `Method not found: ${request.method}`);
   }
 }
 
@@ -270,43 +280,35 @@ export function createService(options: ServiceOptions = {}): LoreService {
       required: ["query"],
     },
     requiredScope: "tools:read",
-    handler: (args) => {
-      const session = service.state.mcpSession as {
-        tenantId: string;
-        accessGroups: string[];
-      };
-      return import_v1Retriever(service).retrieve(
+    handler: (args, record) =>
+      retrieverOf(service).retrieve(
         String(args.query ?? ""),
-        session.tenantId,
-        session.accessGroups,
-      );
-    },
+        record.tenantId,
+        record.accessGroups,
+      ),
   });
   mcp.registerTool({
     name: "draft_ticket",
-    description: "Draft a ticket (write scope)",
+    description: "Ask for a ticket; a person of the tenant has to approve it",
     inputSchema: {
       type: "object",
-      properties: { title: { type: "string" } },
-      required: ["title"],
+      properties: { title: { type: "string" }, body: { type: "string" } },
+      required: ["title", "body"],
     },
     requiredScope: "tools:execute",
-    handler: (args) => `ticket:${String(args.title ?? "")}`,
+    // The same queue as `/agent/turn`: `/agent/approve` decides, not the MCP client.
+    handler: (args, record) => {
+      const call = agentOf(service).requestApproval("draft_ticket", args, {
+        ...record,
+        userId: `mcp:${record.clientId}`,
+        role: "mcp-client",
+      });
+      return { status: "paused_for_approval", callId: call.id };
+    },
   });
   service.state.oauth = oauth;
   service.state.mcp = mcp;
   return service;
-}
-
-// Imported indirectly so the v1 module remains the single owner of retrieval.
-function import_v1Retriever(service: LoreService) {
-  return service.state.retriever as {
-    retrieve: (
-      query: string,
-      tenant: string,
-      groups: string[],
-    ) => Array<{ docId: string }>;
-  };
 }
 
 export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
@@ -350,26 +352,17 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
           c.header("WWW-Authenticate", 'Bearer error="invalid_token"');
           return c.json({ error: "invalid or expired token" }, 401);
         }
-        const toolName = String(body.params?.name ?? "");
-        const required = mcpOf(svc).tools.get(toolName)?.requiredScope;
-        if (required && !record.scopes.includes(required)) {
-          c.header(
-            "WWW-Authenticate",
-            `Bearer error="insufficient_scope", scope="${required}"`,
-          );
-          return c.json({ error: `missing scope ${required}` }, 403);
+        const reply = mcpOf(svc).handleMessage(
+          body,
+          record,
+          c.req.header("MCP-Protocol-Version"),
+        );
+        if (reply.wwwAuthenticate) {
+          c.header("WWW-Authenticate", reply.wwwAuthenticate);
         }
-        const session = {
-          tenantId: record.tenantId,
-          accessGroups: record.accessGroups,
-        };
-        svc.state.mcpSession = session;
         return c.json(
-          mcpOf(svc).handleMessage(
-            body,
-            record,
-            c.req.header("MCP-Protocol-Version"),
-          ),
+          reply.body ?? { error: "insufficient scope" },
+          reply.status,
         );
       });
 

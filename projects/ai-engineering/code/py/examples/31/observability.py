@@ -217,7 +217,7 @@ def run_observability_pipeline() -> None:
             duration_ms=5000,
             status="ERROR",
             attributes={
-                "tool_name": "deploy_service",
+                "tool_name": "query_database",
                 "error_type": "ETIMEDOUT",
             },
         ),

@@ -2,16 +2,10 @@
 
 from __future__ import annotations
 
-import re
-
 
 def spotlight_context(raw_input: str) -> str:
-    escaped = re.sub(
-        r"</untrusted_content>", "[ESCAPED_CLOSE]", raw_input, flags=re.IGNORECASE
-    )
-    escaped = re.sub(
-        r"<untrusted_content>", "[ESCAPED_OPEN]", escaped, flags=re.IGNORECASE
-    )
+    # Every < and >: a search for the exact tag misses "</untrusted_content >".
+    escaped = raw_input.replace("<", "&lt;").replace(">", "&gt;")
     return f"<untrusted_content>\n{escaped}\n</untrusted_content>"
 
 
@@ -21,4 +15,5 @@ def validate_context_fence(fenced: str) -> bool:
     ):
         return False
     inner = fenced[len("<untrusted_content>\n") : -len("\n</untrusted_content>")]
-    return not bool(re.search(r"</untrusted_content>", inner, flags=re.IGNORECASE))
+    # Without a < or a > inside, no spelling of the closing tag can be there.
+    return "<" not in inner and ">" not in inner

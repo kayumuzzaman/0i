@@ -93,8 +93,13 @@ test('two orders in the same minute are both kept', () => {
   assert.deepEqual(ids(t.query(ordersOf(7))).sort(), [1010, 1018, 1027, 1031], 'a second item with the same pk and sk replaces the first');
 });
 test('newest means the time, not the number', () => {
-  const t = load([{ id: 990, customer: 7, at: '2026-10-28T09:00', status: 'placed' }]); // taken by phone with an old order number
-  assert.deepEqual(ids(t.query(ordersOf(7)))[0], 990);
+  const t = load([{ id: 1000, customer: 7, at: '2026-10-28T09:00', status: 'placed' }]); // taken by phone with an old order number
+  assert.deepEqual(ids(t.query(ordersOf(7))), [1000, 1027, 1018, 1010], 'order 1000 is the newest, although its number is the lowest');
+});
+test('customer 1027 and order 1027 do not share a partition', () => {
+  const t = load([{ id: 1040, customer: 1027, at: '2026-10-29T10:00', status: 'placed' }]);
+  assert.equal(t.query(history(1027)).length, 5, 'the history of order 1027 must not hold an order of customer 1027');
+  assert.deepEqual(ids(t.query(ordersOf(1027))), [1040]);
 });
 ```
 
@@ -118,12 +123,21 @@ const historySince = (order: number, time: string): Ask => ({ pk: `ORDER#${order
 ```
 
 ```ts wrong | Sorts by order number, which is not the order in which things happened
-const orderKey = (o: Order): Key => ({ pk: `CUSTOMER#${o.customer}`, sk: `ORDER#${String(o.id).padStart(8, '0')}` });
+const orderKey = (o: Order): Key => ({ pk: `CUSTOMER#${o.customer}`, sk: `ORDER#${o.id}` });
 const eventKey = (e: Event): Key => ({ pk: `ORDER#${e.order}`, sk: `EVENT#${e.at}` });
 const ordersOf = (customer: number): Ask => ({ pk: `CUSTOMER#${customer}`, newestFirst: true });
 const history = (order: number): Ask => ({ pk: `ORDER#${order}` });
 const latest = (order: number): Ask => ({ pk: `ORDER#${order}`, newestFirst: true, limit: 1 });
 const historySince = (order: number, time: string): Ask => ({ pk: `ORDER#${order}`, from: `EVENT#${time}` });
+```
+
+```ts wrong | Uses the bare number as the partition key, so a customer and an order can meet in one partition
+const orderKey = (o: Order): Key => ({ pk: String(o.customer), sk: `${o.at}#${o.id}` });
+const eventKey = (e: Event): Key => ({ pk: String(e.order), sk: e.at });
+const ordersOf = (customer: number): Ask => ({ pk: String(customer), newestFirst: true });
+const history = (order: number): Ask => ({ pk: String(order) });
+const latest = (order: number): Ask => ({ pk: String(order), newestFirst: true, limit: 1 });
+const historySince = (order: number, time: string): Ask => ({ pk: String(order), from: time });
 ```
 
 ```ts wrong | Reads the whole history to show its last line
@@ -146,7 +160,7 @@ see: gsi
 Operations wants all undelivered orders, oldest first. The table has an index, `gsi1`, that contains **only** the items that have both `gsi1pk` and `gsi1sk`. Write three functions:
 
 - `saveOrder(table, order)` stores a new order.
-- `setStatus(table, order, status)` changes the status of a stored order.
+- `setStatus(table, order, status)` changes the status of a stored order and leaves its other attributes alone. An order marked `delivered` by mistake can go back to `shipped`, and is then open again.
 - `openOrders(table)` returns the items with status `placed`, `paid` or `shipped`, oldest first.
 
 Delivered and cancelled orders must not be in the index at all. `table.update(key, { set, remove })` changes some attributes of an item and removes others.
@@ -209,6 +223,15 @@ test('a delivered order leaves the list and the index, and stays in the table', 
   assert.deepEqual([list(t), t.indexSize()], [[1027, 1028, 1029, 1030], 4]);
   assert.equal(t.get(keyOf(order(1026)))?.status, 'delivered');
 });
+test('an order marked delivered by mistake comes back', () => {
+  const t = load(); setStatus(t, order(1026), 'delivered'); setStatus(t, order(1026), 'shipped');
+  assert.deepEqual([list(t), t.indexSize()], [[1026, 1027, 1028, 1029, 1030], 5]);
+});
+test('a status change leaves the rest of the item alone', () => {
+  const t = load(); t.update(keyOf(order(1027)), { set: { note: 'nobody home, call first' } });
+  setStatus(t, order(1027), 'delivered');
+  assert.equal(t.get(keyOf(order(1027)))?.note, 'nobody home, call first', 'a note that the rider added to the order');
+});
 test('a cancelled order leaves too', () => {
   const t = load(); setStatus(t, order(1029), 'cancelled'); assert.deepEqual([list(t), t.indexSize()], [[1026, 1027, 1028, 1030], 4]);
 });
@@ -227,7 +250,7 @@ function saveOrder(table: Table, order: Order): void {
 }
 
 function setStatus(table: Table, order: Order, status: string): void {
-  if (isOpen(status)) table.update(keyOf(order), { set: { status } });
+  if (isOpen(status)) table.update(keyOf(order), { set: { status, gsi1pk: 'OPEN', gsi1sk: order.at } });
   else table.update(keyOf(order), { set: { status }, remove: ['gsi1pk', 'gsi1sk'] });
 }
 
@@ -242,6 +265,26 @@ function saveOrder(table: Table, order: Order): void {
   table.put({ ...order, ...keyOf(order), ...(isOpen(order.status) ? { gsi1pk: 'OPEN', gsi1sk: order.at } : {}) });
 }
 function setStatus(table: Table, order: Order, status: string): void { table.update(keyOf(order), { set: { status } }); }
+function openOrders(table: Table): Item[] { return table.queryIndex('OPEN'); }
+```
+
+```ts wrong | Only ever removes the index attributes, so an order that is reopened stays invisible
+const isOpen = (status: string) => ['placed', 'paid', 'shipped'].includes(status);
+function saveOrder(table: Table, order: Order): void {
+  table.put({ ...order, ...keyOf(order), ...(isOpen(order.status) ? { gsi1pk: 'OPEN', gsi1sk: order.at } : {}) });
+}
+function setStatus(table: Table, order: Order, status: string): void {
+  table.update(keyOf(order), { set: { status }, remove: isOpen(status) ? [] : ['gsi1pk', 'gsi1sk'] });
+}
+function openOrders(table: Table): Item[] { return table.queryIndex('OPEN'); }
+```
+
+```ts wrong | Saves the whole order again, which wipes out what others wrote on the item
+const isOpen = (status: string) => ['placed', 'paid', 'shipped'].includes(status);
+function saveOrder(table: Table, order: Order): void {
+  table.put({ ...order, ...keyOf(order), ...(isOpen(order.status) ? { gsi1pk: 'OPEN', gsi1sk: order.at } : {}) });
+}
+function setStatus(table: Table, order: Order, status: string): void { saveOrder(table, { ...order, status }); }
 function openOrders(table: Table): Item[] { return table.queryIndex('OPEN'); }
 ```
 
@@ -264,7 +307,7 @@ function openOrders(table: Table): Item[] { return ['placed', 'paid', 'shipped']
 
 hint: An item without `gsi1pk` and `gsi1sk` is simply not in the index. When should an order have them, and when should it lose them?
 hint: One constant value such as `OPEN` for `gsi1pk` gives one Query that is already in time order. With one value per status you need three queries and a merge.
-hint: `setStatus` has two cases. The final statuses must also `remove: ['gsi1pk', 'gsi1sk']`.
+hint: `setStatus` has two cases. An open status sets both index attributes, and a final status must `remove: ['gsi1pk', 'gsi1sk']`.
 why: The size of the index follows the work in progress, not the age of the company. The risk has moved into your code: one path that sets `delivered` and forgets the two attributes puts a finished order on the screen of the operations team, and nothing in the database will complain.
 
 ## code | conditional | One saree, two buyers, three clicks
@@ -338,6 +381,11 @@ test('the same request twice takes one saree', async () => {
   assert.deepEqual(answers, ['ordered', 'already placed']);
   assert.deepEqual([await left(t), headers(t)], [4, 1], 'stock left, orders stored');
 });
+test('the same request twice at the same moment takes one saree as well', async () => {
+  const t = await shop(5); const answers = await Promise.all([placeOrder(t, by(1, 1031)), placeOrder(t, by(1, 1031))]);
+  assert.deepEqual([...answers].sort(), ['already placed', 'ordered']);
+  assert.deepEqual([await left(t), headers(t)], [4, 1], 'stock left, orders stored. Looking first and writing afterwards leaves a gap for the second request');
+});
 test('the buyer of the last saree clicks again and is not told that it is sold out', async () => {
   const t = await shop(1); await placeOrder(t, by(1, 1031));
   assert.equal(await placeOrder(t, by(1, 1031)), 'already placed', 'now both conditions fail at once; which one matters to this customer?');
@@ -372,9 +420,9 @@ async function placeOrder(table: Table, order: Order): Promise<'ordered' | 'alre
 }
 ```
 
-```ts wrong | Leaves out ifNew, so a repeated request takes a second saree
+```ts wrong | Looks for the order first and leaves out ifNew, so two requests at once take two sarees
 async function placeOrder(table: Table, order: Order): Promise<'ordered' | 'already placed' | 'sold out'> {
-  if (await table.get(orderKey(order)) && (await table.get(stockKey(order.product)))?.stock === 0) return 'already placed';
+  if (await table.get(orderKey(order))) return 'already placed';
   try {
     await table.transactWrite([{ put: { ...orderKey(order), status: 'placed' } }, { add: -1, to: 'stock', key: stockKey(order.product), ifAtLeast: 1 }]);
     return 'ordered';

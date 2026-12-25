@@ -5,7 +5,12 @@
  * scoped session credentials, an SSE stream with cursor replay, a provider seam fed by
  * recorded fixtures, and a capability manifest. Nothing downstream re-implements these.
  */
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
 import { serve } from "@hono/node-server";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { stream } from "hono/streaming";
@@ -35,9 +40,19 @@ export interface LoreSession {
   expiresAt: number;
 }
 
-/** Signed, scoped credential. HMAC over base64url payload; no live key involved. */
+/** Whose data this is. A user id is only unique inside its tenant. */
+export const ownerKey = (tenantId: string, userId: string): string =>
+  JSON.stringify([tenantId, userId]);
+
+/**
+ * Signed, scoped credential. HMAC over base64url payload; no live key involved.
+ * Without a configured key each process makes its own: a default written in the source
+ * would let every reader of the source sign a session.
+ */
 export class LoreAuthManager {
-  constructor(private readonly secretKey: string = "kestrel-secret-key-2026") {}
+  constructor(
+    private readonly secretKey: string = randomBytes(32).toString("hex"),
+  ) {}
 
   createSessionToken(
     user: {
@@ -102,39 +117,49 @@ export interface StreamEvent {
   data: string;
 }
 
-/** One append-only SSE buffer. Later versions add their own event names to it. */
-export class LoreStreamingChat {
-  private readonly events: StreamEvent[] = [];
-  private nextId = 1;
+/** The two fields of a session that say whose events these are. */
+export type EventOwner = Pick<LoreSession, "tenantId" | "userId">;
 
-  emit(event: string, payload: Record<string, unknown>): StreamEvent {
+/**
+ * One append-only SSE buffer per user, so a replay can only return the caller's own events.
+ * Later versions add their own event names to it.
+ */
+export class LoreStreamingChat {
+  private readonly buffers = new Map<string, StreamEvent[]>();
+
+  emit(
+    owner: EventOwner,
+    event: string,
+    payload: Record<string, unknown>,
+  ): StreamEvent {
+    const key = ownerKey(owner.tenantId, owner.userId);
+    const buffer = this.buffers.get(key) ?? [];
+    this.buffers.set(key, buffer);
     const record: StreamEvent = {
-      id: this.nextId++,
+      id: buffer.length + 1,
       event,
       data: JSON.stringify(payload),
     };
-    this.events.push(record);
+    buffer.push(record);
     return record;
   }
 
-  streamToken(token: string): string {
-    return this.frame(this.emit("token", { token }));
+  /** v6 erases a user and then counts what is left; `owner` is an `ownerKey`. */
+  deleteOwner(owner: string): void {
+    this.buffers.delete(owner);
   }
 
-  finishStream(reason = "stop"): string {
-    return this.frame(this.emit("finish", { reason }));
+  copiesOf(owner: string): number {
+    return this.buffers.get(owner)?.length ?? 0;
   }
 
   frame(record: StreamEvent): string {
     return `id: ${record.id}\nevent: ${record.event}\ndata: ${record.data}\n\n`;
   }
 
-  getEventsSince(cursor: number): StreamEvent[] {
-    return this.events.filter((e) => e.id > cursor);
-  }
-
-  framesSince(cursor: number): string[] {
-    return this.getEventsSince(cursor).map((e) => this.frame(e));
+  getEventsSince(owner: EventOwner, cursor: number): StreamEvent[] {
+    const buffer = this.buffers.get(ownerKey(owner.tenantId, owner.userId));
+    return (buffer ?? []).filter((e) => e.id > cursor);
   }
 }
 
@@ -194,7 +219,7 @@ export class RecordedProvider implements LoreProvider {
 export class AccessDeniedError extends Error {
   override name = "AccessDeniedError";
   constructor(
-    readonly status: 401 | 403,
+    readonly status: 401 | 403 | 429,
     message: string,
   ) {
     super(message);
@@ -221,6 +246,11 @@ export interface ServiceOptions {
   secretKey?: string;
   provider?: LoreProvider;
   clock?: () => number;
+  /**
+   * Opens `POST /auth/session`, which gives anyone a session for any tenant and scope.
+   * For local development only: in production an identity provider signs people in.
+   */
+  allowDevSessions?: boolean;
 }
 
 /** State shared by the whole version chain. Extensions add fields to `state`. */
@@ -282,7 +312,14 @@ export class LoreService {
     };
   }
 
-  async complete(request: ProviderRequest): Promise<ProviderResponse> {
+  /**
+   * The one way to a model. v5 traces it, v6 guards it and v7 checks quota and policy, so
+   * no route calls the provider itself. `caller` is the user who waits for the answer.
+   */
+  async complete(
+    request: ProviderRequest,
+    _caller?: LoreSession,
+  ): Promise<ProviderResponse> {
     const response = await this.provider.complete(request);
     this.usage.inputTokens += response.usage.inputTokens;
     this.usage.outputTokens += response.usage.outputTokens;
@@ -364,6 +401,15 @@ export interface AppOptions {
 export function createApp({ service, extend }: AppOptions): Hono<Env> {
   const app = new Hono<Env>();
 
+  // A refusal from any layer below a route: injection, provider policy, quota.
+  app.onError((error, c) => {
+    if (error instanceof AccessDeniedError) {
+      return c.json({ error: error.message }, error.status);
+    }
+    console.error(error);
+    return c.json({ error: "internal error" }, 500);
+  });
+
   app.get("/health", (c) => c.json({ status: "ok", version: VERSION }));
 
   app.get("/capabilities", (c) =>
@@ -376,6 +422,9 @@ export function createApp({ service, extend }: AppOptions): Hono<Env> {
   );
 
   app.post("/auth/session", async (c) => {
+    if (!service.options.allowDevSessions) {
+      return c.json({ error: "development sessions are switched off" }, 403);
+    }
     const body = await c.req.json<{
       userId?: string;
       tenantId?: string;
@@ -427,7 +476,9 @@ export function createApp({ service, extend }: AppOptions): Hono<Env> {
       tenantId,
       session,
     };
-    service.state.currentUserId = session.userId;
+    /** Store an event under this user and return it as an SSE frame. */
+    const emit = (event: string, payload: Record<string, unknown>): string =>
+      service.stream.frame(service.stream.emit(session, event, payload));
     let context: ChatContext;
     let safePrompt: string;
     try {
@@ -440,34 +491,28 @@ export function createApp({ service, extend }: AppOptions): Hono<Env> {
     if (contextViolation) {
       return stream(c, async (sse) => {
         sse.write(
-          service.stream.frame(
-            service.stream.emit("held_back", {
-              reason: `untrusted retrieved content blocked: ${contextViolation}`,
-            }),
-          ),
+          emit("held_back", {
+            reason: `untrusted retrieved content blocked: ${contextViolation}`,
+          }),
         );
-        sse.write(service.stream.finishStream("held_back"));
+        sse.write(emit("finish", { reason: "held_back" }));
       });
     }
     const cached = await service.cachedAnswer(hookInput);
     if (cached !== null) {
       return stream(c, async (sse) => {
         sse.write(
-          service.stream.frame(
-            service.stream.emit("meta", {
-              version: VERSION,
-              capabilities: service.capabilities,
-              cached: true,
-            }),
-          ),
+          emit("meta", {
+            version: VERSION,
+            capabilities: service.capabilities,
+            cached: true,
+          }),
         );
         for (const citation of context.citations) {
-          sse.write(
-            service.stream.frame(service.stream.emit("citation", citation)),
-          );
+          sse.write(emit("citation", citation));
         }
-        sse.write(service.stream.streamToken(cached));
-        sse.write(service.stream.finishStream("cache"));
+        sse.write(emit("token", { token: cached }));
+        sse.write(emit("finish", { reason: "cache" }));
       });
     }
     const request = service.buildChatRequest({
@@ -478,50 +523,39 @@ export function createApp({ service, extend }: AppOptions): Hono<Env> {
     });
     let response: ProviderResponse;
     try {
-      response = await service.complete(request);
-    } catch {
+      response = await service.complete(request, session);
+    } catch (error) {
+      if (error instanceof AccessDeniedError) throw error;
       // Do not leak fixture keys to callers; tests assert the typed seam directly.
       return c.json({ error: "upstream provider unavailable" }, 502);
     }
     const prepared = await service.prepareAnswer(response, request);
     return stream(c, async (sse) => {
       sse.write(
-        service.stream.frame(
-          service.stream.emit("meta", {
-            version: VERSION,
-            capabilities: service.capabilities,
-            requestKey: providerKey(request),
-          }),
-        ),
+        emit("meta", {
+          version: VERSION,
+          capabilities: service.capabilities,
+          requestKey: providerKey(request),
+        }),
       );
       for (const citation of context.citations) {
-        sse.write(
-          service.stream.frame(service.stream.emit("citation", citation)),
-        );
+        sse.write(emit("citation", citation));
       }
       if (prepared.violation) {
-        sse.write(
-          service.stream.frame(
-            service.stream.emit("held_back", {
-              reason: prepared.violation,
-            }),
-          ),
-        );
+        sse.write(emit("held_back", { reason: prepared.violation }));
       } else {
         await service.rememberAnswer(hookInput, prepared.tokens);
         for (const token of prepared.tokens)
-          sse.write(service.stream.streamToken(token));
+          sse.write(emit("token", { token }));
         sse.write(
-          service.stream.frame(
-            service.stream.emit("usage", {
-              inputTokens: response.usage.inputTokens,
-              outputTokens: response.usage.outputTokens,
-            }),
-          ),
+          emit("usage", {
+            inputTokens: response.usage.inputTokens,
+            outputTokens: response.usage.outputTokens,
+          }),
         );
       }
       sse.write(
-        service.stream.finishStream(prepared.violation ? "held_back" : "stop"),
+        emit("finish", { reason: prepared.violation ? "held_back" : "stop" }),
       );
     });
   });
@@ -538,6 +572,7 @@ export function createApp({ service, extend }: AppOptions): Hono<Env> {
     return c.json({
       tenantId,
       events: service.stream.getEventsSince(
+        session,
         Number.isFinite(cursor) ? cursor : 0,
       ),
     });

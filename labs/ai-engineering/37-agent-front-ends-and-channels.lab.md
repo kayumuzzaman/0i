@@ -20,7 +20,13 @@ function frame(id: number, type: string, data: object): string {
 
 ```ts tests
 test('the three fields and the blank line', () => {
-  assert.equal(frame(7, 'text-delta', { text: 'hi' }), 'id: 7\nevent: text-delta\ndata: {"text":"hi"}\n\n');
+  const lines = frame(7, 'text-delta', { text: 'hi' }).split('\n');
+  assert.equal(lines.length, 5, 'three lines, one blank line, and nothing after it');
+  assert.deepEqual(lines.slice(3), ['', ''], 'the event ends with a blank line');
+  const field = (name: string) => lines.find((l) => l.startsWith(name + ':'))?.slice(name.length + 1).replace(/^ /, '');
+  assert.equal(field('id'), '7');
+  assert.equal(field('event'), 'text-delta');
+  assert.equal(field('data'), '{"text":"hi"}');
 });
 test('a newline inside the text does not break the frame', () => {
   const out = frame(1, 'text-delta', { text: 'a\n\nb' });
@@ -154,6 +160,10 @@ test('an approval clicked in time runs', () => {
 });
 test('a button clicked the next morning does nothing', () => {
   assert.equal(inbox().approve(0, 900001), 'expired');
+});
+test('the clock starts when the agent asks', () => {
+  assert.equal(inbox().approve(5000000, 5000000 + 600000), 'run', 'ten minutes after the question');
+  assert.equal(inbox().approve(5000000, 5000000 + 900001), 'expired');
 });
 ```
 

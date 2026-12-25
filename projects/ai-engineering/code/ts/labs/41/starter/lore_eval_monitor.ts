@@ -38,6 +38,11 @@ export interface MetricDriftReport {
 }
 
 export class LoreEvalMonitor {
+  /** `windowSize`: how many of the latest values of a metric count for drift. */
+  constructor(windowSize = 50) {
+    void windowSize; // Part of the lab API; the window is a TODO.
+  }
+
   // Checkpoint 1: Evals
   computeRecallAtK(
     _retrievedPerQuery: string[][],
@@ -65,7 +70,7 @@ export class LoreEvalMonitor {
 
   // Checkpoint 3: Metric Drift & Alerting
   recordMetric(_name: string, _value: number): void {
-    // TODO: Record observation in metric history
+    // TODO: Record observation in metric history, and keep only the last windowSize values
   }
 
   checkMetricDrift(
@@ -73,7 +78,8 @@ export class LoreEvalMonitor {
     _baselineMean: number,
     _thresholdPercent = 0.15,
   ): MetricDriftReport {
-    // TODO: Calculate current mean, delta, and alert if drift exceeds threshold
+    // TODO: Calculate the mean of the window, the drop below the baseline (with its sign:
+    // an improvement is no drift), and an alert if the drop reaches the threshold
     return {
       hasDrift: false,
       baseline: 0,

@@ -1,7 +1,7 @@
 ---
 title: Build a polite crawler's two filters and its queue
 minutes: 40
-goal: Write a frontier that keeps many sites busy without hurting any, one spelling for each URL, the robots failure rules and a budget that ends a trap.
+goal: Write a frontier that keeps many sites busy without hurting any, one spelling for each URL and the robots failure rules, and work out how many sites must be in progress at once.
 ---
 Your crawler is polite and painfully slow: one queue, one site after another. Make it fast without sending a site more than one request every few seconds, then stop it from fetching the same things over and over.
 
@@ -145,6 +145,7 @@ test('the order of parameters does not matter', () => {
 test('parameters that choose the page are kept, and so is the case of the path', () => {
   assert.notEqual(normalize('https://a.example/p?id=7'), normalize('https://a.example/p?id=8'));
   assert.notEqual(normalize('https://a.example/A'), normalize('https://a.example/a'));
+  assert.equal(normalize('https://a.example/p?utmost=3'), 'https://a.example/p?utmost=3', 'only names that begin with utm_ are tracking');
 });
 test('mail links and junk are refused', () => {
   assert.equal(normalize('mailto:ana@a.example'), null);
@@ -204,9 +205,12 @@ function mayFetch(status: number | null, disallowed: string[], path: string): bo
 test('rules in the file are obeyed', () => {
   assert.equal(mayFetch(200, ['/private'], '/private/a'), false);
   assert.equal(mayFetch(200, ['/private'], '/p/7'), true);
+  assert.equal(mayFetch(200, ['/private'], '/docs/private'), true, 'the rule is about where a path starts');
+  assert.equal(mayFetch(203, ['/private'], '/private/a'), false, 'every 2xx carries the rules, not only 200');
 });
 test('a missing file allows everything', () => {
   assert.equal(mayFetch(404, [], '/private/a'), true);
+  assert.equal(mayFetch(410, ['/private'], '/private/a'), true, 'every 4xx, not only 404');
 });
 test('a failing server forbids everything', () => {
   assert.equal(mayFetch(503, [], '/p/7'), false);
@@ -228,6 +232,14 @@ function mayFetch(status: number | null, disallowed: string[], path: string): bo
 ```ts wrong | Treats any failure to read the file as permission
 function mayFetch(status: number | null, disallowed: string[], path: string): boolean {
   if (status === null || status >= 400) return true;
+  return !disallowed.some((p) => path.startsWith(p));
+}
+```
+
+```ts wrong | Knows only the statuses 200 and 404
+function mayFetch(status: number | null, disallowed: string[], path: string): boolean {
+  if (status === 404) return true;
+  if (status !== 200) return false;
   return !disallowed.some((p) => path.startsWith(p));
 }
 ```

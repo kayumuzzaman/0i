@@ -10,7 +10,7 @@ see: encapsulation
 
 An album holds at most `limit` photos, holds no photo twice, and if it has any photos, exactly one of them is its cover. The class below states those rules and enforces none of them for long.
 
-Fix it. Keep `add(id)`, `remove(id)`, `setCover(id)`, the getter `cover` and `list()`. `add` of a photo already there does nothing. `add` to a full album and `setCover` of a photo that is not there throw. The first photo becomes the cover, and when the cover is removed another photo takes its place.
+Fix it. Keep `add(id)`, `remove(id)`, `setCover(id)`, the getter `cover` and `list()`. `add` of a photo already there does nothing, and `remove` of one that is not there does nothing either. `add` to a full album and `setCover` of a photo that is not there throw. The first photo becomes the cover, and when the cover is removed another photo takes its place.
 
 ```ts starter
 class Album {
@@ -239,6 +239,18 @@ test('has asks the wrapped store', () => {
   inner.save({ id: 'old', size: 1 });
   assert.equal(new Make(inner).has('old'), true);
 });
+test('a batch reaches the wrapped store as one batch', () => {
+  const calls: string[] = [];
+  const inner: Store = {
+    save: () => { calls.push('save'); },
+    saveMany: (batch) => { calls.push(`saveMany of ${batch.length}`); },
+    has: () => false,
+  };
+  const metered = new Make(inner);
+  metered.saveMany(files);
+  assert.deepEqual(calls, ['saveMany of 3'], 'pass the call on as it came: a store that writes in bulk is there to be used in bulk');
+  assert.equal(metered.bytes, 123);
+});
 ```
 
 ```ts solution
@@ -277,6 +289,16 @@ class Metered implements Store {
   saveMany(files: File[]) {
     for (const f of files) { this.bytes += f.size; this.save(f); }
   }
+  has(id: string) { return this.inner.has(id); }
+}
+```
+
+```ts wrong | Counts correctly but breaks every batch into single saves
+class Metered implements Store {
+  bytes = 0;
+  constructor(private readonly inner: Store) {}
+  save(file: File) { this.bytes += file.size; this.inner.save(file); }
+  saveMany(files: File[]) { for (const f of files) this.save(f); }
   has(id: string) { return this.inner.has(id); }
 }
 ```

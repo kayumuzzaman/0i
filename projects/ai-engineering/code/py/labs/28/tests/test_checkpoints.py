@@ -102,6 +102,7 @@ def test_checkpoint_3_tracks_ttft_tpot_and_throughput_metrics() -> None:
         "arrivalTimestamp": 10,
     })
 
+    # A token leaves at every step: beta at 20, 30, 40 (2 gaps), alpha at 20 to 50 (3 gaps).
     scheduler.step(20)
     scheduler.step(30)
     scheduler.step(40)
@@ -112,15 +113,15 @@ def test_checkpoint_3_tracks_ttft_tpot_and_throughput_metrics() -> None:
 
     alpha = next(r for r in completed if r["id"] == "req_alpha")
     assert alpha["ttft"] == 20
-    assert alpha["tpot"] == 15
+    assert alpha["tpot"] == 10
 
     beta = next(r for r in completed if r["id"] == "req_beta")
     assert beta["ttft"] == 10
-    assert beta["tpot"] == 20
+    assert beta["tpot"] == 10
 
     metrics = scheduler.get_engine_metrics()
     assert metrics["meanTtft"] == 15
-    assert metrics["meanTpot"] == 17.5
+    assert metrics["meanTpot"] == 10
     assert metrics["throughput"] > 0
 
 

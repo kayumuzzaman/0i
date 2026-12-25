@@ -42,12 +42,13 @@ export interface HandoffEnvelope {
 }
 
 // A request for a person is a phrase. A bare "agent" also matches "user agent".
+// "need an operator" is left out: it may be a Kubernetes one.
 const PERSON = String.raw`(?:(?:a|an|the|your) )?(?:(?:real|live|actual|human) )?(?:human|person|agent|representative|operator|someone|somebody)\b`;
 const HUMAN_REQUEST = [
   String.raw`\b(?:talk|speak|chat)(?:ing)? (?:to|with) ${PERSON}`,
   String.raw`\b(?:transfer|connect|escalate|put) me (?:to|with|through to) ${PERSON}`,
   String.raw`\bget me (?:a|an) (?:(?:real|live|actual) )?(?:human|person|agent|representative|operator)\b`,
-  String.raw`\b(?:want|need) (?:a |an )?(?:(?:real|live|actual) )?(?:human|person|representative|operator)\b`,
+  String.raw`\b(?:want|need) (?:a |an )?(?:(?:real|live|actual) )?(?:human|person|representative)\b`,
   String.raw`\b(?:real|live|actual) (?:person|human)\b|\b(?:human|live) agent\b`,
   String.raw`^\W*(?:human|agent|representative|operator)(?:,? please)?\W*$`,
 ].map((pattern) => new RegExp(pattern, "i"));
@@ -73,12 +74,15 @@ export class ProductScopingSuite {
       (monthlyQueries * avgOutputTokens * outputPricePerMillion) / 1_000_000;
     const monthlyAiCost = tokenCost + 250; // + $250 infra / DB overhead
 
-    const monthlySavings = Math.max(0, monthlyHumanCost - monthlyAiCost);
+    // Negative when the feature costs more than the work it replaces.
+    const monthlySavings = monthlyHumanCost - monthlyAiCost;
     const annualSavings = monthlySavings * 12;
     const roiPercentage =
       implementationCost > 0 ? (annualSavings / implementationCost) * 100 : 0;
     const paybackMonths =
-      monthlySavings > 0 ? implementationCost / monthlySavings : 0;
+      monthlySavings > 0
+        ? implementationCost / monthlySavings
+        : Number.POSITIVE_INFINITY;
 
     return {
       monthlyHumanCost,

@@ -39,6 +39,10 @@ test('header names and host names ignore case, and a port is not part of the nam
   const r = parse(raw('GET / HTTP/1.1', 'Accept: */*', 'HOST:  Google.COM:8080 '));
   assert.equal(r !== 400 && r.host, 'google.com');
 });
+test('a header whose name only ends in host is another header', () => {
+  const r = parse(raw('GET / HTTP/1.1', 'X-Forwarded-Host: other.example', 'Host: google.com'));
+  assert.equal(r !== 400 && r.host, 'google.com');
+});
 test('a request without a Host is refused', () => {
   assert.equal(parse(raw('GET / HTTP/1.1', 'Accept: */*')), 400, 'the server cannot know which of its sites is meant');
 });
@@ -49,6 +53,7 @@ test('a broken first line is refused', () => {
   assert.equal(parse(raw('GET /', 'Host: google.com')), 400);
   assert.equal(parse(raw('GET / extra HTTP/1.1', 'Host: google.com')), 400);
   assert.equal(parse(raw('GET index.html HTTP/1.1', 'Host: google.com')), 400);
+  assert.equal(parse(raw('GET / FTP/1.1', 'Host: google.com')), 400, 'the third part must be HTTP/1.1');
 });
 ```
 
@@ -98,7 +103,7 @@ Write `handle(req, sites)`, the middle of the chapter's list. It returns `{ stat
 4. `site.allows(req.ip)` is false: `403`.
 5. Rewrite: the first rule in `site.rewrites` whose `from` matches the path replaces it by `to`. The page is `site.files[path]`. If there is none, the answer is `404`.
 
-A found page is `200` with the page as body. `HEAD` gets the same answer with an empty body. `headers` always holds `content-length`, the length of the page that a `GET` would get, as text; it is `'0'` for every error.
+A found page is `200` with the page as body. `HEAD` gets the same answer with an empty body. `headers` always holds `content-length`, the length **in bytes** of the page that a `GET` would get, as text; it is `'0'` for every error. A letter such as `ü` takes two bytes, and `new TextEncoder().encode(page)` gives you the bytes.
 
 ```ts setup
 const METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'CONNECT', 'OPTIONS', 'TRACE'];
@@ -126,6 +131,16 @@ test('GET / is rewritten to the index file', () => {
 test('HEAD tells the length and sends no page', () => {
   assert.deepEqual(ask({ method: 'HEAD' }), { status: 200, body: '', headers: { 'content-length': '14' } });
 });
+test('content-length counts bytes, not letters', () => {
+  const zurich: Record<string, Site> = { 'z.example': { ...sites['google.com'], rewrites: [], files: { '/': 'Zürich', '/empty.txt': '' } } };
+  const get = (path: string) => handle({ method: 'GET', host: 'z.example', path, ip: '198.51.100.7' }, zurich);
+  assert.equal(get('/').headers['content-length'], '7', 'six letters, and the ü takes two bytes. With a 6 the browser would cut off the h');
+  assert.deepEqual(get('/empty.txt'), { status: 200, body: '', headers: { 'content-length': '0' } }, 'an empty file exists');
+});
+test('only the first rule that matches is used', () => {
+  const chain: Record<string, Site> = { 'c.example': { ...sites['google.com'], rewrites: [{ from: /^\/old$/, to: '/new' }, { from: /^\/new$/, to: '/newest' }], files: { '/new': 'new', '/newest': 'newest' } } };
+  assert.equal(handle({ method: 'GET', host: 'c.example', path: '/old', ip: '198.51.100.7' }, chain).body, 'new');
+});
 test('an unknown site or page is 404', () => {
   assert.equal(ask({ host: 'other.example' }).status, 404); assert.equal(ask({ path: '/nothing' }).status, 404);
 });
@@ -137,6 +152,7 @@ test('a method the server has never heard of is 501', () => { assert.equal(ask({
 test('a blocked client is 403, whether the page exists or not', () => {
   assert.equal(ask({ ip: '203.0.113.9' }).status, 403);
   assert.equal(ask({ ip: '203.0.113.9', path: '/nothing' }).status, 403, 'a 404 here would tell a blocked client which pages exist');
+  assert.equal(ask({ ip: '203.0.113.9', method: 'DELETE' }).status, 405, 'two checks fail, and the method comes first in the list');
 });
 ```
 
@@ -151,7 +167,7 @@ function handle(req: Req, sites: Record<string, Site>): Res {
   const rule = site.rewrites.find((r) => r.from.test(req.path));
   const page = site.files[rule ? req.path.replace(rule.from, rule.to) : req.path];
   if (page === undefined) return fail(404);
-  return { status: 200, body: req.method === 'HEAD' ? '' : page, headers: { 'content-length': String(page.length) } };
+  return { status: 200, body: req.method === 'HEAD' ? '' : page, headers: { 'content-length': String(new TextEncoder().encode(page).length) } };
 }
 ```
 
@@ -167,6 +183,35 @@ function handle(req: Req, sites: Record<string, Site>): Res {
   if (page === undefined) return fail(404);
   if (!site.allows(req.ip)) return fail(403);
   return { status: 200, body: req.method === 'HEAD' ? '' : page, headers: { 'content-length': String(page.length) } };
+}
+```
+
+```ts wrong | Counts the letters of the page, so a page with an ü is cut short
+function handle(req: Req, sites: Record<string, Site>): Res {
+  const fail = (status: number, headers: Record<string, string> = {}): Res => ({ status, body: '', headers: { 'content-length': '0', ...headers } });
+  const site = sites[req.host];
+  if (!site) return fail(404);
+  if (!METHODS.includes(req.method)) return fail(501);
+  if (!site.methods.includes(req.method)) return fail(405, { allow: site.methods.join(', ') });
+  if (!site.allows(req.ip)) return fail(403);
+  const rule = site.rewrites.find((r) => r.from.test(req.path));
+  const page = site.files[rule ? rule.to : req.path];
+  if (page === undefined) return fail(404);
+  return { status: 200, body: req.method === 'HEAD' ? '' : page, headers: { 'content-length': String(page.length) } };
+}
+```
+
+```ts wrong | Runs every rewrite rule one after the other
+function handle(req: Req, sites: Record<string, Site>): Res {
+  const fail = (status: number, headers: Record<string, string> = {}): Res => ({ status, body: '', headers: { 'content-length': '0', ...headers } });
+  const site = sites[req.host];
+  if (!site) return fail(404);
+  if (!METHODS.includes(req.method)) return fail(501);
+  if (!site.methods.includes(req.method)) return fail(405, { allow: site.methods.join(', ') });
+  if (!site.allows(req.ip)) return fail(403);
+  const page = site.files[site.rewrites.reduce((path, r) => path.replace(r.from, r.to), req.path)];
+  if (page === undefined) return fail(404);
+  return { status: 200, body: req.method === 'HEAD' ? '' : page, headers: { 'content-length': String(new TextEncoder().encode(page).length) } };
 }
 ```
 
@@ -338,6 +383,9 @@ const all = (blocks: Block[], name: string) => blocks.filter((b) => b.name === n
 const servers = all(parseNginx(answer), 'server');
 const isDefault = (s: Block) => all(s.children, 'listen').some((l) => l.args.includes('default_server'));
 const names = (s: Block) => all(s.children, 'server_name').flatMap((n) => n.args);
+const deep = (s: Block, name: string): Block[] => s.children.flatMap((c) => [...(c.name === name ? [c] : []), ...deep(c, name)]);
+// What the block answers to every request: a return of its own, or one in "location /".
+const returns = (s: Block) => [s, ...all(s.children, 'location').filter((l) => l.args[l.args.length - 1] === '/' && l.args[0] !== '=')].flatMap((b) => all(b.children, 'return')).map((r) => r.args[0]);
 const google = servers.find((s) => names(s).includes('google.com'));
 const fallback = servers.filter(isDefault);
 test('both names of the site are served from its folder', () => {
@@ -349,11 +397,12 @@ test('both names of the site are served from its folder', () => {
 test('an unknown name gets 404 and no files', () => {
   assert.equal(fallback.length, 1, 'number of blocks marked default_server');
   assert.ok(fallback[0] !== google, 'the default block is still the Google site, so every unknown name gets its pages');
-  assert.ok(all(fallback[0].children, 'return').some((r) => r.args[0] === '404'), 'the default block does not return 404');
-  assert.equal(all(fallback[0].children, 'root').length, 0, 'the default block should not have a folder');
+  assert.ok(returns(fallback[0]).includes('404'), 'the default block does not return 404');
+  assert.equal(deep(fallback[0], 'root').length, 0, 'the default block should not have a folder');
 });
 test('a request for / finds home.html', () => {
   assert.ok(all(google!.children, 'index').some((i) => i.args.includes('home.html')), 'the index directive does not name home.html');
+  assert.deepEqual(returns(google!), [], 'a return in the Google block answers before any file is looked for');
 });
 test('/status is open to 10.0.0.0/8 and to nobody else', () => {
   const status = all(google!.children, 'location').find((l) => l.args[l.args.length - 1] === '/status');

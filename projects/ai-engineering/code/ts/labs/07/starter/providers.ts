@@ -133,6 +133,8 @@ function result(
 
 // ---------------------------------------------------------------- Claude Messages
 
+// The Messages API keeps no conversation: name previousResponseId in dropped when the
+// caller gives one, as compatibleRequest does below.
 export function anthropicRequest(
   _messages: Message[],
   _options: ChatOptions,
@@ -203,7 +205,12 @@ export function compatibleRequest(
   if (settings.temperature !== undefined)
     body.temperature = settings.temperature;
   if (settings.topP !== undefined) body.top_p = settings.topP;
-  return { body, model, dropped: settings.dropped };
+  // Neither is sent: Chat Completions takes the whole history each time, and not every
+  // compatible server knows a cache key.
+  const unsent = (["promptCacheKey", "previousResponseId"] as const).filter(
+    (name) => options[name],
+  );
+  return { body, model, dropped: [...settings.dropped, ...unsent] };
 }
 
 export function compatibleTranslator(
@@ -425,7 +432,9 @@ export class LangChainProvider implements Provider {
 
   // Step 6: pass role/content pairs to await this.model.stream(...), yield each chunk's
   // text, map response_metadata stop_reason/finish_reason with LANGCHAIN_STOPS, and add
-  // up usage_metadata. Refuse structuredOutput and tools first.
+  // up usage_metadata. Refuse structuredOutput and tools first. Pass on the signal, and
+  // name every other setting that the caller gave in droppedSettings: the built model has
+  // its own. A model that is "default" or this.modelId is not dropped.
   streamChat(
     _messages: Message[],
     _options: ChatOptions = {},

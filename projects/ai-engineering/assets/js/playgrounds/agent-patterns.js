@@ -192,7 +192,7 @@
       '    <p><strong>Rubric Score:</strong> 100/100 &mdash; <span class="tag tag-core">PASSED</span> (Converged)</p>',
       '  </div>',
       '</div>',
-      '<div class="ap-meta">Execution: Generator &harr; Evaluator loop | Iterations: 2 | Quality gate guaranteed</div>'
+      '<div class="ap-meta">Execution: Generator &harr; Evaluator loop | Iterations: 2 | Passed the rubric in this example</div>'
     ].join('\n');
   }
 

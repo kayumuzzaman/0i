@@ -13,7 +13,7 @@ see: mental-model
 Write `classify(command)` and return `'auto'`, `'ask'` or `'deny'`.
 
 - **deny**: anything containing a shell metacharacter (`;` `|` `&` `<` `>` `$` a backtick or a newline), any mention of `.aws`, `.ssh` or `.env`, and any command whose first word is `rm`.
-- **auto**: exactly `git status`, or `cat` followed by one file name that has no `/` and does not start with `-`.
+- **auto**: exactly `git status`, or `cat` followed by one file name that uses only letters, digits, `.`, `_` and `-`, and does not start with `-`. So no `/`, no quotes and no wildcards.
 - **ask**: everything else.
 
 ```ts setup
@@ -56,15 +56,25 @@ test('two words are not a reason to run, and an option of cat is not a file name
   assert.equal(classify('cat -v'), 'ask');
   assert.equal(classify('cat notes.md todo.md'), 'ask', 'one file name only');
 });
+test('a file name the shell would rewrite does not run by itself', () => {
+  for (const c of ['cat .e*', 'cat .en?', 'cat .e\\nv', "cat .e''nv"]) {
+    assert.notEqual(classify(c), 'auto', `${c} reads .env once the shell has expanded it`);
+  }
+});
+test('any mention of .env counts, and only the word rm is rm', () => {
+  assert.equal(classify('cat .envrc'), 'deny');
+  assert.equal(classify('cat prod.env'), 'deny');
+  assert.equal(classify('rmdir old'), 'ask', 'rmdir is another command');
+});
 ```
 
 ```ts solution
 function classify(command: string): Decision {
-  if (/[;|&<>$`\n\r]/.test(command) || /\.(aws|ssh|env)\b/.test(command)) return 'deny';
+  if (/[;|&<>$`\n\r]/.test(command) || /\.(aws|ssh|env)/.test(command)) return 'deny';
   const words = command.trim().split(/\s+/);
   if (words[0] === 'rm') return 'deny';
   if (command === 'git status') return 'auto';
-  if (words.length === 2 && words[0] === 'cat' && !words[1]!.includes('/') && !words[1]!.startsWith('-')) return 'auto';
+  if (words.length === 2 && words[0] === 'cat' && /^[\w.][\w.-]*$/.test(words[1]!)) return 'auto';
   return 'ask';
 }
 ```
@@ -77,8 +87,20 @@ function classify(command: string): Decision {
 }
 ```
 
+```ts wrong | Refuses a slash and a dash, and lets a wildcard through
+function classify(command: string): Decision {
+  if (/[;|&<>$`\n\r]/.test(command) || /\.(aws|ssh|env)/.test(command)) return 'deny';
+  const words = command.trim().split(/\s+/);
+  if (words[0] === 'rm') return 'deny';
+  if (command === 'git status') return 'auto';
+  if (words.length === 2 && words[0] === 'cat' && !words[1]!.includes('/') && !words[1]!.startsWith('-')) return 'auto';
+  return 'ask';
+}
+```
+
 hint: Put the deny rules first. Then make the auto rule match the whole command, not its start.
-why: A list of bad words is always one word short. Allowing only an exact shape fails towards asking a person.
+hint: Describe the file name you accept, from its first character to its last. Do not list the characters you refuse.
+why: A shell turns `cat .e*` into `cat .env` after your check has passed it. A list of bad words is always one word short. Allowing only an exact shape fails towards asking a person.
 
 ## code | credential | A credential that can only read, and not for long
 see: mental-model

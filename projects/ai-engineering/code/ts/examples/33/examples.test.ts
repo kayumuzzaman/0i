@@ -38,6 +38,8 @@ describe("Chapter 33 Example: Privacy, Governance & Compliance", () => {
     expect(res.redactedText).toContain("<REDACTED_API_KEY>");
     expect(res.detectedTokens.some((t) => t.type === "EMAIL")).toBe(true);
     expect(res.detectedTokens.some((t) => t.type === "API_KEY")).toBe(true);
+    const token = `github_pat_${"A1".repeat(11)}_${"b2".repeat(29)}`;
+    expect(suite.redactPii(token).redactedText).toBe("<REDACTED_API_KEY>");
   });
 
   it("evaluates counterfactual fairness using four-fifths rule", () => {
@@ -53,6 +55,31 @@ describe("Chapter 33 Example: Privacy, Governance & Compliance", () => {
     const res = suite.evaluateCounterfactualFairness(() => true, pairs);
     expect(res.isFair).toBe(true);
     expect(res.disparateImpactRatio).toBe(1.0);
+  });
+
+  it("fails when pairs flip in opposite directions, although the rates are equal", () => {
+    const suite = new PrivacyGovernanceSuite();
+    const names: Array<[string, string]> = [
+      ["John", "Jane"],
+      ["Michael", "Michelle"],
+    ];
+    const pairs = names.map(([baseline, counterfactual]) => ({
+      baseline,
+      counterfactual,
+      groupA: "male",
+      groupB: "female",
+    }));
+    const byName = (name: string) => name === "John" || name === "Michelle";
+    const res = suite.evaluateCounterfactualFairness(byName, pairs);
+    expect([res.approvalRateA, res.approvalRateB]).toEqual([0.5, 0.5]);
+    expect(res.disparateImpactRatio).toBe(1);
+    expect(res.flippedPairs).toBe(2);
+    expect(res.isFair).toBe(false);
+
+    // No pair tested is no evidence of fairness.
+    expect(() => suite.evaluateCounterfactualFairness(byName, [])).toThrow(
+      /no pairs/,
+    );
   });
 
   it("cascades forget-this-user deletions across four distinct stores", () => {

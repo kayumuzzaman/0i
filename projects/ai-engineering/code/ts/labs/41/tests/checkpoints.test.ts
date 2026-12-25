@@ -128,6 +128,28 @@ describe("Lab 41: Lore Continuous Evals, Tracing Diagnostics & Drift Monitor", (
     expect(drifted.alertMessage).toContain("drifted 24.2% below baseline");
   });
 
+  it("Checkpoint 3: does not report an improvement as drift", () => {
+    const monitor = new labMod.LoreEvalMonitor();
+    for (let i = 0; i < 30; i++) monitor.recordMetric("recall", 0.95);
+    const report = monitor.checkMetricDrift("recall", 0.8);
+    expect(report.currentMean).toBeCloseTo(0.95, 5);
+    expect(report.hasDrift).toBe(false);
+    expect(report.alertMessage).toBeUndefined();
+  });
+
+  it("Checkpoint 3: a long good history does not hide a new problem", () => {
+    const monitor = new labMod.LoreEvalMonitor();
+    for (let i = 0; i < 1000; i++) monitor.recordMetric("recall", 0.92);
+    for (let i = 0; i < 50; i++) monitor.recordMetric("recall", 0.1);
+    const report = monitor.checkMetricDrift("recall", 0.92);
+    expect(report.hasDrift).toBe(true);
+    expect(report.currentMean).toBeCloseTo(0.1, 5);
+
+    const small = new labMod.LoreEvalMonitor(3);
+    for (const v of [0.1, 0.9, 0.9, 0.9]) small.recordMetric("recall", v);
+    expect(small.checkMetricDrift("recall", 0.9).currentMean).toBeCloseTo(0.9);
+  });
+
   it("Checkpoint 2: asks whether the needed evidence reached the prompt", () => {
     const monitor = new labMod.LoreEvalMonitor();
     const head = "Runbook 7: rotating Redis credentials. ";
