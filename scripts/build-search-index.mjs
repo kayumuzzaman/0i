@@ -25,6 +25,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { readLabs } from './labs.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const PUBLIC = path.resolve(process.env.ZI_PUBLIC || path.join(ROOT, 'public'));
@@ -611,6 +612,11 @@ const stepGroups = {
   'authentication-and-security': stepAuth.records,
   'url-to-pixels': [],
 };
+// The hands-on labs, found by title, goal or the title of a task.
+for (const lab of readLabs()) {
+  if (!exists(`labs/${lab.id}.html`)) continue;
+  groups[lab.book].push(rec(lab.book, 'lab', lab.title, `Lab · ${lab.bookName} · ${lab.at.title || lab.at.name || lab.at.slug}`, `labs/${lab.id}.html`, `${lab.goal || ''} Tasks: ${lab.tasks.map((t) => t.title).join(' · ')}`));
+}
 for (const name of Object.keys(groups)) groups[name] = dropRemoved(groups[name]);
 for (const name of Object.keys(stepGroups)) stepGroups[name] = dropRemoved(stepGroups[name]);
 for (const records of [...Object.values(groups), ...Object.values(stepGroups)]) finalCrumbs(records);

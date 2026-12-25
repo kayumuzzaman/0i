@@ -23,7 +23,7 @@ export function mount(fig) {
   let extras = []; let picked = 0;
   const arc = (a, b) => Array.from({ length: 25 }, (_, i) => a.clone().lerp(b, i / 24).normalize().multiplyScalar(R * 1.012));
 
-  function pick(i) {
+  function pick(i, other = -1) {
     picked = i; extras.forEach((e) => (e.remove ? e.remove() : 0)); extras.filter((e) => e.isObject3D).forEach((e) => { s.scene.remove(e); e.geometry.dispose(); }); extras = [];
     const me = items[i];
     const ranked = items.map((o, j) => ({ j, o, cos: me.v.dot(o.v) })).filter((x) => x.j !== i).sort((a, b) => b.cos - a.cos);
@@ -33,11 +33,13 @@ export function mount(fig) {
     ranked.slice(0, 3).forEach(({ o, cos }) => { put(line(arc(me.v, o.v), near)); extras.push(s.label(`${o.text} · ${cos.toFixed(2)}`, o.v.clone().multiplyScalar(R))); });
     const last = ranked[ranked.length - 1]; const l = line([new T.Vector3(), last.o.v.clone().multiplyScalar(R)], far); l.computeLineDistances(); put(l);
     dots.forEach((d, j) => d.scale.setScalar(j === i ? 1.7 : ranked.slice(0, 3).some((x) => x.j === j) ? 1.35 : 1));
-    s.say(`“${me.text}” is closest to ${ranked.slice(0, 3).map(({ o, cos }) => `“${o.text}” (${cos.toFixed(2)})`).join(', ')}. The least similar is “${last.o.text}” (${last.cos.toFixed(2)}).`);
+    const twin = ranked.find((x) => x.j === other);
+    if (twin) { const l2 = line([new T.Vector3(), twin.o.v.clone().multiplyScalar(R)], ray); put(l2); extras.push(s.label(`${twin.o.text} · ${twin.cos.toFixed(2)}`, twin.o.v.clone().multiplyScalar(R), { first: true })); dots[other].scale.setScalar(1.7); }
+    s.say(twin ? `“${me.text}” and “${twin.o.text}” share the word bank, but their similarity is only ${twin.cos.toFixed(2)}. The closest phrase to the river bank is “${ranked[0].o.text}” (${ranked[0].cos.toFixed(2)}), which has none of its nouns.` : `“${me.text}” is closest to ${ranked.slice(0, 3).map(({ o, cos }) => `“${o.text}” (${cos.toFixed(2)})`).join(', ')}. The least similar is “${last.o.text}” (${last.cos.toFixed(2)}).`);
     s.render();
   }
   const menu = s.select('Phrase', items.map((it, i) => [String(i), it.text]), '0', (v) => pick(Number(v)));
-  s.button('Compare the two banks', () => { const i = items.findIndex((x) => x.text.includes('river bank')); menu.value = String(i); pick(i); });
+  s.button('Compare the two banks', () => { const i = items.findIndex((x) => x.text.includes('river bank')); menu.value = String(i); pick(i, items.findIndex((x) => x.text === 'open a bank account')); });
   s.turnButtons();
   // A tap picks a point; a drag turns the view.
   const caster = new T.Raycaster(); let down = null; const canvas = s.box.querySelector('canvas');

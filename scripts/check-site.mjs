@@ -181,10 +181,44 @@ function checkStructure(file) {
   if (/ai-engineering\/chapters\/|labs\/.+\/.+\.html$/.test(where) && !/class="zi-pager/.test(html)) errors.push(`${where}: no previous and next links`);
 }
 
+// A var() that nothing defines makes the whole declaration invalid, and a browser says nothing:
+// a chart line loses its stroke, a shaded area turns black. Forty pages once had charts without
+// lines for that reason. A page may use a name that its stylesheets, its scripts or it itself
+// defines, or one with a fallback.
+const facts = new Map();
+const reported = new Set();
+function colourFacts(file) {
+  if (facts.has(file)) return facts.get(file);
+  const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '') : '';
+  const script = file.endsWith('.js');
+  const defines = new Set([...text.matchAll(/(--[\w-]+)\s*:/g)].map((m) => m[1]));
+  if (script || file.endsWith('.html')) for (const m of text.matchAll(/setProperty\(\s*['"`](--[\w-]+)/g)) defines.add(m[1]);
+  const uses = new Set([...text.matchAll(/var\((--[\w-]+)\s*\)/g)].map((m) => m[1]));
+  const imports = file.endsWith('.css') ? [...text.matchAll(/@import\s+(?:url\()?["']([^"')]+)/g)].map((m) => path.resolve(path.dirname(file), m[1])) : [];
+  const fact = { defines, uses, imports };
+  facts.set(file, fact);
+  return fact;
+}
+function checkColours(file) {
+  const html = withoutComments(fs.readFileSync(file, 'utf8'));
+  const linked = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="([^"]+)"|<script\b[^>]*src="([^"]+)"/g)]
+    .map((m) => (m[1] ?? m[2]).split('?')[0]).filter((u) => !/^(?:[a-z]+:|\/)/i.test(u)).map((u) => path.resolve(path.dirname(file), u));
+  const parts = [file, ...linked];
+  for (let i = 0; i < parts.length; i += 1) for (const next of colourFacts(parts[i]).imports) if (!parts.includes(next)) parts.push(next);
+  if (parts.length === 1) return;
+  const defined = new Set(parts.flatMap((p) => [...colourFacts(p).defines]));
+  for (const p of parts) for (const name of colourFacts(p).uses) {
+    if (defined.has(name) || reported.has(p + name)) continue;
+    reported.add(p + name); // a stylesheet is on many pages; say it once
+    fail(p, `uses var(${name}), which nothing on ${path.relative(PUBLIC, file)} defines`);
+  }
+}
+
 for (const file of files) {
   if (file.endsWith('.html')) checkStructure(file);
   if (file.endsWith('.html')) {
     checkHtml(file);
+    checkColours(file);
     if (expectedCounts) checkDrawerCounts(file, expectedCounts);
   }
   if (/\.(?:html|js|css|xml|txt|json)$/.test(file)) checkAbsoluteLinks(file);

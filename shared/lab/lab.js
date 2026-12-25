@@ -8,6 +8,7 @@ const page = document.querySelector('[data-lab]');
 const lab = JSON.parse(document.getElementById('lab-data').textContent);
 const LAB_ID = page.dataset.lab;
 const TIME_LIMIT = 8000;
+const SQL_LIMIT = 20000;
 const drafts = readDrafts(LAB_ID);
 
 const make = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -20,21 +21,23 @@ let stripModule = null;
 const loadStrip = () => (stripModule ||= import('./vendor/strip-types.js'));
 
 // ------------------------------------------------------------ running code
+// Checks wait for each other, so that an endless loop in one task never costs another task its time.
+let queue = Promise.resolve();
+const inTurn = (run) => { const mine = queue.then(run); queue = mine.catch(() => {}); return mine; };
+
 let worker = null;
-function runInWorker(job) {
-  return new Promise((resolve, reject) => {
-    worker ||= new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-    const w = worker;
-    const stop = (fn) => { clearTimeout(timer); w.onmessage = null; w.onerror = null; fn(); };
-    const timer = setTimeout(() => stop(() => {
-      w.terminate(); worker = null;
-      resolve({ ok: false, logs: [], results: [], line: null, error: `Stopped after ${TIME_LIMIT / 1000} seconds. Look for a loop that never ends or a promise that never settles.` });
-    }), TIME_LIMIT);
-    w.onmessage = (e) => stop(() => resolve(e.data));
-    w.onerror = (e) => stop(() => { w.terminate(); worker = null; reject(new Error(e.message || 'the worker could not start')); });
-    w.postMessage(job);
-  });
-}
+const runInWorker = (job) => inTurn(() => new Promise((resolve, reject) => {
+  worker ||= new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  const w = worker;
+  const stop = (fn) => { clearTimeout(timer); w.onmessage = null; w.onerror = null; fn(); };
+  const timer = setTimeout(() => stop(() => {
+    w.terminate(); worker = null;
+    resolve({ ok: false, logs: [], results: [], line: null, error: `Stopped after ${TIME_LIMIT / 1000} seconds. Look for a loop that never ends or a promise that never settles.` });
+  }), TIME_LIMIT);
+  w.onmessage = (e) => stop(() => resolve(e.data));
+  w.onerror = (e) => stop(() => { w.terminate(); worker = null; reject(new Error(e.message || 'the worker could not start')); });
+  w.postMessage(job);
+}));
 
 async function checkCode(task, text) {
   const { stripTypes } = await loadStrip();
@@ -48,13 +51,27 @@ async function checkCode(task, text) {
   return runInWorker({ setup: strip(task.setup), code, tests: strip(task.tests) });
 }
 
-async function checkSql(task, text, say) {
-  const [{ openDb }, { judgeSql }] = await Promise.all([import('./db.js'), import('./sql.js')]);
-  say('Loading PostgreSQL into this page: about 5 MB, the first time only.');
-  const db = await openDb(task.db);
-  say('Running.');
-  return judgeSql(db, task, text);
-}
+let sqlWorker = null;
+const checkSql = (task, text, say) => inTurn(() => new Promise((resolve, reject) => {
+  const first = !sqlWorker;
+  sqlWorker ||= new Worker(new URL('./sql-worker.js', import.meta.url), { type: 'module' });
+  const w = sqlWorker; let timer = 0;
+  const stop = (fn) => { clearTimeout(timer); w.onmessage = null; w.onerror = null; fn(); };
+  const drop = () => { w.terminate(); sqlWorker = null; };
+  say(first ? 'Loading PostgreSQL into this page: about 5 MB, the first time only.' : 'Running.');
+  w.onerror = (e) => stop(() => { drop(); reject(new Error(e.message || 'PostgreSQL could not start')); });
+  w.onmessage = ({ data }) => {
+    if (data.ready) {
+      say('Running.');
+      timer = setTimeout(() => stop(() => {
+        drop();
+        resolve({ ok: false, results: [], line: null, error: `Stopped after ${SQL_LIMIT / 1000} seconds. Look for a recursive query that keeps finding the same rows, or a join without its condition. PostgreSQL starts afresh at your next check.` });
+      }), SQL_LIMIT);
+    } else if (data.failed) stop(() => { drop(); reject(new Error(data.failed)); });
+    else stop(() => resolve(data.done));
+  };
+  w.postMessage({ task, text });
+}));
 
 // ------------------------------------------------------------ showing results
 function table(res) {
@@ -155,7 +172,7 @@ async function editorTask(task, ui) {
     }
     busy = false; ui.check.disabled = false;
   }
-  ui.work.replaceChildren(holder, toolbar(ui, check, () => { ui.editor.set(task.starter); saveDraft(LAB_ID, task.id, null); ui.out.replaceChildren(); ui.editor.focus(); }), make('p', 'lab-keys', 'Ctrl or Cmd + Enter checks your answer.'));
+  ui.work.replaceChildren(holder, toolbar(ui, check, () => { ui.editor.set(task.starter); saveDraft(LAB_ID, task.id, null); ui.out.replaceChildren(); ui.editor.focus(); }), make('p', 'lab-keys', 'Ctrl or Cmd + Enter checks your answer. Escape, then Tab, leaves the editor.'));
   try {
     const { createEditor } = await loadEditor();
     ui.editor = createEditor({ parent: holder, doc: drafts[task.id] ?? task.starter, lang: task.lang, label: task.title, onChange: save, onRun: check });
