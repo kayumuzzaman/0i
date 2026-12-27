@@ -371,6 +371,99 @@ ORDER BY orders DESC, ship_city;
 <p>DynamoDB has no <code>GROUP BY</code>, no join and no <code>sum</code>. You could Scan and count in your application, which is the trap above. The DynamoDB answer is to plan ahead: keep a counter item per city, updated with each order, or export the data to a system built for analysis. SQL makes new questions cheap. DynamoDB makes the planned questions cost the same at any size, and an unplanned one needs new keys, an index or a copy.</p>
 
 
+<h2 id="from-your-app">From your app</h2>
+<p>The sessions above used the AWS command line, where every value carries its type marker (<code>{"S": "ORDER#1027"}</code>). An application uses the AWS SDK for JavaScript, version 3: <code>@aws-sdk/client-dynamodb</code> holds the client, and <code>@aws-sdk/lib-dynamodb</code> adds a document client that turns plain JavaScript values into DynamoDB’s typed form and back, so an item is an ordinary object. The file below holds the chapter’s access patterns and its two conditional writes. It was written from the SDK’s documentation and the DynamoDB API reference and <b>not run for this book</b>: the machine the book was written on has neither the packages nor DynamoDB Local. The page <a href="run-yourself.html">Run the shop yourself</a> has the loader that builds this table.</p>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="tracking.ts: the access patterns through the AWS SDK (not run here)">
+import { DynamoDBClient, ConditionalCheckFailedException } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient, QueryCommand, PutCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+
+// ✓ One client for the process: it reuses its HTTP connections between calls.
+const client = new DynamoDBClient(process.env.DYNAMO_ENDPOINT
+  ? { endpoint: process.env.DYNAMO_ENDPOINT, region: "local",                     // DynamoDB Local
+      credentials: { accessKeyId: "jhuri", secretAccessKey: "local" } }
+  : {});                                                                         // AWS: region and credentials from the environment
+const db = DynamoDBDocumentClient.from(client);
+const TableName = "jhuri";
+
+// Pattern 1: a customer's orders, newest first, one page at a time.
+export async function customerOrders(customerId: number, after?: Record&lt;string, unknown&gt;) {
+  const out = await db.send(new QueryCommand({
+    TableName,
+    KeyConditionExpression: "pk = :p AND begins_with(sk, :o)",
+    ExpressionAttributeValues: { ":p": `CUSTOMER#${customerId}`, ":o": "ORDER#" },
+    ScanIndexForward: false, Limit: 20, ExclusiveStartKey: after,
+  }));
+  return { orders: out.Items ?? [], next: out.LastEvaluatedKey };   // ✓ no LastEvaluatedKey: the last page
+}
+
+// Patterns 2 and 3: one order's history, and its latest event.
+export async function tracking(orderId: number) {
+  const out = await db.send(new QueryCommand({
+    TableName, KeyConditionExpression: "pk = :p AND begins_with(sk, :e)",
+    ExpressionAttributeValues: { ":p": `ORDER#${orderId}`, ":e": "EVENT#" },
+  }));
+  return out.Items ?? [];          // ✗ one page only: a history longer than 1 MB needs the loop above
+}
+export async function latestEvent(orderId: number) {
+  const out = await db.send(new QueryCommand({
+    TableName, KeyConditionExpression: "pk = :p",
+    ExpressionAttributeValues: { ":p": `ORDER#${orderId}` },
+    ScanIndexForward: false, Limit: 1,
+  }));
+  return out.Items?.[0] ?? null;
+}
+
+// Pattern 4: orders on their way, from the sparse index.
+export async function onTheWay(status: "placed" | "paid" | "shipped") {
+  const out = await db.send(new QueryCommand({
+    TableName, IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :s",
+    ExpressionAttributeValues: { ":s": `STATUS#${status}` },
+  }));
+  return out.Items ?? [];
+}
+
+// A new order header, only if its key is free.
+export async function placeOrder(order: { customerId: number; id: number; placedAt: string; shipCity: string; total: number }) {
+  try {
+    await db.send(new PutCommand({
+      TableName,
+      Item: { pk: `CUSTOMER#${order.customerId}`, sk: `ORDER#${order.placedAt}#${order.id}`, order_id: order.id,
+              status: "placed", placed_at: order.placedAt, ship_city: order.shipCity, total: order.total,
+              gsi1pk: "STATUS#placed", gsi1sk: order.placedAt },
+      ConditionExpression: "attribute_not_exists(pk)",
+    }));
+    return true;
+  } catch (err) {
+    if (err instanceof ConditionalCheckFailedException) return false;   // ✓ the key exists: an expected answer
+    throw err;                                                          // throttling that outlived the retries, a typo in a name…
+  }
+}
+
+// Take one saree, only while stock is positive. Returns the stock left, or null when sold out.
+export async function takeOne(productId: number) {
+  try {
+    const out = await db.send(new UpdateCommand({
+      TableName, Key: { pk: `PRODUCT#${productId}`, sk: "STOCK" },
+      UpdateExpression: "SET stock = stock - :one", ConditionExpression: "stock >= :one",
+      ExpressionAttributeValues: { ":one": 1 }, ReturnValues: "UPDATED_NEW",
+    }));
+    return out.Attributes?.stock as number;
+  } catch (err) {
+    if (err instanceof ConditionalCheckFailedException) return null;
+    throw err;
+  }
+}
+</pre>
+
+<ul>
+<li><b>Same keys, plain values.</b> The document client writes <code>":p": "CUSTOMER#7"</code> where the command line needed <code>{"S": "CUSTOMER#7"}</code>, and it returns <code>Items</code> as plain objects. The key design does not change.</li>
+<li><b>A refused condition is an exception with its own class.</b> The SDK throws <code>ConditionalCheckFailedException</code>, exported by <code>@aws-sdk/client-dynamodb</code>. It is a normal answer here (the key is taken, the saree is gone), so the code catches that class and lets every other error go up.</li>
+<li><b>Paging is your loop.</b> A Query returns at most 1 MB, and <code>LastEvaluatedKey</code> says there may be more. <code>customerOrders</code> hands it back to the caller, who sends it as <code>ExclusiveStartKey</code> for the next page; <code>tracking</code> reads one page and says so.</li>
+<li><b>Retries are built in, for some errors.</b> The SDK retries throttling and other retryable failures itself, in its standard retry mode; <code>maxAttempts</code> in the client options sets how many tries. A batch write is different: items that DynamoDB could not write come back in <code>UnprocessedItems</code> without an error, and the caller must send them again, as the loader on the page <a href="run-yourself.html">Run the shop yourself</a> does.</li>
+<li><b>One client, created once.</b> Make it when the process starts, or outside the handler in a serverless function, so that its connections are reused between requests.</li>
+</ul>
+
 <h2 id="cassandra">Cassandra, a close relative</h2>
 <p>Apache Cassandra is the other well-known store of this partitioned, sorted-key kind. Cassandra is a <em>wide-column</em> store, the family <x-ref to="why-nosql"></x-ref> described. AWS calls DynamoDB key-value and document, and this book files it there, but the two are often grouped together because they model data the same way. DynamoDB is a managed service; Cassandra is usually software you run yourself. The modeling idea is the same, with different names. Cassandra’s primary key combines <em>partition key</em> columns, which choose the partition, with <em>clustering columns</em>, which keep the rows distinct and set the order in which they are stored within it. Its documentation also begins from the queries: define them, then design a table for each.</p>
 
@@ -429,11 +522,11 @@ ORDER BY orders DESC, ship_city;
 
 <section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
   <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Constraints.html">DynamoDB Developer Guide: Service, account, and table quotas</a>: 400 KB item size, key value sizes, 1 MB per Query or Scan call, transaction limits.</li>
-  <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/read-write-operations.html">DynamoDB Developer Guide: Read and write operations</a>: read and write capacity units and their sizes.</li>
-  <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/capacity-mode.html">DynamoDB Developer Guide: Capacity modes</a>: on-demand and provisioned.</li>
+  <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/read-write-operations.html">DynamoDB Developer Guide: Read and write operations</a>: read and write capacity units and their sizes; and <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/capacity-mode.html">Capacity modes</a>: on-demand and provisioned.</li>
   <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html">DynamoDB Developer Guide: Read consistency</a>: eventually consistent by default; no strong reads on global secondary indexes.</li>
   <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html">DynamoDB Developer Guide: Designing partition keys</a>: uniform key use and the per-partition limits of 3,000 read units and 1,000 write units per second; <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/burst-adaptive-capacity.html">Burst and adaptive capacity</a>, on isolating busy items and the limit for sort keys that only increase.</li>
   <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-indexes-general-sparse-indexes.html">DynamoDB Developer Guide: Sparse indexes</a>.</li>
   <li>Amazon Web Services, <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/LSI.html">DynamoDB Developer Guide: Local secondary indexes</a>: created with the table; 10 GB item collection limit.</li>
   <li>The Apache Software Foundation, <a href="https://cassandra.apache.org/doc/latest/cassandra/developing/data-modeling/data-modeling_logical.html">Apache Cassandra documentation: Logical data modeling</a>: partition key and clustering columns, designing a table for each query.</li>
+  <li>Amazon Web Services, <a href="https://github.com/aws/aws-sdk-js-v3/blob/main/lib/lib-dynamodb/README.md">AWS SDK for JavaScript v3: lib-dynamodb</a>, and <a href="https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html">AWS SDKs and Tools: Retry behavior</a>.</li>
 </ol></section>

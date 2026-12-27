@@ -372,6 +372,84 @@ OK
 <p>Read the rule in pairs: snapshot after 3,600 seconds if at least one key changed, after 300 seconds if 100 changed, after 60 seconds if 10,000 changed. Packaged builds and hosted services ship their own configuration, so check yours with <code>CONFIG GET</code> rather than assume. A restart of the instance in this chapter starts empty. That is fine for a cache. For the rest it is a cost to accept knowingly: a restart empties <code>product:9</code> (rebuilt on the next miss), logs every customer out (their sessions are gone), and empties every cart. Whether losing carts is acceptable is a decision to make before launch, not after the first restart.</p>
 <p>That is why Redis is usually not the <em>source of truth</em> for orders, payments and stock: PostgreSQL is, and Redis holds copies and counters that can be rebuilt or may be lost. <x-ref to="choosing"></x-ref> returns to that split. Replication and clustering, which keep Redis available when a machine fails, are beyond this book: see <a href="../system-design/replication.html">Replication</a> in The System Design Fieldbook.</p>
 
+<h2 id="from-your-app">From your app</h2>
+<p>Early in this chapter, the cache-aside code was a shape and not a library. Here is the same Jhuri code written against Redis’s own Node.js client, the package <code>redis</code> (node-redis, version 6.4). Every command it sends is one you saw in a session above; the client gives each a camel-case method (<code>hIncrBy</code>, <code>zRangeWithScores</code>) and takes options as an object. The file was written from the client’s documentation and source and <b>not run for this book</b>: the machine the book was written on has a Redis server but not the <code>redis</code> package, so the commands were run with <code>redis-cli</code> instead, in the sessions above.</p>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="cache.ts: Jhuri’s Redis keys through node-redis (not run here)">
+import { createClient } from "redis";
+import { sql } from "./db";          // a PostgreSQL client, as in the cache-aside sketch
+
+// ✓ One client for the whole process, connected once at startup.
+export const redis = createClient({ url: process.env.REDIS_URL ?? "redis://localhost:6379" });
+redis.on("error", (err) => console.error("redis:", err.message));   // ✓ required, see below
+await redis.connect();
+
+// Cache-aside: read the cache, on a miss read PostgreSQL and keep a copy for 300 seconds.
+export async function getProduct(id: number) {
+  const key = `product:${id}`;
+  try {
+    const cached = await redis.get(key);
+    if (cached !== null) return JSON.parse(cached);                  // cache hit
+  } catch (err) {
+    console.warn("cache read failed, using the database", err);      // ✓ the cache is optional
+  }
+  const [row] = await sql`SELECT id, name, price, stock FROM products WHERE id = ${id}`;
+  if (row) await redis.set(key, JSON.stringify(row), { expiration: { type: "EX", value: 300 } }).catch(() => {});
+  return row ?? null;
+}
+
+export async function changePrice(id: number, price: number) {
+  await sql`UPDATE products SET price = ${price} WHERE id = ${id}`;
+  await redis.del(`product:${id}`);                                   // ✓ after the database has the new price
+}
+
+// The cart: one field per product, and the seven-day clock restarted on every change.
+export async function addToCart(customerId: number, productId: number, quantity: number) {
+  const key = `cart:${customerId}`;
+  await redis.multi().hIncrBy(key, String(productId), quantity).expire(key, 604800).exec();
+}
+
+// Recently viewed: push, then cut to five, in one MULTI so no reader sees six.
+export async function viewed(customerId: number, productId: number) {
+  const key = `recent:${customerId}`;
+  await redis.multi().lPush(key, String(productId)).lTrim(key, 0, 4).exec();
+}
+
+// The rate limit: INCR and EXPIRE … NX sent together, as in the MULTI session.
+export async function allowRequest(customerId: number, minute: string) {   // minute like "202610290852"
+  const key = `rate:${customerId}:${minute}`;
+  const [count] = await redis.multi().incr(key).expire(key, 60, "NX").exec();
+  return Number(count) &lt;= 60;
+}
+
+// The leaderboard: one increment per sale, one range read per page view.
+export async function sold(productId: number, units: number, month = "2026-10") {
+  await redis.zIncrBy(`bestsellers:${month}`, units, `product:${productId}`);
+}
+export function topThree(month = "2026-10") {
+  return redis.zRangeWithScores(`bestsellers:${month}`, 0, 2, { REV: true });   // [{ value, score }, …]
+}
+
+// The flash-sale gate: DECR does not stop at zero, so undo a result below zero.
+export async function takeOne(productId: number) {
+  const left = await redis.decr(`stock:${productId}`);
+  if (left &lt; 0) {
+    await redis.incr(`stock:${productId}`);                           // ✗ without this the counter drifts below zero
+    return false;
+  }
+  return true;                       // a gate only: the order is real when PostgreSQL has it
+}
+</pre>
+
+<p>What the code does about connections and failures:</p>
+<ul>
+<li><b>One client, and an <code>error</code> listener.</b> The client is an event emitter, and its README is blunt: if no <code>error</code> listener is registered when an error occurs, the error is thrown and the Node.js process exits. A dropped connection is such an error. With the listener, the client reconnects by itself, with exponential backoff by default.</li>
+<li><b>Commands during a reconnect wait in memory.</b> Commands that were already sent when the socket closed are rejected, because they may have run on the server; the rest stay queued until the connection is back. For a cache that is the wrong trade, because a page would hang on Redis instead of reading the database. Set <code>disableOfflineQueue: true</code> in the client options and those commands fail at once, which <code>getProduct</code> then treats as a miss.</li>
+<li><b>The cache may fail; the database may not.</b> <code>getProduct</code> catches a failed read and a failed write of the copy, and still answers from PostgreSQL. <code>changePrice</code> lets a failed <code>DEL</code> throw, because a stale price is worse than an error, and the 300-second TTL limits the damage if the process dies between the two lines.</li>
+<li><b><code>MULTI</code> through the client.</b> <code>multi()</code> queues commands, and <code>exec()</code> sends them as one transaction and returns their replies in order, so <code>count</code> is the reply of <code>INCR</code>. As in <code>redis-cli</code>, there is no rollback: a command that fails inside does not undo the others.</li>
+<li><b>Close it at shutdown.</b> <code>redis.close()</code> waits for commands in flight and then closes; <code>destroy()</code> drops the connection at once. They replace the older <code>quit()</code> and <code>disconnect()</code>, which still work but are deprecated, as the <code>QUIT</code> command itself is since Redis 7.2.</li>
+</ul>
+
 <div class="exercise" data-best="b">
 <h4>The flash sale for notebooks</h4>
 <p>Jhuri sells 200 notebooks (product 11) at a discount from noon and expects thousands of clicks in the first minute. It must not oversell, and must not lose a paid order. Which design do you ship?</p>
@@ -421,5 +499,6 @@ OK
   <li>Redis, <a href="https://redis.io/docs/latest/develop/using-commands/transactions/">Redis documentation: Transactions</a>, on <code>MULTI</code> and <code>EXEC</code>, sequential execution and the absence of rollback.</li>
   <li>Redis, <a href="https://redis.io/docs/latest/develop/reference/eviction/">Redis documentation: Key eviction</a>, with the <code>maxmemory</code> setting and the list of eviction policies.</li>
   <li>Redis, <a href="https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/">Redis documentation: Persistence</a>, on RDB snapshots (taken by default), the append-only file and <code>appendfsync</code>.</li>
+  <li>Redis, <a href="https://github.com/redis/node-redis">node-redis</a>: the README (events, the required <code>error</code> listener, <code>close()</code> and <code>destroy()</code>), the <a href="https://github.com/redis/node-redis/blob/master/docs/FAQ.md">FAQ</a> on the offline queue, and the command sources for <code>SET</code>, <code>EXPIRE</code> and <code>ZRANGE</code> options.</li>
   <li>Redis, <a href="https://redis.io/docs/latest/commands/zrevrange/">Redis documentation: ZREVRANGE</a>, which marks the command deprecated in favor of <code>ZRANGE</code> with <code>REV</code>.</li>
 </ol></section>

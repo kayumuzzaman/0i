@@ -243,18 +243,10 @@ ordered: yes
 
 The category page has two slots. For each category that has sold anything, find the two products with the most units (cancelled orders excluded). When units tie, the product with more revenue comes first, and if that ties too, the lower product id. Return the category name, the place (1 or 2), the product name and the units, sorted by category name and place.
 
-The attempt below asks for the first two rows of the whole result.
+Write the query from an empty editor. `LIMIT 2` will not do it: it cuts the first two rows of the whole result, not of each category.
 
 ```sql starter
-SELECT c.name AS category, 1 AS place, p.name AS product, sum(oi.quantity) AS units
-FROM order_items AS oi
-JOIN orders AS o ON o.id = oi.order_id
-JOIN products AS p ON p.id = oi.product_id
-JOIN categories AS c ON c.id = p.category_id
-WHERE o.status <> 'cancelled'
-GROUP BY c.name, p.id, p.name
-ORDER BY units DESC
-LIMIT 2;
+-- Write your query here.
 ```
 
 ```sql solution

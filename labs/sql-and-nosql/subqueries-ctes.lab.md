@@ -9,13 +9,10 @@ Four jobs from Jhuri's back office. Each needs the answer to a smaller question 
 see: correlated
 ordered: yes
 
-The buyer wants the products that cost more than the average product **of their own category**. The query below compares everything with one average for the whole shop, so it lists phones and sarees and never an expensive tea. Fix it. Return `id`, `name` and `price`, sorted by `id`.
+The buyer wants the products that cost more than the average product **of their own category**. One average for the whole shop would list phones and sarees and never an expensive tea. Write the query from an empty editor. Return `id`, `name` and `price`, sorted by `id`.
 
 ```sql starter
-SELECT p.id, p.name, p.price
-FROM products AS p
-WHERE p.price > (SELECT avg(price) FROM products)
-ORDER BY p.id;
+-- Write your query here.
 ```
 
 ```sql solution

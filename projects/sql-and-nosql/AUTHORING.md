@@ -139,6 +139,25 @@ Aim for 8 to 16 runnable blocks in a SQL chapter. The reader should be able to c
 something; say what to try (“Change <code>LEFT</code> to <code>INNER</code> and run it again”) at least three times
 per chapter.
 
+### 6.1 Practice questions (“Write it yourself”)
+The SQL chapters from `select` to `window-functions` end with a section `<h2 id="write-it">` of 6 to 8 questions
+that the reader answers from an empty editor; `schema-design` ends with one design brief (`<h2 id="your-design">`).
+`assets/sqlbox.js` adds the editor and a **Check** button, and judges the reader’s SQL the way the labs do
+(a copy of `shared/lab/sql.js`): the reader’s query and the answer run on fresh data and their results are compared.
+```html
+<div class="drill" data-qid="select-d1" data-ordered="1">
+<p class="drill-q"><b>1.</b> The question, naming every column of the result and its order.</p>
+<script type="application/json" class="drill-check">{"variant": "INSERT … extra rows that catch a lucky query", "wrong": [["what the mistake does, lower case, no full stop", "SELECT …"]]}</script>
+<details class="drill-answer"><summary>One answer and its result</summary>
+<pre data-lang="sql" data-run="shop" data-title="Answer 1">SELECT …</pre>
+</details>
+</div>
+```
+`data-ordered` when the order of rows counts. `"verify"` (statements, each after a `-- name` comment line) and
+`"before"` work as in a lab’s `sql` task. Put `data-reset="1"` on the first answer of a chapter. Raw `<` and `>`
+are fine inside the JSON. Run `node tools/drills.mjs <slug>`: an empty editor must fail, the answer must pass, and
+every mistake must be caught, by both the lab judge and the page’s copy of it.
+
 ## 7. Other code
 ```html
 <pre data-lang="ts" data-title="orders.ts" data-kind="flawed">
