@@ -1,14 +1,14 @@
 ---
 title: Find the stage that broke the answer
-minutes: 35
-goal: Total a trace, blame the earliest failing stage and raise a drift alert from a day of query vectors.
+minutes: 45
+goal: Total a trace, encode an attribute the OTLP/JSON way, blame the earliest failing stage and raise a drift alert from a day of query vectors.
 ---
 A user asked the copilot how to reset their SSO password. The server returned 200 OK, no alarm fired, and the answer was wrong. All you have is the trace.
 
 The spans are small hand-written objects using the GenAI names from this chapter. No collector or model is involved.
 
 ## code | totals | Add up a trace
-see: mental-model
+see: metrics
 
 Write `summarise(spans)`. Return `{ durationMs, inputTokens, outputTokens, failed }`:
 
@@ -111,8 +111,75 @@ function summarise(spans: Span[]) {
 hint: The root span already covers everything inside it.
 why: The downstream agent may recover from a dead tool and still answer 200. Only the span list shows that something failed.
 
+## code | otlp | Put an attribute on the wire
+see: exporting
+
+OTLP/JSON wraps every attribute value in a typed object, and it does not follow the generic JSON rules for integers. Write `anyValue(v)`:
+
+| Value | Encoded as |
+|---|---|
+| a string | `{ stringValue: v }` |
+| a boolean | `{ boolValue: v }` |
+| an integer | `{ intValue: "<decimal digits>" }`, a string, because 64-bit integers are decimal strings in OTLP/JSON |
+| an array | `{ arrayValue: { values: [...] } }`, each element encoded the same way |
+
+```ts setup
+type Value = string | number | boolean | Value[];
+```
+
+```ts starter
+function anyValue(v: Value): unknown {
+  return { value: v };
+}
+```
+
+```ts tests
+test('a port number becomes a decimal string', () => {
+  assert.deepEqual(anyValue(11434), { intValue: '11434' });
+});
+test('strings and booleans keep their type', () => {
+  assert.deepEqual(anyValue('chat'), { stringValue: 'chat' });
+  assert.deepEqual(anyValue(false), { boolValue: false });
+});
+test('finish reasons are an array of strings', () => {
+  assert.deepEqual(anyValue(['tool_calls']), { arrayValue: { values: [{ stringValue: 'tool_calls' }] } });
+});
+test('a nanosecond time too big for a float stays exact', () => {
+  assert.deepEqual(anyValue(1798362000092000000n as unknown as number), { intValue: '1798362000092000000' });
+});
+```
+
+```ts solution
+function anyValue(v: Value): unknown {
+  if (typeof v === 'boolean') return { boolValue: v };
+  if (typeof v === 'number' || typeof v === 'bigint') return { intValue: String(v) };
+  if (Array.isArray(v)) return { arrayValue: { values: v.map(anyValue) } };
+  return { stringValue: v };
+}
+```
+
+```ts wrong | Leaves integers as JSON numbers
+function anyValue(v: Value): unknown {
+  if (typeof v === 'boolean') return { boolValue: v };
+  if (typeof v === 'number' || typeof v === 'bigint') return { intValue: v };
+  if (Array.isArray(v)) return { arrayValue: { values: v.map(anyValue) } };
+  return { stringValue: v };
+}
+```
+
+```ts wrong | Checks for a number before a boolean, then forgets arrays
+function anyValue(v: Value): unknown {
+  if (typeof v === 'number') return { intValue: String(v) };
+  if (typeof v === 'boolean') return { boolValue: v };
+  return { stringValue: String(v) };
+}
+```
+
+hint: Test `typeof` for boolean, number (and bigint), and `Array.isArray` before you fall back to a string.
+why: A nanosecond timestamp has 19 digits and a float holds about 16, so a receiver that reads numbers as floats would round it. That is why OTLP/JSON writes 64-bit integers as strings.
+
 ## code | blame | Blame the earliest broken stage
-see: mental-model
+see: root-cause
 
 Write `diagnose(spans)`. Walk the playbook **from upstream to downstream** and return the number of the first stage that shows a fault, or `0` if none does:
 
@@ -200,7 +267,7 @@ hint: One `if` per stage, in stage order, and each looks at every span with that
 why: Tuning temperature when retrieval returned nothing wastes a day. The fix belongs where the fault entered.
 
 ## code | drift | Notice that the questions changed
-see: mental-model
+see: drift
 
 Write `drift(baseline, window)`. `baseline` is a centroid vector and `window` is a list of query vectors. Return the cosine distance (1 minus cosine similarity) between `baseline` and the centroid (mean) of the window. An empty window has distance 0.
 

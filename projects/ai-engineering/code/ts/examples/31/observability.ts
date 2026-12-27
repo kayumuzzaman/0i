@@ -1,278 +1,148 @@
 /**
- * Chapter 31 Example: Production Observability, Tracing, and Root-Cause Analysis.
+ * Chapter 31's example: what traces can tell you, and what only evaluators can.
  *
- * Demonstrates:
- * 1. OpenTelemetry span aggregation (latency, tokens, estimated cost).
- * 2. 7-Stage Root-Cause diagnostic classifier.
- * 3. Sliding-window semantic drift detection.
+ * Run it with `pnpm exec tsx examples/31/observability.ts` from `code/ts`. The
+ * output is recorded in `observability.txt`, and the Python twin prints the
+ * same lines.
+ *
+ * It reads the 100 recorded Kestrel traces
+ * (`code/shared/kestrel/full/traces.jsonl`, synthetic, with planted faults)
+ * and asks three questions an on-call engineer asks of a trace store:
+ *
+ * 1. **Where did each request go wrong?** The span statuses name a stage for
+ *    some failures (a retrieval timeout, a generation cut off at its length
+ *    limit). For the rest every span says ok, and only Chapter 29's code
+ *    checks, attached to the trace as evaluation results, can name the cause.
+ * 2. **What would an error-only sampler keep?** Keep every trace with a failed
+ *    span and 10% of the rest, and count how many quality failures survive.
+ * 3. **What does attaching evaluation results change?** Sample by evaluation
+ *    result as well, and count again.
+ *
+ * Nothing here calls a model; the traces and their labels are the dataset's.
  */
+import { createHash } from "node:crypto";
+import { CHECKS, loadTraces, runChecks, type Trace } from "../29/evals.ts";
 
-export interface Span {
-  spanId: string;
-  parentSpanId?: string;
-  name: string;
-  durationMs: number;
-  status: "OK" | "ERROR";
-  attributes: {
-    promptTokens?: number;
-    completionTokens?: number;
-    model?: string;
-    toolName?: string;
-    errorType?: string;
-    retrievalHits?: number;
-  };
-}
+/** The pipeline's stages in the order a request passes through them. */
+export const STAGES = ["authorization", "retrieval", "generation"];
+const HEALTHY = new Set(["allow", "ok", "success"]);
+const KEEP_HEALTHY_ONE_IN = 10;
 
-export interface TraceMetrics {
-  totalDurationMs: number;
-  totalTokens: number;
-  promptTokens: number;
-  completionTokens: number;
-  estimatedCostUsd: number;
-  errorCount: number;
-}
+type TraceWithSpans = Trace & {
+  id: string;
+  spans: { name: string; status: string }[];
+};
 
-export function aggregateTrace(spans: Span[]): TraceMetrics {
-  let totalTokens = 0;
-  let promptTokens = 0;
-  let completionTokens = 0;
-  let errorCount = 0;
-  let totalDurationMs = 0;
-
-  for (const span of spans) {
-    if (!span.parentSpanId) {
-      totalDurationMs = span.durationMs;
-    }
-    const pt = span.attributes.promptTokens || 0;
-    const ct = span.attributes.completionTokens || 0;
-    promptTokens += pt;
-    completionTokens += ct;
-    totalTokens += pt + ct;
-    if (span.status === "ERROR") {
-      errorCount++;
-    }
+// #region stage
+/** The first stage, in pipeline order, whose span did not end healthy. */
+export function failedStage(trace: TraceWithSpans): string | null {
+  for (const stage of STAGES) {
+    const span = trace.spans.find((s) => s.name === stage);
+    if (span && !HEALTHY.has(span.status)) return `${stage} (${span.status})`;
   }
+  return null;
+}
+// #endregion stage
 
-  // Claude Sonnet 5.5: $2 per million input tokens, $10 per million output
-  const estimatedCostUsd =
-    (promptTokens / 1_000_000) * 2.0 + (completionTokens / 1_000_000) * 10.0;
-
-  return {
-    totalDurationMs,
-    totalTokens,
-    promptTokens,
-    completionTokens,
-    estimatedCostUsd: Number(estimatedCostUsd.toFixed(4)),
-    errorCount,
-  };
+export function firstFailedCheck(trace: Trace): string | null {
+  const results = runChecks(trace);
+  return CHECKS.find((name) => !results[name]) ?? null;
 }
 
-export type RootCauseStage =
-  | "STAGE_1_INGESTION"
-  | "STAGE_2_RETRIEVAL"
-  | "STAGE_3_PROMPT_CONTEXT"
-  | "STAGE_4_MODEL_INFERENCE"
-  | "STAGE_5_TOOL_EXECUTION"
-  | "STAGE_6_TOOL_OUTPUT"
-  | "STAGE_7_GUARDRAIL_EGRESS"
-  | "HEALTHY";
-
-export interface DiagnosticResult {
-  stage: RootCauseStage;
-  culpritSpanId: string | null;
-  summary: string;
-}
-
-/** Stages are checked in pipeline order: the earliest anomaly is blamed. */
-export function diagnoseTrace(spans: Span[]): DiagnosticResult {
-  // Check Stage 2: Retrieval
-  const retrievalSpan = spans.find(
-    (s) =>
-      s.name.startsWith("rag.") &&
-      (s.attributes.retrievalHits === 0 || s.status === "ERROR"),
+// #region sampling
+/** A deterministic 1-in-N choice from the trace id, so every service keeps the same traces. */
+export function headSample(traceId: string): boolean {
+  return (
+    Number.parseInt(
+      createHash("sha256").update(traceId).digest("hex").slice(0, 8),
+      16,
+    ) %
+      KEEP_HEALTHY_ONE_IN ===
+    0
   );
-  if (retrievalSpan) {
-    return {
-      stage: "STAGE_2_RETRIEVAL",
-      culpritSpanId: retrievalSpan.spanId,
-      summary:
-        "Zero documents returned from vector search or retrieval index error.",
-    };
-  }
-
-  // Check Stage 3: Prompt & Context Window (over 32,000 tokens)
-  const totalTokens = spans.reduce(
-    (acc, s) =>
-      acc +
-      (s.attributes.promptTokens || 0) +
-      (s.attributes.completionTokens || 0),
-    0,
-  );
-  if (totalTokens > 32_000) {
-    return {
-      stage: "STAGE_3_PROMPT_CONTEXT",
-      culpritSpanId: null,
-      summary: `Excessive token budget consumption (${totalTokens} tokens) indicating context thrashing or loop.`,
-    };
-  }
-
-  // Check Stage 4: Model Inference
-  const llmErrorSpan = spans.find(
-    (s) => s.name.startsWith("chat ") && s.status === "ERROR",
-  );
-  if (llmErrorSpan) {
-    return {
-      stage: "STAGE_4_MODEL_INFERENCE",
-      culpritSpanId: llmErrorSpan.spanId,
-      summary: `Model generation failed: ${llmErrorSpan.attributes.errorType || "inference exception"}.`,
-    };
-  }
-
-  // Check Stage 5: Tool Execution
-  const toolSpan = spans.find(
-    (s) => s.name.startsWith("execute_tool") && s.status === "ERROR",
-  );
-  if (toolSpan) {
-    return {
-      stage: "STAGE_5_TOOL_EXECUTION",
-      culpritSpanId: toolSpan.spanId,
-      summary: `Tool '${toolSpan.attributes.toolName || "unknown"}' failed execution: ${toolSpan.attributes.errorType || "unhandled error"}.`,
-    };
-  }
-
-  return {
-    stage: "HEALTHY",
-    culpritSpanId: null,
-    summary: "All spans succeeded within operational limits.",
-  };
 }
+// #endregion sampling
 
-export function computeSemanticDrift(
-  baselineCentroid: number[],
-  currentCentroid: number[],
-): number {
-  if (baselineCentroid.length !== currentCentroid.length) return 1.0;
-  let dotProduct = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < baselineCentroid.length; i++) {
-    dotProduct += baselineCentroid[i] * currentCentroid[i];
-    normA += baselineCentroid[i] * baselineCentroid[i];
-    normB += currentCentroid[i] * currentCentroid[i];
-  }
-  if (normA === 0 || normB === 0) return 1.0;
-  const cosineSim = dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
-  const distance = Math.max(0, 1 - cosineSim);
-  return Number(distance.toFixed(4));
-}
+const tally = (xs: string[]) => {
+  const m = new Map<string, number>();
+  for (const x of xs) m.set(x, (m.get(x) ?? 0) + 1);
+  return m;
+};
 
-export function runObservabilityPipeline(): void {
-  console.log("=== AI Observability & Quality Monitoring Pipeline ===");
-
-  // Trace A: Nominal Healthy Run
-  const traceA: Span[] = [
-    {
-      spanId: "span_101",
-      name: "POST /agent/run",
-      durationMs: 1420,
-      status: "OK",
-      attributes: {},
-    },
-    {
-      spanId: "span_102",
-      parentSpanId: "span_101",
-      name: "rag.hybrid_search",
-      durationMs: 110,
-      status: "OK",
-      attributes: { retrievalHits: 5 },
-    },
-    {
-      spanId: "span_103",
-      parentSpanId: "span_101",
-      name: "chat claude-sonnet-5-5",
-      durationMs: 820,
-      status: "OK",
-      attributes: {
-        promptTokens: 850,
-        completionTokens: 120,
-        model: "claude-sonnet-5-5",
-      },
-    },
-    {
-      spanId: "span_104",
-      parentSpanId: "span_101",
-      name: "execute_tool query_database",
-      durationMs: 240,
-      status: "OK",
-      attributes: { toolName: "query_database" },
-    },
-  ];
-
-  const metricsA = aggregateTrace(traceA);
-  const diagA = diagnoseTrace(traceA);
-
-  console.log("Trace A (Nominal):");
-  console.log(`- Duration: ${metricsA.totalDurationMs}ms`);
+export function main(): number {
+  const traces = loadTraces() as TraceWithSpans[];
   console.log(
-    `- Tokens: ${metricsA.totalTokens} (Prompt: ${metricsA.promptTokens}, Completion: ${metricsA.completionTokens})`,
+    `=== Where did it go wrong? ${traces.length} recorded traces ===`,
   );
-  console.log(`- Estimated Cost: $${metricsA.estimatedCostUsd.toFixed(4)}`);
-  console.log(`- Diagnosis: ${diagA.stage} - ${diagA.summary}`);
+  console.log(
+    `${"planted fault".padEnd(20)} ${"traces".padStart(6)}  ${"failed span (first, in pipeline order)".padEnd(40)} first failed eval check`,
+  );
+  for (const fault of [...new Set(traces.map((t) => t.fault))].sort()) {
+    const group = traces.filter((t) => t.fault === fault);
+    const stages = [
+      ...tally(
+        group.map((t) => failedStage(t) ?? "none: every span ok"),
+      ).keys(),
+    ].join(", ");
+    const checks = [
+      ...tally(group.map((t) => firstFailedCheck(t) ?? "none")).keys(),
+    ].join(", ");
+    console.log(
+      `${fault.padEnd(20)} ${String(group.length).padStart(6)}  ${stages.padEnd(40)} ${checks}`,
+    );
+  }
+  console.log();
 
-  // Trace B: Planted Fault: Tool Execution Timeout
-  const traceB: Span[] = [
-    {
-      spanId: "span_201",
-      name: "POST /agent/run",
-      durationMs: 5100,
-      status: "ERROR",
-      attributes: {},
-    },
-    {
-      spanId: "span_202",
-      parentSpanId: "span_201",
-      name: "rag.hybrid_search",
-      durationMs: 95,
-      status: "OK",
-      attributes: { retrievalHits: 3 },
-    },
-    {
-      spanId: "span_203",
-      parentSpanId: "span_201",
-      name: "execute_tool query_database",
-      durationMs: 5000,
-      status: "ERROR",
-      attributes: {
-        toolName: "query_database",
-        errorType: "ETIMEDOUT",
-      },
-    },
+  const labels = traces.map((t) => t.annotation.is_quality_failure);
+  const spanFlag = traces.map((t) => failedStage(t) !== null);
+  const evalFlag = traces.map((t) => firstFailedCheck(t) !== null);
+  const count = (xs: boolean[]) => xs.filter(Boolean).length;
+  console.log("=== Spans alone versus spans plus evaluation results ===");
+  console.log(`quality failures (planted labels): ${count(labels)}`);
+  console.log(
+    `visible from span statuses alone:  ${count(spanFlag.map((f, i) => f && labels[i]))}`,
+  );
+  console.log(
+    `visible once checks are attached:  ${count(evalFlag.map((f, i) => f && labels[i]))}`,
+  );
+  console.log();
+
+  console.log(
+    `=== Sampling: keep failures, and 1 in ${KEEP_HEALTHY_ONE_IN} of the rest ===`,
+  );
+  const policies: [string, boolean[]][] = [
+    ["keep failed spans", spanFlag],
+    [
+      "keep failed spans or failed checks",
+      spanFlag.map((a, i) => a || evalFlag[i]),
+    ],
   ];
-
-  const metricsB = aggregateTrace(traceB);
-  const diagB = diagnoseTrace(traceB);
-
-  console.log("\nTrace B (Planted Tool Fault):");
-  console.log(`- Duration: ${metricsB.totalDurationMs}ms`);
-  console.log(`- Errors: ${metricsB.errorCount}`);
-  console.log(`- Diagnosis: ${diagB.stage} (Culprit: ${diagB.culpritSpanId})`);
-  console.log(`- Summary: ${diagB.summary}`);
-
-  // Semantic Drift Calculation across sliding 24h window
-  const baselineCentroid = [0.85, 0.12, 0.05, 0.02];
-  const currentCentroidShifted = [0.45, 0.65, 0.15, 0.08];
-
-  const driftDist = computeSemanticDrift(
-    baselineCentroid,
-    currentCentroidShifted,
+  for (const [name, flag] of policies) {
+    const kept = traces.filter((t, i) => flag[i] || headSample(t.id));
+    const keptFailures = kept.filter(
+      (t) => t.annotation.is_quality_failure,
+    ).length;
+    console.log(
+      `${name.padEnd(36)} keeps ${String(kept.length).padStart(3)} of ${traces.length} traces, ${String(keptFailures).padStart(2)} of ${count(labels)} quality failures`,
+    );
+  }
+  const lost = tally(
+    traces
+      .filter(
+        (t, i) =>
+          t.annotation.is_quality_failure && !spanFlag[i] && !headSample(t.id),
+      )
+      .map((t) => t.fault),
   );
-  const driftAlert = driftDist > 0.15;
-
-  console.log("\nSemantic Drift Monitoring (24h Window):");
-  console.log(`- Centroid Cosine Distance: ${driftDist.toFixed(4)}`);
-  console.log(`- Alert Triggered: ${driftAlert} (Threshold: 0.1500)`);
+  console.log(
+    `lost by the error-only sampler: ${[...lost]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([k, v]) => `${k} (${v})`)
+      .join(", ")}`,
+  );
+  return 0;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  runObservabilityPipeline();
+  process.exitCode = main();
 }

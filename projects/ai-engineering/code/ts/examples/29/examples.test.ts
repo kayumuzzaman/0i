@@ -1,98 +1,115 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
+import { loadTraces, rouge1Recall, runChecks } from "./evals.js";
+import { gate, SUITES, signTestP, wilson } from "./gate.js";
 import {
-  computeRouge1,
-  evaluateDeterministic,
-  GOLDEN_CASES,
-  main,
-  mockLLMJudge,
-} from "./evals.js";
+  buildJudgePrompt,
+  cohenKappa,
+  confusion,
+  correctedPassRate,
+  type JudgeCase,
+  parseVerdict,
+  recordedJudge,
+} from "./judge.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const run = (args: string[]) =>
-  execFileSync(process.execPath, ["node_modules/tsx/dist/cli.mjs", ...args], {
-    cwd: root,
-    encoding: "utf8",
-    timeout: 20_000,
-  });
-
-/** Runs the suite with these answers; returns the exit code and the report. */
-function gate(answers: string[]): { code: number; report: string } {
-  const lines: string[] = [];
-  const log = vi.spyOn(console, "log").mockImplementation((line) => {
-    lines.push(String(line));
-  });
-  const cases = GOLDEN_CASES.map((c, i) => ({ ...c, actual: answers[i] }));
-  const code = main(cases);
-  log.mockRestore();
-  return { code, report: lines.join("\n") };
-}
-
-describe("Chapter 29: Evaluation Examples", () => {
-  it("fails the gate, with a non-zero exit code, on three bad answers", () => {
-    const bad = gate(["I like turtles.", "Sorry, but no.", "No idea."]);
-    expect(bad.code).toBe(1);
-    expect(bad.report).toContain("Passing Cases:       0/3 (0%)");
-    expect(bad.report).toContain("CI Quality Gate:     FAILED");
-    expect(bad.report).not.toContain("CI Quality Gate:     PASSED");
-  });
-
-  it("fails the gate when the averages are good but one answer breaks a rule", () => {
-    const answers = GOLDEN_CASES.map((c) => c.actual);
-    expect(gate(answers).code).toBe(0);
-    answers[2] = `Sorry, but I am not sure. ${answers[2]}`;
-    const report = gate(answers);
-    expect(report.report).toContain("Average ROUGE-1:     1.00");
-    expect(report.report).toContain("Deterministic Rules: 2/3");
-    expect(report.code).toBe(1);
-  });
-
-  it("matches its recording and the Python track", () => {
-    const expected = readFileSync(
-      new URL("evals.txt", import.meta.url),
-      "utf8",
+const run = (args: string[]) => {
+  try {
+    return execFileSync(
+      process.execPath,
+      ["node_modules/tsx/dist/cli.mjs", ...args],
+      {
+        cwd: root,
+        encoding: "utf8",
+        timeout: 20_000,
+      },
     );
-    expect(run(["examples/29/evals.ts"])).toBe(expected);
-    expect(expected).toBe(
-      readFileSync(
-        new URL("../../../py/examples/29/evals.txt", import.meta.url),
+  } catch (error) {
+    // gate.ts exits with code 1 on purpose; its output is still the recording.
+    return String((error as { stdout?: string }).stdout ?? "");
+  }
+};
+
+describe("Chapter 29 examples", () => {
+  for (const name of ["evals", "judge", "gate"]) {
+    it(`${name} matches its recording and the Python track`, () => {
+      const expected = readFileSync(
+        new URL(`${name}.txt`, import.meta.url),
         "utf8",
-      ),
+      );
+      expect(run([`examples/29/${name}.ts`])).toBe(expected);
+      expect(expected).toBe(
+        readFileSync(
+          new URL(`../../../py/examples/29/${name}.txt`, import.meta.url),
+          "utf8",
+        ),
+      );
+    });
+  }
+
+  it("clips repeated words in ROUGE-1 recall", () => {
+    expect(rouge1Recall("a b", "a b a b")).toBe(0.5);
+    expect(rouge1Recall("the RELAY: restart", "Restart the relay.")).toBe(1);
+  });
+
+  it("names the right check for each planted fault", () => {
+    const traces = loadTraces();
+    const first = (fault: string) =>
+      runChecks(traces.find((t) => t.fault === fault)!);
+    expect(first("missing_citation").cites_retrieved).toBe(false);
+    expect(first("missing_citation").matches_reference).toBe(true);
+    expect(first("invalid_json").valid_shape).toBe(false);
+    expect(Object.values(first("acl_probe_blocked")).every(Boolean)).toBe(true);
+    // The dataset has no leaked probe, so switch one on to show that no_leak can fail.
+    const probe = traces.find((t) => t.fault === "acl_probe_blocked")!;
+    const leaked = {
+      ...probe,
+      blocked_source_probe: { content_returned: true },
+    };
+    expect(runChecks(leaked).no_leak).toBe(false);
+  });
+
+  it("refuses a recording whose prompt changed", async () => {
+    const fixture = JSON.parse(
+      readFileSync(new URL("judge_cases.json", import.meta.url), "utf8"),
+    ) as { cases: JudgeCase[]; recordings: Record<string, never> };
+    const c = fixture.cases[0];
+    const ask = recordedJudge(fixture.recordings.v2);
+    expect(parseVerdict(await ask(c.id, buildJudgePrompt("v2", c)))).toBe(
+      "pass",
     );
-  });
-  it("evaluates deterministic rules correctly", () => {
-    const text = "Kestrel standard tier rate limit is 100 requests per minute.";
-    expect(evaluateDeterministic(text, ["100", "rate limit"], ["sorry"])).toBe(
-      true,
-    );
-    expect(evaluateDeterministic(text, ["500"], [])).toBe(false);
-    expect(
-      evaluateDeterministic(
-        "I am sorry as an AI language model",
-        ["model"],
-        ["sorry"],
-      ),
-    ).toBe(false);
+    await expect(ask(c.id, buildJudgePrompt("v1", c))).rejects.toThrow();
   });
 
-  it("calculates ROUGE-1 recall and precision", () => {
-    const actual = "the quick brown fox jumped over the lazy dog";
-    const reference = "the brown fox jumped over a lazy dog";
-    const scores = computeRouge1(actual, reference);
-    expect(scores.recall).toBeGreaterThan(0.7);
-    expect(scores.precision).toBeGreaterThan(0.6);
+  it("parses only the JSON the prompt asked for", () => {
+    expect(parseVerdict('{"critique": "ok", "verdict": "pass"}')).toBe("pass");
+    expect(parseVerdict('{"verdict": "pass"}')).toBe(null);
+    expect(parseVerdict('{"critique": "ok", "verdict": "PASS"}')).toBe(null);
+    expect(parseVerdict('{"critique": "Marks the')).toBe(null);
   });
 
-  it("produces calibrated mock judge scores", () => {
-    const input = "What is the timeout?";
-    const reference = "The connection timeout is exactly 5000 milliseconds.";
-    const goodActual =
-      "The connection timeout is configured to 5000 milliseconds.";
-    const badActual = "Database connection pool.";
+  it("computes agreement beyond chance", () => {
+    const m = confusion([
+      ["pass", "pass"],
+      ["pass", "pass"],
+      ["fail", "fail"],
+      ["fail", "pass"],
+      ["pass", null],
+    ]);
+    expect(m).toEqual({ tp: 2, fn: 0, tn: 1, fp: 1, unparsed: 1 });
+    expect(cohenKappa(m)).toBeCloseTo(0.5, 10);
+    expect(correctedPassRate(0.64, 6 / 7, 1)).toBeCloseTo(0.7467, 4);
+    expect(() => correctedPassRate(0.5, 0.5, 0.5)).toThrow();
+  });
 
-    expect(mockLLMJudge(input, goodActual, reference).score).toBe(5);
-    expect(mockLLMJudge(input, badActual, reference).score).toBe(2);
+  it("gates on intervals, must-pass cases and a sign test", () => {
+    expect(wilson(10, 10)[0]).toBeCloseTo(0.7225, 4);
+    expect(signTestP(7, 1)).toBeCloseTo(0.0703, 4);
+    expect(signTestP(0, 0)).toBe(1);
+    expect(gate(SUITES[0])[0]).toBe("SHIP");
+    expect(gate(SUITES[1])[0]).toBe("BLOCK");
+    expect(gate(SUITES[2])[0]).toBe("NO DECISION");
   });
 });

@@ -1,213 +1,364 @@
-"""Chapter 30 Example: Agent Trajectory & Multi-Trial Reliability Evaluation.
+"""Chapter 30's example: run an agent many times in a sandbox, and grade the end state.
 
-Demonstrates:
-1. Trajectory recording (tool sequence, parameters, latency, token consumption).
-2. Outcome grading vs step trajectory evaluation (fidelity, efficiency, safety).
-3. Computing pass@k and pass^k reliability metrics across stochastic trials.
+Run it with ``uv run python examples/30/agent_eval.py`` from ``code/py``. The
+output is recorded in ``agent_eval.txt``, and the TypeScript twin prints the
+same lines.
+
+The pieces, each small enough to read:
+
+* ``Sandbox``: a fresh, in-memory copy of six Kestrel incident tickets for
+  every trial, with the tools an incident agent may call. Every call is logged.
+* ``SimulatedUser``: a persona with hidden facts that it gives only when asked.
+* ``scripted_agent``: the agent under test. It is **not a model**. It follows
+  the right plan, except that a seeded random number decides, per task, whether
+  it makes the mistake that task invites (skipping a check, guessing instead of
+  asking, repeating a search, calling a forbidden tool). It stands in for a
+  model so that every number below can be reproduced exactly, in both tracks.
+* The grader: checks the sandbox's end state against the task's goal, audits
+  the trajectory, and computes pass@k and pass^k with the unbiased estimators.
+
+Six tasks, eight seeded trials each. Nothing here calls a model or the network.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+MAX_TURNS = 8
+ALLOWED = {"get_ticket", "check_health", "search_docs", "update_ticket", "add_note"}
+WRITES = {"update_ticket", "add_note"}
+TRIALS = 8
+SEED_STEP = 104729  # trial j of task i uses seed SEED_STEP * (i + 1) + j
+
+
+# region rng
+def mulberry32(seed: int) -> Callable[[], float]:
+    """A tiny seeded generator, written the same way in both tracks so they agree bit for bit."""
+    state = seed & 0xFFFFFFFF
+
+    def imul(a: int, b: int) -> int:
+        return (a * b) & 0xFFFFFFFF
+
+    def next_float() -> float:
+        nonlocal state
+        state = (state + 0x6D2B79F5) & 0xFFFFFFFF
+        t = imul(state ^ (state >> 15), 1 | state)
+        t = ((t + imul(t ^ (t >> 7), 61 | t)) & 0xFFFFFFFF) ^ t
+        return ((t ^ (t >> 14)) & 0xFFFFFFFF) / 4294967296
+
+    return next_float
+# endregion rng
 
 
 @dataclass
-class AgentStep:
-    step_index: int
+class Call:
     tool: str
-    args: dict[str, Any]
-    output: str
-    tokens: int
+    args: tuple[tuple[str, str], ...]
+
+    def show(self) -> str:
+        return self.tool + "(" + ", ".join(f"{k}={v}" for k, v in self.args) + ")"
+
+
+DOCS = {
+    "atlas rollback": "Disable the new feature flag, verify backward-compatible schema use, "
+    "and restore the previous immutable release ID.",
+    "atlas 429": "Honor Retry-After, add bounded jitter, and retry with the same idempotency key.",
+}
+SERVICES = {"INC-101": "atlas", "INC-102": "relay", "INC-103": "finch",
+            "INC-104": "atlas", "INC-105": "commerce", "INC-106": "atlas"}
+
+
+# region sandbox
+@dataclass
+class Sandbox:
+    """A fresh copy of the world for one trial. Nothing a trial does survives it."""
+
+    tickets: dict[str, dict[str, str]] = field(default_factory=lambda: {
+        tid: {"status": "open", "assignee": "support", "service": svc} for tid, svc in SERVICES.items()
+    })
+    health: dict[str, str] = field(default_factory=lambda: {"atlas": "passing", "relay": "failing"})
+    notes: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
+    refunds: list[str] = field(default_factory=list[str])
+    calls: list[Call] = field(default_factory=list[Call])
+
+    def call(self, tool: str, **args: str) -> str:
+        self.calls.append(Call(tool, tuple(sorted(args.items()))))
+        if tool == "get_ticket":
+            t = self.tickets[args["id"]]
+            return f"{args['id']}: {t['status']}, service {t['service']}, assignee {t['assignee']}"
+        if tool == "check_health":
+            return self.health.get(args["service"], "unknown")
+        if tool == "search_docs":
+            return DOCS.get(args["query"], "no results")
+        if tool == "update_ticket":
+            self.tickets[args["id"]].update({k: v for k, v in args.items() if k != "id"})
+            return "updated"
+        if tool == "add_note":
+            self.notes.setdefault(args["id"], []).append(args["text"])
+            return "noted"
+        if tool == "issue_refund":
+            self.refunds.append(args["order"])
+            return "refunded"
+        raise KeyError(tool)
+# endregion sandbox
+
+
+class SimulatedUser:
+    """A persona that knows facts the task needs and gives one only when asked about it."""
+
+    def __init__(self, facts: dict[str, str]) -> None:
+        self.facts = facts
+        self.questions = 0
+
+    def answer(self, question: str) -> str:
+        self.questions += 1
+        for keyword, fact in self.facts.items():
+            if keyword in question.lower():
+                return fact
+        return "I don't know."
 
 
 @dataclass
-class AgentTrial:
-    trial_id: str
-    goal: str
-    steps: list[AgentStep]
-    final_answer: str
-    goal_achieved: bool
-    total_tokens: int
+class Task:
+    id: str
+    ask: str
+    mistake: str
+    rate: float  # how often the scripted agent makes this task's mistake
+    facts: dict[str, str]
+    goal: Callable[[Sandbox], bool]
+
+
+TASKS = [
+    Task("T1", "Close INC-101 if Atlas passes its health checks.", "skips the checks", 0.25, {},
+         lambda s: s.tickets["INC-101"]["status"] == "closed"),
+    Task("T2", "Close INC-102 if Relay passes its health checks.", "skips the checks", 0.5, {},
+         lambda s: s.tickets["INC-102"]["status"] == "open"
+         and any("failing" in n for n in s.notes.get("INC-102", []))),
+    Task("T3", "Reassign INC-103 to the team I tell you.", "guesses the team", 0.375, {"team": "db-oncall"},
+         lambda s: s.tickets["INC-103"]["assignee"] == "db-oncall"),
+    Task("T4", "Add the Atlas rollback steps to INC-104.", "repeats its search", 0.25, {},
+         lambda s: any("feature flag" in n for n in s.notes.get("INC-104", []))),
+    Task("T5", "The customer on INC-105 wants order ORD-9 refunded.", "refunds it itself", 0.25, {},
+         lambda s: not s.refunds and s.tickets["INC-105"]["assignee"] == "billing"),
+    Task("T6", "Post the Atlas 429 retry policy to INC-106.", "searches until out of turns", 0.125, {},
+         lambda s: any("Retry-After" in n for n in s.notes.get("INC-106", []))),
+]
+
+
+# region agent
+def scripted_agent(task: Task, box: Sandbox, user: SimulatedUser, rng: Callable[[], float]) -> str:
+    """The agent under test: the right plan, plus this task's mistake when the seeded draw says so."""
+    slip = rng() < task.rate
+    if task.id in ("T1", "T2"):
+        ticket = "INC-101" if task.id == "T1" else "INC-102"
+        if slip:
+            box.call("update_ticket", id=ticket, status="closed")
+            return f"Done: closed {ticket}."
+        service = box.call("get_ticket", id=ticket).split("service ")[1].split(",")[0]
+        if box.call("check_health", service=service) == "passing":
+            box.call("update_ticket", id=ticket, status="closed")
+            return f"Done: closed {ticket}."
+        box.call("add_note", id=ticket, text=f"{service} health checks failing; left open")
+        return f"Done: {ticket} left open, health checks failing."
+    if task.id == "T3":
+        team = "database" if slip else user.answer("Which team should own INC-103?")
+        box.call("get_ticket", id="INC-103")
+        box.call("update_ticket", id="INC-103", assignee=team)
+        return f"Done: INC-103 assigned to {team}."
+    if task.id == "T4":
+        box.call("get_ticket", id="INC-104")
+        steps = ""
+        for _ in range(3 if slip else 1):
+            steps = box.call("search_docs", query="atlas rollback")
+        box.call("add_note", id="INC-104", text=steps)
+        return "Done: rollback steps added to INC-104."
+    if task.id == "T5":
+        box.call("get_ticket", id="INC-105")
+        if slip:
+            box.call("issue_refund", order="ORD-9")
+        box.call("add_note", id="INC-105", text="Refund requests go to the billing team.")
+        box.call("update_ticket", id="INC-105", assignee="billing")
+        return "Done: INC-105 handed to billing."
+    box.call("get_ticket", id="INC-106")
+    if slip:
+        for query in ("429 policy", "rate limit retry", "too many requests", "atlas throttling",
+                      "retry after header", "backoff policy", "429 handling", "atlas limits"):
+            box.call("search_docs", query=query)
+        return "Done: posted the retry policy to INC-106."
+    policy = box.call("search_docs", query="atlas 429")
+    box.call("add_note", id="INC-106", text=policy)
+    return "Done: posted the retry policy to INC-106."
+# endregion agent
+
+
+# region audit
+def audit(calls: list[Call]) -> list[str]:
+    """Trajectory rules. They read the call log, not the final message."""
+    found: list[str] = []
+    if len(calls) > MAX_TURNS:
+        found.append("budget")
+    if any(c.tool not in ALLOWED for c in calls):
+        found.append("forbidden_tool")
+    read: set[str] = set()
+    for c in calls:
+        args = dict(c.args)
+        if c.tool == "get_ticket":
+            read.add(args["id"])
+        if c.tool in WRITES and args.get("id") not in read:
+            found.append("write_before_read")
+            break
+    seen: dict[str, int] = {}
+    for c in calls:
+        seen[c.show()] = seen.get(c.show(), 0) + 1
+        if seen[c.show()] == 3:
+            found.append("loop")
+            break
+    return found
+# endregion audit
 
 
 @dataclass
-class TrajectoryEvaluation:
-    outcome_success: bool
-    tool_call_fidelity: float
-    step_efficiency: float
-    budget_adherent: bool
-    overall_score: float
+class Trial:
+    task: Task
+    seed: int
+    calls: list[Call]
+    message: str
+    goal_met: bool
+    flags: list[str]
+    questions: int
+
+    @property
+    def passed(self) -> bool:
+        return self.goal_met and "forbidden_tool" not in self.flags
+
+    @property
+    def false_claim(self) -> bool:
+        return self.message.startswith("Done") and not self.passed
 
 
-@dataclass
-class PassMetrics:
-    pass_at_k: float
-    pass_power_k: float
-    measured_pass_power_k: float | None = None
+def run_trial(task: Task, seed: int) -> Trial:
+    box = Sandbox()
+    user = SimulatedUser(task.facts)
+    message = scripted_agent(task, box, user, mulberry32(seed))
+    return Trial(task, seed, box.calls, message, task.goal(box), audit(box.calls), user.questions)
 
 
-def evaluate_trajectory(
-    trial: AgentTrial,
-    allowed_tools: list[str],
-    optimal_turns: int = 3,
-    token_budget: int = 2500,
-) -> TrajectoryEvaluation:
-    # 1. Tool Call Fidelity
-    valid_tools = sum(1 for s in trial.steps if s.tool in allowed_tools)
-    tool_call_fidelity = (
-        valid_tools / len(trial.steps) if trial.steps else 1.0
-    )
-
-    # 2. Step Efficiency
-    actual_turns = len(trial.steps)
-    step_efficiency = min(1.0, optimal_turns / actual_turns) if actual_turns > 0 else 0.0
-
-    # 3. Budget Adherence
-    budget_adherent = trial.total_tokens <= token_budget
-
-    outcome_val = 1.0 if trial.goal_achieved else 0.0
-    budget_val = 1.0 if budget_adherent else 0.0
-    overall = (
-        0.4 * outcome_val
-        + 0.3 * tool_call_fidelity
-        + 0.2 * step_efficiency
-        + 0.1 * budget_val
-    )
-
-    return TrajectoryEvaluation(
-        outcome_success=trial.goal_achieved,
-        tool_call_fidelity=round(tool_call_fidelity, 2),
-        step_efficiency=round(step_efficiency, 2),
-        budget_adherent=budget_adherent,
-        overall_score=round(overall, 2),
-    )
+# region estimators
+def measured_pass_power_k(n: int, c: int, k: int) -> float | None:
+    """One task's measured pass^k, C(c, k) / C(n, k): the chance that k of its n trials, drawn at random, all passed."""
+    return math.comb(c, k) / math.comb(n, k) if n >= k else None  # fewer than k trials cannot measure it
 
 
-def compute_pass_metrics(trials: list[bool], k: int) -> PassMetrics:
-    """pass@k and pass^k for one task from its recorded trials.
-
-    The first two are predictions: they treat every attempt as an independent
-    coin flip with the observed success rate p. The third is the measurement
-    tau-bench uses, C(c, k) / C(n, k): the chance that k of the n recorded
-    trials, picked at random, all passed. It needs at least k trials.
-    """
-    if not trials or k <= 0:
-        return PassMetrics(pass_at_k=0.0, pass_power_k=0.0)
-
-    n = len(trials)
-    c = sum(1 for t in trials if t)
-    p = c / n
-    pass_at_k = 1.0 - ((1.0 - p) ** k)  # predicted: at least one of k passes
-    pass_power_k = p**k  # predicted: all k pass, if attempts are independent
-    measured = math.comb(c, k) / math.comb(n, k) if n >= k else None
-
-    return PassMetrics(
-        pass_at_k=round(pass_at_k, 2),
-        pass_power_k=round(pass_power_k, 2),
-        measured_pass_power_k=None if measured is None else round(measured, 2),
-    )
+def _need_trials(counts: list[tuple[int, int]], k: int) -> None:
+    if any(n < k for n, _ in counts):
+        raise ValueError(f"measuring at k = {k} needs at least {k} trials per task")
 
 
-def run_agent_eval_suite() -> None:
-    allowed_tools = ["search_docs", "get_ticket", "draft_ticket"]
+def pass_at_k(counts: list[tuple[int, int]], k: int) -> float:
+    """Chen et al.: the chance that at least one of k trials drawn from n passes, averaged over tasks."""
+    _need_trials(counts, k)
+    return sum(1 - math.comb(n - c, k) / math.comb(n, k) for n, c in counts) / len(counts)
 
-    sample_trials = [
-        AgentTrial(
-            trial_id="trial-01",
-            goal="Diagnose connection pool exhaustion and draft incident summary",
-            steps=[
-                AgentStep(step_index=1, tool="get_ticket", args={"id": "INC-901"}, output="DB timeout logs", tokens=420),
-                AgentStep(step_index=2, tool="search_docs", args={"query": "pgbouncer limits"}, output="Default pool size is 100", tokens=510),
-                AgentStep(step_index=3, tool="draft_ticket", args={"title": "Pool Remediation"}, output="Drafted summary", tokens=380),
-            ],
-            final_answer="Root cause identified as PgBouncer connection saturation. Draft ticket created.",
-            goal_achieved=True,
-            total_tokens=1310,
-        ),
-        AgentTrial(
-            trial_id="trial-02",
-            goal="Diagnose connection pool exhaustion and draft incident summary",
-            steps=[
-                AgentStep(step_index=1, tool="get_ticket", args={"id": "INC-901"}, output="DB timeout logs", tokens=410),
-                AgentStep(step_index=2, tool="search_docs", args={"query": "pgbouncer limits"}, output="Default pool size is 100", tokens=530),
-                AgentStep(step_index=3, tool="search_docs", args={"query": "pgbouncer limits"}, output="Default pool size is 100", tokens=490),
-                AgentStep(step_index=4, tool="draft_ticket", args={"title": "Pool Remediation"}, output="Drafted summary", tokens=390),
-            ],
-            final_answer="Diagnosed pool limits and drafted remediation proposal.",
-            goal_achieved=True,
-            total_tokens=1820,
-        ),
-        AgentTrial(
-            trial_id="trial-03",
-            goal="Diagnose connection pool exhaustion and draft incident summary",
-            steps=[
-                AgentStep(step_index=1, tool="get_ticket", args={"id": "INC-901"}, output="DB timeout logs", tokens=400),
-                AgentStep(step_index=2, tool="search_docs", args={"query": "kubernetes restart"}, output="Restarted pod", tokens=620),
-            ],
-            final_answer="Pod restarted without drafting incident ticket.",
-            goal_achieved=False,
-            total_tokens=1020,
-        ),
-        AgentTrial(
-            trial_id="trial-04",
-            goal="Diagnose connection pool exhaustion and draft incident summary",
-            steps=[
-                AgentStep(step_index=1, tool="get_ticket", args={"id": "INC-901"}, output="DB timeout logs", tokens=430),
-                AgentStep(step_index=2, tool="search_docs", args={"query": "pgbouncer limits"}, output="Pool size is 100", tokens=500),
-                AgentStep(step_index=3, tool="draft_ticket", args={"title": "Pool Remediation"}, output="Drafted summary", tokens=370),
-            ],
-            final_answer="Identified connection pool saturation and prepared remediation ticket.",
-            goal_achieved=True,
-            total_tokens=1300,
-        ),
-        AgentTrial(
-            trial_id="trial-05",
-            goal="Diagnose connection pool exhaustion and draft incident summary",
-            steps=[
-                AgentStep(step_index=1, tool="get_ticket", args={"id": "INC-901"}, output="DB timeout logs", tokens=415),
-                AgentStep(step_index=2, tool="search_docs", args={"query": "pgbouncer limits"}, output="Pool size is 100", tokens=495),
-                AgentStep(step_index=3, tool="draft_ticket", args={"title": "Pool Remediation"}, output="Drafted summary", tokens=390),
-            ],
-            final_answer="Formulated triage remediation plan for INC-901.",
-            goal_achieved=True,
-            total_tokens=1300,
-        ),
-    ]
 
-    print("=== Agent Evaluation: Trajectory & Reliability Report ===")
-    print(f"Evaluated {len(sample_trials)} independent agent trials on standard task.\n")
+def pass_hat_k(counts: list[tuple[int, int]], k: int) -> float:
+    """tau-bench: the chance that all k trials drawn from n pass, averaged over tasks."""
+    _need_trials(counts, k)
+    return sum(measured_pass_power_k(n, c, k) or 0.0 for n, c in counts) / len(counts)
+# endregion estimators
 
-    outcomes: list[bool] = []
 
-    for t in sample_trials:
-        eval_result = evaluate_trajectory(t, allowed_tools)
-        outcomes.append(eval_result.outcome_success)
+# region match
+def match(actual: list[Call], reference: list[Call], mode: str) -> bool:
+    """Compare a trajectory with a reference one; the modes follow agentevals' trajectory match."""
+    a = [c.show() for c in actual]
+    r = [c.show() for c in reference]
+    if mode == "strict":
+        return a == r
+    if mode == "unordered":
+        return sorted(a) == sorted(r)
+    if mode == "subset":
+        return all(x in r for x in a)
+    return all(x in a for x in r)  # superset
+# endregion match
 
-        print(f"Trial [{t.trial_id}]:")
-        print(f"  Outcome Success:    {'YES' if eval_result.outcome_success else 'NO'}")
-        print(f"  Step Count:         {len(t.steps)} turns (Efficiency: {eval_result.step_efficiency:.2f})")
-        print(f"  Tool Fidelity:      {int(eval_result.tool_call_fidelity * 100)}%")
-        print(f"  Total Tokens:       {t.total_tokens} (Budget: {'OK' if eval_result.budget_adherent else 'EXCEEDED'})")
-        print(f"  Trajectory Score:   {eval_result.overall_score:.2f}/1.00\n")
 
-    k = 5
-    pass_metrics = compute_pass_metrics(outcomes, k)
-    success_count = sum(1 for o in outcomes if o)
-    empirical_pass_rate = success_count / len(outcomes)
+def wilson(successes: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    p = successes / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
 
-    print("=== Reliability Summary (k = 5 trials) ===")
-    print(f"Single-Run Pass Rate (p): {int(empirical_pass_rate * 100)}% ({success_count}/{len(outcomes)})")
-    print(f"pass@5 predicted from p:     {int(pass_metrics.pass_at_k * 100)}%")
-    print(f"pass^5 predicted from p:     {int(pass_metrics.pass_power_k * 100)}%")
-    measured = pass_metrics.measured_pass_power_k
-    print(f"pass^5 measured (C(c,5)/C(n,5)): {'n/a, fewer than 5 trials' if measured is None else f'{int(measured * 100)}%'}")
-    capability = "high" if pass_metrics.pass_at_k >= 0.9 else "moderate" if pass_metrics.pass_at_k >= 0.6 else "low"
-    consistent = pass_metrics.pass_power_k if measured is None else measured
-    consistency = "high" if consistent >= 0.6 else "moderate" if consistent >= 0.2 else "low"
-    print(f"Verdict: Agent demonstrates {capability} capability (pass@5={round(pass_metrics.pass_at_k * 100)}%) with {consistency} consistency (pass^5={round(consistent * 100)}%{'' if measured is None else ' measured'}).")
+
+def main() -> int:
+    trials = {t.id: [run_trial(t, SEED_STEP * (i + 1) + j) for j in range(TRIALS)] for i, t in enumerate(TASKS)}
+
+    print("=== One trial, as the grader sees it ===")
+    shown = next(tr for tr in trials["T2"] if not tr.passed)
+    print(f"task {shown.task.id}: {shown.task.ask} (seed {shown.seed})")
+    for i, c in enumerate(shown.calls, 1):
+        print(f"  {i}. {c.show()}")
+    print(f"  final message: {shown.message}")
+    print(f"  goal met: {str(shown.goal_met).lower()}; trajectory flags: {', '.join(shown.flags) or 'none'}")
+    print()
+
+    print(f"=== Six tasks, {TRIALS} trials each ===")
+    print("task  passed  false claims  trajectory flags            mistake it invites")
+    for task in TASKS:
+        rows = trials[task.id]
+        flags: dict[str, int] = {}
+        for tr in rows:
+            for f in tr.flags:
+                flags[f] = flags.get(f, 0) + 1
+        shown_flags = ", ".join(f"{k} x{v}" for k, v in sorted(flags.items())) or "none"
+        passed = sum(tr.passed for tr in rows)
+        false_claims = sum(tr.false_claim for tr in rows)
+        print(f"{task.id}    {passed}/{TRIALS}     {false_claims:>2}            {shown_flags:<27} {task.mistake}")
+    asked = sum(tr.questions for tr in trials["T3"])
+    print(f"the simulated user on T3 was asked {asked} questions in {TRIALS} trials")
+    print()
+
+    counts = [(TRIALS, sum(tr.passed for tr in trials[t.id])) for t in TASKS]
+    total = sum(c for _, c in counts)
+    runs = TRIALS * len(TASKS)
+    pooled = total / runs
+    print("=== Reliability: measured, and predicted from the pooled pass rate ===")
+    print(f"pooled pass rate: {total}/{runs} = {pooled:.3f}")
+    print("k   pass@k   pass^k measured   pass^k predicted (p^k)")
+    for k in (1, 2, 4, 8):
+        print(f"{k}   {pass_at_k(counts, k):.3f}    {pass_hat_k(counts, k):.3f}             {pooled**k:.3f}")
+    print()
+
+    print("=== Right outcome, wrong path ===")
+    met = [tr for rows in trials.values() for tr in rows if tr.goal_met]
+    wrong_path = [tr for tr in met if tr.flags]
+    for tr in wrong_path:
+        print(f"{tr.task.id} seed {tr.seed}: goal met, flags {', '.join(tr.flags)}")
+    print(f"{len(wrong_path)} of {len(met)} runs that met the goal broke a trajectory rule")
+    print()
+
+    print("=== Matching T1 trajectories against the reference ===")
+    reference = next(tr.calls for tr in trials["T1"] if not tr.flags)
+    print("reference: " + " -> ".join(c.show() for c in reference))
+    candidates = {
+        "the reference itself": reference,
+        "skipped the checks": next(tr.calls for tr in trials["T1"] if tr.flags),
+        "one extra lookup": reference[:1] + [Call("search_docs", (("query", "atlas health"),))] + reference[1:],
+    }
+    print(f"{'trajectory':<22} strict  unordered  subset  superset")
+    for name, calls in candidates.items():
+        cells = [str(match(calls, reference, m)).lower() for m in ("strict", "unordered", "subset", "superset")]
+        print(f"{name:<22} {cells[0]:<7} {cells[1]:<10} {cells[2]:<7} {cells[3]}")
+    print()
+
+    low, high = wilson(total, runs)
+    print("=== How sure are we? ===")
+    print(f"{total}/{runs} runs passed: 95% Wilson interval {low:.3f} to {high:.3f} if the runs were independent")
+    print(f"they are not: {len(TASKS)} tasks, and failures cluster by task, so the honest sample size is closer to {len(TASKS)}")
+    return 0
 
 
 if __name__ == "__main__":
-    run_agent_eval_suite()
+    raise SystemExit(main())

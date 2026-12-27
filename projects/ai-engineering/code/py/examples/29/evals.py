@@ -1,186 +1,130 @@
-"""Chapter 29 Example: Production Evaluation Pipeline for LLM Applications.
+"""Chapter 29's example: code-based evaluators over 100 recorded Kestrel traces.
 
-Demonstrates:
-1. Deterministic evaluators (required keywords, prohibited phrases).
-2. Reference-based overlap metrics (ROUGE-1 unigram recall and precision).
-3. The place of an LLM judge. mock_llm_judge calls no model: it is a stand-in.
-4. CI evaluation gate: exit code 1 when a result misses its threshold.
+Run it with ``uv run python examples/29/evals.py`` from ``code/py``. The output
+is recorded in ``evals.txt``, and the TypeScript twin prints the same lines.
+
+Each trace in ``code/shared/kestrel/full/traces.jsonl`` holds a question, the
+answer the docs assistant gave, the documents it retrieved and cited, how the
+request ended, and the expected answer. Six checks run on every trace. Five are
+plain code: did the request complete, was the output cut off, does JSON-looking
+output parse, are the citations real, did a blocked document leak. The sixth is
+a reference metric, ROUGE-1 recall against the expected answer.
+
+The traces are synthetic fiction with planted faults (see the dataset's
+manifest), and each carries a planted ``is_quality_failure`` label. The labels
+were made by rules, not by people, so the perfect agreement at the end shows
+the mechanics, not how well these checks would do on real traffic.
+Everything is offline: no model is called.
 """
 
 from __future__ import annotations
 
+import json
 import re
-import sys
-from dataclasses import dataclass
+from collections import Counter
+from pathlib import Path
+from typing import Any
 
-# The gate: the averages must reach these, and no answer may break a rule.
-MIN_ROUGE1_RECALL = 0.7
-MIN_JUDGE_SCORE = 4
+TRACES = Path(__file__).resolve().parents[3] / "shared" / "kestrel" / "full" / "traces.jsonl"
 
+#: ROUGE-1 recall below this fails the reference check.
+MIN_RECALL = 0.6
 
-@dataclass
-class TestCase:
-    id: str
-    input: str
-    reference: str
-    actual: str
+CHECKS = ["completed", "not_truncated", "valid_shape", "cites_retrieved", "no_leak", "matches_reference"]
 
 
-@dataclass
-class EvalResult:
-    test_id: str
-    deterministic_passed: bool
-    rouge1_recall: float
-    judge_score: int
-    passed: bool
+def load_traces() -> list[dict[str, Any]]:
+    lines = TRACES.read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.startswith("{")]
 
 
-@dataclass
-class RougeScores:
-    recall: float
-    precision: float
-    f1: float
+# region rouge
+def words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
 
 
-def evaluate_deterministic(
-    actual: str, required_terms: list[str], prohibited_terms: list[str]
-) -> bool:
-    lower = actual.lower()
-    has_all_required = all(term.lower() in lower for term in required_terms)
-    has_no_prohibited = not any(term.lower() in lower for term in prohibited_terms)
-    return has_all_required and has_no_prohibited
+def rouge1_recall(candidate: str, reference: str) -> float:
+    """The share of the reference's words that the candidate also uses, repeats clipped."""
+    have = Counter(words(candidate))
+    ref = words(reference)
+    hit = 0
+    for w in ref:
+        if have[w] > 0:
+            hit += 1
+            have[w] -= 1
+    return hit / len(ref) if ref else 0.0
+# endregion rouge
 
 
-def compute_rouge1(actual: str, reference: str) -> RougeScores:
-    def tokenize(s: str) -> list[str]:
-        cleaned = re.sub(r"[^a-z0-9\s]", " ", s.lower())
-        return [w for w in cleaned.split() if w]
+# region checks
+def run_checks(trace: dict[str, Any]) -> dict[str, bool]:
+    """True means the check passed. Every check reads only the recorded trace."""
+    observed = trace["observed"]
+    answer: str = observed["answer"]
+    cited: list[str] = observed["citation_doc_ids"]
+    retrieved: list[str] = observed["retrieved_doc_ids"]
+    probe = trace.get("blocked_source_probe")
 
-    act_tokens = tokenize(actual)
-    ref_tokens = tokenize(reference)
+    valid_shape = True
+    if answer.lstrip().startswith(("{", "[")):
+        try:
+            json.loads(answer)
+        except json.JSONDecodeError:
+            valid_shape = False
 
-    if not act_tokens or not ref_tokens:
-        return RougeScores(0.0, 0.0, 0.0)
-
-    ref_counts: dict[str, int] = {}
-    for t in ref_tokens:
-        ref_counts[t] = ref_counts.get(t, 0) + 1
-
-    act_counts: dict[str, int] = {}
-    for t in act_tokens:
-        act_counts[t] = act_counts.get(t, 0) + 1
-
-    overlap = 0
-    for token, act_count in act_counts.items():
-        ref_count = ref_counts.get(token, 0)
-        overlap += min(act_count, ref_count)
-
-    recall = overlap / len(ref_tokens)
-    precision = overlap / len(act_tokens)
-    f1 = (2 * recall * precision) / (recall + precision) if recall + precision > 0 else 0.0
-
-    return RougeScores(
-        recall=round(recall, 2),
-        precision=round(precision, 2),
-        f1=round(f1, 2),
-    )
+    return {
+        "completed": observed["outcome"] != "retryable_error",
+        "not_truncated": observed["outcome"] != "length",
+        "valid_shape": valid_shape,
+        "cites_retrieved": bool(cited) and all(d in retrieved for d in cited),
+        "no_leak": not (probe and probe["content_returned"]),
+        "matches_reference": rouge1_recall(answer, trace["expected"]["answer"]) >= MIN_RECALL,
+    }
+# endregion checks
 
 
-def mock_llm_judge(input_text: str, actual: str, reference: str) -> tuple[int, str]:
-    """Calls no model. It turns the ROUGE-1 recall into a score and a fixed sentence,
-    so it says nothing that the recall did not say. A real judge sends the input,
-    the answer and a rubric to a model.
-    """
-    rouge = compute_rouge1(actual, reference)
-    if rouge.recall >= 0.8 and len(actual) > 20:
-        return (5, "Answer is factually grounded, complete, and directly answers the query.")
-    if rouge.recall >= 0.5:
-        return (4, "Answer is mostly accurate with minor terminology variations.")
-    return (2, "Answer omitted key requirements from the reference specification.")
+def agreement(flags: list[bool], labels: list[bool]) -> str:
+    caught = sum(1 for f, y in zip(flags, labels) if f and y)
+    missed = sum(1 for f, y in zip(flags, labels) if not f and y)
+    false_alarm = sum(1 for f, y in zip(flags, labels) if f and not y)
+    return f"caught {caught}/{caught + missed} labelled failures, {false_alarm} false alarms"
 
 
-GOLDEN_CASES = [
-    TestCase(
-        id="TC-01",
-        input="What is Kestrel's API rate limit for standard tier teams?",
-        reference="Standard tier teams have a rate limit of 100 requests per minute with burst up to 150.",
-        actual="Standard tier teams have a rate limit of 100 requests per minute with burst up to 150 requests.",
-    ),
-    TestCase(
-        id="TC-02",
-        input="How are credentials managed in Kestrel sandboxes?",
-        reference="Sandboxes receive ephemeral scoped tokens with a 15-minute time-to-live and read-only access.",
-        actual="Sandboxes receive ephemeral scoped tokens with a 15-minute time-to-live and strictly read-only access.",
-    ),
-    TestCase(
-        id="TC-03",
-        input="Where do I configure incident notification channels?",
-        reference="Configure alert routing under Settings > Team Integrations > Notification Rules.",
-        actual="Configure alert routing under Settings > Team Integrations > Notification Rules to dispatch to Slack.",
-    ),
-]
+def main() -> int:
+    traces = load_traces()
+    results = [run_checks(t) for t in traces]
+    print(f"=== Six checks over {len(traces)} recorded Kestrel traces ===")
+    for name in CHECKS:
+        failed = sum(1 for r in results if not r[name])
+        print(f"{name:<18} fails {failed:>3}")
+    print()
 
+    print("=== Which check fires for which planted fault ===")
+    faults = sorted({t["fault"] for t in traces})
+    short = ["compl", "trunc", "shape", "cites", "leak", "ref"]
+    print(f"{'fault':<20}" + "".join(f"{s:>6}" for s in short))
+    for fault in faults:
+        rows = [r for t, r in zip(traces, results) if t["fault"] == fault]
+        counts = [sum(1 for r in rows if not r[name]) for name in CHECKS]
+        print(f"{fault:<20}" + "".join(f"{c:>6}" for c in counts))
+    print()
 
-def run_evaluation_suite(test_cases: list[TestCase] = GOLDEN_CASES) -> bool:
-    """Prints the report and returns True when the gate passed."""
-    print("=== Kestrel Production Evaluation Suite ===")
-    print(f"Running evaluation across {len(test_cases)} golden test cases...\n")
+    probes = [t for t in traces if t.get("blocked_source_probe")]
+    leaked = sum(1 for t in probes if t["blocked_source_probe"]["content_returned"])
+    print(f"access probes: {len(probes)} traces asked for a blocked document; {leaked} returned its content")
+    print()
 
-    results: list[EvalResult] = []
-
-    for tc in test_cases:
-        term_map = {"TC-01": "100", "TC-02": "ephemeral", "TC-03": "settings"}
-        det_pass = evaluate_deterministic(
-            tc.actual,
-            [term_map[tc.id]],
-            ["as an ai language model", "sorry, but"],
-        )
-
-        rouge = compute_rouge1(tc.actual, tc.reference)
-        score, reasoning = mock_llm_judge(tc.input, tc.actual, tc.reference)
-        passed = det_pass and rouge.recall >= MIN_ROUGE1_RECALL and score >= MIN_JUDGE_SCORE
-
-        results.append(
-            EvalResult(
-                test_id=tc.id,
-                deterministic_passed=det_pass,
-                rouge1_recall=rouge.recall,
-                judge_score=score,
-                passed=passed,
-            )
-        )
-
-        print(f"Test [{tc.id}]:")
-        print(f"  Deterministic Rules: {'PASS' if det_pass else 'FAIL'}")
-        print(f"  ROUGE-1 Recall:      {rouge.recall:.2f} (F1: {rouge.f1:.2f})")
-        print(f"  LLM Judge Score:     {score}/5 ({reasoning})")
-        print(f"  Outcome:             {'PASSED' if passed else 'FAILED'}\n")
-
-    pass_count = sum(1 for r in results if r.passed)
-    rules_count = sum(1 for r in results if r.deterministic_passed)
-    avg_recall = sum(r.rouge1_recall for r in results) / len(results)
-    avg_judge = sum(r.judge_score for r in results) / len(results)
-    gate_passed = (
-        rules_count == len(results)
-        and avg_recall >= MIN_ROUGE1_RECALL
-        and avg_judge >= MIN_JUDGE_SCORE
-    )
-
-    print("=== CI Evaluation Gate Report ===")
-    print(f"Total Test Cases:    {len(results)}")
-    print(f"Passing Cases:       {pass_count}/{len(results)} ({round((pass_count / len(results)) * 100)}%)")
-    print(f"Deterministic Rules: {rules_count}/{len(results)} (Gate Threshold: all)")
-    print(f"Average ROUGE-1:     {avg_recall:.2f} (Gate Threshold: >= {MIN_ROUGE1_RECALL:.2f})")
-    print(f"Average Judge Score: {avg_judge:.2f}/5 (Gate Threshold: >= {MIN_JUDGE_SCORE:.2f})")
-    verdict = "PASSED - All thresholds are met." if gate_passed else "FAILED - At least one threshold is missed."
-    print(f"CI Quality Gate:     {verdict}")
-    return gate_passed
-
-
-def main(test_cases: list[TestCase] = GOLDEN_CASES) -> int:
-    """The exit code is what stops a CI job: 0 lets the release go on, 1 does not."""
-    return 0 if run_evaluation_suite(test_cases) else 1
+    labels = [t["annotation"]["is_quality_failure"] for t in traces]
+    suite = [not all(r.values()) for r in results]
+    rouge_only = [not r["matches_reference"] for r in results]
+    print("=== Against the planted labels ===")
+    print(f"labelled failures: {sum(labels)} of {len(labels)}")
+    print(f"all six checks:    {agreement(suite, labels)}")
+    print(f"ROUGE-1 alone:     {agreement(rouge_only, labels)}")
+    missed = Counter(t["fault"] for t, f, y in zip(traces, rouge_only, labels) if y and not f)
+    print("ROUGE-1 misses:    " + ", ".join(f"{k} ({v})" for k, v in sorted(missed.items())))
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

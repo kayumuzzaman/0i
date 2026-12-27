@@ -1,43 +1,60 @@
 /**
- * Exercise 30.1 Solution: pass@k vs pass^k Statistical Reliability Calculator.
+ * Exercise 30.1 Solution: measure pass@k and pass^k from repeated trials.
+ *
+ * Each task was run n times. For a task with c successes out of n trials:
+ * - pass@k is the chance that at least one of k trials drawn from the n passes:
+ *   1 - C(n - c, k) / C(n, k) (Chen et al., 2021);
+ * - pass^k is the chance that all k drawn trials pass: C(c, k) / C(n, k)
+ *   (Yao et al., 2024, tau-bench).
+ * Both are averaged over tasks. The prediction from a pooled pass rate, p^k,
+ * is kept for comparison: it ignores that failures cluster on some tasks.
  */
 
-export interface ReliabilityResult {
-  p: number;
+export interface Reliability {
   k: number;
+  pooledP: number;
   passAtK: number;
-  passPowerK: number;
-  isDeceptivelyReliable: boolean;
+  passHatK: number;
+  predictedPassHatK: number;
 }
 
-export function calculatePassReliability(
-  outcomes: boolean[],
+export function comb(n: number, k: number): number {
+  if (k < 0 || k > n) return 0;
+  let r = 1;
+  for (let i = 1; i <= k; i++) r = (r * (n - k + i)) / i;
+  return Math.round(r);
+}
+
+/** trials[t] holds the outcomes of every recorded trial of task t. */
+export function measureReliability(
+  trials: boolean[][],
   k: number,
-): ReliabilityResult {
-  if (outcomes.length === 0 || k <= 0) {
-    return {
-      p: 0.0,
-      k,
-      passAtK: 0.0,
-      passPowerK: 0.0,
-      isDeceptivelyReliable: false,
-    };
+): Reliability {
+  if (trials.length === 0) throw new RangeError("no tasks");
+  if (!Number.isInteger(k) || k < 1)
+    throw new RangeError("k must be a positive integer");
+  let atK = 0;
+  let hatK = 0;
+  let passed = 0;
+  let runs = 0;
+  for (const task of trials) {
+    const n = task.length;
+    if (n < k)
+      throw new RangeError(
+        `a task has ${n} trials; pass^${k} needs at least ${k}`,
+      );
+    const c = task.filter(Boolean).length;
+    atK += 1 - comb(n - c, k) / comb(n, k);
+    hatK += comb(c, k) / comb(n, k);
+    passed += c;
+    runs += n;
   }
-
-  const successCount = outcomes.filter(Boolean).length;
-  const p = successCount / outcomes.length;
-
-  const passAtK = 1.0 - (1.0 - p) ** k;
-  const passPowerK = p ** k; // predicted from p: assumes independent attempts
-
-  // Deceptively reliable: Best of k looks great (>= 90%), but autonomous consistency is poor (< 50%)
-  const isDeceptivelyReliable = passAtK >= 0.9 && passPowerK < 0.5;
-
+  const pooledP = passed / runs;
   return {
-    p: Math.round(p * 100) / 100,
     k,
-    passAtK: Math.round(passAtK * 100) / 100,
-    passPowerK: Math.round(passPowerK * 100) / 100,
-    isDeceptivelyReliable,
+    pooledP,
+    passAtK: atK / trials.length,
+    passHatK: hatK / trials.length,
+    predictedPassHatK: pooledP ** k,
   };
 }
