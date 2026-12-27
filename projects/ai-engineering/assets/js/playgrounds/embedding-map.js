@@ -11,13 +11,15 @@
 // The ranking is computed from the full 384-dimensional vectors, so the list
 // under the map is the real ranking and not a ranking of the picture.
 //
-// A question that is not one of the Kestrel questions gets the same treatment
-// the shared retrieval layer gives it: `embed` falls back to the nearest
-// stored vector. The map reproduces that rule exactly, against the shared
-// corpus's own hashed vectors, and then ranks the documents against the
-// 384-dimensional vector of the entry it fell back to. The status line says
-// when that happened, so the reader is never shown a ranking without being
-// told how it was produced.
+// A question that is not one of the Kestrel questions has no MiniLM vector,
+// because the browser runs no model. It gets the same treatment the shared
+// retrieval layer gives it: `embed` hashes the text with the function that
+// made every stored vector (a 64-dimensional FNV-1a bag of words). The map
+// computes that same hashed vector here and ranks the documents against the
+// shared corpus's own hashed document vectors, which is the ranking
+// `retrieve(embed(text))` gives in both language tracks. The status line says
+// which space a ranking came from, so the reader is never shown a ranking
+// without being told how it was produced.
 //
 // No network, no key, no model. The data comes from
 // assets/data/chapter12-embedding-map.js,
@@ -53,8 +55,19 @@
   /** The full 384-dimensional vector of every question, keyed by id. */
   var questionVectors = vectors.queries || {};
 
-  /** The shared corpus's own hashed vectors, for the fallback rule. */
+  /** The shared corpus's own hashed vectors, for a text with no MiniLM vector. */
   var corpusEntries = (corpus && corpus.entries) || [];
+
+  /** The hashed documents the shared layer would score: quarantined ones are skipped. */
+  var hashedDocuments = corpusEntries.filter(function (entry) {
+    return entry.kind === "document" && entry.retrievable !== false;
+  });
+
+  /** Every document's title, keyed by id. */
+  var titles = {};
+  documents.forEach(function (doc) {
+    titles[doc.id] = doc.title;
+  });
 
   /** The cosine similarity of two unit vectors. */
   function cosine(a, b) {
@@ -116,41 +129,38 @@
   }
 
   /**
-   * The query's vector.
+   * The query's vector, and the space it lives in.
    *
    * A question that is one of the Kestrel questions has its own 384-dimensional
-   * vector, so the ranking below it is the real retrieval ranking.
+   * MiniLM vector, so the ranking below it is the real model's ranking.
    *
    * A free-text question that is NOT one of the Kestrel questions gets the
-   * shared layer's documented treatment: `embed` falls back to the **nearest
-   * stored vector**. The map reproduces that rule here, against the shared
-   * corpus's own hashed vectors, so the browser and the two language tracks
-   * agree on which entry an unseen text falls back to. The returned vector is
-   * that entry's real 384-dimensional vector, so the ranking the reader sees is
-   * still a real one — of a neighbour's question rather than of their own
-   * sentence, which is what the status line says.
+   * shared layer's documented treatment: `embed` returns the text's own
+   * **hashed vector**. The map computes that vector here with the same
+   * digest, buckets and signs, so the browser and the two language tracks
+   * give the same vector and the same ranking. That ranking lives in the
+   * 64-dimensional hashed space, not the MiniLM one, and the status line
+   * says so: the two kinds of score are not comparable.
    */
   function vectorForQuestion(question) {
     var trimmed = question.trim();
     for (var i = 0; i < queries.length; i += 1) {
       if (queries[i].question === trimmed) {
-        return {
-          vector: questionVectors[queries[i].id] || null,
-          fallback: null,
-        };
+        return { vector: questionVectors[queries[i].id] || null, space: "minilm" };
       }
     }
-    return fallbackForText(trimmed);
+    if (hashedDocuments.length === 0) return { vector: null, space: "hashed" };
+    return { vector: hashVector(trimmed), space: "hashed" };
   }
 
   /* ---------------------------------------------------------------------
-   * The shared layer's fallback rule, reproduced in the browser.
+   * The shared layer's hashed vector, reproduced in the browser.
    *
-   * The shared layer finds the nearest stored vector by comparing the text's
-   * own **hashed** vector — a hashed bag of words, 64 dimensions — against
-   * every stored vector, and breaking ties by the entry's id in ascending
-   * order. The port below is the same algorithm, the same digest and the same
-   * tie-break, so the browser and `shared/retrieval` choose the same entry.
+   * Every vector in `code/shared/retrieval/corpus.json` is exactly this
+   * function of its own text, and `embed` applies it to any text the corpus
+   * does not hold. The port below is the same tokenizer, the same 64-bit
+   * FNV-1a digest, the same bucket and the same sign, so the browser and
+   * `shared/retrieval` produce the same vector for the same text.
    * ------------------------------------------------------------------- */
 
   var HASH_DIMENSIONS = 64;
@@ -193,39 +203,29 @@
     });
   }
 
-  /**
-   * The nearest stored vector to a text the corpus does not hold.
-   *
-   * The same rule the shared layer applies: the highest cosine against the
-   * text's own hashed vector, ties broken by the entry's id in ascending
-   * order. It returns the entry's 384-dimensional vector, because that is the
-   * space the map ranks in.
-   */
-  function fallbackForText(text) {
-    if (corpusEntries.length === 0) return { vector: null, fallback: null };
-    var own = hashVector(text);
-    var bestId = null;
-    var bestScore = -Infinity;
-    for (var i = 0; i < corpusEntries.length; i += 1) {
-      var entry = corpusEntries[i];
-      var score = cosine(own, entry.vector);
-      if (bestId === null || score > bestScore || (score === bestScore && entry.id < bestId)) {
-        bestId = entry.id;
-        bestScore = score;
-      }
+  /** Is every entry of a vector zero? A text with no letters or digits hashes to one. */
+  function isZero(vector) {
+    for (var i = 0; i < vector.length; i += 1) if (vector[i] !== 0) return false;
+    return true;
+  }
+
+  /** The documents ranked against a query vector, in the query's own space. */
+  function rankDocuments(vector, space) {
+    var scored;
+    if (space === "hashed") {
+      scored = hashedDocuments.map(function (entry) {
+        return { id: entry.id, title: titles[entry.id] || entry.id, score: cosine(vector, entry.vector) };
+      });
+    } else {
+      scored = documents.map(function (doc) {
+        return { id: doc.id, title: doc.title, score: cosine(vector, documentVectors[doc.id] || []) };
+      });
     }
-    var chosen = null;
-    for (var j = 0; j < corpusEntries.length; j += 1) {
-      if (corpusEntries[j].id === bestId) chosen = corpusEntries[j];
-    }
-    if (!chosen) return { vector: null, fallback: null };
-    var vector =
-      chosen.kind === "question" ? questionVectors[chosen.id] : documentVectors[chosen.id];
-    if (!vector) return { vector: null, fallback: null };
-    return {
-      vector: vector,
-      fallback: { id: chosen.id, kind: chosen.kind, score: bestScore },
-    };
+    return scored
+      .sort(function (a, b) {
+        return b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      })
+      .slice(0, 5);
   }
 
   function clearResults() {
@@ -320,22 +320,18 @@
       status.textContent =
         "That question is not one of the " +
         queries.length +
-        " Kestrel questions, so it has no vector here. Pick one from the list above to see a real ranking.";
+        " Kestrel questions, and the hashed corpus vectors did not load, so it has no vector here. Pick one from the list above to see a real ranking.";
+      return;
+    }
+    if (isZero(vector)) {
+      clearResults();
+      draw([]);
+      status.textContent =
+        "That text has no letters or digits, so its hashed vector is all zeros and it scores 0 against every document. Type a question to see a ranking.";
       return;
     }
 
-    var ranked = documents
-      .map(function (doc) {
-        return {
-          id: doc.id,
-          title: doc.title,
-          score: cosine(vector, documentVectors[doc.id] || []),
-        };
-      })
-      .sort(function (a, b) {
-        return b.score - a.score;
-      })
-      .slice(0, 5);
+    var ranked = rankDocuments(vector, found.space);
 
     draw(ranked);
     drawResults(ranked, question);
@@ -349,13 +345,11 @@
       ") at " +
       truncate2(top.score).toFixed(2) +
       ".";
-    if (found.fallback) {
+    if (found.space === "hashed") {
       nearest +=
         " That question is not one of the " +
         queries.length +
-        " Kestrel questions, so it has no vector of its own: it falls back to the nearest stored vector, " +
-        found.fallback.id +
-        ", the way the shared layer's `embed` does. The ranking above is that entry's ranking, not yours.";
+        " Kestrel questions, so it has no MiniLM vector: your browser hashed it with the shared layer's own function, the 64-dimensional bag of words `embed` uses for any text the corpus does not hold, and ranked the documents in that space. Those scores count shared words; they are not comparable with the MiniLM scores a Kestrel question shows.";
     }
     status.textContent = nearest + " The map holds " + documents.length + " documents, projected by PCA.";
   }

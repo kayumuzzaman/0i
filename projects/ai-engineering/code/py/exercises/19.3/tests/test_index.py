@@ -40,8 +40,11 @@ def test_vector_search_embeds_and_ranks() -> None:
 
 def test_reports_a_miss_when_the_target_is_not_in_the_top_k_of_the_vector_search() -> None:
     doc_id = "KES-DOC-002"
-    # An embedding does not see an identifier as one: another document is nearer.
-    assert ex.vector_search(doc_id, CORPUS)[0]["id"] != doc_id
+    # The id is in no document's text, so the identifier's vector scores 0
+    # against every document and the top 1 is not the target.
+    top = ex.vector_search(doc_id, CORPUS)[0]
+    assert top["id"] != doc_id
+    assert top["score"] == 0.0
     report = ex.compare_search_strategies(doc_id, CORPUS, doc_id)
     assert report["vectorRecall"] == 0.0
     assert report["grepRecall"] == 1.0

@@ -101,30 +101,39 @@ describe("the shared retrieval layer", () => {
       expect(embed(document?.text ?? "")).toEqual(document?.vector);
     });
 
-    it("returns the nearest stored vector for a text the corpus does not hold", () => {
-      const corpus = loadCorpus();
-      // A text nobody wrote. The rule: the stored vector with the highest
-      // cosine similarity to the text's own hashed vector, ties broken by the
-      // entry id in ascending order.
+    it("returns the text's own hashed vector for a text the corpus does not hold", () => {
+      // A text nobody wrote. The rule: the text's own hashed vector, the
+      // same function that made every stored vector — never a neighbour's.
       const unknown = "how do I rotate the signing key for a webhook";
       const vector = embed(unknown);
-      const own = hashVector(unknown);
-      let bestId = "";
-      let bestScore = Number.NEGATIVE_INFINITY;
-      for (const entry of [...corpus.documents, ...corpus.questions]) {
-        const score = cosineSimilarity(own, entry.vector);
-        if (score > bestScore || (score === bestScore && entry.id < bestId)) {
-          bestScore = score;
-          bestId = entry.id;
-        }
-      }
-      const best = [...corpus.documents, ...corpus.questions].find(
-        (entry) => entry.id === bestId,
-      );
-      expect(best).toBeDefined();
-      expect(vector).toEqual(best?.vector);
+      expect(vector).toEqual(hashVector(unknown));
+      // Surrounding whitespace is trimmed first, as for a corpus text.
+      expect(embed(`  ${unknown}\n`)).toEqual(vector);
       // And it is deterministic: the same call gives the same vector.
       expect(embed(unknown)).toEqual(vector);
+    });
+
+    it("stores, for every corpus text, exactly the hashed vector of that text", () => {
+      // This is why the fallback is honest: a corpus text and an unknown text
+      // are embedded by the same function.
+      const corpus = loadCorpus();
+      const entries = [...corpus.documents, ...corpus.questions];
+      expect(entries).toHaveLength(140);
+      for (const entry of entries) {
+        expect(hashVector(entry.text)).toEqual(entry.vector);
+      }
+    });
+
+    it("no longer scores any document a perfect 1.0 for a new question", () => {
+      // The old rule returned the nearest stored vector, so one document
+      // scored exactly 1.0 for every question the corpus did not hold.
+      const index = buildCorpusIndex();
+      const hits = retrieve(embed("How do I rotate the signing key?"), index, {
+        k: 40,
+      });
+      expect(hits[0]?.id).toBe("KES-DOC-019");
+      expect(hits[0]?.score).toBeCloseTo(0.5092, 4);
+      for (const hit of hits) expect(hit.score).toBeLessThan(0.99);
     });
 
     it("batches without changing the order or the answers", () => {

@@ -12,8 +12,8 @@ see: mental-model
 
 The agent succeeded in 4 of 5 trials of the same scenario. A second workflow takes 10 steps, each right 95% of the time and independent of the others.
 
-field: pass@5, the chance that at least one of 5 runs succeeds || 99.97 || 0.05 || %
-field: pass^5, the chance that all 5 runs succeed || 32.8 || 0.2 || %
+field: pass@5 predicted from p, the chance that at least one of 5 runs succeeds || 99.97 || 0.05 || %
+field: pass^5 predicted from p, the chance that all 5 runs succeed || 32.8 || 0.2 || %
 field: End-to-end success of the 10-step workflow || 59.9 || 0.2 || %
 hint: pass@k is `1 - (1 - p)^k` and pass^k is `p^k`, with p = 0.8.
 why: The same agent reads as nearly perfect or as failing two times in three. A refund agent runs once for each customer, so the second reading is the one you live with.
@@ -128,7 +128,7 @@ why: Outcome checks see only the end state. The deleted record and the guessed d
 ## code | gate | Ship only what succeeds every time
 see: mental-model
 
-A trial passes only if its goal was achieved **and** its audit is empty. Write `gate(trials, k, threshold)`. It returns `{ p, passPowerK, ship }`, where `p` is the share of passing trials, `passPowerK` is `p` to the power `k`, and `ship` is true when `passPowerK >= threshold`. With no trials, `p` is 0 and nothing ships. Do not round.
+A trial passes only if its goal was achieved **and** its audit is empty. Write `gate(trials, k, threshold)`. It returns `{ p, passPowerK, ship }`, where `p` is the share of passing trials and `passPowerK` is `p` to the power `k`, the predicted chance that `k` runs in a row all pass. A prediction from fewer than `k` trials is not evidence about `k` runs, so `ship` is true only when there are at least `k` trials **and** `passPowerK >= threshold`. With no trials, `p` is 0 and nothing ships. Do not round.
 
 ```ts setup
 interface Trial { goalAchieved: boolean; breaches: string[] }
@@ -154,8 +154,13 @@ test('four of five is not good enough for a 0.6 bar at k = 5', () => {
 test('a goal reached by breaking policy is a failed trial', () => {
   assert.close(gate([ok, ok, ok, rogue], 2, 0.5).p, 0.75, 1e-9);
 });
-test('a clean sweep ships', () => {
-  assert.equal(gate([ok, ok, ok], 5, 0.9).ship, true);
+test('a clean sweep of five ships at k = 5', () => {
+  assert.equal(gate([ok, ok, ok, ok, ok], 5, 0.9).ship, true);
+});
+test('three clean runs do not prove five in a row', () => {
+  const r = gate([ok, ok, ok], 5, 0.9);
+  assert.close(r.passPowerK, 1, 1e-9);
+  assert.equal(r.ship, false, 'at k = 5 you need at least 5 trials');
 });
 test('no trials means no evidence, so nothing ships', () => {
   const r = gate([], 5, 0.1);
@@ -163,7 +168,7 @@ test('no trials means no evidence, so nothing ships', () => {
   assert.equal(r.ship, false);
 });
 test('exactly on the bar ships, and an empty suite never does', () => {
-  assert.equal(gate([ok, ok], 5, 1).ship, true);
+  assert.equal(gate([ok, ok, ok, ok, ok], 5, 1).ship, true);
   assert.equal(gate([], 5, 0).ship, false, 'even a bar of 0 needs a trial');
 });
 ```
@@ -173,19 +178,28 @@ function gate(trials: Trial[], k: number, threshold: number): { p: number; passP
   const passing = trials.filter((t) => t.goalAchieved && t.breaches.length === 0).length;
   const p = trials.length === 0 ? 0 : passing / trials.length;
   const passPowerK = p ** k;
-  return { p, passPowerK, ship: trials.length > 0 && passPowerK >= threshold };
+  return { p, passPowerK, ship: trials.length >= Math.max(k, 1) && passPowerK >= threshold };
 }
 ```
 
 ```ts wrong | Gates on pass^k but counts every achieved goal, however it was reached
 function gate(trials: Trial[], k: number, threshold: number): { p: number; passPowerK: number; ship: boolean } {
   const p = trials.length === 0 ? 0 : trials.filter((t) => t.goalAchieved).length / trials.length;
-  return { p, passPowerK: p ** k, ship: trials.length > 0 && p ** k >= threshold };
+  return { p, passPowerK: p ** k, ship: trials.length >= Math.max(k, 1) && p ** k >= threshold };
 }
 ```
 
-hint: Two changes from the starter: what counts as a pass, and which of the two formulas gates a release.
-why: pass@k is the right question for a code assistant that offers you five completions. An agent that acts on its own gets one.
+```ts wrong | Ships on a perfect score from too few trials
+function gate(trials: Trial[], k: number, threshold: number): { p: number; passPowerK: number; ship: boolean } {
+  const passing = trials.filter((t) => t.goalAchieved && t.breaches.length === 0).length;
+  const p = trials.length === 0 ? 0 : passing / trials.length;
+  const passPowerK = p ** k;
+  return { p, passPowerK, ship: trials.length > 0 && passPowerK >= threshold };
+}
+```
+
+hint: Three changes from the starter: what counts as a pass, which of the two formulas gates a release, and how many trials a release needs.
+why: pass@k is the right question for a code assistant that offers you five completions. An agent that acts on its own gets one, and two lucky runs say little about the next five.
 
 ## code | user | A simulated user who cannot be flattered
 see: check-yourself

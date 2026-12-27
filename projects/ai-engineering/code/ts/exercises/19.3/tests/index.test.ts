@@ -38,8 +38,11 @@ describe("Exercise 19.3: index-free vs vector search", () => {
 
   it("reports a miss when the target is not in the top k of the vector search", () => {
     const id = "KES-DOC-002";
-    // An embedding does not see an identifier as one: another document is nearer.
-    expect(ex.vectorSearch(id, corpus)[0].id).not.toBe(id);
+    // The id is in no document's text, so the identifier's vector scores 0
+    // against every document and the top 1 is not the target.
+    const top = ex.vectorSearch(id, corpus)[0];
+    expect(top.id).not.toBe(id);
+    expect(top.score).toBe(0);
     const report = ex.compareSearchStrategies(id, corpus, id);
     expect(report.vectorRecall).toBe(0);
     expect(report.grepRecall).toBe(1);

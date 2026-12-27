@@ -149,7 +149,7 @@ export function evaluateAgentReliability(
   const p = successCount / total;
 
   const passAtK = 1.0 - (1.0 - p) ** k;
-  const passPowerK = p ** k;
+  const passPowerK = p ** k; // predicted from p: assumes independent attempts
 
   return {
     totalTrials: total,

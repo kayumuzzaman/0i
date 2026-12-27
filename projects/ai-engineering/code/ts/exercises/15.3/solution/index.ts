@@ -60,10 +60,12 @@ function buildChunkIndex(
     });
     for (const piece of pieces) {
       const text = contextual ? `${summary}\n${piece.text}` : piece.text;
-      // Chunk text is not in the corpus, so `embed` would fall back to the
-      // nearest stored vector — often the whole document or a question from
-      // the held-out split. `hashVector` is the documented generator of the
-      // corpus vectors: it embeds this text, not a neighbour's.
+      // Chunk text is not in the corpus. `hashVector` is the documented
+      // generator of the corpus vectors, and it is exactly what `embed`
+      // returns for a text the corpus does not hold; calling it directly says
+      // that a chunk is hashed on its own words. (An earlier `embed` returned
+      // the nearest stored vector instead, often the whole document's or a
+      // held-out question's.)
       vectors.push(hashVector(text));
       ids.push(piece.id);
       docIdByChunk.set(piece.id, document.id);

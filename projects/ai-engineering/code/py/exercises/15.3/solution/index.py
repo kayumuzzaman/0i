@@ -71,10 +71,12 @@ def _build_chunk_index(
         )
         for piece in pieces:
             text = f"{summary}\n{piece['text']}" if contextual else piece["text"]
-            # Chunk text is not in the corpus, so `embed` falls back to the
-            # nearest stored vector -- often the whole document or a question
-            # from the held-out split. `hashVector` is the documented
-            # generator of the corpus vectors: it embeds this text itself.
+            # Chunk text is not in the corpus. `hashVector` is the documented
+            # generator of the corpus vectors, and it is exactly what `embed`
+            # returns for a text the corpus does not hold; calling it directly
+            # says that a chunk is hashed on its own words. (An earlier
+            # `embed` returned the nearest stored vector instead, often the
+            # whole document's or a held-out question's.)
             vectors.append(hashVector(text))
             ids.append(piece["id"])
             doc_id_by_chunk[piece["id"]] = document["id"]

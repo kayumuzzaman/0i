@@ -13,7 +13,7 @@ export type AnomalyReport = {
 };
 
 /** Every incident, scored against the centroid of all 24 incidents' vectors. */
-export function detectAnomalies(threshold = 0.5): AnomalyReport[] {
+export function detectAnomalies(threshold = 0.25): AnomalyReport[] {
   void threshold;
   // TODO: replace this with a real anomaly detector.
   return [];

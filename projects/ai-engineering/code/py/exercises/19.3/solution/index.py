@@ -72,11 +72,15 @@ def index_free_grep_search(
 def vector_search(
     query: str, documents: list[DocumentRecord], k: int = 1
 ) -> list[SearchMatch]:
+    # Only the document's text is embedded. Its id is metadata, which is what
+    # grep is for: a hashed bag of words of "KES-DOC-002" shares no word with
+    # any document's text, so it scores 0 against all of them and the top k is
+    # no answer at all.
     query_vector = embed(query)
     matches = [
         SearchMatch(
             id=doc["id"],
-            score=cosineSimilarity(query_vector, embed(f"{doc['id']} {doc['text']}")),
+            score=cosineSimilarity(query_vector, embed(doc["text"])),
         )
         for doc in documents
     ]

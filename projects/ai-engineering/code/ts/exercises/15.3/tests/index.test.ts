@@ -15,9 +15,11 @@ it("measures recall@k on the held-out split only", () => {
 it("reports the measured recall of chunks embedded by hashVector, not by a borrowed neighbour", () => {
   const corpus = loadCorpus();
   const report = compareContextualRetrieval(corpus);
-  // Pin the numbers the hashVector-based chunks actually produce. Using
-  // `embed` for chunk text silently borrowed a question's or the whole
-  // document's vector and printed 0.4167 / 0.5 instead — a different result.
+  // Pin the numbers the hashVector-based chunks actually produce. An earlier
+  // `embed`, which returned the nearest stored vector for unknown text,
+  // silently borrowed a question's or the whole document's vector for a chunk
+  // and printed 0.4167 / 0.5 instead. Today's `embed` hashes the chunk itself
+  // and gives these same numbers.
   expect(report.plainRecallAtK).toBeCloseTo(0.375, 12);
   expect(report.contextualRecallAtK).toBeCloseTo(0.5, 12);
 });

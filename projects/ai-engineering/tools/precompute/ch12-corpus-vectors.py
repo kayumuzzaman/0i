@@ -9,15 +9,18 @@ network and no model. It needs two things:
   so the ranking it shows is the real ranking from the pinned model. Those are
   written by `tools/precompute/embedding-vectors.py`.
 
-- the **shared layer's** 64-dimensional hashed vectors, so the map can apply
-  the same documented fallback the shared layer applies to a text the corpus
-  does not hold: *the nearest stored vector*.
+- the **shared layer's** 64-dimensional hashed vectors of the documents, so
+  the map can rank a text the corpus does not hold the way the shared layer
+  does: `embed` returns that text's own hashed vector (the function that made
+  every stored vector), and the documents are scored against it in the hashed
+  space. The browser computes the text's hashed vector itself; this file gives
+  it the documents' side, with the flag that keeps a quarantined document out
+  of the ranking, as `retrieve` does.
 
 This script writes the second one, reading it verbatim from the shared
 retrieval corpus, `code/shared/retrieval/corpus.json`. Nothing here is
 measured and nothing is downloaded: it copies the shared layer's own data so
-the browser and the two language tracks agree on which stored entry an unseen
-text falls back to.
+the browser and the two language tracks rank an unseen text the same way.
 
 Run it:
 
@@ -47,10 +50,11 @@ VAR = "CH12_CORPUS_VECTORS"
 DESCRIPTION = (
     "the shared retrieval corpus's hashed vectors, read verbatim from "
     "code/shared/retrieval/corpus.json. The Chapter 12 embedding map uses them "
-    "for one thing only: the shared layer's documented fallback for a text the "
-    "corpus does not hold, which is the nearest stored vector. The map's "
-    "ranking stays in the pinned model's 384-dimensional space; this file only "
-    "decides WHICH stored entry an unseen text falls back to"
+    "for one thing only: a text the corpus does not hold. The shared layer's "
+    "embed returns that text's own hashed vector, so the map hashes it in the "
+    "browser and ranks the retrievable documents against these vectors, in the "
+    "64-dimensional hashed space. A Kestrel question is still ranked in the "
+    "pinned model's 384-dimensional space"
 )
 
 
@@ -66,7 +70,12 @@ def main() -> int:
         "dimensions": corpus["dimensions"],
         "checked": CHECKED,
         "entries": [
-            {"id": entry["id"], "kind": entry["kind"], "vector": entry["vector"]}
+            {
+                "id": entry["id"],
+                "kind": entry["kind"],
+                "retrievable": entry.get("default_retrievable", True),
+                "vector": entry["vector"],
+            }
             for entry in entries
         ],
     }

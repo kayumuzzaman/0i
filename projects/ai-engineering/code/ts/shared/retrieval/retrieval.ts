@@ -432,23 +432,20 @@ export function cosineSimilarity(a: number[], b: number[]): number {
  *
  * The rule is:
  *
- * 1. If the text is in the corpus — matched exactly, after trimming trailing
- *    whitespace — the stored vector is returned unchanged.
- * 2. Otherwise the **nearest stored vector** is returned: the one with the
- *    highest cosine similarity to the text's own hashed vector, with ties
- *    broken by the entry's id in ascending order. So the answer is
- *    deterministic: the same unknown text gives the same vector on every run
- *    and in both languages.
+ * 1. If the text is in the corpus — matched exactly, after trimming
+ *    surrounding whitespace — the stored vector is returned unchanged.
+ * 2. Otherwise the text's own hashed vector ({@link hashVector}) is returned.
+ *    That is the function that produced every stored vector, so an unknown
+ *    text gets exactly the vector the corpus would hold for it, and a search
+ *    scores it honestly against every document.
  *
- * The second rule is what makes the labs usable without a model: a reader can
- * type a question that is not in the corpus and still get a vector to search
- * with. It is also an **approximation** — the returned vector belongs to a
- * *different* text, so it is a neighbour's vector, not the caller's. That is
- * stated here because a reader deserves to know it.
+ * Earlier versions returned the *nearest stored* vector for an unknown text.
+ * That made some other document score a perfect 1.0 for any new question, so
+ * search looked certain when it was guessing.
  *
  * **Edge cases.**
- * - An empty text returns the nearest stored vector, computed the same way.
- * - The corpus is never empty in this book, so there is always a nearest.
+ * - An empty text, or one with no letters or digits, has the zero vector, so
+ *   it scores 0 against everything.
  */
 export function embed(text: string): number[] {
   if (typeof text !== "string") throw new TypeError("text must be a string");
@@ -460,37 +457,7 @@ export function embed(text: string): number[] {
   for (const question of corpus.questions) {
     if (question.text === trimmed) return [...question.vector];
   }
-  return nearestStoredVector(trimmed, corpus);
-}
-
-/**
- * The nearest stored vector to a text, by cosine similarity.
- *
- * The tie-break is the entry id in ascending order, so two entries with the
- * same score always resolve the same way.
- */
-function nearestStoredVector(text: string, corpus: Corpus): number[] {
-  const own = hashVector(text);
-  let bestId: string | undefined;
-  let bestScore = Number.NEGATIVE_INFINITY;
-  let bestVector: number[] = [];
-  const consider = (id: string, vector: number[]): void => {
-    const score = cosineSimilarity(own, vector);
-    if (bestId === undefined || score > bestScore) {
-      bestId = id;
-      bestScore = score;
-      bestVector = vector;
-    } else if (score === bestScore && id < bestId) {
-      bestId = id;
-      bestScore = score;
-      bestVector = vector;
-    }
-  };
-  for (const document of corpus.documents)
-    consider(document.id, document.vector);
-  for (const question of corpus.questions)
-    consider(question.id, question.vector);
-  return [...bestVector];
+  return hashVector(trimmed);
 }
 
 /**

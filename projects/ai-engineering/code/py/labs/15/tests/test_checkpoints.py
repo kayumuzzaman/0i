@@ -300,22 +300,37 @@ def test_returns_nothing_across_the_tenant_boundary() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_does_not_claim_a_recovery_the_label_free_templates_did_not_make() -> None:
-    # This question is one the plain vector search misses. An earlier table of
-    # rewrites recovered it only by quoting the gold answer — label leakage,
-    # including on the held-out split. The question-only templates shipped
-    # here do not recover it, and the test says so rather than pretending.
+def test_the_hyde_rewrite_recovers_the_missed_question_and_fusion_at_five_drops_it() -> None:
+    # This question is one the plain vector search misses: its one relevant
+    # document, KES-DOC-014, is seventh. An earlier table of rewrites
+    # recovered it only by quoting the gold answer -- label leakage, including
+    # on the held-out split. The question-only templates shipped here are
+    # scored honestly (every text, rewrites included, is hashed with the same
+    # function as the corpus), and the test records what they really do.
     question = "How quickly must Platform group revocation affect source fetches?"
     index = buildCorpusIndex()
-    plain = [c["id"] for c in retrieve(embed(question), index, {"k": 5})]
-    assert "KES-DOC-014" not in plain
 
-    rewritten = rewriteQuery(question)
-    found = any(
-        "KES-DOC-014" in [c["id"] for c in retrieve(embed(query), index, {"k": 5})]
-        for query in rewritten
-    )
-    assert found is False
+    def top(query: str) -> list[str]:
+        return [c["id"] for c in retrieve(embed(query), index, {"k": 5})]
+
+    assert "KES-DOC-014" not in top(question)
+
+    original, paraphrase, hyde = rewriteQuery(question)
+    assert original == question
+    # The multi-query paraphrase only adds framing words, and does not help.
+    assert "KES-DOC-014" not in top(paraphrase)
+    # The HyDE passage is declarative, like the document, and finds it fifth.
+    assert top(hyde).index("KES-DOC-014") == 4
+
+    # Fuse the three top-5 lists with reciprocal rank fusion (k = 60) and cut
+    # at five, and the recovery is lost again: the documents that two or three
+    # queries found outrank the one only HyDE found.
+    fused: dict[str, float] = {}
+    for query in (original, paraphrase, hyde):
+        for rank, doc_id in enumerate(top(query)):
+            fused[doc_id] = fused.get(doc_id, 0.0) + 1 / (60 + rank + 1)
+    cut = [doc_id for doc_id, _ in sorted(fused.items(), key=lambda kv: (-kv[1], kv[0]))][:5]
+    assert "KES-DOC-014" not in cut
 
 
 def test_never_quotes_the_gold_answer_in_a_rewrite() -> None:

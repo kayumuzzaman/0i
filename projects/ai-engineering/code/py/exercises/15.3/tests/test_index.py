@@ -22,9 +22,11 @@ def test_measures_recall_at_k_on_the_held_out_split_only() -> None:
 def test_reports_the_measured_recall_of_hashvector_chunks_not_borrowed_vectors() -> None:
     corpus = loadCorpus()
     report = compareContextualRetrieval(corpus)
-    # Pin the numbers the hashVector-based chunks actually produce. Using
-    # `embed` for chunk text borrowed a question's or whole document's vector
-    # and printed 0.4167 / 0.5 instead -- a different result.
+    # Pin the numbers the hashVector-based chunks actually produce. An
+    # earlier `embed`, which returned the nearest stored vector for unknown
+    # text, borrowed a question's or whole document's vector for a chunk and
+    # printed 0.4167 / 0.5 instead. Today's `embed` hashes the chunk itself
+    # and gives these same numbers.
     assert report["plainRecallAtK"] == pytest.approx(0.375, abs=1e-12)
     assert report["contextualRecallAtK"] == pytest.approx(0.5, abs=1e-12)
 

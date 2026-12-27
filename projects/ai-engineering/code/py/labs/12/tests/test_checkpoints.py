@@ -51,8 +51,9 @@ def test_search_finds_the_relevant_document() -> None:
     for earlier, later in itertools.pairwise(results):
         assert earlier["score"] >= later["score"]
 
-    # A query with no match in the corpus still works: embed falls back to the
-    # nearest stored vector, so the search never raises on novel text.
+    # A query with no match in the corpus still works: embed hashes it with the
+    # same function that made every stored vector, so the search never raises
+    # on novel text.
     assert len(search_module.search("completely unrelated nonsense text")) == 5
 
     with pytest.raises(TypeError, match="non-empty string"):
@@ -81,7 +82,7 @@ def test_the_two_runtimes_agree_on_the_vector() -> None:
 def test_anomaly_flags_the_planted_incident() -> None:
     """Checkpoint 4: the three incidents with ``planted_anomaly: True`` are
     the ones the detector flags, and the 21 ordinary incidents are not."""
-    reports = anomaly_module.detect_anomalies(0.5)
+    reports = anomaly_module.detect_anomalies(0.25)
     assert len(reports) == 24
     flagged = {report["id"] for report in reports if report["isAnomaly"]}
     planted = {report["id"] for report in reports if report["plantedAnomaly"]}
@@ -91,6 +92,6 @@ def test_anomaly_flags_the_planted_incident() -> None:
     # under the threshold and every planted one is well over it.
     for report in reports:
         if report["plantedAnomaly"]:
-            assert report["distance"] > 0.7
+            assert report["distance"] > 0.3
         else:
             assert report["distance"] < 0.1
