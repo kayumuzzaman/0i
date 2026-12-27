@@ -60,7 +60,7 @@ function pages() {
   for (const f of built('sql-and-nosql', /class="drill"/)) add(`sql-and-nosql/${f}`, { drills: true, full: true });
   for (const f of ['run-yourself.html', 'mongodb.html', 'redis.html', 'dynamodb.html', 'about.html']) add(`sql-and-nosql/${f}`, { full: true });
   for (const f of built('sql-and-nosql', /class="mcq/)) add(`sql-and-nosql/${f}`);
-  for (const f of built('labs/sql-and-nosql', /Write your query here/)) add(`labs/sql-and-nosql/${f}`, { lab: true, full: true });
+  for (const f of built('labs/sql-and-nosql', /Write your query here/)) add(`labs/sql-and-nosql/${f}`, { lab: true, full: true, needBare: true });
   // Behind the Login: the two new chapters, the provider comparison, the "Do it for real" chapters and the
   // chapters whose questions were rewritten.
   for (const f of ['nextjs-login.html', 'email-links.html', 'oauth2.html', 'about.html']) add(`authentication-and-security/${f}`, { full: true });
@@ -71,7 +71,7 @@ function pages() {
   // and every lab with a task that gives only the problem.
   for (const f of ['lld-design-it-yourself.html', 'hld-design-it-yourself.html', 'about.html']) add(`system-design/${f}`, { full: true });
   for (const f of built('system-design', /class="note decide"|<details class="reveal"/)) add(`system-design/${f}`);
-  for (const f of built('labs/system-design', /no starter code/i)) add(`labs/system-design/${f}`, { lab: true });
+  for (const f of built('labs/system-design', /no starter code/i)) add(`labs/system-design/${f}`, { lab: true, needBare: true });
   return list;
 }
 
@@ -239,7 +239,7 @@ async function editorText(task) {
   });
 }
 
-async function checkLab(tab, where, tag, width) {
+async function checkLab(tab, where, tag, width, needBare) {
   await tab.waitForSelector('.lab-task', { timeout: 30000 });
   const tasks = tab.locator('.lab-task');
   const n = await tasks.count();
@@ -248,10 +248,11 @@ async function checkLab(tab, where, tag, width) {
     const t = tasks.nth(i);
     const kind = await t.getAttribute('data-kind');
     if (!['code', 'sql'].includes(kind)) continue;
-    const prose = (await t.locator('.lab-prose').textContent().catch(() => '')) || '';
     // Before its editor is made (when the task scrolls near), .lab-work shows the starter as text.
-    const given = ((await t.locator('.lab-work').textContent().catch(() => '')) || '').trim();
-    const problemOnly = /no starter code/i.test(prose) || /^--\s*Write your query here\.?$/i.test(given);
+    const pre = t.locator('.lab-work > pre');
+    const given = (await pre.count()) ? ((await pre.textContent()) || '') : await editorText(t);
+    // A task that gives only the problem has a starter of comments alone.
+    const problemOnly = given.trim() !== '' && given.split('\n').every((l) => !l.trim() || /^(\/\/|--|#)/.test(l.trim()));
     if (!problemOnly) continue;
     bare += 1;
     const id = await t.getAttribute('id');
@@ -274,7 +275,7 @@ async function checkLab(tab, where, tag, width) {
     if (!/is-no/.test(cls)) fail(where, `${id}: checking the empty starter did not fail (${(await v.textContent().catch(() => '')) || 'no verdict'})`);
     if (bare === 1) await shot(t, `${tag}-lab-${id}.png`);
   }
-  if (!bare) fail(where, 'no task that gives only the problem was found');
+  if (!bare && needBare) fail(where, 'no task that gives only the problem was found');
   return bare;
 }
 
@@ -293,7 +294,7 @@ async function checkPage(browser, entry, width) {
     if (wide) fail(where, `the page scrolls sideways: ${wide}`);
     // Full page for the new pages; the first screen for the others, whose new parts get their own pictures.
     await tab.screenshot({ path: path.join(OUT, `${tag}.jpg`), fullPage: !!entry.full, type: 'jpeg', quality: 60 });
-    if (entry.lab) result.bare = await checkLab(tab, where, tag, width);
+    if (entry.lab) result.bare = await checkLab(tab, where, tag, width, !!entry.needBare);
     else {
       if (entry.drills && width.name === 'desktop') await checkDrills(tab, where, tag);
       await checkMcq(tab, where, tag);
