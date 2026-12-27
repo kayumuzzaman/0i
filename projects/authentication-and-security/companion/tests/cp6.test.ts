@@ -1,0 +1,116 @@
+// Checkpoint 6: the server side of WebAuthn, verified against recorded test vectors.
+// The vectors in fixtures/webauthn-vectors.json were recorded from this project's software authenticator,
+// not from a browser: a real ceremony needs a browser, an authenticator and a person.
+// Run: node --test tests/cp6.test.ts   (WS_IMPL=work to test your copy)
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { load, makeCtx } from './helpers.ts';
+import { create, get } from './soft-authenticator.ts';
+
+const WA = await load<typeof import('../solution/webauthn/webauthn.ts')>('webauthn/webauthn.ts');
+const S = await load<typeof import('../solution/sessions.ts')>('sessions.ts');
+type Reg = import('../solution/webauthn/webauthn.ts').RegistrationResponseJSON;
+type Auth = import('../solution/webauthn/webauthn.ts').AuthenticationResponseJSON;
+
+const V = JSON.parse(readFileSync(new URL('../fixtures/webauthn-vectors.json', import.meta.url), 'utf8'));
+const at = (challenge: string) => ({ challenge, origin: V.origin as string, rpId: V.rpId as string });
+const reg = () => WA.verifyRegistrationResponse(V.registration.response as Reg, at(V.registration.challenge));
+
+test('the recorded registration verifies and yields an ES256 public key', () => {
+  const r = reg();
+  assert.equal(r.credentialId, V.registration.response.rawId);
+  assert.equal(r.publicKeyJwk.kty, 'EC');
+  assert.equal(r.publicKeyJwk.crv, 'P-256');
+  assert.equal(Buffer.from(r.publicKeyJwk.x, 'base64url').length, 32);
+  assert.equal(r.backupEligible, true, 'BE is set: a synced passkey');
+  assert.equal(r.backedUp, true);
+});
+
+test('registration is refused for the wrong challenge, origin, RP ID, type, or without user verification', () => {
+  const T = V.tampered;
+  assert.throws(() => WA.verifyRegistrationResponse(V.registration.response as Reg, at(V.authentication[0].challenge)), /challenge/, 'another challenge');
+  assert.throws(() => WA.verifyRegistrationResponse(T.registrationLookalikeOrigin.response, at(T.registrationLookalikeOrigin.challenge)), /origin/, 'made on worksphere-signin.example');
+  assert.throws(() => WA.verifyRegistrationResponse(T.registrationOtherRpId.response, at(T.registrationOtherRpId.challenge)), /rpIdHash/, 'scoped to another RP ID');
+  assert.throws(() => WA.verifyRegistrationResponse(T.registrationNoUserVerification.response, at(T.registrationNoUserVerification.challenge)), /verified/, 'UV clear');
+  assert.throws(() => WA.verifyRegistrationResponse(T.registrationGetType.response, at(T.registrationGetType.challenge)), /type/, 'an assertion passed off as a registration');
+});
+
+test('the recorded assertions verify with the stored public key', () => {
+  const r = reg();
+  for (const a of V.authentication) {
+    const v = WA.verifyAuthenticationResponse(a.response as Auth, at(a.challenge), { id: r.credentialId, publicKeyJwk: r.publicKeyJwk, counter: 0, backupEligible: true });
+    assert.equal(v.possibleClone, false, 'a synced passkey that always reports 0 is not a clone');
+    assert.equal(v.userHandle, a.response.response.userHandle);
+  }
+});
+
+test('assertions are refused for a reused challenge, a look-alike origin, a missing UV flag or a changed byte', () => {
+  const r = reg();
+  const cred = { id: r.credentialId, publicKeyJwk: r.publicKeyJwk, counter: 0, backupEligible: true };
+  const [first, second] = V.authentication;
+  assert.throws(() => WA.verifyAuthenticationResponse(second.response, at(first.challenge), cred), /challenge/, 'a response to another challenge');
+  const T = V.tampered;
+  assert.throws(() => WA.verifyAuthenticationResponse(T.authenticationLookalikeOrigin.response, at(T.authenticationLookalikeOrigin.challenge), cred), /origin/);
+  assert.throws(() => WA.verifyAuthenticationResponse(T.authenticationNoUserVerification.response, at(T.authenticationNoUserVerification.challenge), cred), /verified/);
+  const ad = Buffer.from(first.response.response.authenticatorData, 'base64url');
+  ad[36] ^= 1;                                                           // the counter's last byte
+  const changed = { ...first.response, response: { ...first.response.response, authenticatorData: ad.toString('base64url') } };
+  assert.throws(() => WA.verifyAuthenticationResponse(changed, at(first.challenge), cred), /signature/, 'authenticator data changed after signing');
+  const otherKey = { ...cred, publicKeyJwk: WA.verifyRegistrationResponse(V.deviceBound.registration.response, at(V.deviceBound.registration.challenge)).publicKeyJwk };
+  assert.throws(() => WA.verifyAuthenticationResponse(first.response, at(first.challenge), { ...otherKey, id: cred.id }), /signature/, 'checked against another credential’s key');
+});
+
+test('the signature counter: 5, then 6, then a replayed 5 is flagged as a possible clone', () => {
+  const d = V.deviceBound;
+  const r = WA.verifyRegistrationResponse(d.registration.response, at(d.registration.challenge));
+  assert.equal(r.backupEligible, false, 'BE clear: device-bound');
+  assert.equal(r.counter, 4);
+  let counter = r.counter;
+  const results = d.authentication.map((a: { challenge: string; response: Auth }) => {
+    const v = WA.verifyAuthenticationResponse(a.response, at(a.challenge), { id: r.credentialId, publicKeyJwk: r.publicKeyJwk, counter, backupEligible: false });
+    counter = v.newCounter;
+    return v.possibleClone;
+  });
+  assert.deepEqual(results, [false, false, true]);
+  assert.equal(counter, 6, 'the stored counter never goes backwards');
+});
+
+test('the vector’s signature also verifies with WebCrypto, an independent implementation', async () => {
+  const r = reg();
+  const a = V.authentication[0].response.response;
+  const ad = Buffer.from(a.authenticatorData, 'base64url');
+  const hash = Buffer.from(await crypto.subtle.digest('SHA-256', Buffer.from(a.clientDataJSON, 'base64url')));
+  const der = Buffer.from(a.signature, 'base64url');                    // WebAuthn ES256 signatures are DER; WebCrypto wants r||s
+  const rLen = der[3]; const rB = der.subarray(4, 4 + rLen); const sB = der.subarray(6 + rLen);
+  const fix = (b: Buffer) => Buffer.concat([Buffer.alloc(32), b.subarray(b.length > 32 ? b.length - 32 : 0)]).subarray(-32);
+  const key = await crypto.subtle.importKey('jwk', { ...r.publicKeyJwk, ext: true }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  assert.ok(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, Buffer.concat([fix(rB), fix(sB)]), Buffer.concat([ad, hash])));
+});
+
+test('ceremonies with the database: recent sign-in, single-use challenges, and a cloned device-bound key refused', async () => {
+  const { ctx, clock, cleanup } = await makeCtx();
+  ctx.origin = 'https://id.worksphere.example';
+  ctx.db.prepare("INSERT INTO users (id, email, created_at) VALUES ('u_42', 'dana@studio-north.example', 0)").run();
+  const { session } = S.createSession(ctx, 'u_42', { amr: ['pwd'], via: ['password'] });
+  clock.tick(6 * 60_000);
+  assert.throws(() => WA.registrationOptions(ctx, session), /sign in again/, 'adding a passkey needs a sign-in in the last 5 minutes');
+  const { session: fresh } = S.createSession(ctx, 'u_42', { amr: ['pwd'], via: ['password'] });
+  const o = WA.registrationOptions(ctx, fresh);
+  assert.equal(o.authenticatorSelection.userVerification, 'required');
+  const made = create({ origin: ctx.origin, rpId: ctx.rpId, challenge: o.challenge, userHandle: o.user.id, flags: 0x45, counter: 1 });
+  WA.finishRegistration(ctx, fresh, made.response as never);
+  assert.throws(() => WA.finishRegistration(ctx, fresh, made.response as never), /no pending/, 'the challenge works once');
+
+  const signIn = (counter: number) => {
+    const { txnId, options } = WA.authenticationOptions(ctx);
+    return WA.finishAuthentication(ctx, txnId, get(made.credential, { origin: ctx.origin, rpId: ctx.rpId, challenge: options.challenge, counter }) as never);
+  };
+  assert.equal(signIn(2).userId, 'u_42');
+  assert.throws(() => signIn(2), /failed/, 'a device-bound key whose counter did not grow');
+  const { txnId, options } = WA.authenticationOptions(ctx);
+  const response = get(made.credential, { origin: ctx.origin, rpId: ctx.rpId, challenge: options.challenge, counter: 3 });
+  WA.finishAuthentication(ctx, txnId, response as never);
+  assert.throws(() => WA.finishAuthentication(ctx, txnId, response as never), /failed/, 'a replayed assertion: the challenge is gone');
+  cleanup();
+});

@@ -141,6 +141,8 @@ with `<x-ref to="slug">` and do not re-teach it. "Define" lists terms only that 
 | 38 | design-exercises | the ten senior exercises (master prompt §14) in exercise format with interview answers and common mistakes | — |
 | 39 | decision-matrix | decision matrix for all scenarios (master prompt §19) and the 12 decision guides (§5), each conditional | — |
 | 40 | protocol-reference | parameter/claim/status reference tables, standards list with links, cumulative review questions across the book | — |
+| 41 | email-links | emailed links: threat model of the mailbox, verification, password reset, magic links, email change; random hashed single-use tokens; scanners; Host header poisoning; enumeration and rate limits; ADR-EMAIL-1 | email verification, magic link |
+| 42 | nextjs-login | the book's web flow in Next.js: proxy vs data access layer, Server Actions and Route Handlers, Auth.js v5, Better Auth, openid-client with an own session; library defaults against the ADRs | — |
 
 ## 5. Things that must be true everywhere (security-content audit)
 - OAuth is not an authentication protocol by itself; OIDC is an identity layer on OAuth 2.0.
@@ -202,3 +204,9 @@ with `<x-ref to="slug">` and do not re-teach it. "Define" lists terms only that 
 - ADR register: Ch 37 numbers ADR-001 … ADR-022; chapters keep topic labels and the register’s “From” column maps each one.
 - Stage 11 leaked refresh token came from app 5.4, which predates DPoP, so it was an unbound bearer token from `ws-mobile-legacy` (Ch 24, 34 and 35 agree). Cause: the remote diagnostics setting on a release build, not a debug build (the debug-build leak is the earlier one that motivated DPoP in Ch 24).
 - Canonical IDs: Dana `u_42`, Priya `u_7`, Omar `u_88`, Eve `u_91`; workspaces `w_studio`, `w_acme`; `kid` `ws-2026-10`, next `ws-2027-01`; IdP token endpoint `/token`, introspection `/oauth2/introspect`; ws-web callback `/auth/callback`.
+
+## 15. Facts added by Chapters 41–42 (Part XI, "Building the login")
+- Part XI sits after the senior part so that no earlier chapter number changes; both chapters point to the companion project (`companion/`, six checkpoints, Node 22 standard library only).
+- ADR-EMAIL-1: email carries verification (24 h), password reset (30 min) and email-change confirmation (1 h) only; 256-bit random tokens stored as SHA-256, one purpose, used once by a POST, a newer link cancels the older; links from configuration; reset revokes every session, sends a notice, no automatic sign-in; three sends an hour per purpose and address. Magic links and emailed codes are not offered (SP 800-63B-4 excludes email as an authenticator). Stage 1's first reset token was Maya's HS256 JWT built from the Host header; Acme's mail gateway "used" links on GET.
+- WorkSphere Reports: a Next.js App Router dashboard for workspace admins at `https://reports.worksphere.example`, confidential client `ws-reports` of `id.worksphere.example`, database sessions, provider tokens server-side. Leo's team builds it.
+- The companion's test IdP stands in for Acme's IdP (client `ws-at-acme`, connection `conn_acme`, Dana's Acme subject `acme-7f3a91`).
