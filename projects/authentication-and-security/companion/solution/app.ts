@@ -281,7 +281,15 @@ const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(
 const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 const post = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-WS-CSRF': 'CSRF_TOKEN' }, body: JSON.stringify(body ?? {}) }).then((r) => r.json());
 const out = (t) => { document.getElementById('out').textContent = t; };
-document.getElementById('add')?.addEventListener('click', async () => {
+// Without WebAuthn, or when no passkey is used, say so: never leave the button doing nothing.
+const supported = () => typeof window.PublicKeyCredential === 'function' && !!navigator.credentials;
+const ceremony = (failed) => async (run) => {
+  if (!supported()) return out('This browser cannot use passkeys. Sign in with your password or an email link instead.');
+  try { await run(); } catch (e) {
+    out(e && e.name === 'NotAllowedError' ? 'No passkey was used. Try again, or sign in another way.' : failed);
+  }
+};
+document.getElementById('add')?.addEventListener('click', () => ceremony('Could not add the passkey.')(async () => {
   const o = await post('/passkeys/register/options');
   if (o.error) return out(o.error);
   const cred = await navigator.credentials.create({ publicKey: { ...o, challenge: unb64u(o.challenge), user: { ...o.user, id: unb64u(o.user.id) },
@@ -289,12 +297,12 @@ document.getElementById('add')?.addEventListener('click', async () => {
   const r = await post('/passkeys/register', { id: cred.id, rawId: b64u(cred.rawId), type: cred.type,
     response: { clientDataJSON: b64u(cred.response.clientDataJSON), attestationObject: b64u(cred.response.attestationObject) } });
   out(r.ok ? 'Passkey added.' : 'Could not add the passkey.');
-});
-document.getElementById('signin').addEventListener('click', async () => {
+}));
+document.getElementById('signin').addEventListener('click', () => ceremony('Sign-in failed.')(async () => {
   const o = await post('/passkeys/login/options');
   const cred = await navigator.credentials.get({ publicKey: { ...o, challenge: unb64u(o.challenge) } });
   const r = await post('/passkeys/login', { id: cred.id, rawId: b64u(cred.rawId), type: cred.type, response: {
     clientDataJSON: b64u(cred.response.clientDataJSON), authenticatorData: b64u(cred.response.authenticatorData),
     signature: b64u(cred.response.signature), userHandle: cred.response.userHandle ? b64u(cred.response.userHandle) : null } });
   if (r.ok) location.href = '/'; else out('Sign-in failed.');
-});`;
+}));`;
