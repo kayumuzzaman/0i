@@ -244,7 +244,7 @@ async function route(ctx: Ctx, req: IncomingMessage, res: ServerResponse): Promi
 
   // ------------------------------------------------------------ checkpoint 6: passkeys
   if (method === 'GET' && path === '/passkeys') {
-    return html(200, 'Passkeys', `<p class="note">This page runs the WebAuthn ceremonies in your browser. It was not run for the book: the tests use recorded responses.</p>
+    return html(200, 'Passkeys', `<p class="note">This page runs the WebAuthn ceremonies in your browser. The book checked it in Chromium with a virtual authenticator, not with a real passkey; the tests use recorded responses.</p>
       ${session ? '<button id="add">Add a passkey</button>' : ''} <button id="signin">Sign in with a passkey</button> <p id="out"></p>
       <script nonce="${nonce}">${PASSKEY_SCRIPT.replace('CSRF_TOKEN', session ? formToken(session.csrfSecret) : '')}</script>`);
   }
@@ -275,7 +275,7 @@ async function route(ctx: Ctx, req: IncomingMessage, res: ServerResponse): Promi
   return html(404, 'Not found', '<p>There is nothing here.</p>');
 }
 
-// Browser side of the ceremonies. Not run for the book: it needs a browser and an authenticator.
+// Browser side of the ceremonies. Run in CI by scripts/page-check.mjs with a virtual authenticator, not a real one.
 const PASSKEY_SCRIPT = `
 const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
 const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));

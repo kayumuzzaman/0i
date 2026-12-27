@@ -4,7 +4,7 @@
 //
 // Emails land in ./outbox.jsonl. The database is ./worksphere.db. Delete both to start again.
 // Browsers treat http://localhost as a secure context, which Secure and __Host- cookies need; use
-// http://localhost:3000 in the address bar, not 127.0.0.1. Not run in a browser for the book.
+// http://localhost:3000 in the address bar, not 127.0.0.1. Its passkey page is checked in Chromium by scripts/page-check.mjs.
 import { openDb, seedWorkspaces } from './db.ts';
 import { systemClock, type Ctx } from './context.ts';
 import { createApp } from './app.ts';

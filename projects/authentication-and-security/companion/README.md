@@ -45,8 +45,9 @@ node solution/server.ts      # http://localhost:3000, and the Acme test IdP on h
 Emails land in `outbox.jsonl` in the current directory, one JSON object a line: open it to "receive" a link. The
 database is `worksphere.db`. Delete both to start again. Use `http://localhost:3000` in the browser, not
 `127.0.0.1`: browsers treat `localhost` as a secure context, which `Secure` and `__Host-` cookies need.
-*Not run in a browser for the book:* the server was started and its pages fetched with `curl`, and every flow is
-tested over HTTP by the test suite, but no browser session was recorded.
+Every flow is tested over HTTP by the test suite. In a browser, the repository's page check
+(`scripts/page-check.mjs`, run in CI) signs up, signs in, adds a passkey and signs in with it in Chromium, with a
+virtual authenticator. The other flows were not tried in a browser.
 
 ## Layout
 
@@ -139,8 +140,9 @@ last five minutes.
 test. The tests verify fixed responses in `fixtures/webauthn-vectors.json`, recorded once from the software
 authenticator in `tests/soft-authenticator.ts` (`node scripts/record-webauthn-vectors.ts`), not from a browser or
 a hardware key. One test also checks a recorded signature with WebCrypto, an independent implementation. The
-`/passkeys` page contains the browser half (`navigator.credentials.create()` and `get()`), which was not run for
-the book. With attestation `none` there is no attestation signature to check; packed or other formats are refused.
+`/passkeys` page contains the browser half (`navigator.credentials.create()` and `get()`). The repository's page
+check runs it in Chromium with a virtual authenticator, and with no passkey support and a cancelled ceremony, where
+the page says why it stopped. It was not tried with a real passkey or security key. With attestation `none` there is no attestation signature to check; packed or other formats are refused.
 
 ## For maintainers
 
