@@ -142,8 +142,8 @@ def test_header_drawer_has_five_books_and_booklinks(ctx):
     assert book_links[0].attrs["href"] == "../index.html"
     assert book_links[0].attrs.get("aria-current") == "page"
     assert [n.text() for n in book_links] == [
-        "0iAI Engineering43 chapters · 8 projects", "0iSystem Design108 chapters",
-        "0iSQL and NoSQL17 chapters", "0iBehind the Login40 chapters",
+        "0iAI Engineering43 chapters · 8 projects", "0iSystem Design110 chapters",
+        "0iSQL and NoSQL17 chapters", "0iBehind the Login42 chapters",
         "0iURL to Pixels24 stages",
     ]
     assert not any(word in drawer.text() for word in ("static book", "node book", "page ·"))

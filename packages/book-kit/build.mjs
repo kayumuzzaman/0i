@@ -849,9 +849,9 @@ const SEARCH_PLACEHOLDER = `Search ${BOOK_SHORT}…`;
 // every book prints the same five rows (a shared kit must not use its own count).
 const DRAWER_BOOKS = [
   ['ai-engineering', 'AI Engineering', '43 chapters · 8 projects'],
-  ['system-design', 'System Design', '108 chapters'],
+  ['system-design', 'System Design', '110 chapters'],
   ['sql-and-nosql', 'SQL and NoSQL', '17 chapters'],
-  ['authentication-and-security', 'Behind the Login', '40 chapters'],
+  ['authentication-and-security', 'Behind the Login', '42 chapters'],
   ['url-to-pixels', 'URL to Pixels', '24 stages'],
 ];
 
