@@ -103,7 +103,8 @@ export function computePassMetrics(
   return {
     passAtK: Math.round(passAtK * 100) / 100,
     passPowerK: Math.round(passPowerK * 100) / 100,
-    measuredPassPowerK: measured === null ? null : Math.round(measured * 100) / 100,
+    measuredPassPowerK:
+      measured === null ? null : Math.round(measured * 100) / 100,
   };
 }
 

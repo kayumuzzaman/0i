@@ -258,7 +258,7 @@ class TestAnHnswIndexLargerThanItsSearchWidth:
 
     def test_looks_at_fewer_than_half_the_points(self) -> None:
         graph = build_hnsw(LARGE_VECTORS, LARGE_IDS)
-        looked_at = []
+        looked_at: list[int] = []
         for query in LARGE_QUERIES:
             trace = search_hnsw(graph, query, 10)
             seen = {entry_id for step in trace["steps"] for entry_id in step["visited"]}
@@ -271,7 +271,7 @@ class TestAnHnswIndexLargerThanItsSearchWidth:
 
     def test_still_finds_nearly_all_of_the_true_nearest_neighbours(self) -> None:
         graph = build_hnsw(LARGE_VECTORS, LARGE_IDS)
-        recalls = []
+        recalls: list[float] = []
         for query in LARGE_QUERIES:
             found = {hit["id"] for hit in hnsw_search(graph, query, 10)}
             exact = set(exact_ids(query, LARGE_VECTORS, LARGE_IDS, 10))

@@ -25,8 +25,8 @@
 
 import {
   buildCorpusIndex,
-  buildIndex,
   buildHnsw,
+  buildIndex,
   embed,
   hnswNeighbours,
   layerOf,

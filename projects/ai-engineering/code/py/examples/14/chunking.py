@@ -23,12 +23,28 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import TypedDict
 
 # code/py goes on the path so `shared.retrieval` imports by name when the
 # example is run directly instead of through pytest.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from shared.retrieval import chunk, cosine_similarity, hashVector
+from shared.retrieval import (
+    ChunkOptions,
+    ChunkStrategy,
+    chunk,
+    cosine_similarity,
+    hashVector,
+)
+
+
+class Cut(TypedDict):
+    """One way to cut the passage."""
+
+    strategy: ChunkStrategy
+    chunkSize: int
+    overlap: int
+
 
 PASSAGE = (
     "Kestrel platform service map, extended cut.\n"
@@ -52,7 +68,7 @@ ANSWER = PASSAGE[
     PASSAGE.index("Finch builds") : PASSAGE.index("schedule.") + len("schedule.")
 ]
 
-CUTS = [
+CUTS: list[Cut] = [
     {"strategy": "fixed", "chunkSize": 120, "overlap": 40},
     {"strategy": "fixed", "chunkSize": 400, "overlap": 80},
     {"strategy": "fixed", "chunkSize": 500, "overlap": 80},
@@ -69,7 +85,13 @@ print(
 print(f"Question: {QUESTION}")
 query = hashVector(QUESTION)
 for cut in CUTS:
-    chunks = chunk(PASSAGE, {**cut, "documentId": "KES-DOC-901"})
+    options: ChunkOptions = {
+        "strategy": cut["strategy"],
+        "chunkSize": cut["chunkSize"],
+        "overlap": cut["overlap"],
+        "documentId": "KES-DOC-901",
+    }
+    chunks = chunk(PASSAGE, options)
     print()
     print(
         f"{cut['strategy']}, chunk size {cut['chunkSize']}, overlap {cut['overlap']}: "

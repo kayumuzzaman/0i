@@ -89,8 +89,13 @@ describe("Chapter 30: Agent Evaluation Examples", () => {
   });
 
   it("measures pass^k only when there are at least k trials", () => {
-    expect(computePassMetrics([true, true, true, true, true], 5).measuredPassPowerK).toBe(1);
-    expect(computePassMetrics([true, true, true, false, true, true], 5).measuredPassPowerK).toBeCloseTo(1 / 6, 2);
+    expect(
+      computePassMetrics([true, true, true, true, true], 5).measuredPassPowerK,
+    ).toBe(1);
+    expect(
+      computePassMetrics([true, true, true, false, true, true], 5)
+        .measuredPassPowerK,
+    ).toBeCloseTo(1 / 6, 2);
     expect(computePassMetrics([true, true], 5).measuredPassPowerK).toBeNull();
   });
 });
