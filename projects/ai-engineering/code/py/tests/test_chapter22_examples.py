@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -180,3 +181,40 @@ def test_helper_paths_cannot_escape_the_workdir():
             box.read_file("/etc/passwd")
     finally:
         box.close()
+
+
+def test_sandbox_linux_recording_matches_both_tracks():
+    recorded = (EXAMPLES_DIR / "sandbox.linux.txt").read_text(encoding="utf-8")
+    ts = EXAMPLES_DIR.parents[2] / "ts" / "examples" / "22" / "sandbox.linux.txt"
+    assert recorded == ts.read_text(encoding="utf-8")
+    if sys.platform.startswith("linux"):
+        result = subprocess.run(
+            [sys.executable, str(EXAMPLES_DIR / "sandbox.py")],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=EXAMPLES_DIR.parent.parent,
+        )
+        assert result.stdout == recorded
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or shutil.which("unshare") is None,
+    reason="the namespace example needs Linux and util-linux",
+)
+def test_isolate_example_matches_recording_and_typescript():
+    """Skipped, not failed, where the example reports that it cannot run (section 22.2)."""
+    recorded = (EXAMPLES_DIR / "isolate.txt").read_text(encoding="utf-8")
+    ts = EXAMPLES_DIR.parents[2] / "ts" / "examples" / "22" / "isolate.txt"
+    assert recorded == ts.read_text(encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(EXAMPLES_DIR / "isolate.py")],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+        cwd=EXAMPLES_DIR.parent.parent,
+    )
+    if result.stdout.startswith("Not run here"):
+        pytest.skip(result.stdout.strip())
+    assert result.stdout == recorded

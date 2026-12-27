@@ -67,3 +67,22 @@ def test_recorded_worker_output_drives_the_supervisor() -> None:
     assert any("CHANGED RECORDING for research" in line for line in logs)
     assert not any("O(1) get/put" in line for line in logs)
     assert supervisor.get_context("code") == "CHANGED RECORDING for code"
+
+
+def test_coordination_example_matches_recording_and_typescript() -> None:
+    root = Path(__file__).resolve().parent.parent
+    result = subprocess.run(
+        [sys.executable, str(root / "examples" / "20" / "coordination.py")],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=20,
+    )
+    expected = (root / "examples" / "20" / "coordination.txt").read_text(encoding="utf-8")
+    assert result.stdout == expected
+    assert not result.stderr
+    assert expected == (
+        root.parent / "ts" / "examples" / "20" / "coordination.txt"
+    ).read_text(encoding="utf-8")
+    # The supervisor reads more in total but less in its largest context.
+    assert "supervisor + workers   calls=10  words read=  820  largest context= 174" in expected

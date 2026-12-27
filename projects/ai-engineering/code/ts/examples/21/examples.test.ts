@@ -16,4 +16,23 @@ describe("Chapter 21: Durable long-running task examples", () => {
 
     expect(output).toBe(recorded);
   });
+
+  it("kills a real worker process, resumes from disk, and matches both recordings", () => {
+    const recorded = readFileSync(
+      new URL("./resume.txt", import.meta.url),
+      "utf-8",
+    );
+    const output = execSync("tsx examples/21/resume.ts", {
+      cwd: new URL("../..", import.meta.url).pathname,
+      encoding: "utf-8",
+    });
+    expect(output).toBe(recorded);
+    expect(output).toContain("killed by SIGKILL");
+    expect(recorded).toBe(
+      readFileSync(
+        new URL("../../../py/examples/21/resume.txt", import.meta.url),
+        "utf-8",
+      ),
+    );
+  });
 });
