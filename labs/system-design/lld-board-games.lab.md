@@ -12,14 +12,14 @@ A line counter does not work when a line only needs `need` marks in a row anywhe
 
 `board` is an array of `'X'`, `'O'` or `null`, row by row. Return `true` if the mark on `square`, the one just placed, is part of an unbroken run of at least `need`, across, down or along either diagonal. Read only cells near `square`.
 
+There is no starter code: write it from the rules above. The checks call `wins`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Cell = 'X' | 'O' | null;
 ```
 
 ```ts starter
-function wins(board: Cell[], width: number, square: number, need: number): boolean {
-  return false;
-}
+// There is no starter code. Write wins(board: Cell[], width: number, square: number, need: number): boolean.
 ```
 
 ```ts tests

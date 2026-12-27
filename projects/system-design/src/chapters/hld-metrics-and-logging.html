@@ -319,6 +319,17 @@ GET /v1/logs?selector={service="api",level="error"}&amp;contains=4bf92f35&amp;st
 <p>Two lessons sit in the table. Values that are whole numbers or repeat compress well, and arbitrary fractions hardly at all, so a gauge exported as a ratio costs nearly three times as many bytes a sample as a counter, and more than the two counters it could be computed from. And timestamps that land exactly on the schedule cost one bit, while a few milliseconds of jitter cost nine, so collectors that keep to the schedule save storage. Facebook reported 1.37 bytes a sample on its own data, and the Prometheus documentation says 1 to 2.</p>
 <p>Ingesters keep the open chunk of every series in memory and append each batch to a write-ahead log first (<x-ref to="storage-engines#wal"></x-ref>), so a crashed ingester replays its log and loses nothing it acknowledged. Every two hours they cut a block: the chunks of that period, plus an index from each label value to the sorted ids of the series that have it. A query for <code>service="feed", status="500"</code> intersects two such lists and reads only the chunks of the series in both. Blocks go to object storage, where a compactor later merges small blocks into large ones and writes the downsampled versions.</p>
 
+<div class="note decide" data-answer="b">
+<p><span class="label">Decide first.</span> The platform keeps each service’s 99th-percentile latency for every minute. A dashboard needs the 99th percentile for the whole hour. How should it be computed?</p>
+<ol type="A">
+<li>Take the average of the 60 per-minute percentiles, which weighs every minute of the hour equally.</li>
+<li>Keep a histogram of bucket counts for each minute, add the 60 histograms, and read the percentile from the sum.</li>
+<li>Take the largest of the 60 per-minute percentiles, since the slowest minute is the one that matters.</li>
+<li>Take the median of the 60 per-minute percentiles, so that a few slow minutes do not distort the hour.</li>
+</ol>
+<details class="reveal"><summary>Check your choice</summary><p><b>B.</b> Percentiles do not add up. In the simulated hour with five slow minutes, the true value was 864 ms; the average of the minute percentiles was 230 ms and the largest 1,408 ms. Histograms with fixed buckets do add, so the hour’s percentile can be read from their sum within a bucket’s width.</p></details>
+</div>
+
 <h2 id="downsampling">Step 6b: Downsampling, and what survives it</h2>
 <p><dfn>Downsampling</dfn> replaces the samples of a period with a few numbers that summarize it, so that long ranges can be read without reading every sample. A day of one series is 5,760 samples at 15 seconds, 288 five-minute rollups or 24 hourly ones: a query over a year reads hourly rollups, 8,760 rows per series instead of 2.1 million samples. Each rollup stores the minimum, maximum, sum and count, because those combine again exactly: the test checked that hourly rollups built from five-minute rollups equal hourly rollups built from the raw samples. An average alone would not, and a maximum hidden in an average is the spike someone will later look for. The same reasoning as the <x-ref to="hld-ad-click-aggregation#estimates">rollups of ad clicks</x-ref> applies: store what adds up.</p>
 <p>Percentiles do not add up. A dashboard showing hourly latency from per-minute 99th percentiles has to combine them somehow, and every way is wrong.</p>
@@ -587,6 +598,17 @@ GET /v1/logs?selector={service="api",level="error"}&amp;contains=4bf92f35&amp;st
 <p>The lesson is to put the smoothing in the query, over a window, rather than in a timer that any single sample can reset. Better still is the burn-rate alert of <x-ref to="observability#alerting"></x-ref>, which asks how fast the error budget is being spent over two windows at once. Firing alerts go to an <b>alert manager</b> that groups related alerts into one notification, removes repeats, routes by team and severity, and honors silences during planned work. Two rule evaluators run the same rules for safety, and the alert manager removes the duplicates they send.</p>
 <div class="note production"><p><span class="label">In production.</span> A monitoring system that is down sends no alerts, which looks exactly like a healthy system. Teams therefore run an alert that always fires, sent to an outside service that pages when it stops arriving, and watch the platform from a second, independent one.</p></div>
 
+<div class="note decide" data-answer="d">
+<p><span class="label">Decide first.</span> The platform receives 2 TB of log lines a day, and most searches name a service and a time range. What should it index?</p>
+<ol type="A">
+<li>Every word of every line, as a search engine does, so that any text query is answered by one lookup.</li>
+<li>Nothing at all: store the lines uncompressed in files by day, and search them with a parallel grep.</li>
+<li>A database row for each line, with an index on the message column for text queries that use LIKE.</li>
+<li>Only labels such as service and time; store the lines compressed in chunks and scan the matching chunks.</li>
+</ol>
+<details class="reveal"><summary>Check your choice</summary><p><b>D.</b> In the test, an index of every word took 19.6 MB for logs that compressed to 6.9 MB, almost three times their size, because most terms were trace ids. At 2 TB a day that is about 27 TB of index a month. Scanning is slower but runs in parallel, and the labels narrow it to a few chunks.</p></details>
+</div>
+
 <h2 id="logs">Step 6d: Logs</h2>
 <p>Logs are the largest data in the system, and the main choice is what to index. A search engine indexes every word (<x-ref to="search-systems#inverted-index"></x-ref>), so any text query is a lookup. The alternative, used by Grafana Loki, indexes only a few labels per stream, such as service and level, keeps the lines in compressed chunks in object storage, and scans the chunks whose labels and time range match. The chapter measured both on 200,000 synthetic JSON log lines, 43.3 MB as written.</p>
 
@@ -669,14 +691,15 @@ GET /v1/logs?selector={service="api",level="error"}&amp;contains=4bf92f35&amp;st
 </ul>
 
 <h2 id="extend">Follow-up questions</h2>
+<p>Each row is a change an interviewer might ask for. Decide what you would change before you open the answer.</p>
 <table>
 <thead><tr><th>The interviewer adds</th><th>What changes</th><th>What does not</th></tr></thead>
 <tbody>
-<tr><th>Traces as well</th><td>Spans stored by trace id in object storage, sampled, with a small index; found from logs and metrics by id</td><td>The tenants, limits and object storage</td></tr>
-<tr><th>Anomaly detection instead of thresholds</th><td>A job that models each series’ normal range and alerts on deviation, still through the alert manager</td><td>Rules, grouping and paging</td></tr>
-<tr><th>Metrics from a million phones</th><td>Push only, aggregated by the server per version and region before storage</td><td>Bounded labels</td></tr>
-<tr><th>Several regions</th><td>A platform per region; a global query layer that fans out; alerts evaluated in each region</td><td>Each region monitors itself even when cut off</td></tr>
-<tr><th>Exact billing from metrics</th><td>Counters are sampled and may reset; billing needs events counted exactly (<x-ref to="hld-ad-click-aggregation"></x-ref>)</td><td>Metrics for operations</td></tr>
+<tr><th>Traces as well</th><td><details class="reveal"><summary>Show what changes</summary>Spans stored by trace id in object storage, sampled, with a small index; found from logs and metrics by id</details></td><td>The tenants, limits and object storage</td></tr>
+<tr><th>Anomaly detection instead of thresholds</th><td><details class="reveal"><summary>Show what changes</summary>A job that models each series’ normal range and alerts on deviation, still through the alert manager</details></td><td>Rules, grouping and paging</td></tr>
+<tr><th>Metrics from a million phones</th><td><details class="reveal"><summary>Show what changes</summary>Push only, aggregated by the server per version and region before storage</details></td><td>Bounded labels</td></tr>
+<tr><th>Several regions</th><td><details class="reveal"><summary>Show what changes</summary>A platform per region; a global query layer that fans out; alerts evaluated in each region</details></td><td>Each region monitors itself even when cut off</td></tr>
+<tr><th>Exact billing from metrics</th><td><details class="reveal"><summary>Show what changes</summary>Counters are sampled and may reset; billing needs events counted exactly (<x-ref to="hld-ad-click-aggregation"></x-ref>)</details></td><td>Metrics for operations</td></tr>
 </tbody>
 </table>
 <div class="note interview"><p><span class="label">In an interview.</span> Start with the numbers: series, samples a second, and why logs dominate storage. Draw collectors, distributors with limits, replicated ingesters, object storage and queriers. Spend the deep dives on compressing samples, on rollups that keep histograms, and on alert rules that neither flap nor miss; mention the alert that watches the watcher. Close with the choice of log index and its cost.</p></div>

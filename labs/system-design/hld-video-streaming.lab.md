@@ -245,15 +245,15 @@ see: delivery
 
 Every viewer gets their own signed segment URL, such as `https://cdn.example/v/v_81/720p_3000/12.m4s?exp=1760400000&sig=abc`. Write `handle(url, now)` for the edge: return `null` (refuse) if `valid(url)` is false or `exp` is not after `now`, and otherwise the key under which to cache the segment.
 
+There is no starter code: write it from the rules above. The checks call `handle`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 // Stands in for checking the signature.
 const valid = (url: URL) => url.searchParams.get('sig') === `ok-${url.pathname}-${url.searchParams.get('exp')}`;
 ```
 
 ```ts starter
-function handle(url: string, now: number): string | null {
-  return url;
-}
+// There is no starter code. Write handle(url: string, now: number): string | null.
 ```
 
 ```ts tests
@@ -287,6 +287,12 @@ function handle(url: string, now: number): string | null {
   const u = new URL(url);
   if (!valid(u) || Number(u.searchParams.get('exp')) <= now) return null;
   return u.pathname + u.search;
+}
+```
+
+```ts wrong | Caches under the whole URL, signature and all
+function handle(url: string, now: number): string | null {
+  return url;
 }
 ```
 

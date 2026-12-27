@@ -146,10 +146,10 @@ The feed service reads Ben's stored list and the timelines of the big accounts h
 
 `posts` maps each existing post id to its author. The page must be full if enough posts qualify.
 
+There is no starter code: write it from the rules above. The checks call `page`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts starter
-function page(lists: number[][], posts: Map<number, string>, following: Set<string>, limit: number, before: number): number[] {
-  return lists.flat().slice(0, limit);
-}
+// There is no starter code. Write page(lists: number[][], posts: Map<number, string>, following: Set<string>, limit: number, before: number): number[].
 ```
 
 ```ts tests
@@ -203,6 +203,12 @@ function page(lists: number[][], posts: Map<number, string>, following: Set<stri
     .sort()
     .reverse()
     .slice(0, limit);
+}
+```
+
+```ts wrong | Joins the lists without merging, removing repeats or filtering
+function page(lists: number[][], posts: Map<number, string>, following: Set<string>, limit: number, before: number): number[] {
+  return lists.flat().slice(0, limit);
 }
 ```
 

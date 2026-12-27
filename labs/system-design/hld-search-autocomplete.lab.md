@@ -155,16 +155,14 @@ see: freshness
 
 A script is repeating one query to push it into everyone's suggestions. Write `eligible(events, minUsers)`: the queries searched by at least `minUsers` **different** users, ignoring events marked as automated, ordered by number of users (most first, then alphabetically).
 
+There is no starter code: write it from the rules above. The checks call `eligible`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Search = { user: string; query: string; automated: boolean };
 ```
 
 ```ts starter
-function eligible(events: Search[], minUsers: number): string[] {
-  const counts = new Map<string, number>();
-  for (const e of events) counts.set(e.query, (counts.get(e.query) ?? 0) + 1);
-  return [...counts].filter(([, n]) => n >= minUsers).sort((a, b) => b[1] - a[1]).map(([q]) => q);
-}
+// There is no starter code. Write eligible(events: Search[], minUsers: number): string[].
 ```
 
 ```ts tests
@@ -207,6 +205,14 @@ function eligible(events: Search[], minUsers: number): string[] {
   const users = new Map<string, Set<string>>();
   for (const e of events) users.set(e.query, (users.get(e.query) ?? new Set<string>()).add(e.user));
   return [...users].filter(([, s]) => s.size >= minUsers).sort((a, b) => b[1].size - a[1].size || (a[0] < b[0] ? -1 : 1)).map(([q]) => q);
+}
+```
+
+```ts wrong | Counts searches, not people
+function eligible(events: Search[], minUsers: number): string[] {
+  const counts = new Map<string, number>();
+  for (const e of events) counts.set(e.query, (counts.get(e.query) ?? 0) + 1);
+  return [...counts].filter(([, n]) => n >= minUsers).sort((a, b) => b[1] - a[1]).map(([q]) => q);
 }
 ```
 

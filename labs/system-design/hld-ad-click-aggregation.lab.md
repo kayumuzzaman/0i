@@ -205,15 +205,15 @@ see: failures
 
 Write `combine(clicks)` for one click server: one message per ad per whole second, carrying the count **and the click ids**, so that repeats can still be removed downstream. A repeated id within the same ad and second counts once. Order the messages by first appearance.
 
+There is no starter code: write it from the rules above. The checks call `combine`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Raw = { ad: number; id: string; at: number };
 type Message = { ad: number; second: number; count: number; ids: string[] };
 ```
 
 ```ts starter
-function combine(clicks: Raw[]): Message[] {
-  return clicks.map((c) => ({ ad: c.ad, second: Math.floor(c.at), count: 1, ids: [c.id] }));
-}
+// There is no starter code. Write combine(clicks: Raw[]): Message[].
 ```
 
 ```ts tests
@@ -274,6 +274,12 @@ function combine(clicks: Raw[]): Message[] {
     groups.set(key, m);
   }
   return [...groups.values()];
+}
+```
+
+```ts wrong | Sends one message for every click
+function combine(clicks: Raw[]): Message[] {
+  return clicks.map((c) => ({ ad: c.ad, second: Math.floor(c.at), count: 1, ids: [c.id] }));
 }
 ```
 

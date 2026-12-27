@@ -17,6 +17,8 @@ Write `decide(item, user, hour)`, called by a router just before sending. `hour`
 
 Check in that order. A category with no cap is not limited. `now` is in `item`.
 
+There is no starter code: write it from the rules above. The checks call `decide`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Item = { category: string; channel: string; priority: 'critical' | 'normal' | 'bulk'; expiresAt: number; now: number };
 type User = {
@@ -29,9 +31,7 @@ type Decision = 'send' | 'delay' | 'skip' | 'expired';
 ```
 
 ```ts starter
-function decide(item: Item, user: User, hour: number): Decision {
-  return 'send';
-}
+// There is no starter code. Write decide(item: Item, user: User, hour: number): Decision.
 ```
 
 ```ts tests

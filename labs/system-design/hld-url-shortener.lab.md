@@ -257,6 +257,8 @@ A customer is billed per click, so counts must be exact. The aggregator reads th
 
 Write `aggregate(log, store, batch)`. Starting at `store.offset`, it takes up to `batch` clicks at a time until the log is used up, counts them by `code` and minute (`Math.floor(at / 60)`), and saves. Use the key `code@minute`. Every call to `store.write` is atomic: either all of it happens, with the offset, or none of it.
 
+There is no starter code: write it from the rules above. The checks call `aggregate` and then read the store, sometimes after making it crash, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Click = { code: string; at: number }; // at is in seconds
 class CountStore {
@@ -274,11 +276,7 @@ class CountStore {
 ```
 
 ```ts starter
-function aggregate(log: Click[], store: CountStore, batch: number) {
-  for (const click of log) {
-    store.write(new Map([[`${click.code}@${Math.floor(click.at / 60)}`, 1]]));
-  }
-}
+// There is no starter code. Write aggregate(log: Click[], store: CountStore, batch: number): void.
 ```
 
 ```ts tests
@@ -360,6 +358,14 @@ function aggregate(log: Click[], store: CountStore, batch: number) {
       add.set(key, (add.get(key) ?? 0) + 1);
     }
     store.write(add, store.offset + batch);
+  }
+}
+```
+
+```ts wrong | Writes one click at a time and never saves the offset
+function aggregate(log: Click[], store: CountStore, batch: number) {
+  for (const click of log) {
+    store.write(new Map([[`${click.code}@${Math.floor(click.at / 60)}`, 1]]));
   }
 }
 ```

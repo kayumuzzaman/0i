@@ -114,6 +114,8 @@ A shop wants to reserve money now and take it later. Write `decide(wallet, comma
 
 Amounts are positive integers.
 
+There is no starter code: write it from the rules above. The checks call `decide`, then apply its events with the given `apply`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Wallet = { balance: number; holds: Map<string, number>; seen: Set<string> };
 type Command = { type: 'hold'; id: string; amount: number } | { type: 'post' | 'void'; id: string };
@@ -129,10 +131,7 @@ function apply(w: Wallet, e: Event): void {
 ```
 
 ```ts starter
-function decide(w: Wallet, c: Command): Event[] {
-  if (c.type === 'hold') return c.amount <= w.balance ? [{ type: 'Held', id: c.id, amount: c.amount }] : [{ type: 'Rejected', id: c.id }];
-  return [{ type: c.type === 'post' ? 'Posted' : 'Voided', id: c.id }];
-}
+// There is no starter code. Write decide(w: Wallet, c: Command): Event[].
 ```
 
 ```ts tests
@@ -182,6 +181,13 @@ function decide(w: Wallet, c: Command): Event[] {
     return c.amount <= w.balance ? [{ type: 'Held', id: c.id, amount: c.amount }] : [{ type: 'Rejected', id: c.id }];
   }
   if (!w.holds.has(c.id)) return [];
+  return [{ type: c.type === 'post' ? 'Posted' : 'Voided', id: c.id }];
+}
+```
+
+```ts wrong | Checks the balance instead of the money that is not already held
+function decide(w: Wallet, c: Command): Event[] {
+  if (c.type === 'hold') return c.amount <= w.balance ? [{ type: 'Held', id: c.id, amount: c.amount }] : [{ type: 'Rejected', id: c.id }];
   return [{ type: c.type === 'post' ? 'Posted' : 'Voided', id: c.id }];
 }
 ```
