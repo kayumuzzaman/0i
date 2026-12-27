@@ -8,9 +8,10 @@ The seam is typed from the installed OpenAI SDK's ``ResponseCreateParams`` /
 from __future__ import annotations
 
 import json
-from typing import Any, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
-from openai.types.responses import Response, ResponseCreateParams
+if TYPE_CHECKING:  # types only: the example runs without the SDK installed
+    from openai.types.responses import Response, ResponseCreateParams
 
 from shared.agents import AgentMessage, ResponsesItem
 
@@ -43,7 +44,7 @@ class RecordedResponsesProvider:
         turn = len(self.calls) - 1
         if turn >= len(self._script):
             raise RuntimeError("Recorded provider script exhausted")
-        return cast(Response, RecordedResponse(self._script[turn]))
+        return cast("Response", RecordedResponse(self._script[turn]))
 
 
 def merge_turn_messages(messages: list[AgentMessage]) -> AgentMessage:
