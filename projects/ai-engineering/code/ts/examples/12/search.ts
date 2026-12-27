@@ -49,13 +49,15 @@ console.log(
 );
 console.log("");
 
-// A text the corpus does not hold still gets a vector: `embed` falls back to
-// the nearest stored vector. It is an approximation, and the chapter says so.
-const unseen = embed("How do I rotate the signing key?");
+// A text the corpus does not hold still gets a vector: `embed` hashes it with
+// the same function that made every stored vector, so its scores are honest.
+// No document is about signing keys, and the best match only shares words.
+const UNSEEN = "How do I rotate the signing key?";
+const unseen = embed(UNSEEN);
+const best = retrieve(unseen, index, { k: 1 })[0];
+console.log(`Unseen text, hashed like any other: ${UNSEEN}`);
 console.log(
-  `An unseen text falls back to the nearest stored vector (cosine ${cosineSimilarity(
-    vector,
-    unseen,
-  ).toFixed(4)} with the query's own vector).`,
+  `  cosine ${cosineSimilarity(vector, unseen).toFixed(4)} with the query's vector`,
 );
+console.log(`  best document ${best?.id}  cosine ${best?.score.toFixed(4)}`);
 // #endregion search

@@ -9,14 +9,10 @@ Every task runs on the Jhuri data in a real PostgreSQL inside this page. Your ro
 see: three
 ordered: yes
 
-The packing team wants the lines of order 1002: the customer's name, the product's name and the quantity, sorted by product name.
+The packing team wants the lines of order 1002: the customer's name, the product's name and the quantity, sorted by product name. Write the query from an empty editor: start from `orders` and join each table you need.
 
 ```sql starter
-SELECT c.name, p.name, oi.quantity
-FROM orders AS o
--- join the other three tables here
-WHERE o.id = 1002
-ORDER BY p.name;
+-- Write your query here.
 ```
 
 ```sql solution

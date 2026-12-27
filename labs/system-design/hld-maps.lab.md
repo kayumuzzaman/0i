@@ -10,10 +10,10 @@ see: tiles
 
 Write `quadkey(z, x, y)`: one digit from 0 to 3 for each zoom level, from zoom 1 down to zoom `z`. Each digit says which quarter of the parent the tile is in: 0 top left, 1 top right, 2 bottom left, 3 bottom right. Columns `x` count from the west and rows `y` from the north. Zoom 0 is the empty string. The chapter's example: column 3, row 5 at zoom 3 is `213`.
 
+There is no starter code: write it from the rules above. The checks call `quadkey`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts starter
-function quadkey(z: number, x: number, y: number): string {
-  return `${z}/${x}/${y}`;
-}
+// There is no starter code. Write quadkey(z: number, x: number, y: number): string.
 ```
 
 ```ts tests

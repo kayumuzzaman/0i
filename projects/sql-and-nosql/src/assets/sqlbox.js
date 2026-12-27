@@ -11,6 +11,113 @@
 (function () {
   'use strict';
   var doc = document;
+  // ------------------------------------------------------------ judging a reader's query
+  // Practice questions (<div class="drill">) are checked the way the labs check a SQL task: the
+  // reader's SQL and the book's answer run on the same freshly loaded data and their results are
+  // compared; with a "variant", both run again on data with extra rows. This is a copy of
+  // shared/lab/sql.js (judgeSql); tools/drills.mjs runs both on every question and fails if they disagree.
+  // db: { reset(): Promise, exec(sql): Promise<{ kind: 'rows'|'ok'|'error', … }> }
+  function bareSql(s) { return s.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').trim(); }
+  function splitStatements(sql) {
+    var out = [], cur = '', i = 0, end, stop, q, j, dollar;
+    while (i < sql.length) {
+      var two = sql.slice(i, i + 2);
+      if (two === '--') { end = sql.indexOf('\n', i); stop = end < 0 ? sql.length : end; cur += sql.slice(i, stop); i = stop; continue; }
+      if (two === '/*') { end = sql.indexOf('*/', i); stop = end < 0 ? sql.length : end + 2; cur += sql.slice(i, stop); i = stop; continue; }
+      if (sql[i] === "'" || sql[i] === '"') { q = sql[i]; j = i + 1; while (j < sql.length && sql[j] !== q) j += 1; cur += sql.slice(i, j + 1); i = j + 1; continue; }
+      dollar = /^\$[A-Za-z_]*\$/.exec(sql.slice(i));
+      if (dollar) { end = sql.indexOf(dollar[0], i + dollar[0].length); stop = end < 0 ? sql.length : end + dollar[0].length; cur += sql.slice(i, stop); i = stop; continue; }
+      if (sql[i] === ';') { if (bareSql(cur)) out.push(cur.trim()); cur = ''; i += 1; continue; }
+      cur += sql[i]; i += 1;
+    }
+    if (bareSql(cur)) out.push(cur.trim());
+    return out;
+  }
+  async function outcome(db, task, sql, variant) {
+    await db.reset();
+    var steps = [['before', task.before], ['variant', variant]];
+    for (var s = 0; s < steps.length; s += 1) {
+      if (!steps[s][1]) continue;
+      var r = await db.exec(steps[s][1]);
+      if (r.kind === 'error') throw new Error('the question’s own “' + steps[s][0] + '” SQL failed: ' + r.message);
+    }
+    var main = bareSql(sql) ? await db.exec(sql) : { kind: 'empty' };
+    var checks = [];
+    if (task.verify && main.kind !== 'empty') {
+      await db.exec('ROLLBACK');
+      var list = splitStatements(task.verify);
+      for (var k = 0; k < list.length; k += 1) checks.push({ statement: list[k], result: await db.exec(list[k]) });
+    }
+    return { main: main, checks: checks };
+  }
+  function cellText(v) { return v === null ? 'NULL' : String(v); }
+  function rowKey(row) { return JSON.stringify(row); }
+  function rowLine(row) { return row.map(cellText).join(' | '); }
+  function compareRows(mine, book, ordered) {
+    if (mine.kind === 'empty') return 'There is no SQL to run yet.';
+    if (book.kind === 'error') return mine.kind === 'error' ? null : 'PostgreSQL should refuse this, and it was accepted.';
+    if (mine.kind === 'error') return mine.message;
+    if (book.kind !== 'rows') return null;
+    if (mine.kind !== 'rows') return 'This statement returned no table. The question asks for a query that returns rows.';
+    if (mine.columns.length !== book.columns.length) return 'Expected ' + book.columns.length + ' column' + (book.columns.length === 1 ? '' : 's') + ' (' + book.columns.join(', ') + '), and yours has ' + mine.columns.length + ' (' + mine.columns.join(', ') + ').';
+    var left = new Map(), extra = [];
+    book.rows.forEach(function (r) { left.set(rowKey(r), (left.get(rowKey(r)) || 0) + 1); });
+    mine.rows.forEach(function (r) { var k = rowKey(r); if (left.get(k)) left.set(k, left.get(k) - 1); else extra.push(r); });
+    var missing = book.rows.filter(function (r) { var k = rowKey(r); if (left.get(k)) { left.set(k, left.get(k) - 1); return true; } return false; });
+    if (extra.length || missing.length) {
+      var parts = ['Expected ' + book.rows.length + ' row' + (book.rows.length === 1 ? '' : 's') + ', yours has ' + mine.rows.length + '.'];
+      if (missing.length) parts.push('Missing from yours: ' + rowLine(missing[0]) + (missing.length > 1 ? ' (and ' + (missing.length - 1) + ' more)' : ''));
+      if (extra.length) parts.push('Should not be there: ' + rowLine(extra[0]) + (extra.length > 1 ? ' (and ' + (extra.length - 1) + ' more)' : ''));
+      return parts.join('\n');
+    }
+    if (ordered) {
+      var at = book.rows.findIndex(function (r, i) { return rowKey(r) !== rowKey(mine.rows[i]); });
+      if (at >= 0) return 'The rows are right, but the order is not. Row ' + (at + 1) + ' should be: ' + rowLine(book.rows[at]);
+    }
+    return null;
+  }
+  async function judge(db, task, sql) {
+    var results = [], mains = [], rounds = [['on the sample data', '']];
+    if (task.variant) rounds.push(['on data with extra rows', task.variant]);
+    for (var n = 0; n < rounds.length; n += 1) {
+      var name = rounds[n][0], variant = rounds[n][1];
+      var book = await outcome(db, task, task.solution, variant);
+      var mine = await outcome(db, task, sql, variant);
+      mains.push(mine.main);
+      if (task.verify) {
+        if (mine.main.kind === 'empty' || (mine.main.kind === 'error' && book.main.kind !== 'error')) {
+          results.push({ name: 'Runs ' + name, ok: false, message: mine.main.kind === 'empty' ? 'There is no SQL to run yet.' : mine.main.message });
+          continue;
+        }
+        mine.checks.forEach(function (c, i) {
+          var message = compareRows(c.result, book.checks[i].result, true);
+          var label = c.statement.replace(/^\s*--\s*(.*)\n[\s\S]*$/, '$1');
+          results.push({ name: (label === c.statement ? 'Check' : label) + ' (' + name + ')', ok: message === null, message: message === null ? '' : (label === c.statement ? c.statement + '\n' : '') + message });
+        });
+      } else {
+        var message = compareRows(mine.main, book.main, task.ordered);
+        results.push({ name: 'Right rows ' + name, ok: message === null, message: message || '' });
+      }
+    }
+    return { ok: results.every(function (r) { return r.ok; }), results: results, shown: mains[0], mains: mains };
+  }
+  // Which common mistake (if any) gives exactly the reader's rows in every round.
+  async function sameAsMistake(db, task, mains) {
+    if (task.verify || !task.wrong) return null;
+    var rounds = [''];
+    if (task.variant) rounds.push(task.variant);
+    for (var w = 0; w < task.wrong.length; w += 1) {
+      var same = true;
+      for (var n = 0; n < rounds.length && same; n += 1) {
+        var r = await outcome(db, task, task.wrong[w][1], rounds[n]);
+        if (!mains[n] || mains[n].kind !== 'rows' || compareRows(mains[n], r.main, task.ordered) !== null) same = false;
+      }
+      if (same) return task.wrong[w][0];
+    }
+    return null;
+  }
+  window.RD_JUDGE = { judge: judge, sameAsMistake: sameAsMistake, compareRows: compareRows, splitStatements: splitStatements };
+
   var all = Array.prototype.slice.call(doc.querySelectorAll('.code.sqlrun'));
   if (!all.length) return;
   var here = doc.currentScript && doc.currentScript.src ? doc.currentScript.src.replace(/[^/]*$/, '') : 'assets/';
@@ -280,5 +387,106 @@
       b.editBtn.setAttribute('aria-pressed', String(on));
       if (on) b.input.focus();
     });
+  });
+
+  // ------------------------------------------------------------ practice questions
+  // <div class="drill" data-qid="…" [data-ordered]>: a question, a <script class="drill-check"> with
+  // the variant rows, verify statements and common mistakes, and the book's answer as a runnable block
+  // inside <details class="drill-answer">. The reader writes a query from an empty editor and presses
+  // Check. The check runs on a second, private PostgreSQL in the page, so the page's own data is untouched.
+  var drillEngine = null;
+  function drillDb() {
+    if (!drillEngine) drillEngine = engine('drill');
+    var en = drillEngine;
+    var db = {
+      reset: function () {
+        var pg = en.pg;
+        return pg.exec('ROLLBACK').catch(function () {}).then(function () {
+          return pg.exec('DISCARD ALL').catch(function () {});
+        }).then(function () {
+          return pg.query("SELECT nspname FROM pg_namespace WHERE nspname NOT LIKE 'pg\\_%' AND nspname NOT IN ('public', 'information_schema')");
+        }).then(function (others) {
+          return others.rows.reduce(function (p, r) { return p.then(function () { return pg.exec('DROP SCHEMA "' + r.nspname + '" CASCADE'); }); }, Promise.resolve());
+        }).then(function () {
+          return pg.exec('DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;');
+        }).then(function () { return seed('shop'); }).then(function (sql) { return pg.exec(sql); });
+      },
+      exec: function (sql) { return exec(en, sql); }
+    };
+    return (en.pg ? Promise.resolve() : open(en)).then(function () { return db; });
+  }
+  Array.prototype.forEach.call(doc.querySelectorAll('.drill'), function (el) {
+    var answer = el.querySelector('.drill-answer .code.sqlrun pre code');
+    var specEl = el.querySelector('script.drill-check');
+    if (!answer) return;
+    var spec = {};
+    try { spec = specEl ? JSON.parse(specEl.textContent) : {}; } catch (e) { return; }
+    var task = { solution: answer.textContent, ordered: el.hasAttribute('data-ordered'), variant: spec.variant || '', before: spec.before || '', verify: spec.verify || '', wrong: spec.wrong || [] };
+    var box = make('div', 'drill-box');
+    var input = make('textarea');
+    input.spellcheck = false;
+    input.setAttribute('autocapitalize', 'off'); input.setAttribute('autocomplete', 'off'); input.setAttribute('autocorrect', 'off');
+    input.setAttribute('aria-label', 'Your SQL for this question');
+    input.placeholder = task.verify ? 'Write your CREATE TABLE statements here' : 'Write your query here';
+    input.rows = task.verify ? 12 : 6;
+    var bar = make('div', 'drill-bar');
+    var check = make('button', 'run-btn', 'Check'); check.type = 'button';
+    check.title = 'Run your SQL and compare it with the book’s answer (Ctrl or Cmd + Enter)';
+    var note = make('span', 'run-note'); note.setAttribute('aria-live', 'polite');
+    bar.appendChild(check); bar.appendChild(note);
+    var out = make('div', 'drill-out');
+    box.appendChild(input); box.appendChild(bar); box.appendChild(out);
+    var details = el.querySelector('.drill-answer');
+    el.insertBefore(box, details);
+    function verdict(r, mistake) {
+      var list = make('ul', 'drill-results');
+      r.results.forEach(function (x) {
+        var li = make('li', x.ok ? 'pass' : 'fail');
+        li.appendChild(make('span', 'drill-mark', x.ok ? '✓' : '✗'));
+        li.appendChild(make('span', '', ' ' + x.name));
+        if (!x.ok && x.message) li.appendChild(make('pre', 'qr-msg', x.message));
+        list.appendChild(li);
+      });
+      var head = make('p', 'drill-verdict ' + (r.ok ? 'pass' : 'fail'), r.ok
+        ? (task.verify ? 'Right: your tables accept and refuse the same rows as the book’s design.' : 'Right: the same rows as the book’s answer' + (task.variant ? ', on the sample data and on data with extra rows.' : '.'))
+        : 'Not yet. Read what differs, change your SQL and check again.');
+      out.textContent = '';
+      out.appendChild(head);
+      if (mistake) out.appendChild(make('p', 'drill-hint', 'Your rows are the ones a common mistake gives: ' + mistake + '.'));
+      out.appendChild(list);
+      if (r.shown && !task.verify) out.appendChild(render(r.shown, MAX_ROWS, true));
+    }
+    function go() {
+      if (!can) {
+        note.className = 'run-note warn';
+        note.textContent = location.protocol === 'file:' ? 'Checking needs the book opened from a web address (http or https), not from a file.' : 'This browser cannot run PostgreSQL in the page.';
+        return;
+      }
+      if (!input.value.trim()) { note.className = 'run-note'; note.textContent = 'Write some SQL first.'; input.focus(); return; }
+      check.disabled = true;
+      note.className = 'run-note';
+      note.textContent = drillEngine && drillEngine.pg ? 'Checking…' : 'Loading PostgreSQL into this page: about 5 MB, the first time only…';
+      var sql = input.value;
+      var en = drillEngine || engine('drill');
+      drillEngine = en;
+      en.queue = en.queue.then(function () {
+        return drillDb().then(function (db) {
+          note.textContent = 'Checking…';
+          return judge(db, task, sql).then(function (r) {
+            return (r.ok ? Promise.resolve(null) : sameAsMistake(db, task, r.mains)).then(function (m) { return db.reset().then(function () { return [r, m]; }); });
+          });
+        });
+      }).then(function (rm) {
+        verdict(rm[0], rm[1]);
+        note.textContent = rm[0].ok ? 'Checked in your browser on PostgreSQL 18.' : '';
+        check.disabled = false;
+      }, function (err) {
+        check.disabled = false;
+        note.className = 'run-note warn';
+        note.textContent = 'The check could not run (' + String(err && err.message || err) + ').';
+      });
+    }
+    check.addEventListener('click', go);
+    input.addEventListener('keydown', function (e) { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); go(); } });
   });
 })();

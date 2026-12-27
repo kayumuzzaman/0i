@@ -9,15 +9,10 @@ The owner of Jhuri reads three numbers on Monday and orders stock by them. Each 
 see: filter
 ordered: yes
 
-For each month, show the month as `YYYY-MM`, the number of orders placed, and the percentage of them that have been delivered, rounded to a whole number. Sort by month. The query below shows 0 percent for every month.
+For each month, show the month as `YYYY-MM`, the number of orders placed, and the percentage of them that have been delivered, rounded to a whole number. Sort by month. Write the query from an empty editor. A colleague's first try showed 0 percent for every month, and the hints say why.
 
 ```sql starter
-SELECT to_char(placed_at, 'YYYY-MM') AS month,
-       count(*) AS orders,
-       count(*) FILTER (WHERE status = 'delivered') / count(*) * 100 AS delivered_pct
-FROM orders
-GROUP BY to_char(placed_at, 'YYYY-MM')
-ORDER BY month;
+-- Write your query here.
 ```
 
 ```sql solution

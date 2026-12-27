@@ -31,6 +31,40 @@ const IDS = ["a", "b", "c", "d", "e"];
 const CORPUS = buildCorpusIndex();
 const QUERIES = loadCorpus().questions.map((question) => question.vector);
 
+/**
+ * Deterministic points in [-1, 1), from a linear congruential generator.
+ *
+ * The shipped corpus has 40 documents, fewer than a typical search width, so
+ * a full scan passes every test written on it. These 500 points are many more
+ * than the width, so only a real graph walk can answer without looking at
+ * most of them. The Python tests use the same generator and the same seeds.
+ */
+function syntheticPoints(
+  count: number,
+  dimensions: number,
+  seed: number,
+): number[][] {
+  let state = seed;
+  const points: number[][] = [];
+  for (let i = 0; i < count; i += 1) {
+    const point: number[] = [];
+    for (let d = 0; d < dimensions; d += 1) {
+      // Math.imul keeps the low 32 bits exactly, so this is Python's
+      // (state * 1103515245 + 12345) % 2**31.
+      state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff;
+      point.push(state / 1073741824 - 1);
+    }
+    points.push(point);
+  }
+  return points;
+}
+
+const LARGE_VECTORS = syntheticPoints(500, 8, 13);
+const LARGE_IDS = LARGE_VECTORS.map(
+  (_, position) => `P${String(position).padStart(3, "0")}`,
+);
+const LARGE_QUERIES = syntheticPoints(20, 8, 777);
+
 describe("the layers of an HNSW index", () => {
   it("puts every document in the bottom layer", () => {
     const graph = buildHnsw(VECTORS, IDS);
@@ -74,30 +108,24 @@ describe("the layers of an HNSW index", () => {
   it("only ever links two documents that are close", () => {
     const graph = buildHnsw(VECTORS, IDS);
     for (const id of IDS) {
-      // The documents nearest to `id`, in order. The graph's edges must be
-      // drawn from the near ones, never from the far end of the corpus.
-      const byDistance = IDS.filter((other) => other !== id).sort(
-        (a, b) => distanceBetween(id, a) - distanceBetween(id, b),
-      );
       for (const [layer, bucket] of Object.entries(
         graph.neighbours[id] ?? {},
       )) {
+        // The documents on this layer nearest to `id`, in order. An edge
+        // must be drawn from the near ones, never from the far end of the
+        // layer.
+        const byDistance = IDS.filter(
+          (other) => other !== id && layerOf(graph, other) >= Number(layer),
+        ).sort((a, b) => distanceBetween(id, a) - distanceBetween(id, b));
         for (const other of bucket) {
-          const rank = byDistance.indexOf(other);
           expect(
-            rank,
-            `${id} and ${other} are linked on layer ${layer} but are not near`,
-          ).toBeGreaterThanOrEqual(0);
-          // The bottom layer is short-range: it holds the whole corpus, so
-          // every edge there joins two of the document's nearest neighbours.
-          // An upper layer is sparse and long-range — that is what gets the
-          // walk to the right part of the space — so its edges may reach a
-          // little further, but never to the far end of the corpus.
-          const limit = layer === "0" ? HNSW_M : HNSW_M + 2;
+            byDistance,
+            `${id} links to ${other} on layer ${layer}, but ${other} is not on that layer`,
+          ).toContain(other);
           expect(
-            rank,
+            byDistance.indexOf(other),
             `${id} and ${other} are linked on layer ${layer} but are far apart`,
-          ).toBeLessThan(limit);
+          ).toBeLessThan(HNSW_M);
         }
       }
     }
@@ -162,15 +190,25 @@ describe("searching an HNSW index", () => {
     // The steps come from the top layer down.
     const layers = trace.steps.map((step) => step.layer);
     expect(layers).toEqual([...layers].sort((a, b) => b - a));
-    // Every step names the layer it happened on and the candidates it looked at.
+    // Every step names the layer it happened on and the candidates it looked
+    // at, and every candidate is on that layer.
     for (const step of trace.steps) {
       expect(step.layer).toBeGreaterThanOrEqual(0);
       expect(step.visited.length).toBeGreaterThan(0);
-      for (const id of step.visited) expect(IDS).toContain(id);
+      for (const id of step.visited) {
+        expect(IDS).toContain(id);
+        expect(
+          layerOf(graph, id),
+          `${id} was visited on layer ${step.layer}, which it is not on`,
+        ).toBeGreaterThanOrEqual(step.layer);
+      }
     }
-    // The visited set never shrinks as the search descends.
-    const sizes = trace.steps.map((step) => step.visited.length);
-    expect(Math.max(...sizes)).toBeGreaterThanOrEqual(Math.min(...sizes));
+    // The walk starts on the top layer, and each layer starts where the layer
+    // above it finished.
+    expect(trace.steps[0]?.layer).toBe(graph.levels - 1);
+    for (let i = 1; i < trace.steps.length; i += 1) {
+      expect(trace.steps[i]?.entry).toBe(trace.steps[i - 1]?.best);
+    }
   });
 
   it("reports the neighbours of one document", () => {
@@ -192,6 +230,73 @@ describe("searching an HNSW index", () => {
     const first = hnswSearch(graph, [0.7, 0.3], 3);
     const second = hnswSearch(graph, [0.7, 0.3], 3);
     expect(first).toEqual(second);
+  });
+});
+
+describe("an HNSW index larger than its search width", () => {
+  // On 500 points a scan, or a single flat layer, can no longer pass.
+  it("builds a hierarchy whose upper layers are sparser", () => {
+    const graph = buildHnsw(LARGE_VECTORS, LARGE_IDS);
+    expect(
+      graph.levels,
+      "500 points should need several layers",
+    ).toBeGreaterThanOrEqual(3);
+    const sizes: number[] = [];
+    for (let layer = 0; layer < graph.levels; layer += 1) {
+      sizes.push(LARGE_IDS.filter((id) => layerOf(graph, id) >= layer).length);
+    }
+    expect(sizes[0]).toBe(LARGE_IDS.length);
+    for (let layer = 1; layer < graph.levels; layer += 1) {
+      const here = sizes[layer] ?? 0;
+      const below = sizes[layer - 1] ?? 0;
+      expect(here, `layer ${layer} is empty`).toBeGreaterThan(0);
+      expect(
+        here,
+        `layer ${layer} holds ${here} documents and the layer below it ${below}: each layer must be sparser`,
+      ).toBeLessThan(below);
+    }
+  });
+
+  it("links a document only to documents on the same layer", () => {
+    const graph = buildHnsw(LARGE_VECTORS, LARGE_IDS);
+    for (const id of LARGE_IDS) {
+      for (const [layer, bucket] of Object.entries(
+        graph.neighbours[id] ?? {},
+      )) {
+        for (const other of bucket) {
+          expect(
+            layerOf(graph, other),
+            `${id} links to ${other} on layer ${layer}, but ${other}'s top layer is ${layerOf(graph, other)}`,
+          ).toBeGreaterThanOrEqual(Number(layer));
+        }
+      }
+    }
+  });
+
+  it("looks at fewer than half the points", () => {
+    const graph = buildHnsw(LARGE_VECTORS, LARGE_IDS);
+    let total = 0;
+    for (const query of LARGE_QUERIES) {
+      const trace = searchHnsw(graph, query, 10);
+      const seen = new Set(trace.steps.flatMap((step) => step.visited));
+      total += seen.size;
+    }
+    const average = total / LARGE_QUERIES.length;
+    expect(
+      average,
+      `the search looked at ${average.toFixed(0)} of ${LARGE_IDS.length} points on average: that is close to a full scan`,
+    ).toBeLessThan(LARGE_IDS.length / 2);
+  });
+
+  it("still finds nearly all of the true nearest neighbours", () => {
+    const graph = buildHnsw(LARGE_VECTORS, LARGE_IDS);
+    let recall = 0;
+    for (const query of LARGE_QUERIES) {
+      const found = new Set(hnswSearch(graph, query, 10).map((hit) => hit.id));
+      const exact = exactIds(query, LARGE_VECTORS, LARGE_IDS, 10);
+      recall += exact.filter((id) => found.has(id)).length / 10;
+    }
+    expect(recall / LARGE_QUERIES.length).toBeGreaterThanOrEqual(0.9);
   });
 });
 

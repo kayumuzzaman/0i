@@ -10,14 +10,14 @@ see: presence
 
 An operation is a walk over the whole text: a positive number keeps that many characters, a string inserts it, a negative number deletes that many. `moveCursor(cursor, op)` returns where someone else's cursor belongs after `op`. Text inserted **exactly at** the cursor goes after it, so the cursor stays. A cursor inside a deleted range moves to where the range began.
 
+There is no starter code: write it from the rules above. The checks call `moveCursor`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Op = (number | string)[];
 ```
 
 ```ts starter
-function moveCursor(cursor: number, op: Op): number {
-  return cursor;
-}
+// There is no starter code. Write moveCursor(cursor: number, op: Op): number.
 ```
 
 ```ts tests

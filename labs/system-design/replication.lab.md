@@ -12,7 +12,7 @@ Every item is stored on `n` replicas. A write waits for `w` confirmations and a 
 
 - **cart**, 3 replicas: a read always sees the last confirmed write. Reads and writes both work with one replica down.
 - **catalog**, 3 replicas: a read always sees the last confirmed write. It is read so often that a read may ask only one replica. Writes may stop when a replica is down.
-- **wallet**, 5 replicas: a read always sees the last confirmed write. Reads and writes both work with two replicas down.
+- **profile**, 5 replicas, one user's profile fields: a read always sees the last confirmed write. Reads and writes both work with two replicas down.
 
 The checks do not use a formula. They try every set of replicas that can confirm a write against every set that a read can ask.
 
@@ -31,7 +31,7 @@ function missed({ n, w, r }: Quorum): string | null {
 ```ts starter
 const cart: Quorum = { n: 3, w: 1, r: 1 };
 const catalog: Quorum = { n: 3, w: 1, r: 1 };
-const wallet: Quorum = { n: 5, w: 3, r: 2 };
+const profile: Quorum = { n: 5, w: 3, r: 2 };
 ```
 
 ```ts tests
@@ -46,32 +46,32 @@ test('cart: a read sees the last write, and one replica may fail', () => {
 test('catalog: a read asks one replica and still sees the last write', () => {
   assert.equal(catalog.n, 3); assert.equal(catalog.r, 1, 'replicas asked by a read'); seesLastWrite(catalog);
 });
-test('wallet: a read sees the last write, and two replicas may fail', () => {
-  assert.equal(wallet.n, 5); seesLastWrite(wallet); works(wallet, 2);
+test('profile: a read sees the last write, and two replicas may fail', () => {
+  assert.equal(profile.n, 5); seesLastWrite(profile); works(profile, 2);
 });
 ```
 
 ```ts solution
 const cart: Quorum = { n: 3, w: 2, r: 2 };
 const catalog: Quorum = { n: 3, w: 3, r: 1 };
-const wallet: Quorum = { n: 5, w: 3, r: 3 };
+const profile: Quorum = { n: 5, w: 3, r: 3 };
 ```
 
 ```ts wrong | Thinks that a majority of writes is enough on its own
 const cart: Quorum = { n: 3, w: 2, r: 1 };
 const catalog: Quorum = { n: 3, w: 2, r: 1 };
-const wallet: Quorum = { n: 5, w: 3, r: 2 };
+const profile: Quorum = { n: 5, w: 3, r: 2 };
 ```
 
-```ts wrong | Writes everywhere, so one dead replica stops the wallet
+```ts wrong | Writes everywhere, so one dead replica stops profile writes
 const cart: Quorum = { n: 3, w: 2, r: 2 };
 const catalog: Quorum = { n: 3, w: 3, r: 1 };
-const wallet: Quorum = { n: 5, w: 5, r: 1 };
+const profile: Quorum = { n: 5, w: 5, r: 1 };
 ```
 
 hint: The set that confirmed the write and the set that is asked must share a replica. That needs `w + r` to be greater than `n`.
 hint: To work with `d` replicas down, neither `w` nor `r` may be greater than `n - d`.
-why: The catalog buys its cheap reads with fragile writes: one dead replica and nobody can change a price. For most data the majority on both sides is the calm choice, and it is why replica counts are odd.
+why: The catalog buys its cheap reads with fragile writes: one dead replica and nobody can change a price. For most data the majority on both sides is the calm choice, and it is why replica counts are odd. Overlap is all these checks prove. It is not linearizability: a read that runs while a write is still landing can see the new value and a later read the old one, so a balance or a stock count belongs on a single leader or a consensus group, not on quorums.
 
 ## code | sessions | Never show a user the past
 see: lag

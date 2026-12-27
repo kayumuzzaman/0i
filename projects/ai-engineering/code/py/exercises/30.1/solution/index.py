@@ -24,7 +24,7 @@ def calculate_pass_reliability(outcomes: list[bool], k: int) -> ReliabilityResul
     p = success_count / len(outcomes)
 
     pass_at_k = 1.0 - ((1.0 - p) ** k)
-    pass_power_k = p**k
+    pass_power_k = p**k  # predicted from p: assumes independent attempts
 
     is_deceptively_reliable = pass_at_k >= 0.9 and pass_power_k < 0.5
 

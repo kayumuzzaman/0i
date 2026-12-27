@@ -1,6 +1,6 @@
 NODE_BOOKS := system-design authentication-and-security sql-and-nosql
 
-.PHONY: site serve test test-books test-ai check check-labs
+.PHONY: site serve test test-books test-ai check check-labs check-choices
 
 # Build and validate the whole static site.
 site:
@@ -12,6 +12,10 @@ check: site
 # Prove every hands-on lab: starters fail, solutions pass, mistakes are caught, no chapter is missing.
 check-labs:
 	node scripts/check-labs.mjs --coverage
+
+# No choice question may give its answer away by being the longest option.
+check-choices:
+	node scripts/check-choice-lengths.mjs
 
 # Serve from a temp folder with a 0i → public symlink, so the local
 # sub-path matches production. Bind to localhost only.
@@ -25,7 +29,7 @@ serve:
 # Every project's own checks.
 test: test-books test-ai
 
-test-books:
+test-books: check-choices
 	@for slug in $(NODE_BOOKS); do \
 	  echo "== $$slug =="; \
 	  out=$$(mktemp -d); \

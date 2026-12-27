@@ -5,4 +5,5 @@ set -e
 cd "$(dirname "$0")"
 npx tsc -p .
 echo "types ok"
-for f in ${1:-[0-9]*}-*/test*.ts; do echo "== node $f"; node "$f"; done
+# sort -n runs chapters in number order (56, 57, ... 108), not shell order (100 before 56)
+for f in $(ls -d ${1:-[0-9]*}-*/test*.ts | sort -n); do echo "== node $f"; node "$f"; done

@@ -8,19 +8,14 @@ Nothing in this lab fails with an error message. That is the point: every broken
 ## sql | sidebar | Fix the filter sidebar
 see: precedence
 
-A customer ticks "Audio" (category 3) and "Cookware" (category 5), "in stock only", and a price from 1,000 to 3,000 taka, both ends included. Only active products are for sale. The code that builds the query forgot something, and the page shows a product that costs too much, two that nobody can buy, and two that are neither Audio nor Cookware.
+A customer ticks "Audio" (category 3) and "Cookware" (category 5), "in stock only", and a price from 1,000 to 3,000 taka, both ends included. Only active products are for sale. The code that used to build this query forgot something, and the page showed a product that costs too much, two that nobody can buy, and two that are neither Audio nor Cookware. Write the query yourself, from an empty editor.
 
 Return `id`, `name` and `price`, cheapest first, with `id` as the tie-breaker.
 
 ordered: yes
 
 ```sql starter
-SELECT id, name, price
-FROM products
-WHERE category_id = 3 OR category_id = 5
-  AND active AND stock > 0
-  OR price BETWEEN 1000 AND 3000
-ORDER BY price, id;
+-- Write your query here.
 ```
 
 ```sql solution

@@ -17,11 +17,16 @@ Write `lookup(name, m)`. It tries the steps in the order of the chapter and stop
 
 A cached answer is good only while `m.now` is before its `until`. Return `{ ip, from }`, or `null` if nobody knows the name.
 
-Then make the next lookup cheaper. An answer from the server is stored in both caches until `m.now + ttl`. An answer from the operating system is copied to the browser's cache **with the same end time**. The hosts file is never copied, so that a changed line works at once.
+Then make the next lookup cheaper, the way Chrome does when it asks the operating system. The browser reaches the server through the operating system's `getaddrinfo`, which hands back the address but **not the time to live**:
+
+- An answer from the server is stored in the operating system's cache until `m.now + ttl`.
+- Whenever the browser gets an answer from the operating system, from its cache or from the server, it keeps its own copy for a fixed `COPY_SECONDS` (60) from that moment, because it cannot know the real time to live.
+- The hosts file is never copied, so that a changed line works at once.
 
 ```ts setup
 interface Answer { ip: string; until: number }
 type From = 'browser' | 'hosts' | 'os' | 'server';
+const COPY_SECONDS = 60; // Chromium's kCacheEntryTTLSeconds for answers from getaddrinfo
 class Machine {
   now = 0;
   browser = new Map<string, Answer>();
@@ -51,12 +56,14 @@ test('the first lookup asks the server, the second does not', () => {
   assert.deepEqual(lookup('google.com', m), { ip: '203.0.113.80', from: 'browser' });
   assert.equal(m.asked.length, 1, 'questions sent over the network');
 });
-test('an answer runs out after its time to live', () => {
+test('the browser\'s copy lasts 60 seconds, the operating system\'s the full time to live', () => {
   const m = machine();
-  lookup('google.com', m); m.now = 299;
+  lookup('google.com', m); m.now = 59;
   assert.equal(lookup('google.com', m)?.from, 'browser');
+  m.now = 60;
+  assert.equal(lookup('google.com', m)?.from, 'os', 'getaddrinfo gave the browser no time to live, so its copy ends after 60 seconds');
   m.now = 300;
-  assert.equal(lookup('google.com', m)?.from, 'server', 'at 300 seconds the answer is no longer good');
+  assert.equal(lookup('google.com', m)?.from, 'server', 'at 300 seconds the operating system\'s answer is no longer good');
 });
 test('the hosts file beats the operating system\'s cache and is not copied', () => {
   const m = machine();
@@ -69,17 +76,17 @@ test('the browser\'s own cache is asked before the hosts file', () => {
   const m = machine();
   lookup('google.com', m); m.hosts.set('google.com', '127.0.0.1');
   assert.equal(lookup('google.com', m)?.from, 'browser', 'a new line in the hosts file waits until the browser\'s copy has run out');
-  m.now = 300;
+  m.now = 60;
   assert.deepEqual(lookup('google.com', m), { ip: '127.0.0.1', from: 'hosts' });
 });
-test('copying an answer does not make it younger', () => {
+test('a copy from the operating system lasts 60 seconds, whatever time it had left', () => {
   const m = machine();
   m.os.set('google.com', { ip: '203.0.113.9', until: 100 }); m.now = 90;
   assert.equal(lookup('google.com', m)?.from, 'os');
-  m.now = 95;
-  assert.equal(lookup('google.com', m)?.from, 'browser');
-  m.now = 100;
-  assert.deepEqual(lookup('google.com', m), { ip: '203.0.113.80', from: 'server' }, 'both copies end at 100');
+  m.now = 149;
+  assert.deepEqual(lookup('google.com', m), { ip: '203.0.113.9', from: 'browser' }, 'the browser never learned that the answer ran out at 100');
+  m.now = 150;
+  assert.deepEqual(lookup('google.com', m), { ip: '203.0.113.80', from: 'server' }, 'the copy made at 90 ends at 150');
 });
 test('an unknown name is null', () => { assert.equal(lookup('gogle.example', machine()), null); });
 test('an answer from the server is kept by the operating system as well', () => {
@@ -96,31 +103,47 @@ function lookup(name: string, m: Machine): { ip: string; from: From } | null {
   if (inBrowser && m.now < inBrowser.until) return { ip: inBrowser.ip, from: 'browser' };
   const inHosts = m.hosts.get(name);
   if (inHosts) return { ip: inHosts, from: 'hosts' };
+  const copy = (ip: string) => m.browser.set(name, { ip, until: m.now + COPY_SECONDS });
   const inOs = m.os.get(name);
   if (inOs && m.now < inOs.until) {
-    m.browser.set(name, inOs);
+    copy(inOs.ip);
     return { ip: inOs.ip, from: 'os' };
   }
   const answer = m.askServer(name);
   if (!answer) return null;
-  const stored = { ip: answer.ip, until: m.now + answer.ttl };
-  m.os.set(name, stored);
-  m.browser.set(name, stored);
+  m.os.set(name, { ip: answer.ip, until: m.now + answer.ttl });
+  copy(answer.ip);
   return { ip: answer.ip, from: 'server' };
 }
 ```
 
-```ts wrong | Starts the time to live again whenever an answer is copied
+```ts wrong | Gives the browser's copy the operating system's end time, which getaddrinfo never tells it
 function lookup(name: string, m: Machine): { ip: string; from: From } | null {
   const b = m.browser.get(name);
   if (b && m.now < b.until) return { ip: b.ip, from: 'browser' };
   const h = m.hosts.get(name);
   if (h) return { ip: h, from: 'hosts' };
   const o = m.os.get(name);
-  if (o && m.now < o.until) { m.browser.set(name, { ip: o.ip, until: m.now + 300 }); return { ip: o.ip, from: 'os' }; }
+  if (o && m.now < o.until) { m.browser.set(name, o); return { ip: o.ip, from: 'os' }; }
   const a = m.askServer(name);
   if (!a) return null;
-  m.os.set(name, { ip: a.ip, until: m.now + a.ttl }); m.browser.set(name, { ip: a.ip, until: m.now + a.ttl });
+  const stored = { ip: a.ip, until: m.now + a.ttl };
+  m.os.set(name, stored); m.browser.set(name, stored);
+  return { ip: a.ip, from: 'server' };
+}
+```
+
+```ts wrong | Copies an answer from the server but not one from the operating system's cache
+function lookup(name: string, m: Machine): { ip: string; from: From } | null {
+  const b = m.browser.get(name);
+  if (b && m.now < b.until) return { ip: b.ip, from: 'browser' };
+  const h = m.hosts.get(name);
+  if (h) return { ip: h, from: 'hosts' };
+  const o = m.os.get(name);
+  if (o && m.now < o.until) return { ip: o.ip, from: 'os' };
+  const a = m.askServer(name);
+  if (!a) return null;
+  m.os.set(name, { ip: a.ip, until: m.now + a.ttl }); m.browser.set(name, { ip: a.ip, until: m.now + COPY_SECONDS });
   return { ip: a.ip, from: 'server' };
 }
 ```
@@ -129,17 +152,16 @@ function lookup(name: string, m: Machine): { ip: string; from: From } | null {
 function lookup(name: string, m: Machine): { ip: string; from: From } | null {
   const b = m.browser.get(name); if (b) return { ip: b.ip, from: 'browser' };
   const h = m.hosts.get(name); if (h) return { ip: h, from: 'hosts' };
-  const o = m.os.get(name); if (o) { m.browser.set(name, o); return { ip: o.ip, from: 'os' }; }
+  const o = m.os.get(name); if (o) { m.browser.set(name, { ip: o.ip, until: m.now + COPY_SECONDS }); return { ip: o.ip, from: 'os' }; }
   const a = m.askServer(name); if (!a) return null;
-  const stored = { ip: a.ip, until: m.now + a.ttl };
-  m.os.set(name, stored); m.browser.set(name, stored);
+  m.os.set(name, { ip: a.ip, until: m.now + a.ttl }); m.browser.set(name, { ip: a.ip, until: m.now + COPY_SECONDS });
   return { ip: a.ip, from: 'server' };
 }
 ```
 
 hint: Write the four steps as four `if` blocks that return. An expired entry simply does not match, so the walk goes on.
-hint: Store `until`, not the time to live. A moment in time stays right when you copy it.
-why: Each cache is a promise that an address may be out of date for a while. When a site moves to a new server, the longest wait is the time to live, but only if no cache on the way restarts the clock.
+hint: Store `until`, a moment in time. The operating system's entry ends at `m.now + ttl`, the browser's copy at `m.now + COPY_SECONDS`, because the browser never sees the ttl.
+why: Each cache is a promise that an address may be out of date for a while. Through the operating system, Chrome cannot see the time to live, so after a site moves to a new server the wait can reach the operating system's time to live plus the browser's 60 seconds. With its own resolver or DNS over HTTPS, Chrome sees the record and keeps its time to live instead, with a minimum of 60 seconds.
 
 ## code | hops | Address the frame at every hop
 see: s10

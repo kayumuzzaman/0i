@@ -36,3 +36,25 @@ def test_computes_win_rate_ci() -> None:
     assert ci.ci_lower > 0.6
     assert ci.ci_upper > 0.7
     assert ci.ci_upper < 0.8
+    # The Wilson interval, to 4 places.
+    assert ci.ci_lower == 0.6041
+    assert ci.ci_upper == 0.7811
+
+
+def test_keeps_a_real_width_at_all_wins_and_no_wins() -> None:
+    # The Wald interval collapses to [1, 1] and [0, 0] here; Wilson does not.
+    all_wins = ex_mod.compute_win_rate_ci(10, 10)
+    assert all_wins.win_rate == 1.0
+    assert all_wins.ci_upper == 1.0
+    assert all_wins.ci_lower == 0.7225
+    no_wins = ex_mod.compute_win_rate_ci(0, 8)
+    assert no_wins.win_rate == 0.0
+    assert no_wins.ci_lower == 0.0
+    assert no_wins.ci_upper == 0.3244
+
+
+def test_narrows_as_the_sample_grows() -> None:
+    small = ex_mod.compute_win_rate_ci(9, 10)
+    large = ex_mod.compute_win_rate_ci(90, 100)
+    assert small.ci_upper - small.ci_lower > large.ci_upper - large.ci_lower
+    assert 0.0 <= small.ci_lower <= small.win_rate <= small.ci_upper <= 1.0

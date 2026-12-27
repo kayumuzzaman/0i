@@ -33,9 +33,9 @@ _BOOKLINKS = (("overview", "Overview", "index.html"),
 # The drawer's five books: tile + name + counts only. Each link is relative to
 # the page's own prefix; pagecheck allows escapes into the four sibling slugs.
 _PROJECTS = (("ai-engineering", "AI Engineering", "43 chapters · 8 projects"),
-             ("system-design", "System Design", "108 chapters"),
+             ("system-design", "System Design", "110 chapters"),
              ("sql-and-nosql", "SQL and NoSQL", "17 chapters"),
-             ("authentication-and-security", "Behind the Login", "40 chapters"),
+             ("authentication-and-security", "Behind the Login", "42 chapters"),
              ("url-to-pixels", "URL to Pixels", "24 stages"))
 _CODESPACES_URL = ("https://codespaces.new/kayumuzzaman/0i"
                    "?devcontainer_path=.devcontainer/ai-engineering/devcontainer.json")

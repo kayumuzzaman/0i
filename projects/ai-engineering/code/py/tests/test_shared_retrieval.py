@@ -89,27 +89,34 @@ class TestEmbeddingLookup:
         document = corpus["documents"][0]
         assert embed(document["text"]) == document["vector"]
 
-    def test_returns_the_nearest_stored_vector_for_an_unknown_text(self) -> None:
-        corpus = loadCorpus()
-        # A text nobody wrote. The rule: the stored vector with the highest
-        # cosine similarity to the text's own hashed vector, ties broken by the
-        # entry id in ascending order.
+    def test_returns_the_texts_own_hashed_vector_for_an_unknown_text(self) -> None:
+        # A text nobody wrote. The rule: the text's own hashed vector, the
+        # same function that made every stored vector -- never a neighbour's.
         unknown = "how do I rotate the signing key for a webhook"
         vector = embed(unknown)
-        own = hashVector(unknown)
-        entries = [(d["id"], d["vector"]) for d in corpus["documents"]]
-        entries += [(q["id"], q["vector"]) for q in corpus["questions"]]
-        best_id = ""
-        best_score = float("-inf")
-        for entry_id, entry_vector in entries:
-            score = cosineSimilarity(own, entry_vector)
-            if score > best_score or (score == best_score and entry_id < best_id):
-                best_score = score
-                best_id = entry_id
-        best = next(vector_ for vector_ in entries if vector_[0] == best_id)
-        assert vector == best[1]
+        assert vector == hashVector(unknown)
+        # Surrounding whitespace is trimmed first, as for a corpus text.
+        assert embed(f"  {unknown}\n") == vector
         # And it is deterministic: the same call gives the same vector.
         assert embed(unknown) == vector
+
+    def test_every_stored_vector_is_the_hashed_vector_of_its_own_text(self) -> None:
+        # This is why the fallback is honest: a corpus text and an unknown
+        # text are embedded by the same function.
+        corpus = loadCorpus()
+        entries = [*corpus["documents"], *corpus["questions"]]
+        assert len(entries) == 140
+        for entry in entries:
+            assert hashVector(entry["text"]) == entry["vector"], entry["id"]
+
+    def test_no_document_scores_a_perfect_one_for_a_new_question(self) -> None:
+        # The old rule returned the nearest stored vector, so one document
+        # scored exactly 1.0 for every question the corpus did not hold.
+        index = buildCorpusIndex()
+        hits = retrieve(embed("How do I rotate the signing key?"), index, {"k": 40})
+        assert hits[0]["id"] == "KES-DOC-019"
+        assert hits[0]["score"] == pytest.approx(0.5092, abs=1e-4)
+        assert all(hit["score"] < 0.99 for hit in hits)
 
     def test_batches_without_changing_the_order_or_the_answers(self) -> None:
         corpus = loadCorpus()

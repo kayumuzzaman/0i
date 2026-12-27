@@ -39,6 +39,31 @@ QUERIES: list[list[float]] = [
 ]
 
 
+def synthetic_points(count: int, dimensions: int, seed: int) -> list[list[float]]:
+    """Deterministic points in [-1, 1), from a linear congruential generator.
+
+    The shipped corpus has 40 documents, fewer than a typical search width, so
+    a full scan passes every test written on it. These 500 points are many
+    more than the width, so only a real graph walk can answer without looking
+    at most of them. The TypeScript tests use the same generator and the same
+    seeds, so both tracks test the same points.
+    """
+    state = seed
+    points: list[list[float]] = []
+    for _ in range(count):
+        point: list[float] = []
+        for _ in range(dimensions):
+            state = (state * 1103515245 + 12345) % 2147483648
+            point.append(state / 1073741824 - 1)
+        points.append(point)
+    return points
+
+
+LARGE_VECTORS = synthetic_points(500, 8, seed=13)
+LARGE_IDS = [f"P{position:03d}" for position in range(len(LARGE_VECTORS))]
+LARGE_QUERIES = synthetic_points(20, 8, seed=777)
+
+
 def distance_between(a: str, b: str) -> float:
     """The distance between two documents, so the test owns its own arithmetic."""
     here = VECTORS[IDS.index(a)]
@@ -90,28 +115,24 @@ class TestTheLayersOfAnHnswIndex:
     def test_only_ever_links_two_documents_that_are_close(self) -> None:
         graph = build_hnsw(VECTORS, IDS)
         for entry_id in IDS:
-            # The documents nearest to `entry_id`, in order. The graph's edges
-            # must be drawn from the near ones, never from the far end of the
-            # corpus.
-            by_distance = sorted(
-                (other for other in IDS if other != entry_id),
-                key=lambda other: distance_between(entry_id, other),
-            )
             for layer, bucket in graph["neighbours"][entry_id].items():
+                # The documents on this layer nearest to `entry_id`, in
+                # order. An edge must be drawn from the near ones, never from
+                # the far end of the layer.
+                by_distance = sorted(
+                    (
+                        other
+                        for other in IDS
+                        if other != entry_id and layer_of(graph, other) >= layer
+                    ),
+                    key=lambda other: distance_between(entry_id, other),
+                )
                 for other in bucket:
-                    rank = by_distance.index(other)
-                    assert rank >= 0, (
-                        f"{entry_id} and {other} are linked on layer {layer} "
-                        "but are not near"
+                    assert other in by_distance, (
+                        f"{entry_id} links to {other} on layer {layer}, "
+                        f"but {other} is not on that layer"
                     )
-                    # The bottom layer is short-range: it holds the whole
-                    # corpus, so every edge there joins two of the document's
-                    # nearest neighbours. An upper layer is sparse and
-                    # long-range — that is what gets the walk to the right
-                    # part of the space — so its edges may reach a little
-                    # further, but never to the far end of the corpus.
-                    limit = HNSW_M if layer == 0 else HNSW_M + 2
-                    assert rank < limit, (
+                    assert by_distance.index(other) < HNSW_M, (
                         f"{entry_id} and {other} are linked on layer {layer} "
                         "but are far apart"
                     )
@@ -170,15 +191,21 @@ class TestSearchingAnHnswIndex:
         layers = [step["layer"] for step in trace["steps"]]
         assert layers == sorted(layers, reverse=True)
         # Every step names the layer it happened on and the candidates it
-        # looked at.
+        # looked at, and every candidate is on that layer.
         for step in trace["steps"]:
             assert step["layer"] >= 0
             assert step["visited"]
             for entry_id in step["visited"]:
                 assert entry_id in IDS
-        # The visited set never shrinks as the search descends.
-        sizes = [len(step["visited"]) for step in trace["steps"]]
-        assert max(sizes) >= min(sizes)
+                assert layer_of(graph, entry_id) >= step["layer"], (
+                    f"{entry_id} was visited on layer {step['layer']}, "
+                    "which it is not on"
+                )
+        # The walk starts on the top layer, and each layer starts where the
+        # layer above it finished.
+        assert trace["steps"][0]["layer"] == graph["levels"] - 1
+        for above, below in zip(trace["steps"], trace["steps"][1:]):
+            assert below["entry"] == above["best"]
 
     def test_reports_the_neighbours_of_one_document(self) -> None:
         graph = build_hnsw(VECTORS, IDS)
@@ -200,3 +227,53 @@ class TestSearchingAnHnswIndex:
         first = hnsw_search(graph, [0.7, 0.3], 3)
         second = hnsw_search(graph, [0.7, 0.3], 3)
         assert first == second
+
+
+class TestAnHnswIndexLargerThanItsSearchWidth:
+    """On 500 points a scan, or a single flat layer, can no longer pass."""
+
+    def test_builds_a_hierarchy_whose_upper_layers_are_sparser(self) -> None:
+        graph = build_hnsw(LARGE_VECTORS, LARGE_IDS)
+        assert graph["levels"] >= 3, "500 points should need several layers"
+        sizes = [
+            sum(1 for entry_id in LARGE_IDS if layer_of(graph, entry_id) >= layer)
+            for layer in range(graph["levels"])
+        ]
+        assert sizes[0] == len(LARGE_IDS)
+        for layer in range(1, graph["levels"]):
+            assert 0 < sizes[layer] < sizes[layer - 1], (
+                f"layer {layer} holds {sizes[layer]} documents and the layer "
+                f"below it {sizes[layer - 1]}: each layer must be sparser"
+            )
+
+    def test_links_a_document_only_to_documents_on_the_same_layer(self) -> None:
+        graph = build_hnsw(LARGE_VECTORS, LARGE_IDS)
+        for entry_id in LARGE_IDS:
+            for layer, bucket in graph["neighbours"][entry_id].items():
+                for other in bucket:
+                    assert layer_of(graph, other) >= layer, (
+                        f"{entry_id} links to {other} on layer {layer}, "
+                        f"but {other}'s top layer is {layer_of(graph, other)}"
+                    )
+
+    def test_looks_at_fewer_than_half_the_points(self) -> None:
+        graph = build_hnsw(LARGE_VECTORS, LARGE_IDS)
+        looked_at: list[int] = []
+        for query in LARGE_QUERIES:
+            trace = search_hnsw(graph, query, 10)
+            seen = {entry_id for step in trace["steps"] for entry_id in step["visited"]}
+            looked_at.append(len(seen))
+        average = sum(looked_at) / len(looked_at)
+        assert average < len(LARGE_IDS) / 2, (
+            f"the search looked at {average:.0f} of {len(LARGE_IDS)} points on "
+            "average: that is close to a full scan"
+        )
+
+    def test_still_finds_nearly_all_of_the_true_nearest_neighbours(self) -> None:
+        graph = build_hnsw(LARGE_VECTORS, LARGE_IDS)
+        recalls: list[float] = []
+        for query in LARGE_QUERIES:
+            found = {hit["id"] for hit in hnsw_search(graph, query, 10)}
+            exact = set(exact_ids(query, LARGE_VECTORS, LARGE_IDS, 10))
+            recalls.append(len(found & exact) / 10)
+        assert sum(recalls) / len(recalls) >= 0.9

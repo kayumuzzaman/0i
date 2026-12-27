@@ -319,7 +319,7 @@
 
 <h2 id="leaderless">No leader: quorums</h2>
 <p>The third design has no leader at all. Any replica accepts reads and writes, and the client, or a coordinator acting for it, talks to several replicas for each operation. It was made well known by Amazon’s Dynamo paper and is used by Cassandra, ScyllaDB and Riak.</p>
-<p>Three numbers define the behavior. Each piece of data is stored on <i>N</i> replicas. A write is considered successful when <i>W</i> of them confirm it. A read asks <i>R</i> of them and takes the newest value among the answers. If <i>W</i> + <i>R</i> is greater than <i>N</i>, the set of replicas that confirmed any write and the set asked by any later read must share at least one member, so the read is certain to see that write.</p>
+<p>Three numbers define the behavior. Each piece of data is stored on <i>N</i> replicas. A write is considered successful when <i>W</i> of them confirm it. A read asks <i>R</i> of them and takes the newest value among the answers. If <i>W</i> + <i>R</i> is greater than <i>N</i>, the set of replicas that confirmed any write and the set asked by any later read must share at least one member, so a read that starts after a write was confirmed is certain to see it. That is a narrower promise than it sounds, as the end of this section shows.</p>
 
 <div class="widget" data-widget="quorum">
 <h4>Quorum overlap</h4>
@@ -339,6 +339,21 @@
 </div>
 
 <p>The common configuration is <i>N</i> = 3 with <i>W</i> = 2 and <i>R</i> = 2, which tolerates one failed replica for both reads and writes. The numbers are a dial. <i>W</i> = 1 gives the fastest writes and loses the guarantee. <i>R</i> = 1 with <i>W</i> = <i>N</i> gives fast reads and writes that fail if any replica is down. Cassandra lets each query choose its own level.</p>
+
+<h3 id="not-linearizable">Overlap is not linearizability</h3>
+<p>The overlap rule covers reads that start after a write has been confirmed. It says nothing about reads that run while the write is still reaching the replicas, and that is where the single-copy behavior of <x-ref to="consistency-models#linearizability"></x-ref> breaks. One history with <i>N</i> = 3, <i>W</i> = 2 and <i>R</i> = 2 shows it.</p>
+<table>
+<thead><tr><th>Step</th><th>What happens</th><th>Replicas 1, 2, 3 hold</th></tr></thead>
+<tbody>
+<tr><th>1</th><td>A client starts writing x = 1. The request goes to all three replicas.</td><td>0, 0, 0</td></tr>
+<tr><th>2</th><td>Replica 3 applies it first. Replicas 1 and 2 have not received it, so the write is not yet confirmed.</td><td>0, 0, 1</td></tr>
+<tr><th>3</th><td>Reader A asks replicas 2 and 3, takes the newest answer, returns 1 and finishes.</td><td>0, 0, 1</td></tr>
+<tr><th>4</th><td>Reader B starts after A has finished, asks replicas 1 and 2 and returns 0.</td><td>0, 0, 1</td></tr>
+<tr><th>5</th><td>Replicas 1 and 2 apply the write, and it is confirmed.</td><td>1, 1, 1</td></tr>
+</tbody>
+</table>
+<p>Every rule held: <i>W</i> + <i>R</i> = 4 is greater than 3, and no read after step 5 can miss the write. Yet B, which began after A had seen 1, saw 0, so the value went backward in time. Two more gaps widen the hole. A write that reaches fewer than <i>W</i> replicas is reported as failed but is not undone, so later reads may or may not return it. And under last write wins, one of two concurrent writes is silently discarded, however the quorums overlap.</p>
+<p>Single reads and writes can be made linearizable, at a price. Before returning, a reader writes the value it chose back to <i>W</i> replicas, and a writer first reads a quorum so that its version is newer than any it finds. This is the algorithm of Attiya, Bar-Noy and Dolev. It adds a round trip to every operation and still gives no compare-and-set, which needs consensus. So quorums suit data where seeing the last confirmed write is enough, such as a cart or a profile. Balances, stock counts and unique names belong on a single leader or a consensus group.</p>
 <h3 id="repair">Bringing replicas back in line</h3>
 <p>Since a write may miss some replicas, the system needs ways to bring them up to date. Dynamo-style stores use three, each covering what the one before it misses.</p>
 <ul>
@@ -413,7 +428,7 @@
 </figure>
 
 <p>Two replicas exchange root hashes. If they are equal, the replicas are identical and the comparison is over. If not, they compare the children and descend only into the branches that differ. The work is in proportion to how much the replicas differ, not to how much data they hold. A tree over a million key ranges is about twenty levels deep, so a single differing range is found by comparing a few dozen hashes. Cassandra builds these trees when a repair is run, and the same structure verifies data in Git, in ZFS and in blockchains.</p>
-<p>Leaderless systems have no failover, which is their main attraction: a node failing requires no election and no promotion, and the others simply carry on. The costs are subtler than they first appear. Two clients writing the same key at the same time produce a conflict, exactly as in the multi-leader case, and the usual resolution is last write wins. Even with overlapping quorums, edge cases around failed writes and concurrent operations mean the guarantee is weaker than a single leader’s. These systems suit data where each key is written independently and occasional overwrites are acceptable, and they are a poor fit for anything that needs transactions.</p>
+<p>Leaderless systems have no failover, which is their main attraction: a node failing requires no election and no promotion, and the others simply carry on. The costs are subtler than they first appear. Two clients writing the same key at the same time produce a conflict, exactly as in the multi-leader case, and the usual resolution is last write wins. Even with overlapping quorums, failed writes and concurrent operations make the guarantee weaker than a single leader’s, as <a href="#not-linearizable">the history above</a> showed. These systems suit data where each key is written independently and occasional overwrites are acceptable, and they are a poor fit for anything that needs transactions.</p>
 
 <h2 id="consensus-replication">Replication built on consensus</h2>
 <p>Most distributed databases designed in the last decade take a fourth route that combines the best of the above. Each piece of data has a small group of replicas, typically three or five, that run a <dfn>consensus protocol</dfn> such as Raft. There is a leader, so writes have one order. A write is committed when a majority of the group has it, so no acknowledged write is lost when a minority fails. And if the leader fails, the group elects a new one by itself, with the majority rule making split brain impossible.</p>
@@ -484,7 +499,7 @@
   <li>Followers lag. Decide which reads may be stale, and send the rest to the leader.</li>
   <li>Failover is the dangerous moment: writes can be lost, and two nodes can both believe they lead unless a majority rule or fencing prevents it.</li>
   <li>Multi-leader and leaderless designs accept writes in several places and must resolve conflicts afterward.</li>
-  <li>With N replicas, a write quorum W and a read quorum R overlap when W + R is greater than N.</li>
+  <li>With N replicas, a write quorum W and a read quorum R overlap when W + R is greater than N. Overlap is not linearizability: reads that run during a write can see the new value and then the old one.</li>
   <li>Replicas scale reads, not writes, and replication is not a backup.</li>
 </ul>
 </section>
@@ -511,5 +526,6 @@
   <li>Apache Cassandra documentation, <a href="https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html">Dynamo</a>. Tunable consistency levels.</li>
   <li>Marc Shapiro and others, <a href="https://inria.hal.science/inria-00555588">A comprehensive study of Convergent and Commutative Replicated Data Types</a>, 2011. The origin of CRDTs.</li>
   <li>Diego Ongaro and John Ousterhout, <a href="https://raft.github.io/raft.pdf">In Search of an Understandable Consensus Algorithm</a>, 2014. Raft.</li>
+  <li>Hagit Attiya, Amotz Bar-Noy and Danny Dolev, “Sharing Memory Robustly in Message-Passing Systems”, <i>Journal of the ACM</i> 42(1), 1995. How quorum reads and writes can be made linearizable.</li>
 </ol>
 </section>

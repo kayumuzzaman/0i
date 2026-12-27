@@ -1,5 +1,5 @@
 <!--meta
-{ "description": "A news feed designed with the method of chapter 76: requirements and estimates for 300 million daily users, the API with cursors, the post, graph and feed stores, fan-out on write against fan-out on read measured on a simulated network of 100,000 accounts, the celebrity problem and a fan-out worker pool under a two-million-follower post, ranking with a cheap first pass, failures, growth and what Twitter and Facebook have published.",
+{ "description": "A news feed designed with the seven-step method of the high-level design part: requirements and estimates for 300 million daily users, the API with cursors, the post, graph and feed stores, fan-out on write against fan-out on read measured on a simulated network of 100,000 accounts, the celebrity problem and a fan-out worker pool under a two-million-follower post, ranking with a cheap first pass, failures, growth and what Twitter and Facebook have published.",
   "lede": "A news feed shows each user the recent posts of everyone they follow. Either the system copies every post into the feed of every follower when it is written, or it gathers the posts from every followed account when the feed is read. Which is cheaper depends on how often feeds are read, and the answer breaks for the few accounts with millions of followers.",
   "updated": "2026-10-13" }
 -->
@@ -39,6 +39,17 @@ ratio        3 billion ÷ 60 million = 50 feed reads for every post
 fan-out      60 million × 200 followers = 12 billion feed entries a day ≈ 139,000 a second
 feed lists   300 million × 800 ids × 16 bytes ≈ 3.8 TB, in three copies ≈ 11.5 TB of memory
 post text    60 million × 1 KB = 60 GB a day ≈ 22 TB a year, before images</div>
+<div class="note decide" data-answer="a">
+<p><span class="label">Decide first.</span> Feeds are read 50 times for every post written, and the average account has 200 followers. Which way of building feeds costs fewer operations in total?</p>
+<ol type="A">
+<li>Copy each new post’s id into every follower’s stored feed when it is published, so each read is one list.</li>
+<li>Store each post only in its author’s timeline and merge the followed timelines whenever a feed is read.</li>
+<li>They cost about the same, because each follow is paid for once whichever side does the copying work.</li>
+<li>Merging at read time, because writes are more expensive than reads in every store the feed might use.</li>
+</ol>
+<details class="reveal"><summary>Check your choice</summary><p><b>A.</b> Each follow is paid for once, either on every post or on every read, and reads are 50 times as frequent. The calculator below finds fan-out on read doing 40 times the work at the defaults, and step 6a measures 27 times on a simulated network. The exception is the account with millions of followers, step 6b.</p></details>
+</div>
+
 <p>The 16 bytes of a feed entry hold a post id and its author’s id; the 1 KB of a post holds its text and metadata. Both are assumptions. The arithmetic is that of <x-ref to="estimation#method"></x-ref>, and each line decides something.</p>
 <table>
 <thead><tr><th>The number</th><th>What it decides</th></tr></thead>
@@ -415,6 +426,17 @@ function merge(lists: Capped[], limit: number, before: number, work: Work): numb
 
 <p>With 50 reads for each post, pure fan-out on write costs 112 operations for a post and its reads, and pure fan-out on read 3,052, 27 times as many. Any account exempted from fan-out moves its followers’ share to the expensive side. So the starting design is fan-out on write for everyone, and the question becomes which accounts it cannot serve.</p>
 
+<div class="note decide" data-answer="c">
+<p><span class="label">Decide first.</span> An account with 100 million followers posts during a busy minute. Which choice keeps ordinary posts arriving in under a second and lets that account’s followers see the post at once?</p>
+<ol type="A">
+<li>One fan-out job for each post, so the big post is handled by one worker while the others carry on as usual.</li>
+<li>Fan-out in batches of 1,000 followers on one shared queue, so every worker helps with the big post at once.</li>
+<li>No fan-out for accounts above a threshold; their posts are merged into each feed when the feed is read.</li>
+<li>Fan-out in batches with small posts taken first, so ordinary posts jump ahead of the big post’s batches.</li>
+</ol>
+<details class="reveal"><summary>Check your choice</summary><p><b>C.</b> In the simulation, one job per post took 400 seconds for the big post; batches on one queue delayed ordinary posts by 25 seconds; small posts first kept them under half a second but took 40 seconds to reach every follower. Exempting the account delivered at once, at the price of extra lists to merge on every read.</p></details>
+</div>
+
 <h2 id="celebrity">Step 6b: The celebrity problem</h2>
 <p>The <dfn>celebrity problem</dfn> is the cost and delay of fanning out a post from an account with millions of followers: one post becomes millions of writes, all due at once. It is the hot spot of <x-ref to="partitioning#hot-keys"></x-ref> in a new form. At the 139,000 entries a second of step 2, a post to 100 million followers is 12 minutes of the whole fleet’s work, and the 5-second delivery target is gone for everyone queued behind it.</p>
 <p>The answer is the hybrid in the code below. Accounts above a follower threshold are not fanned out. Their posts go only to their own timeline, and each feed read merges in the timelines of the few such accounts the reader follows.</p>
@@ -680,7 +702,7 @@ export class HybridFeed implements FeedStrategy {
 <tr><th>Fan-out workers fall behind</th><td>New posts appear late; feeds still load</td><td>The queue holds the backlog. Small posts go first, more workers are added, and delivery lag is an alert</td></tr>
 <tr><th>An event is delivered twice</th><td>Nothing</td><td>Adding an id that a list already holds changes nothing, because the list is a set ordered by id (<x-ref to="idempotency-and-delivery#consumers"></x-ref>)</td></tr>
 <tr><th>The ranking service is down or slow</th><td>A feed in time order</td><td>After a 50 ms timeout, the feed service returns the merged candidates newest first (<x-ref to="resilience-patterns"></x-ref>)</td></tr>
-<tr><th>The graph store is slow</th><td>Late delivery, not slow feeds</td><td>Only the workers read followers. Feed reads need just the reader’s own follow list, which is cached</td></tr>
+<tr><th>The graph store is slow</th><td>Late delivery, not slow feeds</td><td>Only the workers read followers. Feed reads need only the reader’s own follow list, which is cached</td></tr>
 <tr><th>A post is deleted, or an account unfollowed</th><td>The post disappears from feeds</td><td>The feed service filters ids whose posts are gone and authors no longer followed; lists clean up as they roll over</td></tr>
 <tr><th>A celebrity’s timeline is hot</th><td>Nothing</td><td>Extra copies and short in-process caching, step 6b</td></tr>
 </tbody>
@@ -696,14 +718,15 @@ export class HybridFeed implements FeedStrategy {
 </ul>
 
 <h2 id="extend">Follow-up questions</h2>
+<p>Each row is a change an interviewer might ask for. Decide what you would change before you open the answer.</p>
 <table>
 <thead><tr><th>The interviewer adds</th><th>What changes</th><th>What does not</th></tr></thead>
 <tbody>
-<tr><th>“Show posts from accounts I do not follow”</th><td>More candidate sources, such as posts liked by similar users, merged before ranking. The ranking stages grow</td><td>Fan-out of followed accounts</td></tr>
-<tr><th>“Unfollowing must remove posts at once”</th><td>The feed service checks each candidate’s author against the reader’s follow set, cached per session</td><td>The feed lists, which clean up as they roll over</td></tr>
-<tr><th>“Private accounts and close-friends posts”</th><td>Fan-out writes only to allowed readers, and reads check the audience again</td><td>The stores</td></tr>
-<tr><th>“Show like counts on every post”</th><td>Counts live in a counter service, read in the multi-get that fills a page, and are batched on write</td><td>The feed lists, which hold ids only</td></tr>
-<tr><th>“Users on every continent”</th><td>Regional cells with their own feed caches; posts replicated between regions before fan-out</td><td>The API</td></tr>
+<tr><th>“Show posts from accounts I do not follow”</th><td><details class="reveal"><summary>Show what changes</summary>More candidate sources, such as posts liked by similar users, merged before ranking. The ranking stages grow</details></td><td>Fan-out of followed accounts</td></tr>
+<tr><th>“Unfollowing must remove posts at once”</th><td><details class="reveal"><summary>Show what changes</summary>The feed service checks each candidate’s author against the reader’s follow set, cached per session</details></td><td>The feed lists, which clean up as they roll over</td></tr>
+<tr><th>“Private accounts and close-friends posts”</th><td><details class="reveal"><summary>Show what changes</summary>Fan-out writes only to allowed readers, and reads check the audience again</details></td><td>The stores</td></tr>
+<tr><th>“Show like counts on every post”</th><td><details class="reveal"><summary>Show what changes</summary>Counts live in a counter service, read in the multi-get that fills a page, and are batched on write</details></td><td>The feed lists, which hold ids only</td></tr>
+<tr><th>“Users on every continent”</th><td><details class="reveal"><summary>Show what changes</summary>Regional cells with their own feed caches; posts replicated between regions before fan-out</details></td><td>The API</td></tr>
 </tbody>
 </table>
 <div class="note interview"><p><span class="label">In an interview.</span> Spend 5 minutes on requirements and say the read-to-post ratio aloud, 3 on estimates, 5 on the API and data model, and 10 on the drawing and the two flows. Give the deep dives about 15 minutes: fan-out on write against fan-out on read with the ratio as the argument, then the celebrity threshold and how the workers are protected from one big post. Mention ranking stages and session-saved order if time allows, and keep the last 5 minutes for failures.</p></div>
@@ -732,6 +755,7 @@ export class HybridFeed implements FeedStrategy {
   <li><x-ref to="api-styles"></x-ref>: cursors and idempotency keys.</li>
   <li><x-ref to="unique-ids"></x-ref>: time-ordered ids that make lists sort themselves.</li>
   <li><x-ref to="hld-notifications"></x-ref>: the same fan-out, delivered to devices instead of lists.</li>
+  <li><b>The code.</b> The listings and tests of this chapter are in <a href="https://github.com/kayumuzzaman/0i/tree/main/projects/system-design/code/81-hld-news-feed"><code>code/81-hld-news-feed</code></a>. <a href="about.html#code">Get the code</a> gives the clone and install steps.</li>
 </ul>
 </div>
 

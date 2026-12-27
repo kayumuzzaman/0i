@@ -71,27 +71,49 @@ export function evaluateTrajectory(
   };
 }
 
+/**
+ * pass@k and pass^k for one task from its recorded trials.
+ *
+ * The first two are predictions: they treat every attempt as an independent
+ * coin flip with the observed success rate p. The third is the measurement
+ * tau-bench uses, C(c, k) / C(n, k): the chance that k of the n recorded
+ * trials, picked at random, all passed. It needs at least k trials.
+ */
 export function computePassMetrics(
   trials: boolean[],
   k: number,
-): { passAtK: number; passPowerK: number } {
+): { passAtK: number; passPowerK: number; measuredPassPowerK: number | null } {
   if (trials.length === 0 || k <= 0) {
-    return { passAtK: 0.0, passPowerK: 0.0 };
+    return { passAtK: 0.0, passPowerK: 0.0, measuredPassPowerK: null };
   }
 
-  const successes = trials.filter(Boolean).length;
-  const p = successes / trials.length;
+  const n = trials.length;
+  const c = trials.filter(Boolean).length;
+  const p = c / n;
 
-  // pass@k = 1 - (1 - p)^k
+  // predicted: at least one of k attempts passes
   const passAtK = 1.0 - (1.0 - p) ** k;
 
-  // pass^k = p^k
+  // predicted: all k attempts pass, if attempts are independent
   const passPowerK = p ** k;
+
+  // measured: C(c, k) / C(n, k), only defined with at least k trials
+  const measured = n >= k ? choose(c, k) / choose(n, k) : null;
 
   return {
     passAtK: Math.round(passAtK * 100) / 100,
     passPowerK: Math.round(passPowerK * 100) / 100,
+    measuredPassPowerK:
+      measured === null ? null : Math.round(measured * 100) / 100,
   };
+}
+
+/** Binomial coefficient C(n, r); 0 when r > n. */
+export function choose(n: number, r: number): number {
+  if (r < 0 || r > n) return 0;
+  let result = 1;
+  for (let i = 1; i <= r; i++) result = (result * (n - r + i)) / i;
+  return result;
 }
 
 export async function runAgentEvalSuite(): Promise<void> {
@@ -290,10 +312,14 @@ export async function runAgentEvalSuite(): Promise<void> {
     `Single-Run Pass Rate (p): ${(empiricalPassRate * 100).toFixed(0)}% (${outcomes.filter(Boolean).length}/${outcomes.length})`,
   );
   console.log(
-    `pass@5 (Best-of-5 Success):  ${(passMetrics.passAtK * 100).toFixed(0)}%`,
+    `pass@5 predicted from p:     ${(passMetrics.passAtK * 100).toFixed(0)}%`,
   );
   console.log(
-    `pass^5 (Consistent Success): ${(passMetrics.passPowerK * 100).toFixed(0)}%`,
+    `pass^5 predicted from p:     ${(passMetrics.passPowerK * 100).toFixed(0)}%`,
+  );
+  const measured = passMetrics.measuredPassPowerK;
+  console.log(
+    `pass^5 measured (C(c,5)/C(n,5)): ${measured === null ? "n/a, fewer than 5 trials" : `${(measured * 100).toFixed(0)}%`}`,
   );
   const capability =
     passMetrics.passAtK >= 0.9
@@ -301,14 +327,11 @@ export async function runAgentEvalSuite(): Promise<void> {
       : passMetrics.passAtK >= 0.6
         ? "moderate"
         : "low";
+  const consistent = measured ?? passMetrics.passPowerK;
   const consistency =
-    passMetrics.passPowerK >= 0.6
-      ? "high"
-      : passMetrics.passPowerK >= 0.2
-        ? "moderate"
-        : "low";
+    consistent >= 0.6 ? "high" : consistent >= 0.2 ? "moderate" : "low";
   console.log(
-    `Verdict: Agent demonstrates ${capability} capability (pass@5=${Math.round(passMetrics.passAtK * 100)}%) with ${consistency} consistency (pass^5=${Math.round(passMetrics.passPowerK * 100)}%).`,
+    `Verdict: Agent demonstrates ${capability} capability (pass@5=${Math.round(passMetrics.passAtK * 100)}%) with ${consistency} consistency (pass^5=${Math.round(consistent * 100)}%${measured === null ? "" : " measured"}).`,
   );
 }
 

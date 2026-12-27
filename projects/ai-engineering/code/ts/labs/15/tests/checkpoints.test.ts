@@ -294,22 +294,45 @@ describe("checkpoint 4: rewriting is honest about what the templates can do", ()
   const question =
     "How quickly must Platform group revocation affect source fetches?";
 
-  it("does not claim a recovery the label-free templates did not make", () => {
-    // This question is one the plain vector search misses. An earlier table
-    // of rewrites recovered it only because the rewrites were built from the
-    // gold answer, a verbatim quote of the answer document — label leakage,
+  it("recovers the missed question with the HyDE rewrite, and fusion at five drops it", () => {
+    // This question is one the plain vector search misses: its one relevant
+    // document, KES-DOC-014, is seventh. An earlier table of rewrites
+    // recovered it only because the rewrites were built from the gold
+    // answer, a verbatim quote of the answer document — label leakage,
     // including on the held-out split. The question-only templates shipped
-    // here do not recover it, and the test says so rather than pretending.
+    // here are scored honestly (every text, rewrites included, is hashed with
+    // the same function as the corpus), and the test records what they
+    // really do.
     const index = buildCorpusIndex();
-    const plain = retrieve(embed(question), index, { k: 5 }).map((c) => c.id);
-    expect(plain).not.toContain("KES-DOC-014");
-    const rewritten = rewriteQuery(question);
-    const found = rewritten.some((query) =>
-      retrieve(embed(query), index, { k: 5 })
-        .map((c) => c.id)
-        .includes("KES-DOC-014"),
-    );
-    expect(found).toBe(false);
+    const top = (query: string): string[] =>
+      retrieve(embed(query), index, { k: 5 }).map((c) => c.id);
+    expect(top(question)).not.toContain("KES-DOC-014");
+
+    const [original, paraphrase, hyde] = rewriteQuery(question) as [
+      string,
+      string,
+      string,
+    ];
+    expect(original).toBe(question);
+    // The multi-query paraphrase only adds framing words, and does not help.
+    expect(top(paraphrase)).not.toContain("KES-DOC-014");
+    // The HyDE passage is declarative, like the document, and finds it fifth.
+    expect(top(hyde).indexOf("KES-DOC-014")).toBe(4);
+
+    // Fuse the three top-5 lists with reciprocal rank fusion (k = 60) and
+    // cut at five, and the recovery is lost again: the documents that two or
+    // three queries found outrank the one only HyDE found.
+    const fused = new Map<string, number>();
+    for (const query of [original, paraphrase, hyde]) {
+      top(query).forEach((id, rank) => {
+        fused.set(id, (fused.get(id) ?? 0) + 1 / (60 + rank + 1));
+      });
+    }
+    const cut = [...fused.entries()]
+      .sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0))
+      .slice(0, 5)
+      .map(([id]) => id);
+    expect(cut).not.toContain("KES-DOC-014");
   });
 
   it("never quotes the gold answer in a rewrite", () => {

@@ -36,10 +36,10 @@ DURATION_EXTREME_MINUTES = 150
 REQUESTS_EXTREME_COUNT = 3000
 
 #: A cosine distance above this is flagged. The structured text below puts the
-#: 21 ordinary incidents at a distance of about 0.01 from the centroid and the
-#: three planted ones at about 0.86, so the exact value only has to sit
+#: 21 ordinary incidents at a distance of 0.059 to 0.087 from the centroid and
+#: the three planted ones at 0.394 to 0.422, so the exact value only has to sit
 #: somewhere in that wide gap.
-ANOMALY_THRESHOLD = 0.5
+ANOMALY_THRESHOLD = 0.25
 
 
 class Incident(TypedDict):

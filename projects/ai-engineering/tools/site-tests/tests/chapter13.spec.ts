@@ -102,13 +102,13 @@ test("the walk the playground shows is the walk the code produced", async ({ pag
   const picker = root.getByLabel("Pick a query");
   await picker.selectOption("KES-QUESTION-001");
 
-  // The top layer of the shipped corpus holds one document, and the walk
-  // starts there.
+  // The top layer of the shipped corpus, layer 5, holds two documents, and
+  // the walk starts there.
   await expect(root.locator("[data-hnsw-layer]").first()).toHaveAttribute(
     "data-hnsw-layer",
-    "6",
+    "5",
   );
-  await expect(root.locator("[data-hnsw-layer]").first()).toContainText("1 document");
+  await expect(root.locator("[data-hnsw-layer]").first()).toContainText("2 documents");
 
   // Stepping onto the top layer shows the documents the walk looked at.
   await root.getByRole("button", { name: "Step down one layer" }).click();
@@ -225,7 +225,7 @@ test("chapter text is readable without JavaScript", async ({ browser }) => {
   const page = await context.newPage();
   try {
     await page.goto(FROM_DISK);
-    await expect(page.locator("pre.code")).toHaveCount(4);
+    await expect(page.locator("pre.code")).toHaveCount(6);
     await expect(page.locator('pre.code[data-lang-only="ts"]').first()).toBeVisible();
     await expect(page.locator('pre.code[data-lang-only="py"]').first()).toBeVisible();
     await expect(page.locator("#why")).toContainText("vector");

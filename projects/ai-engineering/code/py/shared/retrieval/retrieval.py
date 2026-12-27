@@ -358,23 +358,20 @@ def embed(text: str) -> list[float]:
 
     The rule is:
 
-    1. If the text is in the corpus -- matched exactly, after trimming trailing
-       whitespace -- the stored vector is returned unchanged.
-    2. Otherwise the **nearest stored vector** is returned: the one with the
-       highest cosine similarity to the text's own hashed vector, with ties
-       broken by the entry's id in ascending order. So the answer is
-       deterministic: the same unknown text gives the same vector on every run
-       and in both languages.
+    1. If the text is in the corpus -- matched exactly, after trimming
+       surrounding whitespace -- the stored vector is returned unchanged.
+    2. Otherwise the text's own hashed vector (:func:`hashVector`) is returned.
+       That is the function that produced every stored vector, so an unknown
+       text gets exactly the vector the corpus would hold for it, and a search
+       scores it honestly against every document.
 
-    The second rule is what makes the labs usable without a model: a reader can
-    type a question that is not in the corpus and still get a vector to search
-    with. It is also an **approximation** -- the returned vector belongs to a
-    *different* text, so it is a neighbour's vector, not the caller's. That is
-    stated here because a reader deserves to know it.
+    Earlier versions returned the *nearest stored* vector for an unknown text.
+    That made some other document score a perfect 1.0 for any new question, so
+    search looked certain when it was guessing.
 
     **Edge cases.**
-    - An empty text returns the nearest stored vector, computed the same way.
-    - The corpus is never empty in this book, so there is always a nearest.
+    - An empty text, or one with no letters or digits, has the zero vector, so
+      it scores 0 against everything.
     """
     if not isinstance(text, str):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise TypeError("text must be a string")
@@ -386,30 +383,7 @@ def embed(text: str) -> list[float]:
     for question in corpus["questions"]:
         if question["text"] == trimmed:
             return list(question["vector"])
-    return _nearestStoredVector(trimmed, corpus)
-
-
-def _nearestStoredVector(text: str, corpus: Corpus) -> list[float]:
-    """The nearest stored vector to a text, by cosine similarity.
-
-    The tie-break is the entry id in ascending order, so two entries with the
-    same score always resolve the same way.
-    """
-    own = hashVector(text)
-    entries: list[tuple[str, list[float]]] = [
-        (document["id"], document["vector"]) for document in corpus["documents"]
-    ]
-    entries += [(question["id"], question["vector"]) for question in corpus["questions"]]
-    best_id = ""
-    best_score = -math.inf
-    best_vector: list[float] = []
-    for entry_id, vector in entries:
-        score = cosineSimilarity(own, vector)
-        if best_id == "" or score > best_score or score == best_score and entry_id < best_id:
-            best_id = entry_id
-            best_score = score
-            best_vector = vector
-    return list(best_vector)
+    return hashVector(trimmed)
 
 
 def embedBatch(texts: list[str]) -> list[list[float]]:

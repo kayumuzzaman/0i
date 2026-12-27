@@ -1,0 +1,311 @@
+<!--meta
+{ "description": "Email verification, password reset, magic links and email change: what an emailed link can prove, the threat model of the mailbox, random hashed tokens that expire and work once, mail scanners, Host header poisoning, account enumeration, rate limits and notifications, with WorkSphere's decisions and a companion checkpoint.",
+  "lede": "Part I shipped sign-up and a password reset that sends a link, and later chapters lean on that link without looking at it. This chapter looks. An emailed link is a credential that travels through other people's servers, so it has to prove one narrow thing, once, for a short time. We build the four links WorkSphere sends, attack each one, and decide which link WorkSphere will not send at all.",
+  "stage": "stage 1",
+  "updated": "2026-12-27" }
+-->
+
+<h2 id="why">A reset link that expired before anyone clicked it</h2>
+<p>Stage 1 of WorkSphere sends two emails with links in them: a confirmation after sign-up and a link to reset a forgotten password. <x-ref to="passwords"></x-ref> relies on both (the enumeration rules, and the end date for wrapped legacy hashes, after which remaining users reset by email), and <x-ref to="session-lifecycle"></x-ref> says that a reset revokes every session. None of those chapters says what the link is.</p>
+<p>Maya’s first draft made the reset token a JWT: the user ID and a 24-hour expiry, signed with HMAC under a server key, put in a link built from the request’s <code>Host</code> header. Opening the link logged the user in and showed a form for the new password. It passed every manual test. Three weeks after launch, support has a cluster of tickets from Acme employees: “the reset link says it has already been used”, though they clicked it once.</p>
+<div class="dialogue">
+<p data-who="Maya">Acme’s mail gateway opens every link in every message before the user sees it, to check for malware. Our GET used the token and logged the scanner in.</p>
+<p data-who="Nina">That is the symptom. The design has three more problems. The token works as often as anyone likes for a day, because nothing records that it was used. Changing the password does not kill it. And the link’s host comes from a header the requester controls.</p>
+<p data-who="Daniel">And keep-what-we-have is on the table: the JWT is signed, so nobody can forge one. What would make it safe without replacing it?</p>
+<p data-who="Nina">A server-side record of whether it was used. Once we have that record, the signature buys nothing that a random value would not.</p>
+</div>
+<p>That is the chapter’s argument in four lines. The current state is a signed, stateless token used on GET. The observed behavior is links “used” by machines. The requirement, written down after this conversation: <i>an emailed link proves control of one mailbox, for one purpose, once, for a short time, and changes nothing until a person confirms on the page it opens.</i> The rest of the chapter builds that, for the four links WorkSphere might send.</p>
+
+<h2 id="threat">What an emailed link can prove, and who else sees it</h2>
+<p>A link in an email proves one thing when someone opens it: that the opener could read that mailbox. It does not prove that the opener is the person who asked for the email, that they are on the device where the request started, or that nobody else read the message first. The design follows from who else handles the message on its way:</p>
+<ul>
+<li><b>Mail providers on both sides</b> store the message, often indefinitely, and their staff, backups and breaches are outside WorkSphere’s control.</li>
+<li><b>Security scanners</b> at corporate gateways fetch every link to check where it leads, sometimes minutes before the person opens the message, sometimes again later.</li>
+<li><b>Forwarding rules and shared mailboxes</b> deliver the same link to several people. An attacker who has taken over a mailbox often adds a rule that forwards everything.</li>
+<li><b>The browser</b> keeps the URL in history and, unless told otherwise, sends it in the <code>Referer</code> header to anything the page loads from another origin.</li>
+<li><b>Logs</b> on every proxy and load balancer between the browser and the app record request URLs, query string included.</li>
+</ul>
+<p>So the mailbox is a weaker channel than the browser session, and a mailbox takeover is an account takeover for any account that can be recovered by email. <span class="claim req">Requirement</span> NIST SP 800-63B-4 draws the line precisely: “Email SHALL NOT be used for out-of-band authentication”, because email may be reachable with only a password, can be intercepted at intermediate mail servers and can be rerouted by DNS attacks. The same section exempts “confirmation codes that are sent to validate email addresses or are issued as recovery codes”, because those “are not authentication processes”. That sentence sorts the four links:</p>
+<p><dfn>Email verification</dfn> is proving that an account’s owner controls the email address on it, by sending a single-use link or code to that address and accepting it once. A <dfn>magic link</dfn> is an emailed link that signs the opener in without a password: possession of the mailbox becomes the authenticator.</p>
+<table>
+<thead><tr><th></th><th>Email verification</th><th>Password reset</th><th>Magic link</th><th>Email change</th></tr></thead>
+<tbody>
+<tr><th>What the click proves</th><td>The owner reads this address</td><td>The owner reads the address on the account</td><td>The opener reads the address on the account</td><td>The owner reads the <i>new</i> address</td></tr>
+<tr><th>What it unlocks</th><td>A flag on the account</td><td>Setting a new password, then a normal sign-in</td><td>A session</td><td>Moving the account to the new address</td></tr>
+<tr><th>NIST SP 800-63B-4 view</th><td>Address validation: not authentication</td><td>Account recovery</td><td>Email as an authenticator: prohibited</td><td>Address validation, after an authenticated request</td></tr>
+<tr><th>WorkSphere lifetime</th><td>24 hours</td><td>30 minutes</td><td>Not offered (companion: 10 minutes)</td><td>1 hour</td></tr>
+<tr><th>Ends sessions</th><td>No</td><td>All of them</td><td>No</td><td>All of them</td></tr>
+<tr><th>Answer to the requester</th><td>The same page whether or not the address is new</td><td>The same words for every address</td><td>The same words for every address</td><td>Sent to the new address; the old one is told</td></tr>
+</tbody></table>
+<p>Two rows explain most of the chapter. The lifetime grows with how little the link grants: a verification link only sets a flag, so people may open it tomorrow; a reset replaces the password, so it lives half an hour. And every link that changes how the account is reached ends the sessions that existed before it, because one of them may be the attacker’s.</p>
+
+<h2 id="tokens">The token: random, hashed, short-lived, used once</h2>
+<p>Every link carries one value, and every property of the link is a property of how that value is made and stored. Maya’s draft and the corrected version, side by side:</p>
+<pre data-lang="ts" data-kind="flawed" data-title="reset-link.ts: a signed token that nothing remembers">
+export function resetLink(req: Req, user: User) {
+  const token = jwt.sign({ sub: user.id, purpose: 'reset' }, KEY, { expiresIn: '24h' }); // ✗ usable any number of times for a day
+  return `https://${req.headers.host}/reset?token=${token}`;                             // ✗ the requester chooses the host
+}
+router.get('/reset', async (req, res) => {
+  const { sub } = jwt.verify(req.query.token, KEY);                                       // ✗ a GET uses it: scanners "click" first
+  await startSession(res, sub);                                                           // ✗ logs in before the password is chosen
+  res.render('new-password');
+});
+</pre>
+<pre data-lang="ts" data-kind="runnable" data-title="companion/solution/email-links.ts: issue and consume (abridged)">
+export function issueToken(ctx: Ctx, userId: string, purpose: Purpose, sentTo: string, newEmail: string | null = null): string {
+  const token = randomToken(32);                                           // ✓ 256 bits, unguessable
+  const now = ctx.clock.now();
+  ctx.db.prepare('UPDATE email_tokens SET used_at = ? WHERE user_id = ? AND purpose = ? AND used_at IS NULL')
+    .run(now, userId, purpose);                                            // ✓ only the newest link works
+  ctx.db.prepare(`INSERT INTO email_tokens (token_hash, user_id, purpose, sent_to, new_email, created_at, expires_at)
+                  VALUES (?,?,?,?,?,?,?)`)
+    .run(sha256hex(token), userId, purpose, sentTo, newEmail, now, now + TTL_MS[purpose]); // ✓ hash only
+  return token;
+}
+
+/** Uses a token, once. The UPDATE is the check: two requests racing with the same token cannot both win. */
+export function consumeToken(ctx: Ctx, token: unknown, purpose: Purpose): TokenRow | null {
+  if (typeof token !== 'string' || token.length > 64) return null;
+  const now = ctx.clock.now();
+  const row = ctx.db.prepare(`UPDATE email_tokens SET used_at = ?
+                              WHERE token_hash = ? AND purpose = ? AND used_at IS NULL AND expires_at > ?
+                              RETURNING *`).get(now, sha256hex(token), purpose, now) as TokenRow | undefined;
+  return row ?? null;
+}
+</pre>
+<p>Each line answers one of the threats above:</p>
+<ul>
+<li><b>Random, not structured.</b> 256 bits from the operating system’s generator, as for session identifiers in <x-ref to="sessions"></x-ref>. <span class="claim bp">Best practice</span> OWASP’s Forgot Password Cheat Sheet asks for tokens “generated using a cryptographically secure random number generator” and long enough to resist brute force.</li>
+<li><b>Stored as a hash.</b> A copy of the table (a backup, a read-only injection) holds no working link. SHA-256 is enough for the reason <x-ref to="sessions"></x-ref> gives: a 256-bit random value has no list of likely guesses, so a slow hash would add nothing.</li>
+<li><b>Bound to a purpose.</b> A verification token cannot reset a password, because the purpose is part of the lookup.</li>
+<li><b>Used once, atomically.</b> The single <code>UPDATE … WHERE used_at IS NULL … RETURNING</code> is both the check and the write, so two requests with the same token (a double-click, a scanner racing the person) cannot both succeed.</li>
+<li><b>The newest link wins.</b> Asking twice cancels the first link, so an old message found later in a mailbox is worthless.</li>
+</ul>
+<div class="mcq" data-qid="email-links-q1" data-answer="b">
+<p class="mcq-q">Daniel asks whether the signed JWT could stay, with a <code>jti</code> claim added and a table of used <code>jti</code> values. What does the signature then buy over a random token stored as a hash?</p>
+<ol class="mcq-opts">
+<li data-key="a">Secrecy: nobody who sees the link can read the user ID inside it.<span class="why">A JWS is signed, not encrypted. Anyone with the link can read its claims, which is a small leak in itself.</span></li>
+<li data-key="b">Almost nothing: single use needs a lookup, and the lookup can carry everything.<span class="why">Right. A self-contained token pays off when the verifier cannot look anything up. Single use needs state, and once there is state, a random reference is simpler and has no signing key to protect or rotate.</span></li>
+<li data-key="c">Revocation: every outstanding link can be revoked at once by rotating the signing key.<span class="why">Rotating the key revokes every outstanding link for every user at once, which is a blunt tool, not a feature.</span></li>
+<li data-key="d">Speed: checking a signature is faster than reading a row from the database.<span class="why">With the used-<code>jti</code> table there is a database read on every use as well, so there is nothing to save.</span></li>
+</ol>
+</div>
+<p>This is the opaque-versus-self-contained comparison of <x-ref to="what-a-token-is"></x-ref> in miniature. The deciding requirement is single use: it needs a record, and the record makes the self-contained format redundant.</p>
+
+<h2 id="reset">Password reset, message by message</h2>
+<p>The reset is the link with the most at stake, because it replaces the credential. Step through four scenes: Dana resets her password; Acme’s scanner opens the link first; a request for an address that has no account; and the link used a second time.</p>
+<script type="text/x-seq" data-id="fig-reset" data-title="Password reset by email link" data-caption="The link only opens a form. The token is used by the POST that sets the password, which is why a scanner’s GET changes nothing, and why a second POST with the same token finds nothing." data-scenes="ok=Dana resets|scan=A scanner opens it first|unknown=No such account|again=The link used twice">
+actors: Browser | app.worksphere.example | Mailbox
+boundary: Browser
+Browser -> app.worksphere.example : POST /forgot (email) @ POST /forgot || Dana asks for a reset. The form post passes the same Fetch Metadata check as every other one. ## Token table: nothing for Dana; Mailbox: empty
+[ok scan again] note app.worksphere.example : hash and store a new token || 256 random bits; only the SHA-256 is stored, with purpose reset and an expiry 30 minutes away. Older reset tokens for Dana are canceled. ## Token table: hash of T1, unused, 30 min
+[unknown] note app.worksphere.example : no account: send nothing || The address has no account. Nothing is stored or sent, and the request takes about as long as a real one. ## Token table: nothing; Mailbox: empty
+app.worksphere.example --> Browser : 200 “If an account exists…” @ same words for all || The same page for every address, so the form cannot be used to find out who has an account.
+[ok scan again] app.worksphere.example -> Mailbox : email with /reset?token=T1 @ link with T1 || The link is built from configuration, https://app.worksphere.example, never from the request’s Host header. ## Mailbox: link with T1
+[scan] Mailbox -> app.worksphere.example : scanner: GET /reset?token=T1 {async} @ scanner GET || Acme’s mail gateway fetches the link before Dana sees it, to see where it leads.
+[scan] app.worksphere.example --> Mailbox : 200 form, token not used {ok} @ form only || The GET looks the token up without using it and returns a page with a button. The scanner does not submit forms. ## Token table: hash of T1, still unused
+[ok scan again] Browser -> app.worksphere.example : GET /reset?token=T1 @ GET /reset || Dana opens the link. The page is sent with Referrer-Policy: no-referrer, so the token never leaves in a Referer header.
+[ok scan again] Browser -> app.worksphere.example : POST /reset (token, new password) @ POST /reset || The new password is checked against the policy first, so a rejected choice does not use up the link.
+[ok scan again] note app.worksphere.example : use T1, set password, end sessions {ok} || One UPDATE marks T1 used. The password hash is replaced, every session is revoked, and Dana gets a notice that her password changed. ## Token table: T1 used; Sessions: none
+[ok scan again] app.worksphere.example --> Browser : 200 “sign in with your new password” @ sign in again || No automatic sign-in: Dana signs in through the ordinary path, which runs throttling, second factors and step-up as usual.
+[again] Browser -> app.worksphere.example : POST /reset (T1 again) {err} @ T1 again || The same token from browser history, a forwarded copy, or a second tab.
+[again] app.worksphere.example --> Browser : 400 link expired or used {ok} @ 400 || The UPDATE matches no row. The answer does not say which of the two it was.
+</script>
+<p>The same exchange on the wire, with fictional values:</p>
+<pre data-lang="http" data-kind="trace" data-title="Reset request, link and new password">
+POST /forgot HTTP/1.1
+Host: app.worksphere.example
+Origin: https://app.worksphere.example
+Sec-Fetch-Site: same-origin
+Content-Type: application/x-www-form-urlencoded
+
+email=dana%40studio-north.example
+
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Type: text/html; charset=utf-8
+
+… If an account exists for that address, we have sent a link to reset its password. …
+
+GET /reset?token=EXAMPLE-r3s3t-T1-NOT-REAL HTTP/1.1
+Host: app.worksphere.example
+
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Referrer-Policy: no-referrer
+Content-Type: text/html; charset=utf-8
+
+… <form method="post"><input type="hidden" name="token" value="EXAMPLE-r3s3t-T1-NOT-REAL"> … </form> …
+
+POST /reset HTTP/1.1
+Host: app.worksphere.example
+Origin: https://app.worksphere.example
+Sec-Fetch-Site: same-origin
+Content-Type: application/x-www-form-urlencoded
+
+token=EXAMPLE-r3s3t-T1-NOT-REAL&amp;password=EXAMPLE+quiet+heron+at+dusk
+
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Referrer-Policy: no-referrer
+Set-Cookie: __Host-ws_sid=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0
+</pre>
+<p>Four details in the trace carry weight. <span class="claim bp">Best practice</span> The reset page sends <code>Referrer-Policy: no-referrer</code>, which OWASP asks for by name, because the token is in the page’s own URL. The reset clears the session cookie as well as revoking sessions on the server, so the browser that reset the password is not left holding a dead identifier. There is no automatic sign-in: OWASP’s cheat sheet says “Don’t automatically log the user in”, and in WorkSphere a reset that created a session would skip the second factor that an ordinary sign-in asks for. And the response is the same page for every address.</p>
+<div class="mcq predict" data-qid="email-links-p1" data-answer="c">
+<p class="mcq-q">Acme’s gateway learns to submit forms too: it now posts the reset page’s form with no password, to see what happens. What does the companion’s <code>resetPassword</code> do with that POST?</p>
+<ol class="mcq-opts">
+<li data-key="a">It uses the token and leaves the password unchanged, so Dana’s link is gone.<span class="why">The policy check runs before the token is used. An empty password fails it, and the token stays unused.</span></li>
+<li data-key="b">It sets an empty password, because the form was submitted with a valid token.<span class="why">The policy refuses anything under 15 characters before anything changes.</span></li>
+<li data-key="c">It refuses the empty password and leaves the token unused, so Dana’s link still works.<span class="why">Right. <code>peekToken</code>, then <code>policyProblem</code>, and only then <code>consumeToken</code>. A rejected choice never burns the link.</span></li>
+<li data-key="d">It revokes Dana’s sessions anyway, because a reset was attempted.<span class="why">Nothing changes until a reset succeeds. Revoking on attempts would let anyone who knows an address sign its owner out.</span></li>
+</ol>
+</div>
+
+<h3 id="host-header">Attack walkthrough: a reset link pointed at the attacker</h3>
+<ul>
+<li><b>Vulnerable assumption.</b> “The <code>Host</code> header tells us our own address.” It tells us what the client sent.</li>
+<li><b>Preconditions and capability.</b> The app builds links from the request’s <code>Host</code> or <code>X-Forwarded-Host</code>, and something in front of it (a misconfigured proxy, a catch-all virtual host) passes such a request through. Eve needs only Dana’s email address.</li>
+<li><b>Demonstration (fictional, in staging).</b> Eve posts <code>/forgot</code> for <code>dana@studio-north.example</code> with <code>Host: collect.evil.example</code>. Dana receives a genuine WorkSphere email whose link points at <code>https://collect.evil.example/reset?token=…</code>. If she clicks, Eve’s server receives a valid token and uses it on the real site.</li>
+<li><b>Impact.</b> Account takeover through an email that is, in every visible way, real.</li>
+<li><b>How to test.</b> Send the reset request with a foreign <code>Host</code> and with <code>X-Forwarded-Host</code>, and check that every link in the outbox starts with the configured origin. The companion’s test does exactly this check for every link it sends.</li>
+<li><b>Preventive controls.</b> <span class="claim bp">Best practice</span> Build links from configuration. OWASP: “Don’t rely on the Host header while creating the reset URLs”; the URL “should either be hard-coded, or validated against a list of trusted domains.” Also reject unknown hosts at the edge.</li>
+<li><b>Detection and response.</b> Alert on requests whose <code>Host</code> is not one of WorkSphere’s; if a poisoned email went out, cancel the outstanding tokens for the affected accounts and tell their owners.</li>
+<li><b>Residual risk.</b> None from the header once links come from configuration. A phishing email that imitates the reset message is a different attack, which the short lifetime and the notice email limit but do not prevent.</li>
+</ul>
+
+<h2 id="enumeration">Same answers, same timing, limited sends</h2>
+<p><x-ref to="passwords"></x-ref> defines account enumeration and sets WorkSphere’s answers. For emailed links the rules become concrete:</p>
+<ul>
+<li><b>Reset and magic-link requests</b> always answer “If an account exists for that address, we have sent a link.” <span class="claim bp">Best practice</span> OWASP asks for “a consistent message for both existent and non-existent accounts” and responses “in a consistent amount of time”. Sending mail synchronously takes longer than sending nothing, so the send is queued in production; the companion writes to a local file, which is fast either way.</li>
+<li><b>Sign-up</b> for an address that already has an account shows the same “Check your email” page, and sends the owner “you already have an account; sign in or reset” instead of a verification link. The person who typed it learns nothing on the page; the owner learns that someone tried.</li>
+<li><b>Email change</b> to an address that already belongs to another account goes through the same flow and fails at confirmation, so the settings page is not a lookup service either.</li>
+</ul>
+<p>Rate limits do two jobs here: they stop the form from being used to flood a stranger’s inbox, and they cap how often an attacker can try to race a person to a link. WorkSphere allows three emails an hour per purpose and address, recorded in a <code>send_log</code> table, plus the per-network limits of <x-ref to="passwords"></x-ref>. A request over the limit gets the same page and no email, which keeps the limit itself from becoming an oracle.</p>
+<div class="note pitfall"><p><span class="label">Common mistake.</span> “We return the same message, so we cannot be enumerated.” The message is one signal of several. Response time, a different status code, a redirect to “check your email” only for known addresses, or a rate-limit error that appears only for real accounts all leak the same fact. Test the endpoint by comparing everything about the two responses, not only the text.</p></div>
+
+<h2 id="verify">Verifying an address, and what it should gate</h2>
+<p>A verification link sets one flag, <code>email_verified</code>, and the flag is only as useful as the decisions that read it. WorkSphere reads it in three places: magic links and invitations are not sent to unverified addresses (a typo’d address belongs to someone else, who would otherwise receive the account), notices about security changes go only to verified addresses, and a reset counts as verification because it proved the same mailbox. It does not read it for authorization, and it never uses it to route anyone to an identity provider: an employer’s claim to a domain is proved by DNS, as <x-ref to="enterprise-sso"></x-ref> requires, not by one employee clicking a link.</p>
+<p>Two rules keep the flag honest. A verification link is tied to the address it was sent to, so a link that arrives after the account’s address has changed proves nothing and is refused. And a GET only shows a “Confirm” button; the POST behind it sets the flag, for the same scanner reason as the reset. <span class="claim ctx">Context-dependent</span> Whether to block sign-in until the address is verified is a product decision. WorkSphere lets the user in with a banner, because a work tool that cannot be used until an email arrives loses sign-ups, and because nothing an unverified user can do reaches anyone else’s inbox.</p>
+
+<h2 id="magic">Magic links, and why WorkSphere does not send them</h2>
+<p>Leo brings the request every product team receives: “Users forget passwords. Could we email them a sign-in link instead?” A magic link is the reset flow with the password step removed. The mechanics are the same token, but the consequences are different, because now every sign-in rests on the mailbox.</p>
+<script type="text/x-seq" data-id="fig-magic" data-title="A magic link, and the mailbox it depends on" data-caption="The flow is correct in both scenes. What differs is who can read the mailbox. The link turns mailbox access into account access, which is the property NIST excludes from authenticators." data-scenes="ok=Dana signs in|mailbox=Eve reads Dana’s mail">
+actors: Browser | app.worksphere.example | Mailbox | Eve
+boundary: Mailbox
+Browser -> app.worksphere.example : POST /magic/request (email) @ ask for a link || The same answer for every address, and the same rate limit as resets.
+app.worksphere.example -> Mailbox : link with token M1, 10 min @ link with M1 || A token that works once, for ten minutes, on any device that opens it. ## Token table: hash of M1, unused
+[ok] Browser -> app.worksphere.example : GET /magic?token=M1, then POST @ open and confirm || Dana opens it on her laptop and presses Sign in. The POST uses the token.
+[ok] app.worksphere.example --> Browser : 303 + Set-Cookie (new session) {ok} @ session for Dana || A session whose via list says email-link. Its strength is exactly the strength of Dana’s mailbox. ## Session: Dana, via email-link
+[mailbox] note Eve : signed in to Dana’s mail {err} || Eve phished Dana’s mail password last month and added a forwarding rule. She has never touched WorkSphere.
+[mailbox] Mailbox -> Eve : forwarded copy of the link {err} @ forwarded link || The rule forwards the message the moment it arrives.
+[mailbox] Eve -> app.worksphere.example : GET then POST /magic (M1) {err} @ Eve uses M1 || Eve opens it first, from her own machine. Nothing distinguishes her click from Dana’s.
+[mailbox] app.worksphere.example --> Eve : 303 + Set-Cookie (Dana’s session) {err} @ Dana’s session || Account taken over. Dana’s link now says “already used”, which is the only sign she gets. ## Session: Eve as Dana
+</script>
+<p>Compared with the alternatives the team already has:</p>
+<table>
+<thead><tr><th></th><th>Password + TOTP</th><th>Magic link</th><th>Emailed one-time code</th><th>Passkey</th></tr></thead>
+<tbody>
+<tr><th>What an attacker needs</th><td>The password and a live code</td><td>Read access to the mailbox, once</td><td>Read access to the mailbox, plus the browser where sign-in started</td><td>The device and its unlock</td></tr>
+<tr><th>Phishing-resistant</th><td>No: both can be relayed</td><td>No</td><td>No: the code can be relayed</td><td>Yes (<x-ref to="mfa-passkeys-step-up"></x-ref>)</td></tr>
+<tr><th>Works across devices</th><td>Yes</td><td>Yes, which is also the risk: the link signs in whoever opens it</td><td>Only in the browser that asked</td><td>Synced passkeys: yes</td></tr>
+<tr><th>Mail scanners</th><td>Not involved</td><td>Must not use the link on GET</td><td>Not affected: nothing to open</td><td>Not involved</td></tr>
+<tr><th>SP 800-63B-4</th><td>Allowed factors</td><td>Email as an authenticator: prohibited</td><td>Email as an authenticator: prohibited</td><td>Phishing-resistant authenticator</td></tr>
+</tbody></table>
+<p>An emailed code differs from a link in one useful way: it is typed into the browser that asked for it, so it binds the result to that browser’s pending sign-in, and a scanner has nothing to fetch. It is still email as an authenticator, so it shares the magic link’s weakness.</p>
+<div class="exercise" data-best="c">
+<h4>Leo’s “email me a link” request</h4>
+<p>Requirements: fewer forgotten-password tickets (about 40 a week), a sign-in that new users find simple, and nothing that weakens enterprise customers’ security questionnaires, several of which cite SP 800-63B-4. Passkeys are planned for Stage 9. The team is four people.</p>
+<ol class="ex-options">
+<li data-key="a">Ship magic links as the main sign-in for every user, with passwords kept as an optional fallback.<div class="ex-note">Simplest for users. But every account becomes as strong as its mailbox, the method is the one SP 800-63B-4 excludes as an authenticator, and enterprise questionnaires will flag it. Hard to take back once users rely on it.</div></li>
+<li data-key="b">Ship magic links as an extra option next to passwords, for users who would rather not type one.<div class="ex-note">Looks harmless, but an account is as strong as its weakest way in: anyone who reads the mailbox now signs in directly, without the password or TOTP the account owner set up.</div></li>
+<li data-key="c">Keep email for verification and reset only, fix the reset flow, and bring passkeys forward instead.<div class="ex-note">Reduces the tickets that come from reset friction, keeps email in the role NIST allows, and puts effort into the method that removes passwords without making the mailbox the key. Costs: passkey work sooner.</div></li>
+<li data-key="d">Ship emailed six-digit codes instead of links as the main sign-in, so scanners have nothing to open.<div class="ex-note">Fixes the scanner and cross-device problems, and keeps the mailbox as the key. Same NIST position as a link.</div></li>
+</ol>
+<div class="ex-analysis">
+<h5>Recommended: C</h5>
+<p>The requirement is fewer reset tickets and a simple sign-in without weakening assurance. Most tickets come from links that expired, were used by scanners or arrived in spam, which the reset design fixes. A magic link would add a new way in whose strength WorkSphere cannot see or control. Passkeys give password-free sign-in without making the mailbox the authenticator.</p>
+<h5>When this changes</h5>
+<p>A consumer product with low-value accounts, where the main risk is users who never come back, may reasonably choose magic links or emailed codes, with short lifetimes, rate limits, notices and step-up for anything sensitive, and say so in its ADR. A product whose users have no device that supports passkeys may keep passwords longer.</p>
+<h5>Common interview mistakes</h5>
+<p>Calling magic links “passwordless, so more secure” without naming the mailbox as the new credential; offering them as an extra option and forgetting the weakest-way-in rule; letting a GET use the token.</p>
+<div class="note interview"><p><span class="label">In an interview.</span> “A magic link makes the mailbox the credential, and NIST’s current guidance excludes email as an authenticator. I’d keep email for verification and recovery, with random single-use tokens stored as hashes, short lifetimes, a confirm button so scanners don’t consume them, and sessions revoked on reset. For a password-free sign-in I’d go to passkeys. If the product still wanted email sign-in, I’d use a short-lived code bound to the browser that asked, and require step-up for sensitive actions.”</p></div>
+</div>
+</div>
+<div class="note brief"><p><span class="label">ADR-EMAIL-1: what WorkSphere sends by email.</span> <b>Context:</b> reset links consumed by mail scanners, a signed reset token that could be used repeatedly for a day, links built from the Host header, and a product request for magic links. <b>Decision:</b> email carries verification (24 hours), password reset (30 minutes) and email-change confirmation (1 hour) only, each a 256-bit random token stored as SHA-256, bound to one purpose, used once by a POST, canceled by a newer link of the same purpose; links come from configuration; reset revokes every session and sends a notice; no automatic sign-in; three sends an hour per purpose and address; identical answers for every address. Magic links and emailed codes are not offered as a sign-in method. <b>Consequences:</b> a <code>email_tokens</code> table and a cleanup job; support scripts for “my link expired”; the password-free path waits for passkeys. <b>Revisit when:</b> passkeys ship (recovery then needs its own design, <x-ref to="credential-compromise"></x-ref>), or a product line with low-value accounts asks for email sign-in.</p></div>
+
+<h2 id="change">Changing the address on the account</h2>
+<p>The email address is how the account is recovered, so changing it is changing who can recover it. An attacker holding a stolen session (<x-ref to="session-lifecycle"></x-ref>’s hijacking walkthrough) wants exactly this: point the address at a mailbox they control, then reset the password at leisure. Play the two scenes.</p>
+<script type="text/x-seq" data-id="fig-email-change" data-title="Email change, and a stolen session trying to use it" data-caption="Three controls work together: a recent WorkSphere sign-in to ask, confirmation at the new address to finish, and a notice at the old address that arrives either way. The stolen session fails at the first." data-scenes="ok=Dana changes it|stolen=Eve with a stolen session">
+actors: Browser | app.worksphere.example | Old mailbox | New mailbox
+boundary: Browser
+[ok] Browser -> app.worksphere.example : POST /settings/email (new address) @ request change || Dana signed in eight minutes ago with her password. The form carries the session’s CSRF token.
+[ok] note app.worksphere.example : recent sign-in: yes {ok} || A WorkSphere sign-in within 15 minutes, and not a session that only came through a customer’s connection (Chapter 20’s rule). ## Account email: old
+[ok] app.worksphere.example -> New mailbox : confirm link, 1 hour @ confirm at new || The token is stored with the new address. Nothing about the account has changed yet.
+[ok] app.worksphere.example -> Old mailbox : notice: a change was requested @ notice to old || The old address learns of it at once, with a way to react, and without the full new address.
+[ok] Browser -> app.worksphere.example : POST /email/confirm (token) @ confirm || Dana opens the link from the new mailbox and confirms.
+[ok] note app.worksphere.example : switch address, end sessions {ok} || The address changes, every other outstanding link dies (a reset sent to the old address is now worthless), and every session is revoked. ## Account email: new; Sessions: none
+[stolen] Browser -> app.worksphere.example : POST /settings/email (eve@…) {err} @ Eve asks || Eve replays Dana’s stolen cookie from her own machine. The session is valid; Dana signed in two days ago.
+[stolen] note app.worksphere.example : recent sign-in: no {ok} || The session’s authTime is two days old. The app asks for a fresh sign-in, which needs Dana’s password and TOTP.
+[stolen] app.worksphere.example --> Browser : 401 sign in again {ok} @ 401 sign in again || Nothing is sent to Eve’s mailbox. The attempt is logged with the session’s idHash.
+[stolen] app.worksphere.example -> Old mailbox : notice: a change was attempted @ notice to old || Optional, but cheap: Dana learns that someone holding her session tried, which is the signal to sign out everywhere.
+</script>
+<p>Two details are easy to miss. The confirmation goes to the new address, because the point is to prove the new mailbox; the notice goes to the old one, because that is where the owner still reads mail if the request was not theirs. And confirming the change kills every link still outstanding for the account: a reset link that went to the old address minutes earlier would otherwise let whoever reads the old mailbox take the account straight back.</p>
+<div class="mcq" data-qid="email-links-q2" data-answer="a">
+<p class="mcq-q">An Acme employee signed in only through Acme’s SAML connection. They open settings and try to change their email to a personal address. What should WorkSphere do, given <x-ref to="enterprise-sso"></x-ref>’s rules?</p>
+<ol class="mcq-opts">
+<li data-key="a">Refuse: a connection-only session cannot change how the user signs in.<span class="why">Right. Otherwise one IdP’s word becomes a WorkSphere-recoverable account, and the path into the user’s other workspaces reopens. For SSO-managed users the address comes from the IdP and SCIM.</span></li>
+<li data-key="b">Allow it once the new address is confirmed, exactly as it would be for any other user.<span class="why">Confirmation proves the new mailbox. It does not make the change acceptable for an account whose sign-in Acme controls.</span></li>
+<li data-key="c">Allow it, but only to another address in one of Acme’s verified domains.<span class="why">Closer, but the address of an SSO-managed user is Acme’s to change, through its IdP and SCIM, not the user’s through WorkSphere.</span></li>
+<li data-key="d">Allow it, and send Acme’s workspace admins a notice once the change is done.<span class="why">A notice after the fact does not undo a change that moved recovery out of Acme’s hands.</span></li>
+</ol>
+</div>
+
+<div class="note"><p><span class="label">Do it for real.</span> Checkpoint 3 of the companion project is this chapter in code: <code>issueToken</code>, <code>consumeToken</code>, <code>requestPasswordReset</code> and <code>resetPassword</code>, with emails written to a local outbox file. Its tests open links with a pretend mail scanner, race the rate limit, check that a weak password does not burn the link, and confirm that an email change kills a reset link sent to the old address. The companion also builds a magic link, so you can see its moving parts; ADR-EMAIL-1 keeps it out of WorkSphere. From <code>projects/authentication-and-security/companion</code> in the <a href="https://github.com/kayumuzzaman/0i/tree/main/projects/authentication-and-security/companion">book’s repository</a>, run <code>node scripts/checkpoint.ts start 3</code>, then <code>WS_IMPL=work node --test tests/cp3.test.ts</code>.</p></div>
+
+<h2 id="libraries">What the libraries do by default</h2>
+<p>If you use a library rather than writing these flows, read its defaults against the table at the top of the chapter. Two examples, checked on the libraries’ own documentation on 27 December 2026. <span class="claim impl">Implementation-specific</span></p>
+<ul>
+<li><b>Auth.js (NextAuth v5).</b> Its email provider sends a magic link; the documentation says the user “has 24 hours to click the link”, and that an email provider cannot be enabled without a database, which stores the verification tokens. Twenty-four hours is far longer than WorkSphere would allow for a sign-in link, so set the provider’s <code>maxAge</code> deliberately if you use it.</li>
+<li><b>Better Auth.</b> It offers <code>sendResetPassword</code> and <code>sendVerificationEmail</code> callbacks and a <code>requireEmailVerification</code> option. Its documentation says that by default other active sessions are <i>not</i> revoked when a user resets their password, and offers <code>revokeSessionsOnPasswordReset: true</code>. ADR-002 requires revocation, so WorkSphere would set it. Its default password length is at least 8 and at most 128 characters, which is below the 15 that SP 800-63B-4 asks of single-factor passwords.</li>
+</ul>
+<p><x-ref to="nextjs-login"></x-ref> puts these libraries into a whole application.</p>
+
+<div class="connects"><h4>Connects to</h4><ul>
+<li><x-ref to="passwords"></x-ref>: account enumeration, the password policy a reset must apply, and the email reset that retires legacy hashes.</li>
+<li><x-ref to="sessions"></x-ref>: the same random, hashed identifiers, and why a fast hash is enough for them.</li>
+<li><x-ref to="session-lifecycle"></x-ref>: which events end which sessions, including a reset and an address change.</li>
+<li><x-ref to="what-a-token-is"></x-ref>: opaque versus self-contained tokens, the choice behind the reset token.</li>
+<li><x-ref to="enterprise-sso"></x-ref>: why a session that came through a customer’s connection cannot change the address.</li>
+<li><x-ref to="mfa-passkeys-step-up"></x-ref>: the password-free sign-in WorkSphere chose instead of magic links.</li>
+<li><x-ref to="credential-compromise"></x-ref>: account recovery as an attack surface, which these links are part of.</li>
+</ul></div>
+
+<section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
+<li>An emailed link proves that someone could read a mailbox. It does not prove who asked, from which device, or that nobody else read it first.</li>
+<li>Make the token 256 random bits, store only its SHA-256, bind it to one purpose, expire it, use it once with a single atomic update, and let a newer link cancel the older one.</li>
+<li>A GET only shows the page. The POST behind a button uses the token, because mail scanners open links.</li>
+<li>Build links from configuration, never from the Host header, and send token pages with <code>Referrer-Policy: no-referrer</code>.</li>
+<li>Answer every address the same way, in the same time, and rate-limit sends per purpose and address.</li>
+<li>A reset sets the password, ends every session, sends a notice and does not sign the user in. An address change needs a recent sign-in, confirms at the new address, tells the old one, and kills outstanding links.</li>
+<li>SP 800-63B-4 allows email for address validation and recovery, and prohibits it as an authenticator. A magic link makes the mailbox the account’s key.</li>
+</ul></section>
+
+<section class="quiz"><h2 id="check">Check yourself</h2>
+<details><summary>Why is a signed JWT a poor reset token, even though it cannot be forged?</summary><p>Because the requirement is single use. A self-contained token is valid until it expires, however many times it is presented, and changing the password does not affect it. Making it single use needs a server-side record of use, and once that record exists, a random reference stored as a hash does the whole job with no signing key to protect or rotate, and reveals nothing if someone reads the link.</p></details>
+<details><summary>A user reports that every reset link says “already used” the first time they open it. What is the likely cause, and the fix?</summary><p>A mail security scanner fetches links before the person opens the message, and the app uses the token on GET. The fix is to look the token up without using it on GET, show a page with a button, and use the token only in the POST that the button sends. Scanners fetch pages; they do not normally submit forms, and even if they do, the policy check on the new password stops an empty submission before the token is used.</p></details>
+<details><summary>Why does WorkSphere check the new password against the policy before marking the reset token used?</summary><p>So that a rejected choice does not burn the link. If the token were used first, a user who typed a short password would have to ask for a new email, and anything that submits the form (a scanner, a double-click) could exhaust the link. The order is: look up without using, check the policy, then use the token and set the password in one step.</p></details>
+<details><summary>Why does an email change revoke a reset link that was sent to the old address?</summary><p>Because the old mailbox is exactly what the change is meant to stop trusting. If the change was the owner’s, an old reset link is useless to them; if the owner lost control of the old mailbox, that link is the attacker’s way back in. Every outstanding link for the account dies when the address changes.</p></details>
+<details><summary>Should WorkSphere’s reset log the user in, to save them a step?</summary><p>No. OWASP advises against it, and in WorkSphere it would skip what an ordinary sign-in does after the password: throttling, the TOTP prompt and, later, passkey step-up. A reset proves the mailbox; the next sign-in proves the account. The success page sends the user to sign in with the new password.</p></details>
+<details><summary>Where does an emailed one-time code beat a magic link, and where is it no better?</summary><p>It is typed into the browser that asked for it, so the result is bound to that browser’s pending sign-in, and a mail scanner has nothing to fetch. It is no better as an authenticator: whoever reads the mailbox has the code, it can be relayed by a phishing page, and SP 800-63B-4 excludes email for authentication either way.</p></details>
+<details><summary>Your reset endpoint returns the same text for every address. What else would you compare to be sure it does not reveal which accounts exist?</summary><p>Status code, headers (including redirects and cookies), response time with and without a send, rate-limit behavior for real and unknown addresses, and any later difference such as a “check your email” page that appears only for known accounts. Queue the email so a real send does not take longer than no send.</p></details>
+</section>
+
+<section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html">Forgot Password Cheat Sheet</a>. URL tokens, consistent responses and timing, rate limiting, Referrer-Policy, no automatic sign-in, sessions after reset, Host header injection. Checked 27 December 2026.</li>
+<li>NIST, <a href="https://pages.nist.gov/800-63-4/sp800-63b/authenticators">SP 800-63B-4, Authenticators</a>: out-of-band authenticators, the prohibition on email for authentication and the exemption for address validation and recovery codes; out-of-band secrets valid once and for at most 10 minutes. Checked 27 December 2026.</li>
+<li>NIST, <a href="https://pages.nist.gov/800-63-4-Implementation-Resources/account-recovery/index.html">SP 800-63-4 implementation resources: account recovery</a>.</li>
+<li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html">Authentication Cheat Sheet</a>. Generic error messages and account enumeration.</li>
+<li>Auth.js, <a href="https://authjs.dev/getting-started/authentication/email">Email (magic links)</a>. Verification tokens, the database requirement, the 24-hour window. Checked 27 December 2026.</li>
+<li>Better Auth, <a href="https://better-auth.com/docs/authentication/email-password">Email and password</a>. Reset and verification callbacks, <code>revokeSessionsOnPasswordReset</code>, default length limits. Checked 27 December 2026 (documentation for version 1.7).</li>
+</ol></section>

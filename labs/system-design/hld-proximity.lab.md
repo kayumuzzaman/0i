@@ -183,15 +183,15 @@ see: live
 
 Write `deliver(update, friends, positions, now)`, run when a location update is published. Return the ids of the users who receive it, in alphabetical order. A friend receives it if **both** have sharing on, the friend has a position no older than 600 seconds, and they are at most 8,000 m apart. The chapter checks sharing when a server subscribes to a channel. Here one function stands in for the whole path, so it checks sharing too.
 
+There is no starter code: write it from the rules above. The checks call `deliver`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Update = { user: string; x: number; y: number };            // meters
 type Position = { x: number; y: number; at: number; sharing: boolean };   // at: seconds
 ```
 
 ```ts starter
-function deliver(update: Update, friends: string[], positions: Map<string, Position>, now: number): string[] {
-  return friends;
-}
+// There is no starter code. Write deliver(update: Update, friends: string[], positions: Map<string, Position>, now: number): string[].
 ```
 
 ```ts tests
@@ -246,6 +246,12 @@ function deliver(update: Update, friends: string[], positions: Map<string, Posit
     const p = positions.get(f);
     return p !== undefined && p.sharing && now - p.at <= 600 && Math.hypot(p.x - from.x, p.y - from.y) <= 8000;
   }).sort();
+}
+```
+
+```ts wrong | Sends the update to every friend, near or far
+function deliver(update: Update, friends: string[], positions: Map<string, Position>, now: number): string[] {
+  return friends;
 }
 ```
 

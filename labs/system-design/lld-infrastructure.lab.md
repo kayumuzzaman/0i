@@ -206,14 +206,14 @@ see: missed
 
 A periodic task was due at `due`, and the scheduler only gets to it at `now` (never earlier than `due`), with period `every`. Write `onWake`, returning the due times to run **now**, in order, and the next due time after them. A run counts as missed only when the one after it is due too. Then `catch-up` makes every due run, `once` makes one, for the latest due time, and `skip` makes none.
 
+There is no starter code: write it from the rules above. The checks call `onWake`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Missed = 'catch-up' | 'once' | 'skip';
 ```
 
 ```ts starter
-function onWake(due: number, now: number, every: number, missed: Missed): { run: number[]; next: number } {
-  return { run: [due], next: due + every };
-}
+// There is no starter code. Write onWake(due: number, now: number, every: number, missed: Missed): { run: number[]; next: number }.
 ```
 
 ```ts tests
@@ -276,6 +276,12 @@ function onWake(due: number, now: number, every: number, missed: Missed): { run:
   const run: number[] = [];
   for (let t = due; t < now; t += every) run.push(t);
   return { run, next };
+}
+```
+
+```ts wrong | Always runs once, whatever the policy
+function onWake(due: number, now: number, every: number, missed: Missed): { run: number[]; next: number } {
+  return { run: [due], next: due + every };
 }
 ```
 

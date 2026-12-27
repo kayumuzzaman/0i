@@ -168,14 +168,14 @@ see: waiting-room
 - Everyone who joined **before** `opensAt` is in random order, using `rand()` (0 up to 1). Arriving early gives no advantage.
 - Then everyone who joined at or after `opensAt`, in the order they joined.
 
+There is no starter code: write it from the rules above. The checks call `places`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Join = { account: string; at: number };
 ```
 
 ```ts starter
-function places(joins: Join[], opensAt: number, rand: () => number): string[] {
-  return joins.map((j) => j.account);
-}
+// There is no starter code. Write places(joins: Join[], opensAt: number, rand: () => number): string[].
 ```
 
 ```ts tests
@@ -227,6 +227,12 @@ function places(joins: Join[], opensAt: number, rand: () => number): string[] {
   }
   const late = joins.filter((j) => j.at >= opensAt).map((j) => j.account);
   return [...new Set([...early, ...late])];
+}
+```
+
+```ts wrong | Admits in order of arrival, first come first served
+function places(joins: Join[], opensAt: number, rand: () => number): string[] {
+  return joins.map((j) => j.account);
 }
 ```
 

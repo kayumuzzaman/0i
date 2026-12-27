@@ -45,6 +45,17 @@ WHERE customer_id = 4242;
 </ul>
 <p>The work grows with the size of the table, not the answer: ten times the orders means ten times the work for the same ten rows.</p>
 
+<div class="note pitfall"><p><span class="label">Common mistake.</span> Running <code>EXPLAIN ANALYZE</code> on an <code>UPDATE</code> or a <code>DELETE</code> to see its plan. It runs the statement, so the rows change. The PostgreSQL documentation’s advice is to wrap it in a transaction and roll it back, as the next block does.</p></div>
+
+<pre data-lang="sql" data-run="big" data-title="The plan of a DELETE, rolled back">
+BEGIN;
+EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+DELETE FROM big_orders WHERE customer_id = 4242;
+ROLLBACK;
+</pre>
+
+<p>The plan says it found the ten rows, and the <code>ROLLBACK</code> put them back: run <code>SELECT count(*) FROM big_orders WHERE customer_id = 4242;</code> and you still get 10.</p>
+
 <pre data-lang="sql" data-run="big" data-title="How big the table is, in pages">
 SELECT relname, relpages, pg_size_pretty(pg_relation_size(oid)) AS size
 FROM pg_class
@@ -161,10 +172,10 @@ SELECT * FROM big_orders WHERE id = 150000;
 <div class="mcq" data-qid="indexes-explain-q1" data-answer="c">
 <p class="mcq-q">The plan for a query shows <code>cost=0.00..4133.00</code> on the top node. What does that tell you?</p>
 <ol class="mcq-opts">
-<li data-key="a">The query will take about 4 seconds.<span class="why">Cost is in arbitrary units based on page reads and per-row work. It is not time, and it has no fixed relation to milliseconds.</span></li>
+<li data-key="a">The query will take about 4,133 milliseconds, roughly 4 seconds.<span class="why">Cost is in arbitrary units based on page reads and per-row work. It is not time, and it has no fixed relation to milliseconds.</span></li>
 <li data-key="b">The query reads 4,133 rows.<span class="why">The row estimate is a separate number, <code>rows=</code>. Cost combines pages read and rows processed.</span></li>
-<li data-key="c">The planner’s estimate of total work, useful for comparing this plan with other plans for the same query.<span class="why">Right. The planner picks the lowest total. A cost number on its own means little; two costs on the same database are comparable.</span></li>
-<li data-key="d">The first row appears after 4,133 units of work.<span class="why">That is the second number. The first number, 0.00, is the startup cost, and the second is the total.</span></li>
+<li data-key="c">An estimate of total work in planner units, for comparing plans of one query.<span class="why">Right. The planner picks the lowest total. A cost number on its own means little; two costs on the same database are comparable.</span></li>
+<li data-key="d">The first row appears after 4,133 units of work; 0.00 is the time spent planning.<span class="why">That is the second number. The first number, 0.00, is the startup cost, and the second is the total.</span></li>
 </ol>
 </div>
 
@@ -238,6 +249,30 @@ WHERE lower(email) = 'user4242@mail.example';
 
 <p>The plan now uses the new index. Notice <code>rows=100</code>: that is a guess, since the database has gathered no statistics on <code>lower(email)</code> yet, and the real answer is one row. The plan is the right one anyway; a fresh <code>ANALYZE</code> would tighten the estimate.</p>
 <p>The expression must match the query’s exactly: index <code>lower(email)</code>, query <code>upper(email)</code>, and you scan again. The other fix is to rewrite the query so the column stands alone, as <code>placed_at >= '2026-07-01' AND placed_at < '2026-07-02'</code> does instead of <code>date(placed_at) = '2026-07-01'</code>.</p>
+<p>For <code>date(placed_at)</code> that rewrite is the fix to reach for first, because the expression index is refused.</p>
+
+<pre data-lang="sql" data-run="big" data-expect="error" data-title="An expression index on date(placed_at)">
+CREATE INDEX big_orders_placed_day_idx ON big_orders (date(placed_at));
+</pre>
+
+<p>An index may store only the results of functions marked <code>IMMUTABLE</code>: same input, same answer, forever. The date of an instant is not like that. <code>placed_at</code> is a <code>timestamptz</code>, and which day it falls on depends on the session’s time zone (<x-ref to="tables-keys-types"></x-ref>): 01:00 on 1 July in Dhaka is still 30 June in UTC. <code>placed_at::date</code> is refused for the same reason. Name the zone, and the answer no longer depends on the session.</p>
+
+<pre data-lang="sql" data-run="big" data-show="none" data-title="Index the Dhaka date">
+CREATE INDEX big_orders_dhaka_day_idx ON big_orders (((placed_at AT TIME ZONE 'Asia/Dhaka')::date));
+</pre>
+
+<pre data-lang="sql" data-run="big" data-kind="fast" data-title="The query must use the same expression">
+EXPLAIN
+SELECT count(*)
+FROM big_orders
+WHERE (placed_at AT TIME ZONE 'Asia/Dhaka')::date = '2026-07-01';
+</pre>
+
+<p>The planner uses the new index. Change the condition to <code>placed_at::date = '2026-07-01'</code> and it scans again: the index serves only this exact expression, in Dhaka time. Both forms count the same 360 orders for 1 July, so the half-open range is usually the better choice: it needs no extra index and works for any zone you write in the literal. The next block drops the index so that the rest of the chapter is unchanged.</p>
+
+<pre data-lang="sql" data-run="big" data-show="none" data-title="Drop it">
+DROP INDEX big_orders_dhaka_day_idx;
+</pre>
 
 <h3 id="wildcard">A leading wildcard</h3>
 <p>Support searches for emails that end in <code>4242@mail.example</code>.</p>
@@ -249,8 +284,36 @@ FROM big_customers
 WHERE email LIKE '%4242@mail.example';
 </pre>
 
-<p>A sorted list is good at “starts with” and useless for “ends with”: the entries that end the same way are scattered all over it, the same way a dictionary cannot help you find words that end in “-tion”. <code>LIKE 'user4242@%'</code>, a pattern that starts with fixed characters, can use a B-tree index in this database (see the note below for other locales).</p>
+<p>A sorted list is good at “starts with” and cannot help with “ends with”: the entries that end the same way are scattered all over it, the same way a dictionary cannot help you find words that end in “-tion”. <code>LIKE 'user4242@%'</code>, a pattern that starts with fixed characters, can use a B-tree index in this database (see the note below for other locales). For “ends with” and “contains”, a different kind of index exists.</p>
 <aside class="sn"><b>LIKE and locales</b><p>The PostgreSQL documentation says a plain B-tree index serves left-anchored <code>LIKE</code> patterns only in the C locale. Otherwise create the index with a pattern operator class, such as <code>text_pattern_ops</code>. Check your database before you rely on it.</p></aside>
+
+<h3 id="other-types">Other kinds of index</h3>
+<p>A B-tree is the default and the right choice for most columns. PostgreSQL has other index types for questions a sorted list cannot answer.</p>
+<table>
+<thead><tr><th>Type</th><th>What it stores</th><th>Answers</th><th>In Jhuri</th></tr></thead>
+<tbody>
+<tr><td>B-tree</td><td>Values in sorted order</td><td><code>=</code>, ranges, sorting, <code>LIKE 'abc%'</code></td><td>Almost every index in this chapter</td></tr>
+<tr><td>Hash</td><td>A 32-bit hash of each value</td><td><code>=</code> only</td><td>Rarely worth it: a B-tree also does equality</td></tr>
+<tr><td>GIN</td><td>An entry for each part of a value (an array element, a JSON key, a three-letter piece of text)</td><td>“Contains”: arrays, <code>jsonb</code> (<x-ref to="choosing"></x-ref>), and <code>LIKE '%abc%'</code> with <code>pg_trgm</code></td><td>Support’s “email ends with” search</td></tr>
+<tr><td>GiST</td><td>A framework for other strategies, such as geometric shapes</td><td>Overlap, containment, nearest neighbor</td><td>“Nearest pickup point” for a delivery address</td></tr>
+<tr><td>BRIN</td><td>The minimum and maximum of each range of table pages</td><td>Ranges, on columns that follow the physical order of the rows</td><td>A log of events appended in time order</td></tr>
+</tbody>
+</table>
+<p><code>pg_trgm</code> is an extension that ships with PostgreSQL. It splits text into trigrams, sequences of three characters, and a GIN index over them serves <code>LIKE</code> and <code>ILIKE</code> anywhere in the string; its documentation says the pattern “need not be left-anchored”. The in-page database has no extensions, so this session was recorded on a PostgreSQL 16 server holding the same big tables.</p>
+
+<pre data-lang="text" data-kind="session" data-title="A trigram index serves a leading wildcard (PostgreSQL 16)">
+CREATE EXTENSION pg_trgm;
+CREATE INDEX big_customers_email_trgm_idx ON big_customers USING gin (email gin_trgm_ops);
+EXPLAIN SELECT id, email FROM big_customers WHERE email LIKE '%4242@mail.example';
+                                         QUERY PLAN
+---------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on big_customers  (cost=143.06..150.42 rows=2 width=26)
+   Recheck Cond: (email ~~ '%4242@mail.example'::text)
+   ->  Bitmap Index Scan on big_customers_email_trgm_idx  (cost=0.00..143.05 rows=2 width=0)
+         Index Cond: (email ~~ '%4242@mail.example'::text)
+</pre>
+
+<p>The two rows are <code>user4242@mail.example</code> and <code>user14242@mail.example</code>. On that server the trigram index took 920 kB, against 808 kB for a B-tree on the same column, and every new email adds an entry per trigram. The documentation warns that a pattern with no trigrams to extract degenerates to a scan of the whole index; on that server, the two-character pattern <code>'%42%'</code> was answered with a sequential scan. Use it for a search box, not for every text column.</p>
 
 <h3 id="small">The table is small</h3>
 <p>Jhuri’s real <code>orders</code> table has 30 rows and a primary key, so an index exists on <code>id</code>.</p>
@@ -296,7 +359,7 @@ WHERE placed_at >= '2026-07-01' AND placed_at < '2026-07-02';
 <div class="mcq" data-qid="indexes-explain-q2" data-answer="d">
 <p class="mcq-q">You have an index on <code>(customer_id, placed_at)</code>. Which query can use it well?</p>
 <ol class="mcq-opts">
-<li data-key="a"><code>WHERE placed_at &gt; '2026-10-01'</code><span class="why">The leading column is missing. Dates for one customer are grouped together, but the dates of all customers are mixed, so the index cannot narrow the search.</span></li>
+<li data-key="a"><code>WHERE placed_at BETWEEN '2026-10-01' AND '2026-10-31'</code><span class="why">The leading column is missing. Dates for one customer are grouped together, but the dates of all customers are mixed, so the index cannot narrow the search.</span></li>
 <li data-key="b"><code>WHERE total &gt; 20000</code><span class="why"><code>total</code> is not in the index at all.</span></li>
 <li data-key="c"><code>WHERE lower(status) = 'paid'</code><span class="why">Neither indexed column appears, and a function wraps the column anyway.</span></li>
 <li data-key="d"><code>WHERE customer_id = 4242 ORDER BY placed_at</code><span class="why">Right. It uses the leading column for the search, and the second column gives the sort order for free.</span></li>
@@ -360,7 +423,7 @@ LIMIT 20;
 <div class="note production"><p><span class="label">In real life.</span> A job queue or an order pipeline keeps a status column. Nearly all rows are in the final state, “done”, and a small number are “pending”. The worker only asks for pending rows, so an index on only those stays tiny and fast however large the history grows. The same shape appears for “unread notifications” and “unprocessed webhooks”.</p></div>
 
 <h2 id="cost">What an index costs</h2>
-<p>An index is a second, ordered copy of some of your data, and the database must keep it in step with the table. The PostgreSQL documentation says an index adds overhead to data manipulation operations: each <code>INSERT</code> adds an entry to every index, and an <code>UPDATE</code> of an indexed column changes them. Building an index on a large table also blocks writes to it by default. The space is easy to measure:</p>
+<p>An index is a second, ordered copy of some of your data, and the database must keep it in step with the table. The PostgreSQL documentation says an index adds overhead to data manipulation operations: each <code>INSERT</code> adds an entry to every index, and an <code>UPDATE</code> of an indexed column changes them. Building an index on a large table also blocks writes to it by default; <code>CREATE INDEX CONCURRENTLY</code> avoids that, at a price (<x-ref to="sql-from-code"></x-ref>). The space is easy to measure:</p>
 
 <pre data-lang="sql" data-run="big" data-title="The table and its indexes, by size">
 SELECT relname AS name, pg_size_pretty(pg_relation_size(oid)) AS size
@@ -409,17 +472,17 @@ ROLLBACK;
 
 <p>The plan becomes a <code>Hash Join</code>. It builds a hash table of the five customers and then reads all 200,000 orders, probing the table for each. That is the sequential scan again, now inside a join. Both methods give the same rows; they differ in what they read. <x-ref to="joins"></x-ref> showed what a join means, and this is how it is carried out.</p>
 
-<div class="exercise" data-best="c">
+<div class="exercise" data-best="a">
 <h4>One index for three queues</h4>
 <p>The operations screen has three tabs: <code>paid</code>, <code>shipped</code> and <code>cancelled</code> orders, each showing the oldest 20 by <code>placed_at</code>. Each status is about 10% of <code>big_orders</code>. Which index do you create?</p>
 <ol class="ex-options">
-<li data-key="a">An index on <code>(status)</code>.<div class="ex-note">Cheap and it narrows to one tenth, but the planner still has to fetch those 20,000 rows and sort them to find the oldest 20. Low cardinality, so it saves little.</div></li>
+<li data-key="a">An index on <code>(status, placed_at)</code>.<div class="ex-note">Each status has its own run of entries in date order. Every tab goes to its run and reads 20 entries: no sort, an early stop. Costs the space of a full two-column index.</div></li>
 <li data-key="b">An index on <code>(placed_at)</code>.<div class="ex-note">The planner can read orders oldest first and filter on status. That works while the status is common, but it reads many entries to find 20 matches for a rare status, and it ignores the status when ordering.</div></li>
-<li data-key="c">An index on <code>(status, placed_at)</code>.<div class="ex-note">Each status has its own run of entries in date order. Every tab goes to its run and reads 20 entries: no sort, an early stop. Costs the space of a full two-column index.</div></li>
+<li data-key="c">An index on <code>(status)</code>.<div class="ex-note">Cheap and it narrows to one tenth, but the planner still has to fetch those 20,000 rows and sort them to find the oldest 20. Low cardinality, so it saves little.</div></li>
 <li data-key="d">Three partial indexes, one for each status.<div class="ex-note">Each is small and fast, but you maintain three index definitions and a fourth tab means a new index. Better when only one status matters, as with the paid-only screen above.</div></li>
 </ol>
 <div class="ex-analysis">
-<h5>Recommended: C</h5>
+<h5>Recommended: A</h5>
 <p>The three tabs share one shape: equality on <code>status</code>, then order by <code>placed_at</code>. That is the composite pattern, equality column first and sort column second, and one index serves all three. Check it with <code>EXPLAIN</code> on each tab before shipping.</p>
 <h5>When this changes</h5>
 <p>If only <code>paid</code> is queried, the partial index is smaller and cheaper to maintain.</p>
@@ -430,13 +493,14 @@ ROLLBACK;
 <li><x-ref to="joins"></x-ref>: the join conditions that an index on the foreign key makes cheap.</li>
 <li><x-ref to="transactions"></x-ref>: why index-only scans need to know which rows are visible.</li>
 <li><x-ref to="mongodb"></x-ref>: MongoDB has its own indexes, with the same trade-offs.</li>
+<li>Same topic elsewhere on 0i: <a href="../system-design/indexes-and-queries.html">Indexes and query execution</a> in The System Design Fieldbook, the same ideas in a larger system.</li>
 </ul></div>
 
 <section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
 <li>Without an index, finding a few rows means reading the whole table. The cost grows with the table, not with the answer.</li>
 <li><code>EXPLAIN</code> shows the plan. Read the node type, the estimated and actual rows, and “Rows Removed by Filter”. Cost is in arbitrary units, not time.</li>
 <li>A B-tree index is a sorted tree of pages: a lookup reads one page per level, so a few levels reach millions of rows.</li>
-<li>The planner ignores an index when most rows match, when a function wraps the column, when a pattern starts with a wildcard, or when the table is small.</li>
+<li>The planner ignores an index when most rows match, when a function wraps the column, when a pattern starts with a wildcard (a trigram index can serve that), or when the table is small.</li>
 <li>Put equality columns first in a composite index, then the sort or range column. The index helps only queries that use its leading columns.</li>
 <li>Covering, partial and expression indexes solve specific problems. Every index costs space and slows writes, and foreign key columns are not indexed for you.</li>
 </ul></section>
@@ -449,9 +513,9 @@ ROLLBACK;
 </section>
 
 <section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
-  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/using-explain.html">PostgreSQL documentation: Using EXPLAIN</a>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/using-explain.html">PostgreSQL documentation: Using EXPLAIN</a>, and <a href="https://www.postgresql.org/docs/current/sql-explain.html">EXPLAIN</a>, on wrapping <code>ANALYZE</code> of a write in a transaction.</li>
   <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/indexes-intro.html">PostgreSQL documentation: Indexes, Introduction</a>.</li>
-  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/indexes-types.html">PostgreSQL documentation: Index types</a>, on B-trees and left-anchored <code>LIKE</code>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/indexes-types.html">PostgreSQL documentation: Index types</a>, on B-trees and left-anchored <code>LIKE</code>, hash, GIN, GiST and BRIN; <a href="https://www.postgresql.org/docs/current/pgtrgm.html">pg_trgm</a>, on trigram indexes for <code>LIKE</code>.</li>
   <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/indexes-multicolumn.html">PostgreSQL documentation: Multicolumn indexes</a>, including skip scan.</li>
   <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/indexes-partial.html">PostgreSQL documentation: Partial indexes</a> and <a href="https://www.postgresql.org/docs/current/indexes-expressional.html">Indexes on expressions</a>.</li>
   <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/indexes-index-only-scans.html">PostgreSQL documentation: Index-only scans and covering indexes</a>.</li>

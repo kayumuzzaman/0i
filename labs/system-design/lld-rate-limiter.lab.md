@@ -158,14 +158,10 @@ see: extend
 
 A rate does not catch slow requests. Write `class InProgress` with `acquire(user)`: if the user and the whole service both have room, count the request and return a `release` function; otherwise return `null` and count nothing. Calling `release` twice must free one place only.
 
-```ts starter
-class InProgress {
-  constructor(private perUser: number, private total: number) {}
+There is no starter code: write it from the rules above. The checks call `new InProgress(perUser, total)` with the limit for each user and for the whole service, then `acquire` and the `release` functions it returns, and look only at the results, so any structure that keeps the rules passes.
 
-  acquire(user: string): (() => void) | null {
-    return () => {};
-  }
-}
+```ts starter
+// There is no starter code. Write class InProgress: new InProgress(perUser, total), and acquire(user: string): (() => void) | null.
 ```
 
 ```ts tests

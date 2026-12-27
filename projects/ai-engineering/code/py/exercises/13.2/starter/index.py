@@ -67,13 +67,17 @@ its own top layer.
 2. A document is only on layers 0 to its own: it is never on a layer above
    its top layer.
 3. An edge only ever joins two documents that are **close** — the closer two
-   documents are, the more likely they are to be linked.
+   documents are, the more likely they are to be linked — and that are on
+   the **same layer**: a neighbour listed on layer L is itself on layer L.
 4. The walk is **greedy**: on a layer, keep moving to the neighbour that is
    closer to the query, and stop when no neighbour is closer.
 5. The search visits the layers from the **top down**, and the ``steps`` come
    back in that order.
-6. The result is the same as the exact search: the same ids in the same
-   order, and the same scores.
+6. On the shipped 40-document corpus the result is the same as the exact
+   search: the same ids in the same order, and the same scores. On 500
+   points, many more than the search width, the search looks at fewer than
+   half of them and still finds at least 9 in 10 of the true nearest
+   neighbours: that is the whole point of the graph.
 7. A ``k`` below 1 is refused: TypeScript rejects with a ``RangeError``,
    Python raises ``ValueError``.
 8. The same vectors always give the same graph and the same answer.

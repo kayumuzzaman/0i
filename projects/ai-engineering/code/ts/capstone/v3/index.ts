@@ -109,6 +109,14 @@ export class McpOAuthService {
     });
   }
 
+  /** Whether the client exists and the secret is its own. */
+  authenticates(clientId: string, clientSecret: string): boolean {
+    const client = this.clients.get(clientId);
+    return (
+      client !== undefined && this.hash(clientSecret) === client.secretHash
+    );
+  }
+
   issueToken(
     clientId: string,
     clientSecret: string,
@@ -315,31 +323,113 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
   return createV2App({
     service: options.service,
     extend(app, svc) {
+      // RFC 9728: where a client learns which authorization server guards
+      // /mcp. Served at the path-inserted URI for the resource and at the
+      // root, which MCP clients try when the 401 names no metadata URL.
+      const resourceMetadata = (origin: string) => ({
+        resource: `${origin}/mcp`,
+        authorization_servers: [origin],
+        scopes_supported: ["tools:read", "tools:execute"],
+        bearer_methods_supported: ["header"],
+      });
+      app.get("/.well-known/oauth-protected-resource/mcp", (c) =>
+        c.json(resourceMetadata(new URL(c.req.url).origin)),
+      );
+      app.get("/.well-known/oauth-protected-resource", (c) =>
+        c.json(resourceMetadata(new URL(c.req.url).origin)),
+      );
+      // RFC 8414: the authorization server's own metadata, so a client can
+      // find the token endpoint from the issuer named above.
+      app.get("/.well-known/oauth-authorization-server", (c) => {
+        const origin = new URL(c.req.url).origin;
+        return c.json({
+          issuer: origin,
+          token_endpoint: `${origin}/oauth/token`,
+          grant_types_supported: ["client_credentials"],
+          token_endpoint_auth_methods_supported: [
+            "client_secret_basic",
+            "client_secret_post",
+          ],
+          scopes_supported: ["tools:read", "tools:execute"],
+        });
+      });
+
+      // RFC 6749 section 4.4: a form-encoded body with grant_type, and the
+      // client's credentials in HTTP Basic or in the body (section 2.3.1).
       app.post("/oauth/token", async (c) => {
-        const body = await c.req.json<{
-          grantType?: string;
-          clientId?: string;
-          clientSecret?: string;
-          scope?: string;
-        }>();
-        if (
-          body.grantType !== "client_credentials" ||
-          !body.clientId ||
-          body.clientSecret === undefined ||
-          !body.scope
-        ) {
-          return c.json({ error: "invalid client_credentials request" }, 400);
+        const oauthError = (
+          status: 400 | 401,
+          error: string,
+          description: string,
+        ) => {
+          c.header("Cache-Control", "no-store");
+          if (status === 401)
+            c.header("WWW-Authenticate", 'Basic realm="lore"');
+          return c.json({ error, error_description: description }, status);
+        };
+        const type = c.req.header("Content-Type") ?? "";
+        if (!type.startsWith("application/x-www-form-urlencoded")) {
+          return oauthError(
+            400,
+            "invalid_request",
+            "the body must be application/x-www-form-urlencoded",
+          );
+        }
+        const form = new URLSearchParams(await c.req.text());
+        let clientId = form.get("client_id") ?? "";
+        let clientSecret = form.get("client_secret") ?? undefined;
+        const basic = c.req.header("Authorization") ?? "";
+        if (basic.startsWith("Basic ")) {
+          const decoded = Buffer.from(basic.slice(6), "base64").toString(
+            "utf8",
+          );
+          const colon = decoded.indexOf(":");
+          if (colon > 0) {
+            clientId = decodeURIComponent(decoded.slice(0, colon));
+            clientSecret = decodeURIComponent(decoded.slice(colon + 1));
+          }
+        }
+        const grantType = form.get("grant_type");
+        if (!grantType) {
+          return oauthError(400, "invalid_request", "grant_type is missing");
+        }
+        if (grantType !== "client_credentials") {
+          return oauthError(
+            400,
+            "unsupported_grant_type",
+            "only client_credentials is supported",
+          );
+        }
+        if (!clientId || clientSecret === undefined) {
+          return oauthError(
+            401,
+            "invalid_client",
+            "client authentication failed",
+          );
+        }
+        const scope = form.get("scope") ?? "";
+        if (!scope) {
+          return oauthError(400, "invalid_scope", "scope is required");
+        }
+        const oauth = oauthOf(svc);
+        if (!oauth.authenticates(clientId, clientSecret)) {
+          return oauthError(
+            401,
+            "invalid_client",
+            "client authentication failed",
+          );
         }
         try {
-          return c.json(
-            oauthOf(svc).issueToken(
-              body.clientId,
-              body.clientSecret,
-              body.scope,
-            ),
-          );
+          const issued = oauth.issueToken(clientId, clientSecret, scope);
+          c.header("Cache-Control", "no-store");
+          return c.json({
+            access_token: issued.accessToken,
+            token_type: issued.tokenType,
+            expires_in: issued.expiresIn,
+            scope,
+          });
         } catch (error) {
-          return c.json({ error: (error as Error).message }, 401);
+          return oauthError(400, "invalid_scope", (error as Error).message);
         }
       });
 
@@ -349,7 +439,12 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
         const body = await c.req.json<JsonRpcRequest>();
         const record = oauthOf(svc).verifyToken(bearer);
         if (!record) {
-          c.header("WWW-Authenticate", 'Bearer error="invalid_token"');
+          // RFC 9728 section 5.1: the challenge names the metadata URL.
+          const origin = new URL(c.req.url).origin;
+          c.header(
+            "WWW-Authenticate",
+            `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", error="invalid_token"`,
+          );
           return c.json({ error: "invalid or expired token" }, 401);
         }
         const reply = mcpOf(svc).handleMessage(

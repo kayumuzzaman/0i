@@ -26,6 +26,7 @@ Requires Node 18+. No install step.
 node build.mjs              # build into dist/ + check links
 node tools/sql.mjs "SELECT name FROM customers LIMIT 3"   # try a query on the sample data
 node tools/results.mjs --all                              # re-run every runnable block and save the results
+node tools/drills.mjs                                     # every practice question: empty fails, answer passes, mistakes caught
 ```
 
 Published as part of Zero Index (see the root README). Saved query results are committed in `src/results/`, so the build needs no database.
@@ -58,7 +59,9 @@ src/assets/widgets/       one calculator script per chapter that has one
 AUTHORING.md              the chapter format and authoring standard: read before writing
 DATA.md                   every row of the sample data, the cases it contains, and which chapter defines which term
 tools/                    make_seed.py (regenerates src/data from one Python file), pg.mjs, results.mjs, sql.mjs,
-                          smoke.py, shot.py, prose.py
+                          drills.mjs (checks the practice questions), smoke.py, shot.py, prose.py
+run/                      for the page "Run the shop yourself": redis-seed.txt, load-dynamodb.mjs, and a
+                          package.json with the Node drivers (not needed to build the book)
 dist/                     generated output (git-ignored)
 ```
 

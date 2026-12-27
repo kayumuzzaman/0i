@@ -27,14 +27,14 @@ see: quorums
 
 If there are no spare nodes left, leave that copy out. Order does not matter.
 
+There is no starter code: write it from the rules above. The checks call `targets`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Target = { node: string; hintFor?: string };
 ```
 
 ```ts starter
-function targets(ring: string[], n: number, down: Set<string>): Target[] {
-  return ring.slice(0, n).map((node) => ({ node }));
-}
+// There is no starter code. Write targets(ring: string[], n: number, down: Set<string>): Target[].
 ```
 
 ```ts tests
@@ -82,6 +82,12 @@ function targets(ring: string[], n: number, down: Set<string>): Target[] {
     else if (spare) out.push({ node: spare, hintFor: home });
   }
   return out;
+}
+```
+
+```ts wrong | Sends to the home replicas even when they are down
+function targets(ring: string[], n: number, down: Set<string>): Target[] {
+  return ring.slice(0, n).map((node) => ({ node }));
 }
 ```
 

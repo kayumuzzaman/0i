@@ -42,8 +42,9 @@ it("finds the relevant document", () => {
     expect(results[i - 1]?.score).toBeGreaterThanOrEqual(results[i]?.score);
   }
 
-  // A query with no match in the corpus still works: embed falls back to the
-  // nearest stored vector, so the search never throws on novel text.
+  // A query with no match in the corpus still works: embed hashes it with the
+  // same function that made every stored vector, so the search never throws
+  // on novel text.
   expect(search.search("completely unrelated nonsense text").length).toBe(5);
 
   expect(() => search.search("")).toThrow(/non-empty string/);
@@ -76,7 +77,7 @@ it("agrees with the Python runtime on the vector", () => {
  * the detector flags, and the 21 ordinary incidents are not.
  */
 it("flags the planted incidents", () => {
-  const reports = anomaly.detectAnomalies(0.5);
+  const reports = anomaly.detectAnomalies(0.25);
   expect(reports.length).toBe(24);
   const flagged = new Set(reports.filter((r) => r.isAnomaly).map((r) => r.id));
   const planted = new Set(
@@ -88,7 +89,7 @@ it("flags the planted incidents", () => {
   );
   for (const report of reports) {
     if (report.plantedAnomaly) {
-      expect(report.distance).toBeGreaterThan(0.7);
+      expect(report.distance).toBeGreaterThan(0.3);
     } else {
       expect(report.distance).toBeLessThan(0.1);
     }

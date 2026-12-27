@@ -44,11 +44,13 @@ print(f"cosine(v, v) = {cosineSimilarity(vector, vector):.4f}")
 print(f"cosine(v, -v) = {cosineSimilarity(vector, [-x for x in vector]):.4f}")
 print()
 
-# A text the corpus does not hold still gets a vector: ``embed`` falls back to
-# the nearest stored vector. It is an approximation, and the chapter says so.
-unseen = embed("How do I rotate the signing key?")
-print(
-    "An unseen text falls back to the nearest stored vector (cosine "
-    f"{cosineSimilarity(vector, unseen):.4f} with the query's own vector)."
-)
+# A text the corpus does not hold still gets a vector: ``embed`` hashes it with
+# the same function that made every stored vector, so its scores are honest.
+# No document is about signing keys, and the best match only shares words.
+UNSEEN = "How do I rotate the signing key?"
+unseen = embed(UNSEEN)
+best = retrieve(unseen, index, {"k": 1})[0]
+print(f"Unseen text, hashed like any other: {UNSEEN}")
+print(f"  cosine {cosineSimilarity(vector, unseen):.4f} with the query's vector")
+print(f"  best document {best['id']}  cosine {best['score']:.4f}")
 # endregion search

@@ -146,7 +146,7 @@ def evaluate_agent_reliability(
     p = success_count / total
 
     pass_at_k = 1.0 - ((1.0 - p) ** k)
-    pass_power_k = p**k
+    pass_power_k = p**k  # predicted from p: assumes independent attempts
 
     return MultiTrialReport(
         total_trials=total,

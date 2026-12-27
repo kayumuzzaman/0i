@@ -331,7 +331,10 @@ The login is genuine. Now decide what it means. Write two functions.
 - The role is the highest one that `conn.groupRoles` maps from `claims.groups`. With no mapped group it is `currentRole`, or `member` when that is `null`. Groups without a mapping are ignored.
 - A mapping to `owner` throws, whoever configured it.
 
-`mayOpen(session, workspace)` returns whether a session may see a workspace's data. A workspace with `ssoConnection` admits only sessions that were established through that connection. `session.via` lists the connections and login methods this session has completed.
+`mayOpen(session, workspace)` returns whether a session may see a workspace's data. `session.via` lists the connections and login methods this session has completed: `password` and `passkey` are WorkSphere's own, anything else is a connection id.
+
+- A workspace with `ssoConnection` admits only sessions that were established through that connection.
+- Any other workspace admits a session with a WorkSphere sign-in, or one through its own optional `connection`. A session that came only through another customer's connection is refused: a connection vouches for its own workspace and nothing else.
 
 ```ts setup
 type Role = 'guest' | 'member' | 'admin' | 'owner';
@@ -346,7 +349,7 @@ function onLogin(conn: Connection, claims: Claims, currentRole: Role | null): { 
   return { workspace: conn.workspace, role: claims.groups?.includes('admins') ? 'admin' : 'member' };
 }
 
-function mayOpen(session: { via: string[] }, workspace: { id: string; ssoConnection?: string }): boolean {
+function mayOpen(session: { via: string[] }, workspace: { id: string; ssoConnection?: string; connection?: string }): boolean {
   return session.via.length > 0;
 }
 ```
@@ -385,6 +388,15 @@ test('a password login opens Studio North, and not Acme', () => {
   assert.equal(mayOpen({ via: ['globex'] }, w_acme), false, 'another customer\'s connection does not count');
   assert.equal(mayOpen({ via: ['password', 'acme'] }, w_acme), true, 'Dana went through Acme on her way in');
 });
+test('a session that came through Acme opens Acme, and not Studio North', () => {
+  const studio = { id: 'w_studio' };
+  const w_acme = { id: 'w_acme', ssoConnection: 'acme' };
+  assert.equal(mayOpen({ via: ['acme'] }, w_acme), true);
+  assert.equal(mayOpen({ via: ['acme'] }, studio), false, 'a compromised Acme IdP would reach Dana\'s Studio North admin role');
+  assert.equal(mayOpen({ via: ['acme'] }, { id: 'w_globex', connection: 'globex' }), false, 'Acme does not vouch for Globex either');
+  assert.equal(mayOpen({ via: ['globex'] }, { id: 'w_globex', connection: 'globex' }), true, 'its own optional connection counts');
+  assert.equal(mayOpen({ via: ['acme', 'passkey'] }, studio), true, 'Dana signed in with her passkey as well');
+});
 ```
 
 ```ts solution
@@ -400,8 +412,9 @@ function onLogin(conn: Connection, claims: Claims, currentRole: Role | null): { 
   return { workspace: conn.workspace, role: mapped[0] ?? currentRole ?? 'member' };
 }
 
-function mayOpen(session: { via: string[] }, workspace: { id: string; ssoConnection?: string }): boolean {
-  return !workspace.ssoConnection || session.via.includes(workspace.ssoConnection);
+function mayOpen(session: { via: string[] }, workspace: { id: string; ssoConnection?: string; connection?: string }): boolean {
+  if (workspace.ssoConnection) return session.via.includes(workspace.ssoConnection);
+  return session.via.some((v) => v === 'password' || v === 'passkey' || v === workspace.connection);
 }
 ```
 
@@ -412,8 +425,9 @@ function onLogin(conn: Connection, claims: Claims, currentRole: Role | null): { 
   if (mapped[0] === 'owner') throw new Error('owner');
   return { workspace: conn.workspace, role: mapped[0] ?? currentRole ?? 'member' };
 }
-function mayOpen(session: { via: string[] }, workspace: { id: string; ssoConnection?: string }): boolean {
-  return !workspace.ssoConnection || session.via.includes(workspace.ssoConnection);
+function mayOpen(session: { via: string[] }, workspace: { id: string; ssoConnection?: string; connection?: string }): boolean {
+  if (workspace.ssoConnection) return session.via.includes(workspace.ssoConnection);
+  return session.via.some((v) => v === 'password' || v === 'passkey' || v === workspace.connection);
 }
 ```
 
@@ -425,11 +439,25 @@ function onLogin(conn: Connection, claims: Claims, currentRole: Role | null): { 
   if (mapped[0] === 'owner') throw new Error('owner');
   return { workspace: conn.workspace, role: mapped[0] ?? currentRole ?? 'member' };
 }
-function mayOpen(session: { via: string[] }, workspace: { id: string; ssoConnection?: string }): boolean {
-  return !workspace.ssoConnection || session.via.some((v) => v !== 'password');
+function mayOpen(session: { via: string[] }, workspace: { id: string; ssoConnection?: string; connection?: string }): boolean {
+  if (workspace.ssoConnection) return session.via.some((v) => v !== 'password' && v !== 'passkey');
+  return session.via.some((v) => v === 'password' || v === 'passkey' || v === workspace.connection);
+}
+```
+
+```ts wrong | Lets a session that came through Acme open every workspace without SSO required
+function onLogin(conn: Connection, claims: Claims, currentRole: Role | null): { workspace: string; role: Role } {
+  if (claims.iss !== conn.issuer) throw new Error('issuer');
+  if (claims.email && !conn.domains.includes(claims.email.split('@').pop()!.toLowerCase())) throw new Error('domain');
+  const mapped = (claims.groups ?? []).map((g) => conn.groupRoles[g]).filter(Boolean).sort((a, b) => RANK.indexOf(b) - RANK.indexOf(a));
+  if (mapped[0] === 'owner') throw new Error('owner');
+  return { workspace: conn.workspace, role: mapped[0] ?? currentRole ?? 'member' };
+}
+function mayOpen(session: { via: string[] }, workspace: { id: string; ssoConnection?: string; connection?: string }): boolean {
+  return !workspace.ssoConnection || session.via.includes(workspace.ssoConnection);
 }
 ```
 
 hint: `endsWith('globex.example')` is also true for `notglobex.example`. Cut the address at the last `@` and compare the rest.
 hint: Sort the mapped roles by their position in `RANK`, and take the first.
-why: Count what a stolen Acme signing key would be worth now: anyone in `acme.example`, in `w_acme`, up to admin. That is bad, and it stops there. Studio North never notices, because the connection was only ever allowed to speak for Acme.
+why: Count what a stolen Acme signing key would be worth now: anyone in `acme.example`, in `w_acme`, up to admin. That is bad, and it stops there. Studio North never notices, because the connection was only ever allowed to speak for Acme: it cannot create members there, and a session it vouched for cannot open it.

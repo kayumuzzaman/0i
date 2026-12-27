@@ -150,7 +150,7 @@ see: rotation
 
 The strict version went live and support is unhappy: people are signed out on trains, and whenever two parts of the app refresh at once. Repair it. The store is now asynchronous, as a real one is.
 
-- For 20 seconds after a token was exchanged, presenting it again returns **the same successor** it already produced. At exactly 20 seconds that still works. Later it is a reuse, as before.
+- For 20 seconds after a token was exchanged, presenting it again returns **the same successor** it already produced, **once**. At exactly 20 seconds that still works. A third presentation, or any presentation later than that, is a reuse, as before.
 - The window starts at the first exchange. Using it does not extend it.
 - Two requests that arrive together must not create two successors. `db.tx(work)` runs one piece of work at a time and returns its result, like a transaction with a row lock.
 
@@ -227,6 +227,13 @@ test('asking again and again does not keep the window open', async () => {
   await refresh(db, rt1, 315);
   assert.equal(await refresh(db, rt1, 330), null, '30 seconds after the first exchange');
 });
+test('the window answers once: a third request is a reuse', async () => {
+  const { db, rt1 } = await start();
+  const rt2 = await refresh(db, rt1, 300);
+  assert.equal(await refresh(db, rt1, 304), rt2, 'the retry after a lost answer');
+  assert.equal(await refresh(db, rt1, 308), null, 'a client_id is a string anyone can send: a second replay is not a retry');
+  assert.equal(await refresh(db, rt2!, 310), null, 'the family must be revoked');
+});
 test('a thief inside the window shares the token, and is caught a little later', async () => {
   const { db, rt1 } = await start();
   const app = await refresh(db, rt1, 300);
@@ -239,6 +246,26 @@ test('a thief inside the window shares the token, and is caught a little later',
 ```
 
 ```ts solution
+async function refresh(db: Db, token: string, now: number): Promise<string | null> {
+  return db.tx(async () => {
+    const rec = await db.find(token);
+    if (!rec || db.revoked.has(rec.family)) return null;
+    if (rec.usedAt !== null) {
+      if (now - rec.usedAt <= GRACE && rec.child !== null) {
+        await db.save({ ...rec, child: null }); // the window answers once
+        return rec.child;
+      }
+      db.revoked.add(rec.family);
+      return null;
+    }
+    const child = await db.issue(rec.family);
+    await db.save({ ...rec, usedAt: now, child });
+    return child;
+  });
+}
+```
+
+```ts wrong | Replays the successor to anyone, any number of times, inside the window
 async function refresh(db: Db, token: string, now: number): Promise<string | null> {
   return db.tx(async () => {
     const rec = await db.find(token);
@@ -300,9 +327,9 @@ async function refresh(db: Db, token: string, now: number): Promise<string | nul
 }
 ```
 
-hint: The record already has a place for the successor: `child`. Inside the window, return it.
+hint: The record already has a place for the successor: `child`. Inside the window, return it, and clear it so that it is returned only once.
 hint: Put everything from the first read to the last write into one `db.tx(async () => { … })`.
-why: The window is a hole that you opened on purpose, and its size is a decision: 20 seconds pays for a tunnel, and Eve gets the same 20 seconds. The lock is not a trade at all. Without it the family splits into two healthy-looking branches, and from then on no reuse is ever noticed.
+why: The window is a hole that you opened on purpose, and its size is a decision: 20 seconds and one replay pay for a tunnel, and Eve gets the same 20 seconds and the same one replay, if she is first. The lock is not a trade at all. Without it the family splits into two healthy-looking branches, and from then on no reuse is ever noticed.
 
 ## code | gate | Check the list where minutes are too long
 see: propagation

@@ -89,6 +89,8 @@ see: extend
 
 New rule: a car or a motorcycle may overflow into a large spot only while more than `reserve` large spots are free. Vans may take any large spot. Write `chooseSize(kind, free, reserve)`, returning the size to take, or `null`. The order of preference stays that of the chapter's table.
 
+There is no starter code: write it from the rules above. The checks call `chooseSize`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Kind = 'motorcycle' | 'car' | 'van';
 type Size = 'small' | 'medium' | 'large';
@@ -100,9 +102,7 @@ const acceptable: Record<Kind, Size[]> = {
 ```
 
 ```ts starter
-function chooseSize(kind: Kind, free: Record<Size, number>, reserve: number): Size | null {
-  return acceptable[kind].find((size) => free[size] > 0) ?? null;
-}
+// There is no starter code. Write chooseSize(kind: Kind, free: Record<Size, number>, reserve: number): Size | null.
 ```
 
 ```ts tests
@@ -137,6 +137,12 @@ function chooseSize(kind: Kind, free: Record<Size, number>, reserve: number): Si
 ```ts wrong | Applies the reserve to vans as well
 function chooseSize(kind: Kind, free: Record<Size, number>, reserve: number): Size | null {
   return acceptable[kind].find((size) => (size === 'large' ? free.large > reserve : free[size] > 0)) ?? null;
+}
+```
+
+```ts wrong | Keeps the old rule and lets cars take the last large spots
+function chooseSize(kind: Kind, free: Record<Size, number>, reserve: number): Size | null {
+  return acceptable[kind].find((size) => free[size] > 0) ?? null;
 }
 ```
 

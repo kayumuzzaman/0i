@@ -11,8 +11,9 @@ without it -- and measure recall@k on both, so you can see the technique's
 effect rather than take the chapter's word for it.
 
 You are not writing your own chunker, embedder or search: ``chunk``,
-``embed`` (for questions), ``hashVector`` (for chunk texts -- ``embed`` would
-borrow a neighbour's vector), ``buildIndex``, ``searchIndex`` and
+``embed`` (for questions), ``hashVector`` (for chunk texts -- the generator of
+the corpus vectors, and what ``embed`` returns for any text the corpus does not
+hold), ``buildIndex``, ``searchIndex`` and
 ``recallAtK`` all come from the shared layers. Your job is the comparison.
 """
 

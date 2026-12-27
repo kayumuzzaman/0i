@@ -65,21 +65,31 @@ def evaluate_pairwise(
 def compute_win_rate_ci(
     wins_a: int, total_trials: int, z: float = 1.96
 ) -> ConfidenceInterval:
+    """The win rate and its Wilson score interval, rounded to 4 places.
+
+    The Wilson interval stays inside [0, 1] and keeps a real width at 0/n and
+    n/n, where the Wald interval p +/- z*sqrt(p(1-p)/n) collapses to a point:
+    ten wins out of ten give [0.7225, 1.0] here, and [1.0, 1.0] under Wald.
+    """
     if total_trials <= 0:
         return ConfidenceInterval(
             win_rate=0.0, ci_lower=0.0, ci_upper=0.0, sample_size=0
         )
 
-    p = wins_a / total_trials
-    se = math.sqrt((p * (1.0 - p)) / total_trials)
-    margin = z * se
+    n = total_trials
+    p = wins_a / n
+    z2 = z * z
+    denominator = 1.0 + z2 / n
+    centre = (p + z2 / (2.0 * n)) / denominator
+    half_width = (z / denominator) * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n))
 
-    ci_lower = max(0.0, round(p - margin, 2))
-    ci_upper = min(1.0, round(p + margin, 2))
+    # Round last: rounding first and clamping after can move a bound.
+    ci_lower = max(0.0, round(centre - half_width, 4))
+    ci_upper = min(1.0, round(centre + half_width, 4))
 
     return ConfidenceInterval(
-        win_rate=round(p, 2),
+        win_rate=round(p, 4),
         ci_lower=ci_lower,
         ci_upper=ci_upper,
-        sample_size=total_trials,
+        sample_size=n,
     )

@@ -2,8 +2,8 @@
  * Exercise 19.3 Starter: real index-free vs vector comparison in a graph.
  *
  * TODO:
- * 1. `vectorSearch` — embed the query and each document with shared/retrieval,
- *    rank by cosine similarity and return the top k.
+ * 1. `vectorSearch` — embed the query and each document's text (not its id)
+ *    with shared/retrieval, rank by cosine similarity and return the top k.
  * 2. `compareSearchStrategies` — report whether each strategy found the target:
  *    grep among its matches, vector search in its top k.
  * 3. `buildSearchGraph` — wire grep -> vector -> compare in a real graph.

@@ -89,11 +89,15 @@ export function vectorSearch(
   documents: readonly DocumentRecord[],
   k = 1,
 ): SearchMatch[] {
+  // Only the document's text is embedded. Its id is metadata, which is what
+  // grep is for: a hashed bag of words of "KES-DOC-002" shares no word with
+  // any document's text, so it scores 0 against all of them and the top k is
+  // no answer at all.
   const queryVector = embed(query);
   return documents
     .map((doc) => ({
       id: doc.id,
-      score: cosineSimilarity(queryVector, embed(`${doc.id} ${doc.text}`)),
+      score: cosineSimilarity(queryVector, embed(doc.text)),
     }))
     .sort((a, b) => b.score - a.score)
     .slice(0, k);

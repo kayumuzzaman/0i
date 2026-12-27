@@ -36,3 +36,10 @@ def test_rejects_invalid_role_with_descriptive_error() -> None:
 def test_rejects_empty_or_whitespace_only_content() -> None:
     with pytest.raises(ValueError, match="cannot be empty"):
         ex.format_chat_message({"role": "user", "content": "   "})
+
+
+def test_keeps_the_content_exactly_as_written() -> None:
+    # Whitespace in a training sample is part of what the model learns.
+    code = "def f():\n    return 1\n"
+    formatted = ex.format_chat_message({"role": "assistant", "content": code})
+    assert formatted == f"<|im_start|>assistant\n{code}<|im_end|>"

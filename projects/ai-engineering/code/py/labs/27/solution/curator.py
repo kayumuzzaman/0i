@@ -44,8 +44,10 @@ class DatasetCurator:
             m for m in messages
             if m and m.get("content") and str(m["content"]).strip()
         ]
+        # Blank turns are dropped, but a kept turn's content is not trimmed:
+        # in training data the whitespace is part of the target.
         return "\n".join(
-            f"<|im_start|>{m['role']}\n{m['content'].strip()}<|im_end|>"
+            f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>"
             for m in valid
         )
 

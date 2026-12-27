@@ -3,8 +3,8 @@
 """Exercise 19.3 Starter: real index-free vs vector comparison in a graph.
 
 TODO: implement ``vector_search``, ``compare_search_strategies`` and
-``build_search_graph`` with the shared retrieval layer. ``vector_search`` returns
-the top k; the report says whether each strategy found the target: grep among its
+``build_search_graph`` with the shared retrieval layer. ``vector_search`` embeds
+the query and each document's text (not its id) and returns the top k; the report says whether each strategy found the target: grep among its
 matches, vector search in its top k.
 """
 

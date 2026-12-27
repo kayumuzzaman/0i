@@ -1,5 +1,5 @@
 <!--meta
-{ "description": "A chat system designed with the method of chapter 76: requirements and estimates for 500 million daily users, a WebSocket and HTTP API, a message store partitioned by conversation, gateways and delivery workers, delivery that survives lost packets and reconnects measured by simulation, one order for every device, receipts as watermarks, group chats, presence and many devices per user, failures, growth and what Discord and Messenger have published.",
+{ "description": "A chat system designed with the seven-step method of the high-level design part: requirements and estimates for 500 million daily users, a WebSocket and HTTP API, a message store partitioned by conversation, gateways and delivery workers, delivery that survives lost packets and reconnects measured by simulation, one order for every device, receipts as watermarks, group chats, presence and many devices per user, failures, growth and what Discord and Messenger have published.",
   "lede": "A chat message must appear once, in the right place, on every device of every member, including the phone that was in a tunnel when it was sent. Connections drop all the time, so the design cannot trust them: it stores each message first, numbers it within its conversation, and lets devices notice what they missed.",
   "updated": "2026-10-13" }
 -->
@@ -106,14 +106,15 @@ POST /v1/media                       → 201 Created, with a presigned upload UR
 <table>
 <thead><tr><th>What</th><th>Key</th><th>Store</th><th>Why</th></tr></thead>
 <tbody>
-<tr><th>A message: sender, device id, text, media ids, time</th><td>Conversation and week, then sequence number</td><td>A wide-column store, three copies</td><td>Every read is “this conversation, after this number”, one partition in order. The week bounds a partition’s size, however old the conversation (<x-ref to="data-models#wide-column"></x-ref>)</td></tr>
-<tr><th>A conversation: members, newest sequence number</th><td>Conversation</td><td>A partitioned key-value store</td><td>Read by the chat service that owns the conversation</td></tr>
+<tr><th>A message: sender, device id, text, media ids, time</th><td>Conversation and week, then sequence number</td><td>A wide-column store, three copies</td><td>Every read is “this conversation, after this number”, read in order from one partition, or two when it crosses into the next week. The week bounds a partition’s size, however old the conversation (<x-ref to="data-models#wide-column"></x-ref>)</td></tr>
+<tr><th>A conversation: members, newest sequence number, and the week index: for each week that has messages, its first sequence number</th><td>Conversation</td><td>A partitioned key-value store</td><td>Read by the chat service that owns the conversation. The index turns “after 4105” into a week</td></tr>
 <tr><th>A member’s receipts: received up to, read up to</th><td>Conversation, then member and device</td><td>The same store</td><td>Two numbers per member, overwritten, never one row per message</td></tr>
 <tr><th>A user’s conversation list: each conversation’s newest number, and a version</th><td>User</td><td>A partitioned key-value store</td><td>What a returning device asks first</td></tr>
 <tr><th>Where each device is connected, and presence</th><td>Device</td><td>An in-memory store, entries expiring with the connection</td><td>Written on connect, read for every delivery (<x-ref to="realtime-communication#gateway"></x-ref>)</td></tr>
 <tr><th>Devices and their push tokens</th><td>User</td><td>A relational table</td><td>Small, changes rarely (<x-ref to="realtime-communication#push"></x-ref>)</td></tr>
 </tbody>
 </table>
+<p>A sequence number does not say which week it was written in, so the key alone cannot serve “after 4105”. The week index can. When the owner stores the first message of a new week, it adds one entry to the index: that week and the message’s number. A read finds the last entry whose number is at most 4106, reads that week’s partition from 4106 on, and, if it still has room under its limit, moves to the next entry in the index. Weeks with no messages have no entry, so a quiet conversation skips them, and a conversation with a message every day for a year has 53 entries, a few hundred bytes. The owner never puts a message into an older week than the newest one, even if its clock is a little behind the previous owner’s, so the weeks stay in number order. Discord avoids the index another way: its message id is a time-ordered Snowflake id, so the bucket follows from the id itself (<x-ref to="unique-ids#snowflake"></x-ref>). Here the order comes from the owner’s counter and the time from its clock, so one small lookup joins them. <code>buckets.ts</code> and the third part of <code>test82.ts</code> check a read that crosses a week, a quiet conversation and an owner with a slow clock.</p>
 <p>A group message is stored once, in the conversation. What is written per member is small: their conversation list and, later, their receipts. Copying the message into an inbox per member would multiply the 4 TB a day by the average group size.</p>
 
 <h2 id="design">Step 5: The design</h2>
@@ -314,6 +315,17 @@ POST /v1/media                       → 201 Created, with a presigned upload UR
 
 <p>Two details in the flows carry the design. The tick Ana sees first means “stored”, not “sent to Ben”, because the store is the only place a message is safe. And Ben’s phone never trusts that it has everything: the numbers tell it what is missing, and the store has it.</p>
 
+<div class="note decide" data-answer="c">
+<p><span class="label">Decide first.</span> Phones lose their connections without warning, and a sender retries when no acknowledgment comes back. Which protocol neither loses messages nor shows any twice?</p>
+<ol type="A">
+<li>The writer’s gateway pushes each message once to every device that is connected at that moment.</li>
+<li>The server stores and numbers each message it receives, and writers retry until it is acknowledged.</li>
+<li>The server stores each message once per id its device chose, numbers it, and devices fill any gaps.</li>
+<li>The gateway pushes each message to every device and sends it again until each device acknowledges it.</li>
+</ol>
+<details class="reveal"><summary>Check your choice</summary><p><b>C.</b> Push alone lost 23.4% of deliveries in the simulation. Storing and retrying lost nothing but showed 2.2% twice, because a retry whose first acknowledgment was lost looks like a new message. An id chosen by the device lets the server answer a retry with the number it already gave.</p></details>
+</div>
+
 <h2 id="delivery">Step 6a: Delivery that survives disconnects</h2>
 <p>A <dfn>sequence number</dfn> is a message’s position in its conversation, given by the server when it stores the message: 4101, 4102, 4103, with no gaps. It is what lets a device know what it is missing. To measure what each part of the protocol buys, the simulation runs a group of five members on seven devices for an hour. Each member writes a message every 6 seconds on average. Each device stays connected for 5 minutes on average and then disappears for one, 2% of transmissions on a live connection are lost, and anything in flight when a device disconnects is lost too. Three protocols ran on the same people, writing at the same moments on the same devices.</p>
 <ul>
@@ -451,6 +463,17 @@ const receive = (d: Device, entries: Entry[], newest: number) => {
 </figure>
 
 <p>Between two devices that stayed connected, half the deliveries took 134 ms and 96.1% took under a second. The rest are lost transmissions, repaired when the next message reveals the gap or the writer’s 2-second retry fires, and they put the 99th percentile at 2.23 seconds, slightly over the target. With 0.5% of transmissions lost instead of 2%, 98.9% arrived within a second and the 99th percentile was 1.60 seconds. Counting devices that were away, the 99th percentile is 201 seconds: those messages waited, safely stored, for the device to come back.</p>
+
+<div class="note decide" data-answer="b">
+<p><span class="label">Decide first.</span> A group’s members write from phones and laptops whose clocks disagree by about a second. What should every device sort the conversation by, so that all of them show the same order?</p>
+<ol type="A">
+<li>The time on the writer’s device when the message was written, sent along with the message itself.</li>
+<li>A sequence number from the one service that owns the conversation, given out as it stores each message.</li>
+<li>The time on whichever server first received the message, which is closer to the truth than a phone.</li>
+<li>The order in which messages arrived at each device, since that is the order the reader saw them in.</li>
+</ol>
+<details class="reveal"><summary>Check your choice</summary><p><b>B.</b> Clocks on devices and servers disagree, and arrival order differs between devices. One owner numbering the messages gives one order, and devices show a message only when they hold every number below it. A device’s own messages need one more rule, accepted in the order written, which the section explains.</p></details>
+</div>
 
 <h2 id="order">Step 6b: One order for every device</h2>
 <p>Sorting by the time each message was written looks natural and is wrong, because each device’s clock is its own (<x-ref to="distributed-fundamentals#clocks"></x-ref>). With clocks off by a second on average and replies written at least 2 seconds after the message they answer, sorting by the writer’s clock would have put 12 of 1,524 replies above the message they answer. Sorting by the server’s sequence number put none there: a device can only answer a message it has received, and it receives only what the server has already numbered.</p>
@@ -604,7 +627,7 @@ const receive = (d: Device, entries: Entry[], newest: number) => {
 <tr><th>The registry names a dead gateway</th><td>A notification instead of a live message</td><td>The push fails, the device is treated as away, and it catches up when it reconnects</td></tr>
 <tr><th>A notification is lost</th><td>The message appears when the app is opened</td><td>Notifications only wake the app; the app always syncs from the store</td></tr>
 <tr><th>A store partition loses a copy</th><td>Nothing</td><td>The other two copies serve it (<x-ref to="replication#leaderless"></x-ref>)</td></tr>
-<tr><th>One group is extremely busy</th><td>Nothing, unless its partition is overloaded</td><td>Time-bucketed partitions spread it over weeks, and reads of the newest messages are served from a cache</td></tr>
+<tr><th>One group is extremely busy</th><td>Nothing, unless its partition is overloaded</td><td>Weekly buckets cap a partition’s size, not its load: within a week the group is still one hot partition. The owner serves reads of the newest messages from a cache it fills as it writes, and a group that outgrows a week gets shorter buckets, a day or an hour, which the index records like any other</td></tr>
 </tbody>
 </table>
 <p>At ten times the users, the connection tier is the largest fleet: 4,000 gateways and 67 million heartbeats a second at a 30-second interval, which pushes the interval up and the connections per gateway toward what each can safely lose at once. Users connect to the nearest region; a conversation is owned in one region, and members elsewhere pay a cross-region round trip for each send (<x-ref to="multi-region"></x-ref>). At a hundred times the messages, storage dominates, 440 PB a year in three copies, and history older than a few months moves to object storage in compressed weekly blocks. The numbering, the receipts and the gateway split do not change.</p>
@@ -618,14 +641,15 @@ const receive = (d: Device, entries: Entry[], newest: number) => {
 </ul>
 
 <h2 id="extend">Follow-up questions</h2>
+<p>Each row is a change an interviewer might ask for. Decide what you would change before you open the answer.</p>
 <table>
 <thead><tr><th>The interviewer adds</th><th>What changes</th><th>What does not</th></tr></thead>
 <tbody>
-<tr><th>“End-to-end encryption”</th><td>The server stores and forwards ciphertext it cannot read, encrypted for each device, so server-side search and previews go (<x-ref to="cryptography-in-practice#rest"></x-ref>)</td><td>Ids, sequence numbers, receipts, sync</td></tr>
-<tr><th>“Edit and delete messages”</th><td>An edit is a new entry in the log that names the number it changes; devices apply it when they reach it</td><td>The order, and catching up</td></tr>
-<tr><th>“Channels with a million readers”</th><td>No per-member pushes or receipts: readers fetch the newest messages from a cache, and the counts are approximate</td><td>The log and its numbers</td></tr>
-<tr><th>“Disappearing messages”</th><td>An expiry per conversation; storage deletes whole expired buckets</td><td>Delivery</td></tr>
-<tr><th>“Members on every continent”</th><td>Regional gateways and stores; each conversation owned in one region, with failover</td><td>The protocol</td></tr>
+<tr><th>“End-to-end encryption”</th><td><details class="reveal"><summary>Show what changes</summary>The server stores and forwards ciphertext it cannot read, encrypted for each device, so server-side search and previews go (<x-ref to="cryptography-in-practice#rest"></x-ref>)</details></td><td>Ids, sequence numbers, receipts, sync</td></tr>
+<tr><th>“Edit and delete messages”</th><td><details class="reveal"><summary>Show what changes</summary>An edit is a new entry in the log that names the number it changes; devices apply it when they reach it</details></td><td>The order, and catching up</td></tr>
+<tr><th>“Channels with a million readers”</th><td><details class="reveal"><summary>Show what changes</summary>No per-member pushes or receipts: readers fetch the newest messages from a cache, and the counts are approximate</details></td><td>The log and its numbers</td></tr>
+<tr><th>“Disappearing messages”</th><td><details class="reveal"><summary>Show what changes</summary>An expiry per conversation; storage deletes whole expired buckets</details></td><td>Delivery</td></tr>
+<tr><th>“Members on every continent”</th><td><details class="reveal"><summary>Show what changes</summary>Regional gateways and stores; each conversation owned in one region, with failover</details></td><td>The protocol</td></tr>
 </tbody>
 </table>
 <div class="note interview"><p><span class="label">In an interview.</span> Spend 5 minutes on requirements and ask about group size and history, 3 on estimates and say the connection count aloud, 5 on the API and data model, and 10 on the drawing and the send flow. In the deep dives, start with “store first, then push” and the sequence number with a resume, then ids for retries, then receipts as positions. Keep the last 5 minutes for failures: a gateway crash and a lost push.</p></div>
@@ -653,6 +677,7 @@ const receive = (d: Device, entries: Entry[], newest: number) => {
   <li><x-ref to="distributed-fundamentals"></x-ref>: why clocks cannot order messages.</li>
   <li><x-ref to="partitioning"></x-ref>: conversations spread over owners and partitions.</li>
   <li><x-ref to="hld-notifications"></x-ref>: reaching devices that are not connected.</li>
+  <li><b>The code.</b> The listings and tests of this chapter are in <a href="https://github.com/kayumuzzaman/0i/tree/main/projects/system-design/code/82-hld-chat"><code>code/82-hld-chat</code></a>. <a href="about.html#code">Get the code</a> gives the clone and install steps.</li>
 </ul>
 </div>
 

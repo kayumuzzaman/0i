@@ -28,7 +28,7 @@ export function calculatePassReliability(
   const p = successCount / outcomes.length;
 
   const passAtK = 1.0 - (1.0 - p) ** k;
-  const passPowerK = p ** k;
+  const passPowerK = p ** k; // predicted from p: assumes independent attempts
 
   // Deceptively reliable: Best of k looks great (>= 90%), but autonomous consistency is poor (< 50%)
   const isDeceptivelyReliable = passAtK >= 0.9 && passPowerK < 0.5;

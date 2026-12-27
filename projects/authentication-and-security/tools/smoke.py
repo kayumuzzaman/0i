@@ -75,8 +75,8 @@ def check(page, slug, label):
             problems.append(f'{slug} {label}: the search trigger has no accessible name')
         drawer = page.locator('#zi-drawer .zi-drawer-books a')
         if drawer.count() != 5 or drawer.locator('small').all_text_contents() != [
-                '43 chapters · 8 projects', '108 chapters', '17 chapters',
-                '40 chapters', '24 stages']:
+                '43 chapters · 8 projects', '110 chapters', '17 chapters',
+                '42 chapters', '24 stages']:
             problems.append(f'{slug} {label}: the drawer books carry wrong counts or kind words')
         # SHELL v3: the only compact "This book" list lives in the ☰ menu.
         blocks = page.locator('.zi-booklinks')
@@ -171,6 +171,8 @@ def check(page, slug, label):
         qs = page.locator(sel)
         for i in range(qs.count()):
             q = qs.nth(i); q.scroll_into_view_if_needed()
+            reveal = q.locator('details.ex-reveal > summary')   # options hidden until the reader asks
+            if reveal.count(): reveal.first.click()
             q.locator('.mcq-opt').first.click()
             if sel == '.mcq' and not q.locator('.mcq-fb').is_visible(): problems.append(f'{slug} {label}: question {i+1} shows no feedback')
             if sel == '.exercise' and not q.locator('.ex-analysis').is_visible(): problems.append(f'{slug} {label}: exercise {i+1} analysis did not open')

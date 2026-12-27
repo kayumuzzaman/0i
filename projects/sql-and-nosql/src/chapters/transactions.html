@@ -108,7 +108,7 @@ A> SELECT count(*) FROM orders
 
 <h2 id="acid">ACID: four promises</h2>
 <p>Transactions are described by four properties, with the name <dfn>ACID</dfn>. You have met the first.</p>
-<p><b>Atomicity</b> is all or nothing, as above. <dfn>Consistency</dfn> (the C in ACID) means a transaction takes the database from one valid state to another: every constraint holds when it commits. If the checkout would push the pan’s stock below zero, the <code>CHECK</code> constraint refuses it and the transaction cannot commit. The database enforces only rules you declared. <dfn>Isolation</dfn> means that transactions running at the same time do not see each other’s unfinished work in ways that would break their logic; the second half of this chapter is about how much isolation you get and what it costs. <dfn>Durability</dfn> means that once <code>COMMIT</code> has returned, the change survives a crash or a power cut, because the database has written it to a log on disk first. The mechanism is for <a href="../system-design/">The System Design Fieldbook</a>.</p>
+<p><b>Atomicity</b> is all or nothing, as above. <dfn>Consistency</dfn> (the C in ACID) means a transaction takes the database from one valid state to another: every constraint holds when it commits. If the checkout would push the pan’s stock below zero, the <code>CHECK</code> constraint refuses it and the transaction cannot commit. The database enforces only rules you declared. <dfn>Isolation</dfn> means that transactions running at the same time do not see each other’s unfinished work in ways that would break their logic; the second half of this chapter is about how much isolation you get and what it costs. <dfn>Durability</dfn> means that once <code>COMMIT</code> has returned, the change survives a crash or a power cut, because the database has written it to a log on disk first. The mechanism, a write-ahead log, is in <a href="../system-design/storage-engines.html">Storage engines</a> in The System Design Fieldbook.</p>
 <p>A program that commits after each statement has atomicity for each statement and nothing more.</p>
 
 <h2 id="lost-update">Two buyers, one saree</h2>
@@ -257,10 +257,10 @@ actors: App A | App B | PostgreSQL*
 <div class="mcq" data-qid="transactions-q2" data-answer="d">
 <p class="mcq-q">Jhuri adds a <code>version</code> column to <code>products</code>. An admin opens the edit form (version 4) and saves 10 minutes later. Meanwhile a customer bought one and the stock changed (version 5). The save runs <code>UPDATE … WHERE id = 8 AND version = 4</code>. What should the program do when it reports 0 rows?</p>
 <ol class="mcq-opts">
-<li data-key="a">Run it again without the version condition so the save goes through.<span class="why">That is the lost update again, and it overwrites the customer’s stock change.</span></li>
+<li data-key="a">Run it again without the version condition, so that the admin’s save goes through.<span class="why">That is the lost update again, and it overwrites the customer’s stock change.</span></li>
 <li data-key="b">Ignore it, because 0 rows means nothing was wrong.<span class="why">0 rows means the admin’s changes were not saved.</span></li>
 <li data-key="c">Increase the version to 5 and retry the same update.<span class="why">The version only proves that nobody changed the row after the admin read it. Retrying with a number copied from the new row skips that proof.</span></li>
-<li data-key="d">Reload the row, show the admin the current values, and let them re-apply their change.<span class="why">Right. The conflict is reported to the person, who decides what should win.</span></li>
+<li data-key="d">Reload the row, show the admin the current values, and let them redo the edit.<span class="why">Right. The conflict is reported to the person, who decides what should win.</span></li>
 </ol>
 </div>
 
@@ -310,9 +310,7 @@ actors: Session A | PostgreSQL* | Session B
 
 <p>In the recording, A’s write failed with <code>could not serialize access due to concurrent update</code>. This is a <dfn>serialization failure</dfn>: PostgreSQL refuses to continue a transaction whose outcome could not match any one-at-a-time order. It is a normal event at repeatable read and serializable, not a bug. The documentation says applications must be prepared to roll back and run the whole transaction again (SQLSTATE <code>40001</code>).</p>
 
-<p>Which level? Read committed with the guards above is enough for most checkout code. Repeatable read suits a report that must read several tables as of one moment, so a sales total and an order count agree; a read-only transaction never fails this way. Serializable also catches conflicts where two transactions each read something, then write different rows based on it: no row is changed twice, so no lock stops it. In a recording, two such sessions both read “pan 6 and cooker 15 are both at 0” and each restocked one; at <code>COMMIT</code> the second failed with “could not serialize access due to read/write dependencies among transactions”. The price is that any transaction may fail and must be retried.</p>
-
-<p></p>
+<p>Which level? Read committed with the guards above is enough for most checkout code. Repeatable read suits a report that must read several tables as of one moment, so a sales total and an order count agree; a read-only transaction never fails this way. Serializable also catches conflicts where two transactions each read something, then write different rows based on it: no row is changed twice, so no lock stops it. In a recording, two such sessions both read “pan 6 and cooker 15 are both at 0” and each restocked one; at <code>COMMIT</code> the second failed with “could not serialize access due to read/write dependencies among transactions”. This pattern has a name, <em>write skew</em>, which is the term <a href="../system-design/transactions.html">The System Design Fieldbook</a> uses for it. The price is that any transaction may fail and must be retried.</p>
 
 <h2 id="mvcc">How readers and writers avoid each other: MVCC</h2>
 <p>Why was A’s plain <code>SELECT</code> never blocked by B’s open update? PostgreSQL uses <dfn>MVCC</dfn>, multiversion concurrency control: an <code>UPDATE</code> writes a new version of the row and keeps the old one until no transaction can still see it. Each transaction (in read committed, each statement) gets a snapshot, a rule for which versions are visible, and a reader looks only at those.</p>
@@ -362,6 +360,101 @@ A> COMMIT
 <li><b>Retry.</b> Catch the deadlock error, roll back and run the transaction again.</li>
 </ul>
 
+<h2 id="tools">Queues, partial rollback and time limits</h2>
+<p>Three more tools come up as soon as real workers and real traffic share the database.</p>
+
+<h3 id="skip-locked">A queue of paid orders: SKIP LOCKED</h3>
+<p>Two packing workers take paid orders one at a time, the oldest first. With plain <code>FOR UPDATE</code>, the second worker asks for the same oldest row and waits for the first to finish. <code>SKIP LOCKED</code> tells it to pass over rows another transaction has locked and take the next one. Recorded with orders 1029 and 1030 set to paid as well, so the queue holds three:</p>
+
+<pre data-lang="text" data-kind="session" data-title="Two workers, PostgreSQL 16: each takes a different order">
+A> BEGIN
+B> BEGIN
+A> SELECT id FROM orders WHERE status = 'paid' ORDER BY placed_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+  id
+------
+ 1028
+B> SELECT id FROM orders WHERE status = 'paid' ORDER BY placed_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+  id
+------
+ 1029
+A> UPDATE orders SET status = 'shipped' WHERE id = 1028
+UPDATE 1
+A> COMMIT
+B> UPDATE orders SET status = 'shipped' WHERE id = 1029
+UPDATE 1
+B> COMMIT
+</pre>
+
+<p>Neither worker waited. In a second recording with plain <code>FOR UPDATE</code> in B’s query, B waited until A committed. The documentation warns that skipping locked rows gives “an inconsistent view of the data”, so use it for queue-like tables, never for a report.</p>
+
+<h3 id="savepoint">Undo part of a transaction: SAVEPOINT</h3>
+<p>An error aborts the whole transaction, as you saw above. A <dfn>savepoint</dfn> is a mark inside a transaction that you can roll back to, undoing what came after it and keeping what came before. The checkout can keep the order when one stock change fails, and try something else.</p>
+
+<pre data-lang="sql" data-run="shop" data-title="Roll back to a savepoint, keep the rest" data-max="3">
+BEGIN;
+INSERT INTO orders (customer_id, status, placed_at, ship_city)
+VALUES (12, 'placed', '2026-10-29 09:00+06', 'Chattogram');
+SAVEPOINT stock;
+UPDATE products SET stock = stock - 1 WHERE id = 8;
+ROLLBACK TO SAVEPOINT stock;
+SELECT (SELECT count(*) FROM orders) AS orders,
+       (SELECT stock FROM products WHERE id = 8) AS saree_stock;
+ROLLBACK;
+</pre>
+
+<p>The new order is still there (31 orders) and the saree’s stock is back to 1. The same works after an error, which the page cannot show because it rolls a failed block back for you:</p>
+
+<pre data-lang="text" data-kind="session" data-title="One session, PostgreSQL 16: an error undone by a savepoint">
+A> BEGIN
+A> INSERT INTO orders (customer_id, status, placed_at, ship_city) VALUES (12, 'placed', '2026-10-29 09:00+06', 'Chattogram') RETURNING id
+  id
+------
+ 1031
+A> SAVEPOINT stock
+SAVEPOINT
+A> UPDATE products SET stock = stock - 1 WHERE id = 6
+ERROR:  new row for relation "products" violates check constraint "products_stock_check"
+DETAIL:  Failing row contains (6, CK-PAN-01, Steel frying pan 26 cm, 5, 1250, -1, t).
+A> ROLLBACK TO SAVEPOINT stock
+ROLLBACK
+A> SELECT count(*) FROM orders
+ count
+-------
+    31
+A> ROLLBACK
+</pre>
+
+<p>Without the savepoint, the <code>SELECT</code> would have been refused with “current transaction is aborted”. ORMs use savepoints for nested transactions.</p>
+
+<h3 id="timeouts">Time limits</h3>
+<p>By default PostgreSQL lets a statement run, and a lock wait last, as long as it takes. Three settings, all off (0) by default, put a limit on that:</p>
+<table>
+<thead><tr><th>Setting</th><th>Ends</th><th>Protects against</th></tr></thead>
+<tbody>
+<tr><td><code>statement_timeout</code></td><td>Any statement that runs longer</td><td>A runaway report holding a connection</td></tr>
+<tr><td><code>lock_timeout</code></td><td>A statement that waits longer for one lock</td><td>A queue of sessions behind a blocked one (<x-ref to="sql-from-code"></x-ref> uses it for migrations)</td></tr>
+<tr><td><code>idle_in_transaction_session_timeout</code></td><td>The whole session, when it sits idle inside an open transaction</td><td>A program that ran <code>BEGIN</code> and never finished, while holding locks</td></tr>
+</tbody>
+</table>
+
+<pre data-lang="text" data-kind="session" data-title="One session, PostgreSQL 16: idle inside a transaction">
+C> SET idle_in_transaction_session_timeout = '2s'
+SET
+C> BEGIN
+BEGIN
+C> SELECT stock FROM products WHERE id = 8 FOR UPDATE
+ stock
+-------
+     1
+   (3 seconds pass)
+C> SELECT 1
+FATAL:  terminating connection due to idle-in-transaction timeout
+server closed the connection unexpectedly
+…
+</pre>
+
+<p>The server closed the connection and with it the lock on the saree. The documentation advises against setting <code>statement_timeout</code> or <code>lock_timeout</code> in the server’s configuration file, because they would affect all sessions. Set them per role, per session or per transaction, where you know what a reasonable limit is.</p>
+
 <div class="note pitfall"><p><span class="label">Common mistake.</span> Holding a transaction open across a slow step: a payment gateway call, an email, a person on a confirmation page. Row locks last until the transaction ends, so everyone who needs those rows waits for the network or the person. Do slow work before <code>BEGIN</code> or after <code>COMMIT</code>.</p></div>
 
 <div class="note interview"><p><span class="label">In an interview.</span> “A transaction makes statements atomic, but it does not stop two sessions reading the same old value. For a counter I use one atomic <code>UPDATE</code> with a guard and check the row count. For read-then-decide I use <code>FOR UPDATE</code> or a version column, and I retry on serialization failures and deadlocks.”</p></div>
@@ -371,7 +464,7 @@ A> COMMIT
 <p>Jhuri runs a one-hour sale on mustard oil (product 10, stock 75) with hundreds of orders a minute, one to four bottles each. Stock must never go below zero, and customers should see “sold out”, not an error page. Which design?</p>
 <ol class="ex-options">
 <li data-key="a">Read the stock in the program, check it, write the new value, all inside one transaction at read committed.<div class="ex-note">The lost update recorded above: the sale oversells.</div></li>
-<li data-key="b">One atomic <code>UPDATE products SET stock = stock - $1 WHERE id = 10 AND stock >= $1</code>. Row count 1 means the order goes ahead; 0 means sold out. Keep the <code>CHECK</code> as a backstop.<div class="ex-note">The cost: every order for this product still takes turns on that one row.</div></li>
+<li data-key="b">One atomic <code>UPDATE products SET stock = stock - $1 WHERE id = 10 AND stock >= $1</code>, then check the row count.<div class="ex-note">Row count 1 means the order goes ahead; 0 means sold out. Keep the <code>CHECK</code> as a backstop. The cost: every order for this product still takes turns on that one row.</div></li>
 <li data-key="c"><code>SELECT … FOR UPDATE</code> on the product, then compute and write in the program, with the payment gateway called in between.<div class="ex-note">Correct but slow: orders queue behind the lock, and a gateway call inside it makes the sale as slow as the gateway.</div></li>
 <li data-key="d">Run every checkout at serializable and retry on error.<div class="ex-note">Safe, but every pair of overlapping checkouts can fail. Under a sale most work would be thrown away and retried.</div></li>
 </ol>
@@ -379,7 +472,7 @@ A> COMMIT
 <h5>Recommended: B</h5>
 <p>“Enough stock?” fits in one statement. The loser gets a row count of 0 and the lock is brief. Call the payment gateway outside the stock transaction so no lock waits on the network.</p>
 <h5>When this changes</h5>
-<p>If each order must also check other tables first (a per-customer limit), use <code>FOR UPDATE</code> on the row that decides and keep the transaction short. If one row cannot take the load, see a counter outside the database (<x-ref to="redis"></x-ref>) or <a href="../system-design/">The System Design Fieldbook</a>.</p>
+<p>If each order must also check other tables first (a per-customer limit), use <code>FOR UPDATE</code> on the row that decides and keep the transaction short. If one row cannot take the load, see a counter outside the database (<x-ref to="redis"></x-ref>) or the hot-row measurements in <a href="../system-design/hld-ticket-booking.html">Reservations: hotel rooms and high-demand tickets</a> in The System Design Fieldbook.</p>
 </div>
 </div>
 
@@ -388,6 +481,7 @@ A> COMMIT
 <li><x-ref to="sql-from-code"></x-ref>: how a driver and a connection pool start, commit and retry transactions from TypeScript.</li>
 <li><x-ref to="why-nosql"></x-ref>: what changes when data is spread over several machines, where transactions are harder to keep.</li>
 <li><x-ref to="redis"></x-ref>: atomic commands as another way to protect a counter such as <code>stock:{product_id}</code>.</li>
+<li>Same topic elsewhere on 0i: <a href="../system-design/transactions.html">Transactions and isolation</a> in The System Design Fieldbook, with MySQL beside PostgreSQL.</li>
 </ul></div>
 
 <section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
@@ -397,6 +491,7 @@ A> COMMIT
 <li><code>FOR UPDATE</code> makes others wait; a version column lets them proceed and detects the conflict. Keep a <code>CHECK</code> constraint as a backstop.</li>
 <li>PostgreSQL defaults to read committed. Repeatable read gives one snapshot and can fail with a serialization error; serializable can cancel any transaction. Both require retry code.</li>
 <li>MVCC means readers do not block writers. Writers still wait for writers of the same row, and sessions that take locks in opposite order deadlock.</li>
+<li><code>SKIP LOCKED</code> lets queue workers take different rows, a savepoint undoes part of a transaction, and timeouts end statements, lock waits and idle transactions that run too long.</li>
 <li>Keep transactions short. Never hold one across a network call or a person’s decision.</li>
 </ul></section>
 
@@ -409,7 +504,8 @@ A> COMMIT
 
 <section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
   <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/transaction-iso.html">PostgreSQL documentation: Transaction Isolation</a>, the isolation table and the retry rules.</li>
-  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/explicit-locking.html">PostgreSQL documentation: Explicit Locking</a>, row-level locks, <code>FOR UPDATE</code> and deadlocks.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/explicit-locking.html">PostgreSQL documentation: Explicit Locking</a>, row-level locks, <code>FOR UPDATE</code> and deadlocks; <a href="https://www.postgresql.org/docs/current/sql-select.html">SELECT</a>, the locking clause and <code>SKIP LOCKED</code>.</li>
+  <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/sql-savepoint.html">PostgreSQL documentation: SAVEPOINT</a>, and <a href="https://www.postgresql.org/docs/current/runtime-config-client.html">Client connection defaults</a>, for <code>statement_timeout</code>, <code>lock_timeout</code> and <code>idle_in_transaction_session_timeout</code>.</li>
   <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/mvcc-intro.html">PostgreSQL documentation: Concurrency Control, Introduction</a>, on MVCC.</li>
   <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/current/tutorial-transactions.html">PostgreSQL documentation: Transactions</a> (tutorial).</li>
 </ol></section>

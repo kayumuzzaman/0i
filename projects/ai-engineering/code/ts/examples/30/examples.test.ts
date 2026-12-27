@@ -84,6 +84,18 @@ describe("Chapter 30: Agent Evaluation Examples", () => {
     const metrics = computePassMetrics(outcomes, 5);
 
     expect(metrics.passAtK).toBeGreaterThan(0.99); // >= 99% best of 5
-    expect(metrics.passPowerK).toBeCloseTo(0.33, 1); // ~33% consistent across 5
+    expect(metrics.passPowerK).toBeCloseTo(0.33, 1); // ~33% predicted if attempts are independent
+    expect(metrics.measuredPassPowerK).toBe(0); // but these five did not all pass
+  });
+
+  it("measures pass^k only when there are at least k trials", () => {
+    expect(
+      computePassMetrics([true, true, true, true, true], 5).measuredPassPowerK,
+    ).toBe(1);
+    expect(
+      computePassMetrics([true, true, true, false, true, true], 5)
+        .measuredPassPowerK,
+    ).toBeCloseTo(1 / 6, 2);
+    expect(computePassMetrics([true, true], 5).measuredPassPowerK).toBeNull();
   });
 });

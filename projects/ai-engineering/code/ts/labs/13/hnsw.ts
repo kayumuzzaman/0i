@@ -18,8 +18,9 @@
  * assigned by a deterministic positional rule (not the paper's random
  * exponential rule), and the bottom-layer beam is `HNSW_EF = 64`. On the
  * shipped 40-document corpus the beam is wider than the corpus, so the floor
- * looks at everything and the walk degenerates to a scan. It is a teaching
- * graph, not a latency result.
+ * looks at everything; the second half of `examples/13/hnsw.ts` runs the same
+ * graph on 500 points, where it does not. It is a teaching graph, not a
+ * latency result.
  */
 
 export {

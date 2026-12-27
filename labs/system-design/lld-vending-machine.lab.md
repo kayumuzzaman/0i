@@ -126,14 +126,14 @@ see: change
 
 A product costs `price` cents. The lamp must light when **any** single coin of 100 or 200 that is more than the price could not be changed from the machine's own coins plus that coin. Write `needsExactChange(price, box)`. Greedy search is not good enough.
 
+There is no starter code: write it from the rules above. The checks call `needsExactChange`, and look only at the results, so any structure that keeps the rules passes.
+
 ```ts setup
 type Box = Record<number, number>;
 ```
 
 ```ts starter
-function needsExactChange(price: number, box: Box): boolean {
-  return Object.values(box).every((n) => n === 0);
-}
+// There is no starter code. Write needsExactChange(price: number, box: Box): boolean.
 ```
 
 ```ts tests
@@ -179,6 +179,12 @@ function needsExactChange(price: number, box: Box): boolean {
     }
     return left !== 0;
   });
+}
+```
+
+```ts wrong | Lights the lamp only when the till is empty
+function needsExactChange(price: number, box: Box): boolean {
+  return Object.values(box).every((n) => n === 0);
 }
 ```
 

@@ -29,6 +29,7 @@ Published as part of Zero Index (see the root README).
 node build.mjs --strict     # also fail on unconverted figures
 python3 tools/smoke.py dist <slug> [...]   # optional Playwright browser checks
 python3 tools/prose.py <slug>              # style report for one chapter
+cd companion && node --test tests/*.test.ts   # the companion project's checkpoints (Node 22.18+)
 ```
 
 ## Layout
@@ -47,6 +48,7 @@ AUTHORING.md              the chapter format and authoring standard: read before
 STORY.md                  the WorkSphere story bible: canonical people, IDs, decisions
 docs/                     the original brief and the accuracy review reports
 tools/                    browser smoke test, screenshots, prose checks
+companion/                the companion project: a WorkSphere login app in six checkpoints (Node 22, no dependencies; see its README)
 dist/                     generated output (git-ignored)
 ```
 

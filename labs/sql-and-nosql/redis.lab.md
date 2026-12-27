@@ -160,7 +160,7 @@ see: cache-aside
 
 The tea page is on the front page, and its key has just expired. A hundred requests miss in the same moment, and a database read takes 200 ms. Write `getProduct(world, id)` so that **one** of them reads the database and the others wait for its copy.
 
-You have `world.redis` (`get`, `set` with `EX` and `NX`, `del`), `world.db.readProduct(id)` and `world.sleep(ms)`. Use a lock that ends by itself after 5 seconds, because the server that holds it can crash.
+You have `world.redis` (`get`, `set` with `EX` and `NX`, `del`, and `delIfValue(key, value)`, which deletes the key only if it still holds that value, in one step), `world.token()` (a value no other request will get), `world.db.readProduct(id)` and `world.sleep(ms)`. Use a lock that ends by itself after 5 seconds, because the server that holds it can crash. A read can outlive the lock, so release only a lock that is still yours.
 
 ```ts setup
 type Product = { id: number; name: string; price: number };
@@ -172,14 +172,18 @@ class World {
     get: async (key: string): Promise<string | null> => this.live(key)?.value ?? null,
     set: async (key: string, value: string, o: { EX?: number; NX?: boolean } = {}): Promise<'OK' | null> => { if (o.NX && this.live(key)) return null; this.data.set(key, { value, until: o.EX ? this.now + o.EX * 1000 : Infinity }); return 'OK'; },
     del: async (key: string): Promise<number> => { const had = this.live(key) ? 1 : 0; this.data.delete(key); return had; },
+    // Real Redis does this in one step with a short Lua script: if GET equals the value, DEL.
+    delIfValue: async (key: string, value: string): Promise<number> => { if (this.live(key)?.value !== value) return 0; this.data.delete(key); return 1; },
   };
+  private tokens = 0;
+  token = () => `t${(this.tokens += 1)}`;
   db = {
-    reads: 0, first: 'works' as 'works' | 'fails' | 'crashes',
+    reads: 0, first: 'works' as 'works' | 'fails' | 'crashes' | 'slow-fails',
     readProduct: async (id: number): Promise<Product> => {
       this.db.reads += 1; const mode = this.db.reads === 1 ? this.db.first : 'works';
-      await this.sleep(200);
+      await this.sleep(mode === 'slow-fails' ? 5100 : 200); // slow-fails outlives a 5-second lock
       if (mode === 'crashes') await new Promise(() => {}); // this server never answers again
-      if (mode === 'fails') throw new Error('database connection lost');
+      if (mode === 'fails' || mode === 'slow-fails') throw new Error('database connection lost');
       return { id, name: 'Sylhet black tea 400 g', price: 380 };
     },
   };
@@ -241,6 +245,12 @@ test('when the server with the lock crashes, another one takes over', async () =
   assert.ok(world.db.reads <= 3, `database reads: ${world.db.reads}`);
   assert.deepEqual(world.keysWithoutExpiry(), [], 'keys that would stay for ever');
 });
+test('a read that outlives its lock does not free the next holder\'s lock', async () => {
+  const world = new World(); world.db.first = 'slow-fails';
+  const answers = await world.run(crowd(world, 100));
+  assert.ok(good(answers) >= 99, `${good(answers)} of 100 requests got the tea`);
+  assert.ok(world.db.reads <= 2, `database reads: ${world.db.reads}; the slow request deleted a lock that another request held by then`);
+});
 test('the next page view is a plain cache hit', async () => {
   const world = new World(); await world.run(crowd(world, 10)); await world.run(crowd(world, 10));
   assert.equal(world.db.reads, 1);
@@ -248,6 +258,29 @@ test('the next page view is a plain cache hit', async () => {
 ```
 
 ```ts solution
+async function getProduct(world: World, id: number): Promise<Product> {
+  const key = `product:${id}`;
+  const lock = `lock:${key}`;
+  for (;;) {
+    const cached = await world.redis.get(key);
+    if (cached !== null) return JSON.parse(cached);
+    const token = world.token();
+    const mine = await world.redis.set(lock, token, { NX: true, EX: 5 });
+    if (mine) {
+      try {
+        const row = await world.db.readProduct(id);
+        await world.redis.set(key, JSON.stringify(row), { EX: 300 });
+        return row;
+      } finally {
+        await world.redis.delIfValue(lock, token); // only if the lock is still ours
+      }
+    }
+    await world.sleep(50);
+  }
+}
+```
+
+```ts wrong | Deletes the lock even after it ran out and another request took it
 async function getProduct(world: World, id: number): Promise<Product> {
   const key = `product:${id}`;
   const lock = `lock:${key}`;
@@ -336,7 +369,8 @@ async function getProduct(world: World, id: number): Promise<Product> {
 hint: `SET lock:product:9 1 NX EX 5` answers `OK` to exactly one caller and `null` to all the others.
 hint: Whoever does not get the lock sleeps for a moment and starts again from the top: is the copy there now? Is the lock free?
 hint: Release the lock in `finally`, so that a failed read frees it at once. The `EX` is for the case where `finally` never runs.
-why: Without the lock, the database gets its worst load at the moment the cache is empty, which is also what happens after a Redis restart. One caution for real use: if a read can take longer than the lock lives, delete the lock only when its value is still your own, or you will release somebody else's.
+hint: Store a token of your own as the lock's value and release with `delIfValue`: after 5 seconds the lock may already belong to someone else.
+why: Without the lock, the database gets its worst load at the moment the cache is empty, which is also what happens after a Redis restart. A plain `DEL` in `finally` releases whatever lock is there, and after the expiry that can be somebody else's, so real code checks the value and deletes in one Lua script.
 
 ## code | rate-limit | Sixty requests a minute, no leaked keys
 see: atomic

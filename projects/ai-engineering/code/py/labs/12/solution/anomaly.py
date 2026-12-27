@@ -20,7 +20,7 @@ class AnomalyReport(TypedDict):
     plantedAnomaly: bool
 
 
-def detect_anomalies(threshold: float = 0.5) -> list[AnomalyReport]:
+def detect_anomalies(threshold: float = 0.25) -> list[AnomalyReport]:
     """Every incident, scored against the centroid of all 24 incidents' vectors.
 
     The embedding is {@link incident_text}'s structured description, not the

@@ -27,7 +27,7 @@ export type AnomalyReport = {
  * lower `threshold` to see ordinary incidents start to get flagged too, and
  * raise it to see the three planted ones stop being flagged.
  */
-export function detectAnomalies(threshold = 0.5): AnomalyReport[] {
+export function detectAnomalies(threshold = 0.25): AnomalyReport[] {
   const incidents = loadIncidents();
   const vectors = incidents.map((incident) => embed(incidentText(incident)));
   const middle = centroid(vectors);

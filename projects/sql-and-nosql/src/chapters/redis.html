@@ -99,7 +99,7 @@ async function changePrice(id: number, price: number) {
 <p>Three things go wrong with this pattern, and all three are about the gap between the cache and the database.</p>
 <ul>
 <li><b>Stale data.</b> A reader can fetch the old row, lose a race with the update and its <code>DEL</code>, and then store the old copy after the delete. The cache holds the old price until the key expires. The TTL is the safety net: a bug in invalidation costs at most five minutes of wrong data instead of wrong data forever.</li>
-<li><b>Stampede.</b> When a popular key expires, every request that arrives before the first one has refilled it misses at the same moment, and the database gets them all. That is a <dfn>cache stampede</dfn>. Two defenses: add a little random time to each TTL, and let one request rebuild the value while the others wait (a short lock made with <code>SET … NX EX</code>).</li>
+<li><b>Stampede.</b> When a popular key expires, every request that arrives before the first one has refilled it misses at the same moment, and the database gets them all. That is a <dfn>cache stampede</dfn>. Two defenses: add a little random time to each TTL, and let one request rebuild the value while the others wait (a short lock made with <code>SET … NX EX</code>). Give the lock a value of your own and release it only if it still holds that value, because a slow rebuild can outlive the lock, and by then it may belong to another request.</li>
 <li><b>Caching what must be exact.</b> The cached JSON above contains <code>stock</code>. Five minutes later the page may say 3 left when there are none. That is acceptable for a catalog page and wrong for checkout, which must read the database. Do not cache values that someone decides money or stock with, and do not put one customer’s data under a key that other customers read.</li>
 </ul>
 
@@ -139,19 +139,27 @@ async function changePrice(id: number, price: number) {
 
 <p>The cart holds 3 teas and 1 mustard oil. <code>HINCRBY</code> added a tea without reading the cart first.</p>
 
-<h3 id="session">A hash for the login session, with a sliding expiry</h3>
-<p>A login session is a hash under <code>session:{token}</code> that should end 30 minutes after the customer’s last request.</p>
+<h3 id="session">A hash for the login session, with two expiries</h3>
+<p>A login session is a hash that should end 30 minutes after the customer’s last request, and in any case 12 hours after login, however busy the customer is. The cookie carries a long random token. Redis stores only its SHA-256 hash, under <code>session:{token_hash}</code>, so a leaked copy of Redis holds nothing that works as a cookie. A fast hash is enough here, because a random token cannot be guessed; <a href="../authentication-and-security/sessions.html">Sessions</a> in Behind the Login explains why.</p>
 
-<pre data-lang="redis" data-kind="session" data-title="session:k3f9a1 with a sliding expiry">
-127.0.0.1:6379> HSET session:k3f9a1 customer_id 1 created_at 2026-10-29T08:50:00+06:00
-(integer) 2
-127.0.0.1:6379> EXPIRE session:k3f9a1 1800
-(integer) 1
-127.0.0.1:6379> TTL session:k3f9a1
-(integer) 1800
+<pre data-lang="ts" data-kind="illustrative" data-title="session.ts: the key is a hash of the token">
+import { createHash } from "node:crypto";
+const sessionKey = (token: string) =>
+  "session:" + createHash("sha256").update(token).digest("hex");
 </pre>
 
-<p>Run the same <code>EXPIRE</code> again on every authenticated request and the clock restarts, so an idle session disappears by itself. A one-time login code works the same way with a short TTL.</p>
+<pre data-lang="redis" data-kind="session" data-title="The session for token k3f9a1 (a short stand-in for a long random one)">
+127.0.0.1:6379> HSET session:33b01ab39b7cb7c4b057735b825f8abd33a00102b3429c79815c1ae5bc881b81 customer_id 1 created_at 2026-10-29T08:50:00+06:00
+(integer) 2
+127.0.0.1:6379> EXPIRE session:33b01ab39b7cb7c4b057735b825f8abd33a00102b3429c79815c1ae5bc881b81 1800
+(integer) 1
+127.0.0.1:6379> TTL session:33b01ab39b7cb7c4b057735b825f8abd33a00102b3429c79815c1ae5bc881b81
+(integer) 1800
+127.0.0.1:6379> EXISTS session:k3f9a1
+(integer) 0
+</pre>
+
+<p>Nothing is stored under the token itself. On every authenticated request the app reads the hash, and if <code>created_at</code> is more than 12 hours ago it deletes the key and asks the customer to log in again: that is the absolute expiry. Otherwise it runs the same <code>EXPIRE</code> again and the 30-minute clock restarts, so an idle session disappears by itself: that is the idle expiry. The idle expiry alone would let a stolen token that is used every few minutes live for ever. A one-time login code works the same way with a short TTL.</p>
 
 <h3 id="list">A list for recently viewed</h3>
 <p>A list keeps order. <code>LPUSH</code> adds at the left, so the newest id is first (with several values it pushes them one by one), and <code>LTRIM</code> cuts the list to the five newest. Customer 1 views products 9, 2, 4, 14, 11 and 3 in that order.</p>
@@ -243,7 +251,7 @@ step lines.2 -> out.3 || The earbuds go from 1 to 2 and pass every product at 1,
 <tr><td>String (counter)</td><td><code>rate:{customer_id}:{yyyymmddhhmm}</code></td><td>Requests in the current minute</td><td>60 s</td></tr>
 <tr><td>String (integer)</td><td><code>stock:{product_id}</code></td><td>Fast stock counter for a flash sale</td><td>none</td></tr>
 <tr><td>Hash</td><td><code>cart:{customer_id}</code></td><td>Product id to quantity</td><td>7 days</td></tr>
-<tr><td>Hash</td><td><code>session:{token}</code></td><td><code>customer_id</code>, <code>created_at</code></td><td>30 min, refreshed on use</td></tr>
+<tr><td>Hash</td><td><code>session:{token_hash}</code></td><td><code>customer_id</code>, <code>created_at</code></td><td>30 min, refreshed on use; at most 12 h after <code>created_at</code></td></tr>
 <tr><td>List</td><td><code>recent:{customer_id}</code></td><td>Last five product ids, newest first</td><td>none</td></tr>
 <tr><td>Sorted set</td><td><code>bestsellers:2026-10</code></td><td>Units sold per product</td><td>none</td></tr>
 </tbody>
@@ -350,17 +358,106 @@ OK
 2) ""
 </pre>
 
-<p>The append-only file is off and there is no snapshot rule, so a restart of this Redis starts empty. That is fine for a cache. For the rest it is a cost to accept knowingly: a restart empties <code>product:9</code> (rebuilt on the next miss), logs every customer out (their sessions are gone), and empties every cart. Whether losing carts is acceptable is a decision to make before launch, not after the first restart.</p>
-<p>That is why Redis is usually not the <em>source of truth</em> for orders, payments and stock: PostgreSQL is, and Redis holds copies and counters that can be rebuilt or may be lost. <x-ref to="choosing"></x-ref> returns to that split. Replication and clustering, which keep Redis available when a machine fails, are beyond this book: see <a href="../system-design/">The System Design Fieldbook</a>.</p>
+<p>The append-only file is off and there is no snapshot rule, because this instance was started with snapshots turned off (<code>--save ""</code>). That is not the default. A Redis 7.0.15 started with no configuration at all reports a snapshot rule:</p>
+
+<pre data-lang="redis" data-kind="session" data-title="The same settings on a Redis started without a configuration file">
+127.0.0.1:6390> CONFIG GET save
+1) "save"
+2) "3600 1 300 100 60 10000"
+127.0.0.1:6390> CONFIG GET appendonly
+1) "appendonly"
+2) "no"
+</pre>
+
+<p>Read the rule in pairs: snapshot after 3,600 seconds if at least one key changed, after 300 seconds if 100 changed, after 60 seconds if 10,000 changed. Packaged builds and hosted services ship their own configuration, so check yours with <code>CONFIG GET</code> rather than assume. A restart of the instance in this chapter starts empty. That is fine for a cache. For the rest it is a cost to accept knowingly: a restart empties <code>product:9</code> (rebuilt on the next miss), logs every customer out (their sessions are gone), and empties every cart. Whether losing carts is acceptable is a decision to make before launch, not after the first restart.</p>
+<p>That is why Redis is usually not the <em>source of truth</em> for orders, payments and stock: PostgreSQL is, and Redis holds copies and counters that can be rebuilt or may be lost. <x-ref to="choosing"></x-ref> returns to that split. Replication and clustering, which keep Redis available when a machine fails, are beyond this book: see <a href="../system-design/replication.html">Replication</a> in The System Design Fieldbook.</p>
+
+<h2 id="from-your-app">From your app</h2>
+<p>Early in this chapter, the cache-aside code was a shape and not a library. Here is the same Jhuri code written against Redis’s own Node.js client, the package <code>redis</code> (node-redis, version 6.4). Every command it sends is one you saw in a session above; the client gives each a camel-case method (<code>hIncrBy</code>, <code>zRangeWithScores</code>) and takes options as an object. The file was written from the client’s documentation and source and <b>not run for this book</b>: the machine the book was written on has a Redis server but not the <code>redis</code> package, so the commands were run with <code>redis-cli</code> instead, in the sessions above.</p>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="cache.ts: Jhuri’s Redis keys through node-redis (not run here)">
+import { createClient } from "redis";
+import { sql } from "./db";          // a PostgreSQL client, as in the cache-aside sketch
+
+// ✓ One client for the whole process, connected once at startup.
+export const redis = createClient({ url: process.env.REDIS_URL ?? "redis://localhost:6379" });
+redis.on("error", (err) => console.error("redis:", err.message));   // ✓ required, see below
+await redis.connect();
+
+// Cache-aside: read the cache, on a miss read PostgreSQL and keep a copy for 300 seconds.
+export async function getProduct(id: number) {
+  const key = `product:${id}`;
+  try {
+    const cached = await redis.get(key);
+    if (cached !== null) return JSON.parse(cached);                  // cache hit
+  } catch (err) {
+    console.warn("cache read failed, using the database", err);      // ✓ the cache is optional
+  }
+  const [row] = await sql`SELECT id, name, price, stock FROM products WHERE id = ${id}`;
+  if (row) await redis.set(key, JSON.stringify(row), { expiration: { type: "EX", value: 300 } }).catch(() => {});
+  return row ?? null;
+}
+
+export async function changePrice(id: number, price: number) {
+  await sql`UPDATE products SET price = ${price} WHERE id = ${id}`;
+  await redis.del(`product:${id}`);                                   // ✓ after the database has the new price
+}
+
+// The cart: one field per product, and the seven-day clock restarted on every change.
+export async function addToCart(customerId: number, productId: number, quantity: number) {
+  const key = `cart:${customerId}`;
+  await redis.multi().hIncrBy(key, String(productId), quantity).expire(key, 604800).exec();
+}
+
+// Recently viewed: push, then cut to five, in one MULTI so no reader sees six.
+export async function viewed(customerId: number, productId: number) {
+  const key = `recent:${customerId}`;
+  await redis.multi().lPush(key, String(productId)).lTrim(key, 0, 4).exec();
+}
+
+// The rate limit: INCR and EXPIRE … NX sent together, as in the MULTI session.
+export async function allowRequest(customerId: number, minute: string) {   // minute like "202610290852"
+  const key = `rate:${customerId}:${minute}`;
+  const [count] = await redis.multi().incr(key).expire(key, 60, "NX").exec();
+  return Number(count) &lt;= 60;
+}
+
+// The leaderboard: one increment per sale, one range read per page view.
+export async function sold(productId: number, units: number, month = "2026-10") {
+  await redis.zIncrBy(`bestsellers:${month}`, units, `product:${productId}`);
+}
+export function topThree(month = "2026-10") {
+  return redis.zRangeWithScores(`bestsellers:${month}`, 0, 2, { REV: true });   // [{ value, score }, …]
+}
+
+// The flash-sale gate: DECR does not stop at zero, so undo a result below zero.
+export async function takeOne(productId: number) {
+  const left = await redis.decr(`stock:${productId}`);
+  if (left &lt; 0) {
+    await redis.incr(`stock:${productId}`);                           // ✗ without this the counter drifts below zero
+    return false;
+  }
+  return true;                       // a gate only: the order is real when PostgreSQL has it
+}
+</pre>
+
+<p>What the code does about connections and failures:</p>
+<ul>
+<li><b>One client, and an <code>error</code> listener.</b> The client is an event emitter, and its README is blunt: if no <code>error</code> listener is registered when an error occurs, the error is thrown and the Node.js process exits. A dropped connection is such an error. With the listener, the client reconnects by itself, with exponential backoff by default.</li>
+<li><b>Commands during a reconnect wait in memory.</b> Commands that were already sent when the socket closed are rejected, because they may have run on the server; the rest stay queued until the connection is back. For a cache that is the wrong trade, because a page would hang on Redis instead of reading the database. Set <code>disableOfflineQueue: true</code> in the client options and those commands fail at once, which <code>getProduct</code> then treats as a miss.</li>
+<li><b>The cache may fail; the database may not.</b> <code>getProduct</code> catches a failed read and a failed write of the copy, and still answers from PostgreSQL. <code>changePrice</code> lets a failed <code>DEL</code> throw, because a stale price is worse than an error, and the 300-second TTL limits the damage if the process dies between the two lines.</li>
+<li><b><code>MULTI</code> through the client.</b> <code>multi()</code> queues commands, and <code>exec()</code> sends them as one transaction and returns their replies in order, so <code>count</code> is the reply of <code>INCR</code>. As in <code>redis-cli</code>, there is no rollback: a command that fails inside does not undo the others.</li>
+<li><b>Close it at shutdown.</b> <code>redis.close()</code> waits for commands in flight and then closes; <code>destroy()</code> drops the connection at once. They replace the older <code>quit()</code> and <code>disconnect()</code>, which still work but are deprecated, as the <code>QUIT</code> command itself is since Redis 7.2.</li>
+</ul>
 
 <div class="exercise" data-best="b">
 <h4>The flash sale for notebooks</h4>
 <p>Jhuri sells 200 notebooks (product 11) at a discount from noon and expects thousands of clicks in the first minute. It must not oversell, and must not lose a paid order. Which design do you ship?</p>
 <ol class="ex-options">
 <li data-key="a">Redis only: <code>stock:11</code> is set to 200, buyers <code>DECR</code> it, and orders are written to a file for later.<div class="ex-note">Fast, but a restart or crash loses the counter and the file, and nobody can prove who bought what.</div></li>
-<li data-key="b"><code>stock:11</code> in Redis as a gate: <code>DECR</code>, refuse on a result below 0 (putting the unit back), and for each buyer let through, write the order and update <code>products.stock</code> in one PostgreSQL transaction.<div class="ex-note">Memory sorts the crowd; the database sees only buyers who passed and has the final say. A crash can leave the counter too low, which loses a few sales but cannot oversell.</div></li>
-<li data-key="c">PostgreSQL only: every click runs <code>UPDATE products SET stock = stock - 1 WHERE id = 11 AND stock &gt; 0</code>.<div class="ex-note">Correct and simplest, but thousands of clicks queue on one row and everyone may wait.</div></li>
-<li data-key="d">Redis as a gate, using <code>GET</code> to check the stock and <code>SET</code> to write it back.<div class="ex-note">Two buyers read the same value and write the same result: a lost update, and it oversells.</div></li>
+<li data-key="b"><code>stock:11</code> in Redis as a gate (<code>DECR</code>, refuse below 0 and <code>INCR</code> it back); each buyer let through gets one PostgreSQL transaction for the order and stock.<div class="ex-note">Memory sorts the crowd; the database sees only buyers who passed and has the final say. A crash can leave the counter too low, which loses a few sales but cannot oversell.</div></li>
+<li data-key="c">PostgreSQL only: every click runs <code>UPDATE products SET stock = stock - 1 WHERE id = 11 AND stock &gt; 0</code>, then inserts the order in the same transaction.<div class="ex-note">Correct and simplest, but thousands of clicks queue on one row and everyone may wait.</div></li>
+<li data-key="d">Redis as a gate: <code>GET stock:11</code>, check that it is above 0, <code>SET</code> the lower value back, then write the order to PostgreSQL.<div class="ex-note">Two buyers read the same value and write the same result: a lost update, and it oversells.</div></li>
 </ol>
 <div class="ex-analysis">
 <h5>Recommended: B</h5>
@@ -375,6 +472,7 @@ OK
 <li><x-ref to="transactions"></x-ref>: the guarded stock update that decides the last saree, and the lost update that <code>INCR</code> avoids.</li>
 <li><x-ref to="indexes-explain"></x-ref>: the other way to make a hot read cheap, inside PostgreSQL.</li>
 <li><x-ref to="choosing"></x-ref>: Redis as a cache next to a source of truth, and the dual write that goes wrong.</li>
+<li>Same topic elsewhere on 0i: <a href="../system-design/caching.html">Caching</a> in The System Design Fieldbook, for cache-aside, invalidation and eviction at scale, and <a href="../authentication-and-security/sessions.html">Sessions</a> in Behind the Login, for the whole session design.</li>
 </ul></div>
 
 <section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
@@ -400,6 +498,7 @@ OK
   <li>Redis, <a href="https://redis.io/docs/latest/commands/incr/">Redis documentation: INCR</a>, including the rate limiter pattern and the race it warns about.</li>
   <li>Redis, <a href="https://redis.io/docs/latest/develop/using-commands/transactions/">Redis documentation: Transactions</a>, on <code>MULTI</code> and <code>EXEC</code>, sequential execution and the absence of rollback.</li>
   <li>Redis, <a href="https://redis.io/docs/latest/develop/reference/eviction/">Redis documentation: Key eviction</a>, with the <code>maxmemory</code> setting and the list of eviction policies.</li>
-  <li>Redis, <a href="https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/">Redis documentation: Persistence</a>, on RDB snapshots, the append-only file and <code>appendfsync</code>.</li>
+  <li>Redis, <a href="https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/">Redis documentation: Persistence</a>, on RDB snapshots (taken by default), the append-only file and <code>appendfsync</code>.</li>
+  <li>Redis, <a href="https://github.com/redis/node-redis">node-redis</a>: the README (events, the required <code>error</code> listener, <code>close()</code> and <code>destroy()</code>), the <a href="https://github.com/redis/node-redis/blob/master/docs/FAQ.md">FAQ</a> on the offline queue, and the command sources for <code>SET</code>, <code>EXPIRE</code> and <code>ZRANGE</code> options.</li>
   <li>Redis, <a href="https://redis.io/docs/latest/commands/zrevrange/">Redis documentation: ZREVRANGE</a>, which marks the command deprecated in favor of <code>ZRANGE</code> with <code>REV</code>.</li>
 </ol></section>

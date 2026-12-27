@@ -8,6 +8,7 @@ Demonstrates:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -44,6 +45,7 @@ class TrajectoryEvaluation:
 class PassMetrics:
     pass_at_k: float
     pass_power_k: float
+    measured_pass_power_k: float | None = None
 
 
 def evaluate_trajectory(
@@ -84,16 +86,27 @@ def evaluate_trajectory(
 
 
 def compute_pass_metrics(trials: list[bool], k: int) -> PassMetrics:
+    """pass@k and pass^k for one task from its recorded trials.
+
+    The first two are predictions: they treat every attempt as an independent
+    coin flip with the observed success rate p. The third is the measurement
+    tau-bench uses, C(c, k) / C(n, k): the chance that k of the n recorded
+    trials, picked at random, all passed. It needs at least k trials.
+    """
     if not trials or k <= 0:
         return PassMetrics(pass_at_k=0.0, pass_power_k=0.0)
 
-    p = sum(1 for t in trials if t) / len(trials)
-    pass_at_k = 1.0 - ((1.0 - p) ** k)
-    pass_power_k = p**k
+    n = len(trials)
+    c = sum(1 for t in trials if t)
+    p = c / n
+    pass_at_k = 1.0 - ((1.0 - p) ** k)  # predicted: at least one of k passes
+    pass_power_k = p**k  # predicted: all k pass, if attempts are independent
+    measured = math.comb(c, k) / math.comb(n, k) if n >= k else None
 
     return PassMetrics(
         pass_at_k=round(pass_at_k, 2),
         pass_power_k=round(pass_power_k, 2),
+        measured_pass_power_k=None if measured is None else round(measured, 2),
     )
 
 
@@ -186,11 +199,14 @@ def run_agent_eval_suite() -> None:
 
     print("=== Reliability Summary (k = 5 trials) ===")
     print(f"Single-Run Pass Rate (p): {int(empirical_pass_rate * 100)}% ({success_count}/{len(outcomes)})")
-    print(f"pass@5 (Best-of-5 Success):  {int(pass_metrics.pass_at_k * 100)}%")
-    print(f"pass^5 (Consistent Success): {int(pass_metrics.pass_power_k * 100)}%")
+    print(f"pass@5 predicted from p:     {int(pass_metrics.pass_at_k * 100)}%")
+    print(f"pass^5 predicted from p:     {int(pass_metrics.pass_power_k * 100)}%")
+    measured = pass_metrics.measured_pass_power_k
+    print(f"pass^5 measured (C(c,5)/C(n,5)): {'n/a, fewer than 5 trials' if measured is None else f'{int(measured * 100)}%'}")
     capability = "high" if pass_metrics.pass_at_k >= 0.9 else "moderate" if pass_metrics.pass_at_k >= 0.6 else "low"
-    consistency = "high" if pass_metrics.pass_power_k >= 0.6 else "moderate" if pass_metrics.pass_power_k >= 0.2 else "low"
-    print(f"Verdict: Agent demonstrates {capability} capability (pass@5={round(pass_metrics.pass_at_k * 100)}%) with {consistency} consistency (pass^5={round(pass_metrics.pass_power_k * 100)}%).")
+    consistent = pass_metrics.pass_power_k if measured is None else measured
+    consistency = "high" if consistent >= 0.6 else "moderate" if consistent >= 0.2 else "low"
+    print(f"Verdict: Agent demonstrates {capability} capability (pass@5={round(pass_metrics.pass_at_k * 100)}%) with {consistency} consistency (pass^5={round(consistent * 100)}%{'' if measured is None else ' measured'}).")
 
 
 if __name__ == "__main__":

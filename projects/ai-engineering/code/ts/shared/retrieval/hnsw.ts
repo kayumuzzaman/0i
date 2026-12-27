@@ -21,8 +21,9 @@
  * database. Layer assignment depends only on a document's position, and the
  * greedy walk starts at the nearest top-layer document rather than sampling an
  * entry point; that makes the trace reproducible across both language tracks
- * and across runs. The bottom layer searches with a beam of width `HNSW_EF`,
- * which is the speed-versus-recall knob.
+ * and across runs. The bottom layer searches with a beam of width `ef`
+ * (`HNSW_EF` by default), which is the speed-versus-recall knob. Every link
+ * joins two documents on the same layer.
  *
  * The Python twin is `code/py/shared/retrieval/hnsw.py`; the two agree name
  * for name, argument for argument and value for value.
@@ -81,10 +82,11 @@ export const HNSW_EF = 64;
  * the same graph. On every layer a document is linked to the `HNSW_M`
  * documents nearest to it on that layer, which keeps the edges short.
  *
- * On the bottom layer the nearest neighbours come from the whole corpus, so
- * the floor stays connected. On an upper layer they come from that layer's
- * own members. A document that stands alone on its layer — the entry point on
- * the top layer — links to the whole corpus so the descent can leave it.
+ * The nearest neighbours always come from the members of the same layer: the
+ * bottom layer holds the whole corpus, and an upper layer holds only its own
+ * members, so no link ever crosses from one layer to another. The number of
+ * layers is chosen so that the top layer holds at least two documents, which
+ * gives the walk somewhere to go from the first layer on.
  *
  * **Edge cases.** An empty pair of lists gives a one-level empty graph;
  * mismatched lengths and non-string ids are refused.
@@ -115,9 +117,10 @@ export function buildHnsw(vectors: number[][], ids: string[]): HnswGraph {
   const neighbours: Record<string, Record<string, string[]>> = {};
   const position = positionsOf(ids);
 
-  // One layer per doubling of the corpus: the top layer holds a handful of
-  // documents and the bottom holds all of them.
-  const levels = Math.max(1, Math.ceil(Math.log2(Math.max(2, ids.length))) + 1);
+  // One layer per doubling of the corpus. Layer L holds every 2**L-th
+  // document, so the top layer, the largest L with 2**L < n, holds at least
+  // two documents and the bottom holds all of them.
+  const levels = ids.length < 3 ? 1 : Math.floor(Math.log2(ids.length - 1)) + 1;
   for (let index = 0; index < ids.length; index += 1) {
     const id = ids[index];
     if (id === undefined) continue;
@@ -128,11 +131,18 @@ export function buildHnsw(vectors: number[][], ids: string[]): HnswGraph {
   for (let layer = 0; layer < levels; layer += 1) {
     const members = ids.filter((id) => (levelsOf[id] ?? 0) >= layer);
     for (const id of members) {
+      // Links stay inside the layer: a neighbour on layer L is itself on
+      // layer L.
       const sameLayer = members.filter((other) => other !== id);
-      const pool = layer === 0 || sameLayer.length === 0 ? ids : sameLayer;
       const links = neighbours[id];
       if (links === undefined) continue;
-      links[String(layer)] = nearestWithin(id, pool, vectors, position, HNSW_M);
+      links[String(layer)] = nearestWithin(
+        id,
+        sameLayer,
+        vectors,
+        position,
+        HNSW_M,
+      );
     }
   }
 
@@ -164,17 +174,19 @@ export function hnswNeighbours(graph: HnswGraph, id: string): string[] {
  * Every layer but the bottom is a greedy walk: move to the closer neighbour
  * and stop when no neighbour is closer. The layers are visited top down and
  * the node the walk finishes on is where the next layer starts. The bottom
- * layer is a beam of width `HNSW_EF` (never narrower than `k`); it keeps going
- * while the best candidate can still beat the worst result.
+ * layer is a beam of width `ef` (`HNSW_EF` unless you pass another, and never
+ * narrower than `k`); it keeps going while the best candidate can still beat
+ * the worst result.
  *
- * **Edge cases.** An empty graph returns no hits and no steps. `k` below 1 is
- * refused. Hits are ordered by descending score, with the index's own order
+ * **Edge cases.** An empty graph returns no hits and no steps. `k` or `ef`
+ * below 1 is refused. Hits are ordered by descending score, with the index's own order
  * as the tie-break — the same rule the exact search uses.
  */
 export function searchHnsw(
   graph: HnswGraph,
   query: number[],
   k: number,
+  ef: number = HNSW_EF,
 ): HnswSearchTrace {
   if (graph === null || typeof graph !== "object") {
     throw new TypeError("searchHnsw takes an HNSW graph");
@@ -184,6 +196,9 @@ export function searchHnsw(
   }
   if (typeof k !== "number" || !Number.isFinite(k) || k < 1) {
     throw new RangeError("k must be a number of at least 1");
+  }
+  if (typeof ef !== "number" || !Number.isInteger(ef) || ef < 1) {
+    throw new RangeError("ef must be a number of at least 1");
   }
   if (graph.ids.length === 0) return { hits: [], steps: [] };
 
@@ -254,7 +269,7 @@ export function searchHnsw(
     }
 
     // The bottom layer: a beam of width max(ef, k).
-    const width = Math.max(HNSW_EF, k);
+    const width = Math.max(ef, k);
     const candidates: ScoredId[] = [];
     const results: ScoredId[] = [];
     const seen = new Set<string>();
@@ -307,8 +322,9 @@ export function hnswSearch(
   graph: HnswGraph,
   query: number[],
   k: number,
+  ef: number = HNSW_EF,
 ): ScoredId[] {
-  return searchHnsw(graph, query, k).hits;
+  return searchHnsw(graph, query, k, ef).hits;
 }
 
 /** The layer of the document at `position`. */

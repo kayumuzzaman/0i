@@ -13,22 +13,6 @@ window.CH13_HNSW_WALKS = {
       "expected": "KES-DOC-001",
       "steps": [
         {
-          "layer": 6,
-          "entry": "KES-DOC-001",
-          "visited": [
-            "KES-DOC-001",
-            "KES-DOC-026",
-            "KES-DOC-013",
-            "KES-DOC-003",
-            "KES-DOC-008",
-            "KES-DOC-034",
-            "KES-DOC-029",
-            "KES-DOC-019",
-            "KES-DOC-035"
-          ],
-          "best": "KES-DOC-001"
-        },
-        {
           "layer": 5,
           "entry": "KES-DOC-001",
           "visited": [
@@ -176,99 +160,106 @@ window.CH13_HNSW_WALKS = {
       "expected": "KES-DOC-017",
       "steps": [
         {
-          "layer": 6,
+          "layer": 5,
           "entry": "KES-DOC-001",
           "visited": [
             "KES-DOC-001",
-            "KES-DOC-026",
-            "KES-DOC-013",
-            "KES-DOC-003",
-            "KES-DOC-008",
-            "KES-DOC-034",
-            "KES-DOC-029",
-            "KES-DOC-019",
-            "KES-DOC-035"
+            "KES-DOC-033"
           ],
-          "best": "KES-DOC-008"
-        },
-        {
-          "layer": 5,
-          "entry": "KES-DOC-008",
-          "visited": [
-            "KES-DOC-008"
-          ],
-          "best": "KES-DOC-008"
+          "best": "KES-DOC-001"
         },
         {
           "layer": 4,
-          "entry": "KES-DOC-008",
+          "entry": "KES-DOC-001",
           "visited": [
-            "KES-DOC-008"
+            "KES-DOC-001",
+            "KES-DOC-033",
+            "KES-DOC-017"
           ],
-          "best": "KES-DOC-008"
+          "best": "KES-DOC-017"
         },
         {
           "layer": 3,
-          "entry": "KES-DOC-008",
+          "entry": "KES-DOC-017",
           "visited": [
-            "KES-DOC-008"
+            "KES-DOC-017",
+            "KES-DOC-025",
+            "KES-DOC-033",
+            "KES-DOC-001",
+            "KES-DOC-009"
           ],
-          "best": "KES-DOC-008"
+          "best": "KES-DOC-017"
         },
         {
           "layer": 2,
-          "entry": "KES-DOC-008",
+          "entry": "KES-DOC-017",
           "visited": [
-            "KES-DOC-008"
-          ],
-          "best": "KES-DOC-008"
-        },
-        {
-          "layer": 1,
-          "entry": "KES-DOC-008",
-          "visited": [
-            "KES-DOC-008"
-          ],
-          "best": "KES-DOC-008"
-        },
-        {
-          "layer": 0,
-          "entry": "KES-DOC-008",
-          "visited": [
-            "KES-DOC-008",
-            "KES-DOC-034",
-            "KES-DOC-023",
-            "KES-DOC-003",
-            "KES-DOC-001",
-            "KES-DOC-010",
-            "KES-DOC-019",
-            "KES-DOC-029",
-            "KES-DOC-004",
-            "KES-DOC-009",
-            "KES-DOC-038",
-            "KES-DOC-013",
-            "KES-DOC-026",
-            "KES-DOC-035",
-            "KES-DOC-037",
-            "KES-DOC-022",
-            "KES-DOC-011",
-            "KES-DOC-020",
-            "KES-DOC-007",
-            "KES-DOC-036",
-            "KES-DOC-028",
-            "KES-DOC-040",
-            "KES-DOC-015",
-            "KES-DOC-018",
-            "KES-DOC-014",
-            "KES-DOC-039",
-            "KES-DOC-024",
-            "KES-DOC-031",
             "KES-DOC-017",
-            "KES-DOC-002",
             "KES-DOC-025",
             "KES-DOC-033",
             "KES-DOC-021",
+            "KES-DOC-001",
+            "KES-DOC-009",
+            "KES-DOC-013",
+            "KES-DOC-005",
+            "KES-DOC-029"
+          ],
+          "best": "KES-DOC-017"
+        },
+        {
+          "layer": 1,
+          "entry": "KES-DOC-017",
+          "visited": [
+            "KES-DOC-017",
+            "KES-DOC-015",
+            "KES-DOC-025",
+            "KES-DOC-023",
+            "KES-DOC-033",
+            "KES-DOC-021",
+            "KES-DOC-019",
+            "KES-DOC-001",
+            "KES-DOC-009"
+          ],
+          "best": "KES-DOC-017"
+        },
+        {
+          "layer": 0,
+          "entry": "KES-DOC-017",
+          "visited": [
+            "KES-DOC-017",
+            "KES-DOC-015",
+            "KES-DOC-018",
+            "KES-DOC-002",
+            "KES-DOC-025",
+            "KES-DOC-023",
+            "KES-DOC-033",
+            "KES-DOC-040",
+            "KES-DOC-021",
+            "KES-DOC-034",
+            "KES-DOC-009",
+            "KES-DOC-008",
+            "KES-DOC-019",
+            "KES-DOC-038",
+            "KES-DOC-013",
+            "KES-DOC-029",
+            "KES-DOC-010",
+            "KES-DOC-001",
+            "KES-DOC-003",
+            "KES-DOC-026",
+            "KES-DOC-007",
+            "KES-DOC-037",
+            "KES-DOC-014",
+            "KES-DOC-020",
             "KES-DOC-027",
+            "KES-DOC-024",
+            "KES-DOC-022",
+            "KES-DOC-039",
+            "KES-DOC-011",
+            "KES-DOC-004",
+            "KES-DOC-035",
+            "KES-DOC-031",
+            "KES-DOC-036",
+            "KES-DOC-028",
             "KES-DOC-016",
             "KES-DOC-032",
             "KES-DOC-012",
@@ -316,97 +307,103 @@ window.CH13_HNSW_WALKS = {
       "expected": "KES-DOC-006",
       "steps": [
         {
-          "layer": 6,
+          "layer": 5,
           "entry": "KES-DOC-001",
           "visited": [
             "KES-DOC-001",
-            "KES-DOC-026",
-            "KES-DOC-013",
-            "KES-DOC-003",
-            "KES-DOC-008",
-            "KES-DOC-034",
-            "KES-DOC-029",
-            "KES-DOC-019",
-            "KES-DOC-035"
+            "KES-DOC-033"
           ],
-          "best": "KES-DOC-008"
-        },
-        {
-          "layer": 5,
-          "entry": "KES-DOC-008",
-          "visited": [
-            "KES-DOC-008"
-          ],
-          "best": "KES-DOC-008"
+          "best": "KES-DOC-001"
         },
         {
           "layer": 4,
-          "entry": "KES-DOC-008",
+          "entry": "KES-DOC-001",
           "visited": [
-            "KES-DOC-008"
+            "KES-DOC-001",
+            "KES-DOC-033",
+            "KES-DOC-017"
           ],
-          "best": "KES-DOC-008"
+          "best": "KES-DOC-017"
         },
         {
           "layer": 3,
-          "entry": "KES-DOC-008",
+          "entry": "KES-DOC-017",
           "visited": [
-            "KES-DOC-008"
+            "KES-DOC-017",
+            "KES-DOC-025",
+            "KES-DOC-033",
+            "KES-DOC-001",
+            "KES-DOC-009"
           ],
-          "best": "KES-DOC-008"
+          "best": "KES-DOC-017"
         },
         {
           "layer": 2,
-          "entry": "KES-DOC-008",
+          "entry": "KES-DOC-017",
           "visited": [
-            "KES-DOC-008"
+            "KES-DOC-017",
+            "KES-DOC-025",
+            "KES-DOC-033",
+            "KES-DOC-021",
+            "KES-DOC-001",
+            "KES-DOC-009",
+            "KES-DOC-013",
+            "KES-DOC-005",
+            "KES-DOC-029"
           ],
-          "best": "KES-DOC-008"
+          "best": "KES-DOC-017"
         },
         {
           "layer": 1,
-          "entry": "KES-DOC-008",
+          "entry": "KES-DOC-017",
           "visited": [
-            "KES-DOC-008"
+            "KES-DOC-017",
+            "KES-DOC-015",
+            "KES-DOC-025",
+            "KES-DOC-023",
+            "KES-DOC-033",
+            "KES-DOC-021",
+            "KES-DOC-019",
+            "KES-DOC-001",
+            "KES-DOC-009"
           ],
-          "best": "KES-DOC-008"
+          "best": "KES-DOC-017"
         },
         {
           "layer": 0,
-          "entry": "KES-DOC-008",
+          "entry": "KES-DOC-017",
           "visited": [
-            "KES-DOC-008",
-            "KES-DOC-034",
+            "KES-DOC-017",
+            "KES-DOC-015",
+            "KES-DOC-018",
+            "KES-DOC-002",
+            "KES-DOC-025",
             "KES-DOC-023",
-            "KES-DOC-003",
-            "KES-DOC-001",
-            "KES-DOC-010",
-            "KES-DOC-019",
-            "KES-DOC-029",
-            "KES-DOC-004",
+            "KES-DOC-033",
+            "KES-DOC-040",
+            "KES-DOC-021",
+            "KES-DOC-034",
             "KES-DOC-009",
+            "KES-DOC-008",
+            "KES-DOC-019",
             "KES-DOC-038",
             "KES-DOC-013",
-            "KES-DOC-026",
+            "KES-DOC-029",
+            "KES-DOC-010",
+            "KES-DOC-003",
+            "KES-DOC-001",
+            "KES-DOC-004",
             "KES-DOC-035",
             "KES-DOC-037",
             "KES-DOC-022",
+            "KES-DOC-026",
+            "KES-DOC-007",
+            "KES-DOC-014",
+            "KES-DOC-020",
             "KES-DOC-011",
             "KES-DOC-039",
             "KES-DOC-031",
             "KES-DOC-016",
-            "KES-DOC-018",
-            "KES-DOC-030",
-            "KES-DOC-015",
-            "KES-DOC-040",
-            "KES-DOC-007",
-            "KES-DOC-014",
-            "KES-DOC-020",
-            "KES-DOC-017",
-            "KES-DOC-002",
-            "KES-DOC-025",
-            "KES-DOC-033",
-            "KES-DOC-021",
             "KES-DOC-036",
             "KES-DOC-028",
             "KES-DOC-012",
@@ -414,7 +411,8 @@ window.CH13_HNSW_WALKS = {
             "KES-DOC-006",
             "KES-DOC-032",
             "KES-DOC-024",
-            "KES-DOC-005"
+            "KES-DOC-005",
+            "KES-DOC-030"
           ],
           "best": "KES-DOC-006"
         }
@@ -455,22 +453,6 @@ window.CH13_HNSW_WALKS = {
       "text": "When does a Commerce credit need two reviewers?",
       "expected": "KES-DOC-028",
       "steps": [
-        {
-          "layer": 6,
-          "entry": "KES-DOC-001",
-          "visited": [
-            "KES-DOC-001",
-            "KES-DOC-026",
-            "KES-DOC-013",
-            "KES-DOC-003",
-            "KES-DOC-008",
-            "KES-DOC-034",
-            "KES-DOC-029",
-            "KES-DOC-019",
-            "KES-DOC-035"
-          ],
-          "best": "KES-DOC-001"
-        },
         {
           "layer": 5,
           "entry": "KES-DOC-001",
@@ -619,104 +601,106 @@ window.CH13_HNSW_WALKS = {
       "expected": "KES-DOC-031",
       "steps": [
         {
-          "layer": 6,
-          "entry": "KES-DOC-001",
-          "visited": [
-            "KES-DOC-001",
-            "KES-DOC-026",
-            "KES-DOC-013",
-            "KES-DOC-003",
-            "KES-DOC-008",
-            "KES-DOC-034",
-            "KES-DOC-029",
-            "KES-DOC-019",
-            "KES-DOC-035"
-          ],
-          "best": "KES-DOC-003"
-        },
-        {
           "layer": 5,
-          "entry": "KES-DOC-003",
+          "entry": "KES-DOC-033",
           "visited": [
-            "KES-DOC-003"
+            "KES-DOC-033",
+            "KES-DOC-001"
           ],
-          "best": "KES-DOC-003"
+          "best": "KES-DOC-033"
         },
         {
           "layer": 4,
-          "entry": "KES-DOC-003",
+          "entry": "KES-DOC-033",
           "visited": [
-            "KES-DOC-003"
+            "KES-DOC-033",
+            "KES-DOC-001",
+            "KES-DOC-017"
           ],
-          "best": "KES-DOC-003"
+          "best": "KES-DOC-033"
         },
         {
           "layer": 3,
-          "entry": "KES-DOC-003",
+          "entry": "KES-DOC-033",
           "visited": [
-            "KES-DOC-003"
+            "KES-DOC-033",
+            "KES-DOC-009",
+            "KES-DOC-001",
+            "KES-DOC-017",
+            "KES-DOC-025"
           ],
-          "best": "KES-DOC-003"
+          "best": "KES-DOC-009"
         },
         {
           "layer": 2,
-          "entry": "KES-DOC-003",
+          "entry": "KES-DOC-009",
           "visited": [
-            "KES-DOC-003"
+            "KES-DOC-009",
+            "KES-DOC-013",
+            "KES-DOC-025",
+            "KES-DOC-033",
+            "KES-DOC-001",
+            "KES-DOC-005",
+            "KES-DOC-029",
+            "KES-DOC-017",
+            "KES-DOC-021"
           ],
-          "best": "KES-DOC-003"
+          "best": "KES-DOC-009"
         },
         {
           "layer": 1,
-          "entry": "KES-DOC-003",
+          "entry": "KES-DOC-009",
           "visited": [
-            "KES-DOC-003",
-            "KES-DOC-037",
-            "KES-DOC-001",
-            "KES-DOC-013",
-            "KES-DOC-011",
-            "KES-DOC-029",
+            "KES-DOC-009",
             "KES-DOC-023",
-            "KES-DOC-039",
+            "KES-DOC-019",
+            "KES-DOC-013",
             "KES-DOC-035",
-            "KES-DOC-015"
+            "KES-DOC-025",
+            "KES-DOC-015",
+            "KES-DOC-033",
+            "KES-DOC-001",
+            "KES-DOC-037",
+            "KES-DOC-017",
+            "KES-DOC-029",
+            "KES-DOC-005"
           ],
-          "best": "KES-DOC-011"
+          "best": "KES-DOC-015"
         },
         {
           "layer": 0,
-          "entry": "KES-DOC-011",
+          "entry": "KES-DOC-015",
           "visited": [
-            "KES-DOC-011",
+            "KES-DOC-015",
+            "KES-DOC-019",
             "KES-DOC-035",
             "KES-DOC-037",
-            "KES-DOC-003",
+            "KES-DOC-018",
             "KES-DOC-022",
+            "KES-DOC-040",
             "KES-DOC-034",
-            "KES-DOC-039",
-            "KES-DOC-024",
-            "KES-DOC-036",
-            "KES-DOC-004",
-            "KES-DOC-026",
-            "KES-DOC-015",
-            "KES-DOC-010",
+            "KES-DOC-013",
+            "KES-DOC-014",
             "KES-DOC-031",
+            "KES-DOC-001",
+            "KES-DOC-017",
+            "KES-DOC-003",
+            "KES-DOC-026",
+            "KES-DOC-004",
+            "KES-DOC-032",
+            "KES-DOC-036",
+            "KES-DOC-039",
             "KES-DOC-016",
             "KES-DOC-029",
             "KES-DOC-008",
-            "KES-DOC-014",
-            "KES-DOC-019",
-            "KES-DOC-018",
-            "KES-DOC-032",
-            "KES-DOC-001",
-            "KES-DOC-017",
-            "KES-DOC-013",
             "KES-DOC-033",
+            "KES-DOC-011",
+            "KES-DOC-010",
+            "KES-DOC-024",
             "KES-DOC-020",
             "KES-DOC-023",
             "KES-DOC-007",
             "KES-DOC-028",
-            "KES-DOC-040",
             "KES-DOC-030",
             "KES-DOC-038",
             "KES-DOC-009",
@@ -768,7 +752,70 @@ window.CH13_HNSW_WALKS = {
       "expected": "KES-DOC-026",
       "steps": [
         {
-          "layer": 6,
+          "layer": 5,
+          "entry": "KES-DOC-001",
+          "visited": [
+            "KES-DOC-001",
+            "KES-DOC-033"
+          ],
+          "best": "KES-DOC-001"
+        },
+        {
+          "layer": 4,
+          "entry": "KES-DOC-001",
+          "visited": [
+            "KES-DOC-001",
+            "KES-DOC-033",
+            "KES-DOC-017"
+          ],
+          "best": "KES-DOC-001"
+        },
+        {
+          "layer": 3,
+          "entry": "KES-DOC-001",
+          "visited": [
+            "KES-DOC-001",
+            "KES-DOC-009",
+            "KES-DOC-033",
+            "KES-DOC-017",
+            "KES-DOC-025"
+          ],
+          "best": "KES-DOC-001"
+        },
+        {
+          "layer": 2,
+          "entry": "KES-DOC-001",
+          "visited": [
+            "KES-DOC-001",
+            "KES-DOC-013",
+            "KES-DOC-029",
+            "KES-DOC-037",
+            "KES-DOC-009",
+            "KES-DOC-033",
+            "KES-DOC-021",
+            "KES-DOC-017",
+            "KES-DOC-005"
+          ],
+          "best": "KES-DOC-001"
+        },
+        {
+          "layer": 1,
+          "entry": "KES-DOC-001",
+          "visited": [
+            "KES-DOC-001",
+            "KES-DOC-013",
+            "KES-DOC-003",
+            "KES-DOC-029",
+            "KES-DOC-019",
+            "KES-DOC-035",
+            "KES-DOC-007",
+            "KES-DOC-015",
+            "KES-DOC-037"
+          ],
+          "best": "KES-DOC-001"
+        },
+        {
+          "layer": 0,
           "entry": "KES-DOC-001",
           "visited": [
             "KES-DOC-001",
@@ -779,67 +826,11 @@ window.CH13_HNSW_WALKS = {
             "KES-DOC-034",
             "KES-DOC-029",
             "KES-DOC-019",
-            "KES-DOC-035"
-          ],
-          "best": "KES-DOC-026"
-        },
-        {
-          "layer": 5,
-          "entry": "KES-DOC-026",
-          "visited": [
-            "KES-DOC-026"
-          ],
-          "best": "KES-DOC-026"
-        },
-        {
-          "layer": 4,
-          "entry": "KES-DOC-026",
-          "visited": [
-            "KES-DOC-026"
-          ],
-          "best": "KES-DOC-026"
-        },
-        {
-          "layer": 3,
-          "entry": "KES-DOC-026",
-          "visited": [
-            "KES-DOC-026"
-          ],
-          "best": "KES-DOC-026"
-        },
-        {
-          "layer": 2,
-          "entry": "KES-DOC-026",
-          "visited": [
-            "KES-DOC-026"
-          ],
-          "best": "KES-DOC-026"
-        },
-        {
-          "layer": 1,
-          "entry": "KES-DOC-026",
-          "visited": [
-            "KES-DOC-026"
-          ],
-          "best": "KES-DOC-026"
-        },
-        {
-          "layer": 0,
-          "entry": "KES-DOC-026",
-          "visited": [
-            "KES-DOC-026",
-            "KES-DOC-001",
-            "KES-DOC-013",
-            "KES-DOC-003",
+            "KES-DOC-035",
             "KES-DOC-022",
-            "KES-DOC-034",
             "KES-DOC-004",
             "KES-DOC-016",
-            "KES-DOC-035",
-            "KES-DOC-029",
             "KES-DOC-023",
-            "KES-DOC-008",
-            "KES-DOC-019",
             "KES-DOC-038",
             "KES-DOC-039",
             "KES-DOC-010",
