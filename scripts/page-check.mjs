@@ -249,8 +249,15 @@ async function checkLab(tab, where, tag, width, needBare) {
     const kind = await t.getAttribute('data-kind');
     if (!['code', 'sql'].includes(kind)) continue;
     // Before its editor is made (when the task scrolls near), .lab-work shows the starter as text.
-    const pre = t.locator('.lab-work > pre');
-    const given = (await pre.count()) ? ((await pre.textContent()) || '') : await editorText(t);
+    // Read it in one step: the editor can replace the text between two separate reads.
+    const given = await t.evaluate((el) => {
+      const pre = el.querySelector('.lab-work > pre');
+      if (pre) return pre.textContent;
+      const area = el.querySelector('.lab-work textarea');
+      if (area) return area.value;
+      const cm = el.querySelector('.lab-work .cm-content');
+      return cm ? cm.innerText : '';
+    });
     // A task that gives only the problem has a starter of comments alone.
     const problemOnly = given.trim() !== '' && given.split('\n').every((l) => !l.trim() || /^(\/\/|--|#)/.test(l.trim()));
     if (!problemOnly) continue;
