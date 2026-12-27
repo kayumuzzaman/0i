@@ -1,30 +1,55 @@
-import fs from "node:fs";
-import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
-import { MultimodalDocumentProcessor } from "./multimodal_extraction.ts";
+import { expect, test } from "vitest";
+import { boxProblem, toPixels } from "./grounding.ts";
+import {
+  claudeTokens,
+  geminiTileTokens,
+  openaiPatchTokens,
+  openaiTileTokens,
+} from "./vision_budget.ts";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const run = (args: string[]) =>
+  execFileSync(process.execPath, ["node_modules/tsx/dist/cli.mjs", ...args], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: 20_000,
+  });
 
-describe("Chapter 25 Examples: Multimodal Extraction & Vision", () => {
-  it("calculates vision tokens and processes document with provenance", () => {
-    const processor = new MultimodalDocumentProcessor();
-    const logs = processor.processDocument(
-      "sample_invoice_2026.png",
-      1024,
-      1024,
-    );
-
-    expect(logs.some((l) => l.includes("Vision Token Cost: 765 tokens"))).toBe(
-      true,
-    );
-    expect(logs.some((l) => l.includes("invoice_id"))).toBe(true);
-    expect(logs.some((l) => l.includes("C2PAValidator"))).toBe(true);
-
-    const expectedTxt = fs.readFileSync(
-      path.join(__dirname, "multimodal_extraction.txt"),
+for (const name of ["vision_budget", "grounding"]) {
+  test(`${name} matches its recording and the Python track`, () => {
+    const expected = readFileSync(
+      new URL(`${name}.txt`, import.meta.url),
       "utf8",
     );
-    expect(`${logs.join("\n")}\n`).toBe(expectedTxt);
+    expect(run([`examples/25/${name}.ts`])).toBe(expected);
+    expect(expected).toBe(
+      readFileSync(
+        new URL(`../../../py/examples/25/${name}.txt`, import.meta.url),
+        "utf8",
+      ),
+    );
   });
+}
+
+test("the token rules reproduce the providers' documented examples", () => {
+  expect(openaiPatchTokens(2048, 2048)).toEqual({
+    size: "1600x1600",
+    tokens: 3000,
+  });
+  expect(openaiTileTokens(2048, 2048).tokens).toBe(765);
+  expect(claudeTokens(1920, 1080, "standard")).toEqual({
+    size: "1456x819",
+    tokens: 1560,
+  });
+  expect(claudeTokens(200, 200, "high").tokens).toBe(64);
+  expect(geminiTileTokens(960, 540).tiles).toBe(6);
+});
+
+test("boxes are validated before they are scaled", () => {
+  expect(boxProblem([10, 10, 5, 20])).toBe("empty or inverted");
+  expect(boxProblem([0, 0, 1001, 10])).toBe("outside 0-1000");
+  expect(toPixels([500, 500, 1000, 1000])).toEqual([877, 620, 1754, 1240]);
 });

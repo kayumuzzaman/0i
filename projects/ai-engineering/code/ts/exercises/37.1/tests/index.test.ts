@@ -48,4 +48,11 @@ data: {"text":"Welcome"}
     expect(parsed[1].event).toBe("text-delta");
     expect(parsed[1].data).toBe('{"text":"Welcome"}');
   });
+
+  it("keeps spaces in data and skips comment lines", () => {
+    const codec = new exMod.SseCodec();
+    const parsed = codec.parse(": keep-alive\n\ndata:  two\ndata: end \n\n");
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].data).toBe(" two\nend ");
+  });
 });

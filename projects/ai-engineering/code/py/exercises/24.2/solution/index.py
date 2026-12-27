@@ -47,14 +47,14 @@ class ToolRugPullDetector:
         if not expected:
             return VerificationResult(
                 ok=False,
-                reason=f"UnregisteredTool: Tool '{tool.name}' was not part of the initial handshake.",
+                reason=f"UnregisteredTool: Tool '{tool.name}' was not in the pinned tools/list.",
             )
 
         current = self._compute_hash(tool)
         if current != expected:
             return VerificationResult(
                 ok=False,
-                reason=f"RugPullDetected: Tool '{tool.name}' definition or schema has mutated since handshake.",
+                reason=f"RugPullDetected: Tool '{tool.name}' definition or schema has changed since it was pinned.",
             )
 
         return VerificationResult(ok=True)

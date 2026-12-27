@@ -1,8 +1,14 @@
 import { execFileSync } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import * as ex37 from "./agent_frontend.ts";
+import {
+  approvalBlocks,
+  onEvent,
+  onInteraction,
+  verifySlack,
+} from "./channel_adapter.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const run = (args: string[]) =>
@@ -12,53 +18,68 @@ const run = (args: string[]) =>
     timeout: 20_000,
   });
 
-describe("Chapter 37 Example: Agent Front Ends & Channels", () => {
-  it("matches its recording and the Python track", () => {
-    const expected = readFileSync(
-      new URL("agent_frontend.txt", import.meta.url),
-      "utf8",
-    );
-    expect(run(["examples/37/agent_frontend.ts"])).toBe(expected);
-    expect(expected).toBe(
-      readFileSync(
-        new URL("../../../py/examples/37/agent_frontend.txt", import.meta.url),
+describe("Chapter 37 examples: agent front ends and channels", () => {
+  for (const name of ["stream_server", "channel_adapter"]) {
+    it(`${name} matches its recording and the Python track`, () => {
+      const expected = readFileSync(
+        new URL(`${name}.txt`, import.meta.url),
         "utf8",
-      ),
+      );
+      expect(run([`examples/37/${name}.ts`])).toBe(expected);
+      expect(expected).toBe(
+        readFileSync(
+          new URL(`../../../py/examples/37/${name}.txt`, import.meta.url),
+          "utf8",
+        ),
+      );
+    });
+  }
+
+  it("checks the Slack signature and the five-minute window", () => {
+    const sig = `v0=${createHmac("sha256", "s3cret").update("v0:1000:a=1").digest("hex")}`;
+    expect(verifySlack("s3cret", "1000", "a=1", sig, 1010)).toBe("valid");
+    expect(verifySlack("s3cret", "1000", "a=2", sig, 1010)).toBe(
+      "bad signature",
+    );
+    expect(verifySlack("s3cret", "1000", "a=1", sig, 1000 + 301)).toMatch(
+      /^stale/,
     );
   });
-  it("buffers stream events and returns events after cursor", () => {
-    const buffer = new ex37.AgentStreamBuffer();
-    const e1 = buffer.emit("text-delta", { text: "Hello" });
-    const e2 = buffer.emit("tool-call", { name: "search", args: {} });
-    const e3 = buffer.emit("finish", { reason: "stop" });
 
-    expect(e1.id).toBe(1);
-    expect(e2.id).toBe(2);
-    expect(e3.id).toBe(3);
-
-    const replayed = buffer.getEventsSince(1);
-    expect(replayed).toHaveLength(2);
-    expect(replayed[0].id).toBe(2);
-    expect(replayed[1].id).toBe(3);
+  it("drops a retried event with the same event_id", () => {
+    const body = {
+      event_id: "EvTEST",
+      event: { channel: "C1", user: "U1", ts: "1.0", text: "<@U0BOT> hi" },
+    };
+    expect(onEvent({}, body).note).toBe("queued EvTEST");
+    expect(onEvent({ "x-slack-retry-num": "2" }, body).note).toBe(
+      "duplicate EvTEST (retry 2), dropped",
+    );
   });
 
-  it("formats SSE string protocol accurately", () => {
-    const sse = ex37.formatSse({
-      id: 5,
-      type: "text-delta",
-      payload: { text: "world" },
+  it("reads a form-encoded button click and checks the approver", () => {
+    const [, actions] = approvalBlocks("appr_9", "x") as [
+      unknown,
+      { elements: { action_id: string }[] },
+    ];
+    expect(actions.elements.map((e) => e.action_id)).toEqual([
+      "approve",
+      "deny",
+    ]);
+    const click = (user: string, action: string) =>
+      new URLSearchParams({
+        payload: JSON.stringify({
+          user: { id: user },
+          actions: [{ action_id: action, value: "appr_9" }],
+        }),
+      }).toString();
+    expect(onInteraction(click("U2", "deny"), new Set(["U2"]))).toEqual({
+      approvalId: "appr_9",
+      decision: "denied",
+      by: "U2",
     });
-    expect(sse).toBe('id: 5\nevent: text-delta\ndata: {"text":"world"}\n\n');
-  });
-
-  it("adapts Slack webhook payload to normalized channel turn", () => {
-    const adapted = ex37.adaptSlackMessage({
-      channel_id: "C_DEV",
-      user_id: "U_ADMIN",
-      text: "  deploy to staging  ",
-    });
-    expect(adapted.channel).toBe("C_DEV");
-    expect(adapted.user).toBe("U_ADMIN");
-    expect(adapted.text).toBe("deploy to staging");
+    expect(
+      onInteraction(click("U3", "approve"), new Set(["U2"])).decision,
+    ).toBe("refused: not an approver");
   });
 });
