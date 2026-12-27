@@ -78,7 +78,10 @@ export interface AgentPlan {
 }
 
 export type AgentStatus =
-  "completed" | "paused_for_approval" | "budget_exhausted" | "error";
+  | "completed"
+  | "paused_for_approval"
+  | "budget_exhausted"
+  | "error";
 
 export interface AgentTurn {
   turnId: string;
