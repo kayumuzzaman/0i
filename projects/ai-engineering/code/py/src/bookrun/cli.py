@@ -12,13 +12,13 @@ _ID: dict[Kind, re.Pattern[str]] = {
     "ex": re.compile(r"[0-9]{2}\.[0-9]"),
     "lab": re.compile(r"[0-9]{2}"),
     "capstone": re.compile(r"[0-7]"),
-    "project": re.compile(r"[A-H]"),
+    "project": re.compile(r"[A-I]"),
 }
 _USAGE: dict[Kind, str] = {
     "ex": "usage: uv run ex NN.K [--solution]",
     "lab": "usage: uv run lab NN [--solution]",
     "capstone": "usage: uv run capstone 0..7 [--solution]",
-    "project": "usage: uv run project A..H [--solution]",
+    "project": "usage: uv run project A..I [--solution]",
 }
 _FOLDER: dict[Kind, str] = {
     "ex": "exercises",
@@ -37,6 +37,7 @@ _PROJECTS: dict[str, str] = {
     "F": "f-voice-assistant",
     "G": "g-distil-and-serve",
     "H": "h-chatbot-to-production",
+    "I": "i-fine-tune",
 }
 
 # src/bookrun/cli.py -> code/py, wherever the command is run from

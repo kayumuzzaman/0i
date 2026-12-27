@@ -4,7 +4,7 @@
 
 A book for developers who want to become AI engineers. It needs no build step to read, and every code example comes in TypeScript and Python.
 
-Status: all 43 chapters, 8 projects, the capstone and the appendices are written.
+Status: all 43 chapters, 9 projects, the capstone and the appendices are written.
 
 ## Read it
 

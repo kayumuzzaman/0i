@@ -2,40 +2,52 @@ import { describe, expect, it } from "vitest";
 import { load } from "../../../scripts/target.ts";
 import type * as ExModule from "../solution/index.ts";
 
-const exMod = await load<typeof ExModule>("index");
+const ex = await load<typeof ExModule>("index");
 
-describe("Exercise 27.2: LoRA Parameter Calculator", () => {
-  it("calculates LoRA parameters for 4096 hidden dim with rank 16", () => {
-    const stats = exMod.computeLoraStats({
-      dIn: 4096,
-      dOut: 4096,
-      r: 16,
-      alpha: 32,
-    });
+// Qwen2.5-0.5B's shapes, from its config.json (checked 27 December 2026).
+const QWEN_05B = {
+  layers: 24,
+  hidden: 896,
+  heads: 14,
+  kvHeads: 2,
+  intermediate: 4864,
+};
+const ATTENTION = ["q_proj", "k_proj", "v_proj", "o_proj"];
+const ALL_LINEAR = [...ATTENTION, "gate_proj", "up_proj", "down_proj"];
 
-    expect(stats.baseParams).toBe(16777216); // 4096 * 4096
-    expect(stats.adapterParams).toBe(131072); // 4096*16 + 16*4096
-    expect(stats.paramReductionPercent).toBeCloseTo(99.21875, 4);
-    expect(stats.scalingFactor).toBe(2.0); // 32 / 16
+describe("Exercise 27.2: count what a LoRA adapter trains", () => {
+  it("makes the key and value projections narrower with grouped-query attention", () => {
+    const shapes = ex.linearShapes(QWEN_05B);
+    expect(shapes.q_proj).toEqual([896, 896]);
+    expect(shapes.k_proj).toEqual([896, 128]);
+    expect(shapes.v_proj).toEqual([896, 128]);
   });
 
-  it("handles multiple target modules (e.g. q, k, v, o across layers)", () => {
-    const stats = exMod.computeLoraStats({
-      dIn: 2048,
-      dOut: 2048,
-      r: 8,
-      alpha: 16,
-      targetModules: 4,
-    });
-
-    expect(stats.baseParams).toBe(2048 * 2048 * 4);
-    expect(stats.adapterParams).toBe((2048 * 8 + 8 * 2048) * 4);
-    expect(stats.scalingFactor).toBe(2.0);
+  it("uses the intermediate size for the MLP projections", () => {
+    const shapes = ex.linearShapes(QWEN_05B);
+    expect(shapes.gate_proj).toEqual([896, 4864]);
+    expect(shapes.down_proj).toEqual([4864, 896]);
   });
 
-  it("rejects non-positive dimensions or rank", () => {
-    expect(() => {
-      exMod.computeLoraStats({ dIn: -10, dOut: 100, r: 8, alpha: 16 });
-    }).toThrow();
+  it("counts an attention-only adapter on Qwen", () => {
+    expect(ex.loraTrainable(QWEN_05B, 16, ATTENTION)).toBe(2_162_688);
+  });
+
+  it("counts an adapter on every linear layer", () => {
+    expect(ex.loraTrainable(QWEN_05B, 16, ALL_LINEAR)).toBe(8_798_208);
+    expect(ex.loraTrainable(QWEN_05B, 8, ALL_LINEAR) * 2).toBe(
+      ex.loraTrainable(QWEN_05B, 16, ALL_LINEAR),
+    );
+  });
+
+  it("refuses an unknown module and a rank of zero", () => {
+    expect(() => ex.loraTrainable(QWEN_05B, 16, ["query"])).toThrow();
+    expect(() => ex.loraTrainable(QWEN_05B, 0, ATTENTION)).toThrow();
+  });
+
+  it("scales by alpha over r, or alpha over the root of r", () => {
+    expect(ex.loraScale(32, 16)).toBeCloseTo(2, 10);
+    expect(ex.loraScale(32, 16, true)).toBeCloseTo(8, 10);
+    expect(ex.loraScale(32, 64)).toBeCloseTo(0.5, 10);
   });
 });

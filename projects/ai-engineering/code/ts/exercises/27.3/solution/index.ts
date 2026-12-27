@@ -1,70 +1,120 @@
 /**
- * Exercise 27.3: KL Divergence Loss for Distillation
- * Computes softened softmax distributions, KL divergence scaled by T^2, and total distillation loss.
+ * Exercise 27.3: build a response-distillation set you would trust.
+ *
+ * A teacher model labelled some Kestrel tickets. Its replies become the
+ * student's training targets, so each one has to pass five checks, in this
+ * order, and the first that fails is the reason it is dropped:
+ *
+ * 1. `"held-out"`: the ticket is not in the `train` split.
+ * 2. `"format"`: the reply is not a bare JSON object (a code fence or a
+ *    sentence around it counts as not bare).
+ * 3. `"labels"`: the keys are not exactly category, priority and route, or a
+ *    value is not one of the allowed ones.
+ * 4. `"disagrees"`: the ticket has gold labels and the reply's labels differ.
+ * 5. `"duplicate"`: a ticket with the same text (after trimming, lower-casing
+ *    and collapsing whitespace in `subject + "\n" + body`) was already kept.
+ *
+ * A kept reply becomes one record in TRL's conversational prompt-completion
+ * format. The reply text is kept exactly as the teacher wrote it.
  */
 
-export interface DistillationLossResult {
-  ceLoss: number;
-  kdLoss: number;
-  totalLoss: number;
-  studentProbs: number[];
-  teacherProbs: number[];
+export const SYSTEM =
+  "You triage Kestrel support tickets. Reply with one JSON object with the " +
+  "keys category, priority and route, and nothing else.";
+
+export type Labels = { category: string; priority: string; route: string };
+export interface Ticket {
+  id: string;
+  split: string;
+  subject: string;
+  body: string;
+  labels?: Labels;
+}
+export interface Reply {
+  ticketId: string;
+  text: string;
+}
+export type Message = { role: string; content: string };
+export interface DistillationSet {
+  kept: { prompt: Message[]; completion: Message[] }[];
+  dropped: { id: string; reason: string }[];
 }
 
-function softmax(logits: number[], temperature: number): number[] {
-  const scaled = logits.map((l) => l / temperature);
-  const maxL = Math.max(...scaled);
-  const exps = scaled.map((l) => Math.exp(l - maxL));
-  const sum = exps.reduce((a, b) => a + b, 0);
-  return exps.map((e) => e / sum);
+const ALLOWED: Record<keyof Labels, string[]> = {
+  category: ["bug", "feature_request", "how_to", "billing", "security"],
+  priority: ["P1", "P2", "P3"],
+  route: ["engineering", "product", "support", "finance", "security"],
+};
+const KEYS = Object.keys(ALLOWED) as (keyof Labels)[];
+
+export function userMessage(ticket: Ticket): string {
+  return `Subject: ${ticket.subject}\n\n${ticket.body}`;
 }
 
-export function computeDistillationLoss(
-  studentLogits: number[],
-  teacherLogits: number[],
-  targetIndex: number,
-  temperature: number = 2.0,
-  alpha: number = 0.5,
-): DistillationLossResult {
-  if (
-    studentLogits.length !== teacherLogits.length ||
-    studentLogits.length === 0
-  ) {
-    throw new Error(
-      "Student and teacher logits must have matching non-zero lengths",
-    );
+/** The labels in a reply, or null and the reason ("format" or "labels"). */
+export function parseReply(text: string): [Labels | null, string] {
+  if (!(text.startsWith("{") && text.endsWith("}"))) return [null, "format"];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return [null, "format"];
   }
-  if (targetIndex < 0 || targetIndex >= studentLogits.length) {
-    throw new Error("targetIndex is out of bounds");
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return [null, "format"];
   }
-  if (temperature <= 0) {
-    throw new Error("Temperature must be positive");
+  const value = parsed as Record<string, unknown>;
+  const keys = Object.keys(value);
+  const exact = keys.length === KEYS.length && KEYS.every((k) => k in value);
+  if (!exact || KEYS.some((k) => !ALLOWED[k].includes(value[k] as string))) {
+    return [null, "labels"];
   }
+  return [
+    {
+      category: String(value.category),
+      priority: String(value.priority),
+      route: String(value.route),
+    },
+    "",
+  ];
+}
 
-  // 1. Task cross-entropy at T=1
-  const standardProbs = softmax(studentLogits, 1.0);
-  const ceLoss = -Math.log(Math.max(standardProbs[targetIndex], 1e-12));
+const key = (t: Ticket) =>
+  `${t.subject}\n${t.body}`.trim().toLowerCase().replace(/\s+/g, " ");
 
-  // 2. Softened distributions at T
-  const studentSoft = softmax(studentLogits, temperature);
-  const teacherSoft = softmax(teacherLogits, temperature);
-
-  // 3. KL divergence: sum( p_t * (log(p_t) - log(p_s)) )
-  let kl = 0;
-  for (let i = 0; i < studentSoft.length; i++) {
-    const pT = Math.max(teacherSoft[i], 1e-12);
-    const pS = Math.max(studentSoft[i], 1e-12);
-    kl += pT * (Math.log(pT) - Math.log(pS));
+export function buildDistillationSet(
+  tickets: Ticket[],
+  replies: Reply[],
+): DistillationSet {
+  const byId = new Map(tickets.map((t) => [t.id, t]));
+  const result: DistillationSet = { kept: [], dropped: [] };
+  const seen = new Set<string>();
+  for (const reply of replies) {
+    const ticket = byId.get(reply.ticketId)!;
+    let [labels, reason] = parseReply(reply.text);
+    if (ticket.split !== "train") {
+      reason = "held-out";
+    } else if (
+      labels !== null &&
+      ticket.labels &&
+      KEYS.some((k) => labels![k] !== ticket.labels![k])
+    ) {
+      reason = "disagrees";
+    } else if (labels !== null && seen.has(key(ticket))) {
+      reason = "duplicate";
+    }
+    if (reason) {
+      result.dropped.push({ id: ticket.id, reason });
+      continue;
+    }
+    seen.add(key(ticket));
+    result.kept.push({
+      prompt: [
+        { role: "system", content: SYSTEM },
+        { role: "user", content: userMessage(ticket) },
+      ],
+      completion: [{ role: "assistant", content: reply.text }],
+    });
   }
-  const kdLoss = kl * (temperature * temperature);
-
-  const totalLoss = (1 - alpha) * ceLoss + alpha * kdLoss;
-
-  return {
-    ceLoss,
-    kdLoss,
-    totalLoss,
-    studentProbs: studentSoft,
-    teacherProbs: teacherSoft,
-  };
+  return result;
 }

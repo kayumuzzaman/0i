@@ -1,50 +1,86 @@
-"""Exercise 27.1: ChatML Formatter.
+"""Exercise 27.1: mask the prompt out of the loss.
 
-Validates and formats role/content objects into ChatML tokens with proper start and end markers.
+A supervised fine-tuning example is the whole conversation, rendered by the
+model's own chat template, plus one label per token. A label is the token
+itself where the model should learn to write it (the assistant's reply), and
+``IGNORE`` (-100, the value PyTorch's cross-entropy skips) everywhere else.
+
+``StubTokenizer`` stands in for a Hugging Face tokenizer: it has the same two
+methods this exercise needs, ``apply_chat_template(messages, tokenize=False,
+add_generation_prompt=...)`` and ``encode(text)``, and its template is the
+plain-message branch of Qwen2.5's. Its ids are not Qwen's ids.
 """
 
 from __future__ import annotations
 
-from typing import Any, TypedDict, cast
+import re
+from typing import TypedDict
+
+IGNORE = -100
+
+DEFAULT_SYSTEM = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+_TOKEN = re.compile(r"<\|im_start\|>|<\|im_end\|>|\w+|\s|[^\w\s]")
 
 
-class ChatMessage(TypedDict):
+class Message(TypedDict):
     role: str
     content: str
 
 
-ALLOWED_ROLES = {"system", "user", "assistant"}
+class Example(TypedDict):
+    inputIds: list[int]
+    labels: list[int]
 
 
-def format_chat_message(message: Any) -> str:
-    """Formats a single message into <|im_start|>role\\ncontent<|im_end|>."""
-    if not isinstance(message, dict):
-        raise TypeError("Message must be a dictionary")
-    msg: dict[str, Any] = cast(dict[str, Any], message)
+class StubTokenizer:
+    """The two methods of a Hugging Face tokenizer that the exercise uses."""
 
-    raw_role = msg.get("role", "")
-    role = str(raw_role).strip().lower() if raw_role is not None else ""
-    if role not in ALLOWED_ROLES:
-        raise ValueError(f"Invalid role '{msg.get('role')}'. Allowed roles: system, user, assistant")
+    def __init__(self) -> None:
+        self.vocab: dict[str, int] = {"<|im_start|>": 1, "<|im_end|>": 2}
 
-    content = msg.get("content")
-    if not isinstance(content, str) or not content.strip():
-        raise ValueError("Message content cannot be empty")
+    def apply_chat_template(
+        self, messages: list[Message], tokenize: bool = False, add_generation_prompt: bool = False
+    ) -> str:
+        if tokenize:
+            raise NotImplementedError("the stub only renders text")
+        out = ""
+        if messages[0]["role"] != "system":
+            out += f"<|im_start|>system\n{DEFAULT_SYSTEM}<|im_end|>\n"
+        for m in messages:
+            out += f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
+        if add_generation_prompt:
+            out += "<|im_start|>assistant\n"
+        return out
 
-    # The content is kept exactly as written: in training data the whitespace
-    # is part of the target (indented code, a trailing newline).
-    return f"<|im_start|>{role}\n{content}<|im_end|>"
+    def encode(self, text: str) -> list[int]:
+        ids: list[int] = []
+        for piece in _TOKEN.findall(text):
+            if piece not in self.vocab:
+                self.vocab[piece] = len(self.vocab) + 1
+            ids.append(self.vocab[piece])
+        return ids
+
+    def decode(self, ids: list[int]) -> str:
+        names = {i: t for t, i in self.vocab.items()}
+        return "".join(names[i] for i in ids)
 
 
-def format_chatml(messages: Any) -> str:
-    """Formats a list of messages into ChatML tokens joined by newlines."""
-    if not isinstance(messages, list) or not messages:
-        raise ValueError("Messages must be a non-empty list")
-    msgs: list[Any] = cast(list[Any], messages)
+def build_example(tokenizer: StubTokenizer, prompt: list[Message], completion: list[Message]) -> Example:
+    """Render prompt + completion and label only the completion's tokens."""
+    prompt_text = tokenizer.apply_chat_template(prompt, add_generation_prompt=True)
+    full_text = tokenizer.apply_chat_template(prompt + completion, add_generation_prompt=False)
+    if not full_text.startswith(prompt_text):
+        raise ValueError("the template renders the prompt differently once the reply is added")
+    prompt_ids = tokenizer.encode(prompt_text)
+    ids = tokenizer.encode(full_text)
+    if ids[: len(prompt_ids)] != prompt_ids:
+        raise ValueError("the prompt's tokens are not a prefix of the full example's tokens")
+    labels = [IGNORE] * len(prompt_ids) + ids[len(prompt_ids):]
+    return {"inputIds": ids, "labels": labels}
 
-    return "\n".join(format_chat_message(m) for m in msgs)
 
-
-# CamelCase aliases for cross-language compatibility
-formatChatMessage = format_chat_message
-formatChatML = format_chatml
+def trained_fraction(example: Example) -> float:
+    """The share of the example's tokens that the loss is computed on."""
+    if not example["labels"]:
+        return 0.0
+    return sum(1 for label in example["labels"] if label != IGNORE) / len(example["labels"])

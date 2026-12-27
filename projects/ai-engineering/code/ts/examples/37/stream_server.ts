@@ -178,8 +178,7 @@ async function readStream(
     const { value, done } = await reader.read();
     if (done) return id;
     buffer += decoder.decode(value, { stream: true });
-    let nl: number;
-    while ((nl = buffer.indexOf("\n")) >= 0) {
+    for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
       const line = buffer.slice(0, nl);
       buffer = buffer.slice(nl + 1);
       if (line.startsWith(":")) continue; // comment
