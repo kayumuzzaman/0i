@@ -239,38 +239,42 @@ async function editorText(task) {
   });
 }
 
-async function checkLab(tab, where, tag) {
+async function checkLab(tab, where, tag, width) {
   await tab.waitForSelector('.lab-task', { timeout: 30000 });
-  await tab.waitForFunction(() => [...document.querySelectorAll('.lab-task[data-kind="code"], .lab-task[data-kind="sql"]')].every((t) => t.querySelector('.lab-editor')), null, { timeout: 30000 }).catch(() => {});
-  await tab.waitForTimeout(500);
   const tasks = tab.locator('.lab-task');
   const n = await tasks.count();
   let bare = 0;
   for (let i = 0; i < n; i += 1) {
     const t = tasks.nth(i);
-    const prose = (await t.locator('.lab-prose').textContent().catch(() => '')) || '';
     const kind = await t.getAttribute('data-kind');
     if (!['code', 'sql'].includes(kind)) continue;
-    const text = (await editorText(t)).trim();
-    const problemOnly = /no starter code/i.test(prose) || /^--\s*Write your query here\.?$/i.test(text);
+    const prose = (await t.locator('.lab-prose').textContent().catch(() => '')) || '';
+    // Before its editor is made (when the task scrolls near), .lab-work shows the starter as text.
+    const given = ((await t.locator('.lab-work').textContent().catch(() => '')) || '').trim();
+    const problemOnly = /no starter code/i.test(prose) || /^--\s*Write your query here\.?$/i.test(given);
     if (!problemOnly) continue;
     bare += 1;
     const id = await t.getAttribute('id');
+    await t.scrollIntoViewIfNeeded();
+    try {
+      await t.locator('.lab-editor .cm-content, .lab-editor textarea').first().waitFor({ timeout: 15000 });
+    } catch { fail(where, `${id}: the editor did not appear`); continue; }
     if (await t.locator('details.lab-solution').evaluate((e) => e.open).catch(() => false)) fail(where, `${id}: the solution is open before you try`);
+    const text = (await editorText(t)).trim();
     const solution = (await t.locator('details.lab-solution pre').first().textContent().catch(() => '')) || '';
     const firstLine = solution.split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('//') && !l.startsWith('--')) || '';
     if (text.split('\n').filter((l) => l.trim() && !/^(\/\/|--)/.test(l.trim())).length) fail(where, `${id}: the editor holds code, not only the problem: ${text.slice(0, 120)}`);
     if (firstLine && text.includes(firstLine)) fail(where, `${id}: the editor shows the solution's first line`);
+    if (width.name !== 'desktop') continue;
     const check = t.locator('.lab-bar button', { hasText: 'Check my answer' });
-    if (await check.count()) {
-      await check.click();
-      const v = t.locator('.lab-verdict');
-      await v.waitFor({ timeout: 120000 }).catch(() => {});
-      const cls = (await v.getAttribute('class').catch(() => '')) || '';
-      if (!/is-no/.test(cls)) fail(where, `${id}: checking the empty starter did not fail (${(await v.textContent().catch(() => '')) || 'no verdict'})`);
-      if (bare === 1) await shot(t, `${tag}-lab-${id}.png`);
-    }
+    await check.click();
+    const v = t.locator('.lab-verdict');
+    await v.waitFor({ timeout: 60000 }).catch(() => {});
+    const cls = (await v.getAttribute('class').catch(() => '')) || '';
+    if (!/is-no/.test(cls)) fail(where, `${id}: checking the empty starter did not fail (${(await v.textContent().catch(() => '')) || 'no verdict'})`);
+    if (bare === 1) await shot(t, `${tag}-lab-${id}.png`);
   }
+  if (!bare) fail(where, 'no task that gives only the problem was found');
   return bare;
 }
 
@@ -289,7 +293,7 @@ async function checkPage(browser, entry, width) {
     if (wide) fail(where, `the page scrolls sideways: ${wide}`);
     // Full page for the new pages; the first screen for the others, whose new parts get their own pictures.
     await tab.screenshot({ path: path.join(OUT, `${tag}.jpg`), fullPage: !!entry.full, type: 'jpeg', quality: 60 });
-    if (entry.lab) result.bare = await checkLab(tab, where, tag);
+    if (entry.lab) result.bare = await checkLab(tab, where, tag, width);
     else {
       if (entry.drills && width.name === 'desktop') await checkDrills(tab, where, tag);
       await checkMcq(tab, where, tag);
@@ -410,13 +414,15 @@ async function main() {
   const counts = { pages: 0, decide: 0, followups: 0, bare: 0 };
   try {
     for (const entry of list) {
+      let last = {};
       if (!fs.existsSync(path.join(PUBLIC, entry.file))) continue;
       for (const width of WIDTHS) {
         const r = await checkPage(browser, entry, width);
+        if (width.name === 'desktop') last = r;
         counts.pages += 1;
         if (width.name === 'desktop') { counts.decide += r.decide || 0; counts.followups += r.followups || 0; counts.bare += r.bare || 0; }
       }
-      console.log(`page-check: ${entry.file} done`);
+      console.log(`page-check: ${entry.file} done${last.decide ? `, ${last.decide} decide-first` : ''}${last.followups ? `, ${last.followups} follow-up answers` : ''}${last.bare ? `, ${last.bare} problem-only tasks` : ''}`);
     }
     if (!FILTER || 'companion'.includes(FILTER)) await checkPasskeys(browser);
   } finally {
