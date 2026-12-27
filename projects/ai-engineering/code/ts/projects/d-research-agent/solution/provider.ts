@@ -12,6 +12,11 @@
  * verifier in `agent.ts` enforces that.
  */
 
+import {
+  type LiveProvider,
+  liveProvider,
+  parseJsonReply,
+} from "../../../shared/live/index.ts";
 import type {
   EvidenceItem,
   ProviderRequest,
@@ -383,4 +388,185 @@ export class RecordedResearchProvider implements ResearchProvider {
     }
     return { ...base, question, rawMarkdown: lines.join("\n") };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Live mode (LIVE=1): a local model plans, reflects and writes the report.
+// ---------------------------------------------------------------------------
+
+const STRINGS = { type: "array", items: { type: "string" } };
+
+export const PLAN_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  required: ["subqueries", "strategy"],
+  properties: { subqueries: STRINGS, strategy: { type: "string" } },
+};
+export const REFLECT_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  required: ["isComplete", "gaps", "followUpQueries", "critique"],
+  properties: {
+    isComplete: { type: "boolean" },
+    gaps: STRINGS,
+    followUpQueries: STRINGS,
+    critique: { type: "string" },
+  },
+};
+export const REPORT_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  required: ["title", "summary", "sections"],
+  properties: {
+    title: { type: "string" },
+    summary: { type: "string" },
+    sections: {
+      type: "array",
+      items: {
+        type: "object",
+        required: ["title", "content", "citations"],
+        properties: {
+          title: { type: "string" },
+          content: { type: "string" },
+          citations: STRINGS,
+        },
+      },
+    },
+  },
+};
+
+function evidenceText(evidence: readonly EvidenceItem[]): string {
+  return evidence
+    .map((e) => `[${e.docId}] ${e.title}: ${e.snippet}`)
+    .join("\n");
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.map(String) : [];
+}
+
+/**
+ * The research provider over a local model (`LIVE=1`, `shared/live`). Each step asks
+ * for JSON with a schema and parses it; a reply that does not parse throws, naming
+ * the step. The report's references are built from the evidence the agent gathered,
+ * never from the model's say-so, and carry no quote, so `verifyCitations` still
+ * catches a cited id that was never gathered.
+ */
+export class LiveResearchProvider implements ResearchProvider {
+  public requests: ProviderRequest[] = [];
+  constructor(private readonly live: LiveProvider) {}
+
+  private async ask(
+    type: ProviderRequest["type"],
+    system: string,
+    prompt: string,
+    schema: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    this.requests.push({
+      type,
+      payload: { prompt },
+      timestamp: new Date().toISOString(),
+    });
+    const result = await this.live.chat(
+      [
+        { role: "system", content: system },
+        { role: "user", content: prompt },
+      ],
+      { structuredOutput: { name: type, schema } },
+    );
+    const data = parseJsonReply(result.text);
+    if (typeof data !== "object" || data === null || Array.isArray(data))
+      throw new Error(`the live model's ${type} answer is not a JSON object`);
+    return data as Record<string, unknown>;
+  }
+
+  async plan(question: string): Promise<ResearchPlan> {
+    const data = await this.ask(
+      "plan",
+      "You plan research. Split the question into two to four search queries.",
+      question,
+      PLAN_SCHEMA,
+    );
+    const subqueries = strings(data.subqueries).slice(0, 4);
+    return {
+      question,
+      subqueries: subqueries.length ? subqueries : [question],
+      strategy: String(data.strategy ?? ""),
+    };
+  }
+
+  async reflect(
+    question: string,
+    _plan: ResearchPlan,
+    evidence: EvidenceItem[],
+  ): Promise<ReflectionResult> {
+    const data = await this.ask(
+      "reflect",
+      "You check research for gaps. Say whether the evidence answers the question; if not, give up to two follow-up search queries.",
+      `Question: ${question}\n\nEvidence:\n${evidenceText(evidence)}`,
+      REFLECT_SCHEMA,
+    );
+    return {
+      isComplete: Boolean(data.isComplete),
+      gaps: strings(data.gaps),
+      followUpQueries: strings(data.followUpQueries).slice(0, 2),
+      critique: String(data.critique ?? ""),
+    };
+  }
+
+  async synthesize(
+    question: string,
+    _plan: ResearchPlan,
+    evidence: EvidenceItem[],
+  ): Promise<ResearchReport> {
+    const data = await this.ask(
+      "synthesize",
+      "You write a short research report from the evidence only. Cite evidence by its id in square brackets, such as KES-DOC-001.",
+      `Question: ${question}\n\nEvidence:\n${evidenceText(evidence)}`,
+      REPORT_SCHEMA,
+    );
+    const sections = (Array.isArray(data.sections) ? data.sections : [])
+      .filter(
+        (s): s is Record<string, unknown> =>
+          typeof s === "object" && s !== null,
+      )
+      .map((s) => ({
+        title: String(s.title ?? ""),
+        content: String(s.content ?? ""),
+        citations: strings(s.citations),
+      }));
+    const cited = [...new Set(sections.flatMap((s) => s.citations))].sort();
+    const titles = new Map(evidence.map((e) => [e.docId, e.title]));
+    const references = cited.map((docId) => ({
+      docId,
+      title: titles.get(docId) ?? "(not gathered)",
+    }));
+    const title = String(data.title ?? question);
+    const summary = String(data.summary ?? "");
+    const lines = [
+      `# ${title}`,
+      "",
+      `> **Research Question:** ${question}`,
+      "",
+      "## Executive Summary",
+      summary,
+      "",
+      ...sections.flatMap((s) => [`## ${s.title}`, s.content, ""]),
+      "## References",
+      "",
+      ...references.map((r) => `- **[${r.docId}]** *${r.title}*`),
+    ];
+    return {
+      question,
+      title,
+      summary,
+      sections,
+      references,
+      sourcesUsed: cited.filter((d) => titles.has(d)),
+      rawMarkdown: lines.join("\n"),
+    } as ResearchReport;
+  }
+}
+
+/** Offline: the recorded provider. With `LIVE=1`: a local model (`shared/live`). */
+export function researchProviderFromEnv(): ResearchProvider {
+  const live = liveProvider();
+  return live ? new LiveResearchProvider(live) : new RecordedResearchProvider();
 }

@@ -24,6 +24,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from shared.agents import AgentMessage, ResponsesItem, from_responses_items
+from shared.live import responses_seam_from_env
 
 Severity = Literal["low", "medium", "high", "critical"]
 DraftStatus = Literal["pending_approval", "approved", "rejected"]
@@ -119,6 +120,13 @@ default_triage_recordings: dict[str, list[ResponsesItem]] = {
 }
 
 
+#: The instruction a live model gets with each issue (``LIVE=1`` only).
+TRIAGE_SYSTEM = (
+    "You triage one Kestrel issue overnight. The issue arrives as JSON. Answer "
+    "with one sentence that starts 'Decision:' and says what to do with it."
+)
+
+
 def recorded_triage_provider(
     script: dict[str, list[ResponsesItem]],
 ) -> TriageResponsesSeam:
@@ -198,7 +206,10 @@ class AmbientTriageAgent:
             if initial_checkpoint
             else AgentCheckpoint()
         )
-        self.provider = provider or recorded_triage_provider(default_triage_recordings)
+        # Offline: the recording. With LIVE=1: a local model decides (shared.live).
+        self.provider = provider or responses_seam_from_env(
+            recorded_triage_provider(default_triage_recordings), TRIAGE_SYSTEM
+        )
         self.downstream = downstream or create_downstream_ledger()
         self.checkpointer = checkpointer or MemorySaver()
         self.thread_id = thread_id or f"triage-{id(self)}"

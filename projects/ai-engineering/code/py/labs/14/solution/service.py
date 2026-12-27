@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 from retrieval import (
     ScoredId,
@@ -37,6 +37,7 @@ from retrieval import (
     retrieve,
 )
 
+from shared.live import live_provider
 from shared.metrics.metrics import RetrievalMetrics, retrievalMetrics
 from shared.prompts.builder import BuiltPrompt, PromptParts, buildPrompt
 from shared.retrieval import IndexEntry, RetrieveOptions
@@ -255,14 +256,34 @@ class RagService:
         prompt = buildPrompt(buildPromptParts(question, citations), build_options)
 
         reply = next((entry for entry in REPLIES if entry["question"] == question), None)
-        if reply is None:
+        live = live_provider()
+        if live is not None:
+            # LIVE=1: the same request body goes to a local model instead.
+            answer_text = live.chat(buildRequestBody(prompt)["messages"])["text"]
+        elif reply is None:
             raise ValueError(
                 f"no recording for that question: {question}. "
-                "The lab replays recordings; it does not call a model."
+                "The lab replays recordings; run with LIVE=1 against a local model "
+                "(see Run the code) to ask a model instead."
             )
+        else:
+            answer_text = reply["answer"]
+        # The relevant documents: the recording's, or the corpus question's.
+        relevant: list[str] = (
+            [citation["docId"] for citation in reply["citations"]]
+            if reply is not None
+            else next(
+                (
+                    [str(doc_id) for doc_id in entry["relevantDocIds"]]
+                    for entry in loadCorpus()["questions"]
+                    if entry["text"] == question
+                ),
+                cast(list[str], []),
+            )
+        )
 
         return {
-            "answer": reply["answer"],
+            "answer": answer_text,
             "citations": citations,
             "retrieved": retrieved,
             "prompt": prompt,
@@ -270,7 +291,7 @@ class RagService:
                 [
                     {
                         "ranked": [result["id"] for result in retrieved],
-                        "relevant": [citation["docId"] for citation in reply["citations"]],
+                        "relevant": relevant,
                     }
                 ],
                 opts.get("k", DEFAULT_K),

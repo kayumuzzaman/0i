@@ -9,8 +9,11 @@ deployment system populates, and the evaluation logic is the real thing.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Literal
+
+from shared.live import LiveError, LiveProvider, live_provider
 
 
 @dataclass
@@ -142,6 +145,38 @@ class ScriptedReleaseProvider(ReleaseProvider):
             raise ProviderError(f"no recorded output for prompt: {prompt}")
         return recorded
 
+
+
+class LiveReleaseProvider(ReleaseProvider):
+    """A local model behind the same seam (``LIVE=1``, ``shared.live``).
+
+    A server error or an unreachable model raises ``ProviderError``, so the
+    rollback logic sees a real failure.
+    """
+
+    def __init__(self, live: LiveProvider) -> None:
+        self.live = live
+        self.calls = 0
+
+    def generate(self, prompt: str) -> ProviderOutput:
+        self.calls += 1
+        started = time.monotonic()
+        try:
+            result = self.live.chat([{"role": "user", "content": prompt}])
+        except LiveError as error:
+            raise ProviderError(f"live release provider: {error}") from error
+        usage = result["usage"]
+        return ProviderOutput(
+            text=result["text"],
+            tokens=usage["inputTokens"] + usage["outputTokens"],
+            latency_ms=int((time.monotonic() - started) * 1000),
+        )
+
+
+def release_provider_from_env(recorded: ReleaseProvider) -> ReleaseProvider:
+    """Offline: ``recorded``, unchanged. With ``LIVE=1``: a local model."""
+    live = live_provider()
+    return recorded if live is None else LiveReleaseProvider(live)
 
 @dataclass
 class RollbackPolicy:

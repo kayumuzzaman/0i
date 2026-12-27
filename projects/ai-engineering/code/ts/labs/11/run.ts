@@ -1,10 +1,14 @@
 /**
  * Lab 11's recorded session: two sessions over one memory file, a forget, and
- * a look at what the packer put in the window. Offline only.
+ * a look at what the packer put in the window. Offline by default. With `LIVE=1`
+ * the assistant's replies in session 2 and after the forget come from a local model
+ * (`shared/live`) that sees only the remembered facts the store recalled for that
+ * turn; the memory, the recall and the packing are unchanged.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { liveProvider } from "../../shared/live/index.ts";
 import {
   AFTER_FORGET,
   FIRST_SESSION,
@@ -23,6 +27,27 @@ if (args.some((x) => x !== "--solution") || args.length > 1)
 const { MemoryStore, packContext } = args.includes("--solution")
   ? await import("./solution/index.ts")
   : await import("./starter/index.ts");
+
+/** The recorded reply, or with `LIVE=1` a local model's, given only the recalled facts. */
+function replyFor(
+  said: string,
+  recorded: string,
+  memories: readonly { text: string }[],
+): string {
+  const live = liveProvider();
+  if (!live) return recorded;
+  const facts =
+    memories.map((m) => `- ${m.text}`).join("\n") || "(nothing remembered)";
+  return live
+    .chatSync([
+      {
+        role: "system",
+        content: `You are a chat assistant with a memory. Answer in one sentence, using only these remembered facts about the user:\n${facts}`,
+      },
+      { role: "user", content: said },
+    ])
+    .text.trim();
+}
 
 /** A scratch folder, so the run leaves nothing behind in the repository. */
 const folder = mkdtempSync(join(tmpdir(), "lab11-"));
@@ -84,7 +109,9 @@ try {
   for (const turn of SECOND_SESSION as Turn[]) {
     const recalled = second.recall("sam", turn.query);
     console.log(`you: ${turn.said}`);
-    console.log(`assistant: ${turn.reply}`);
+    console.log(
+      `assistant: ${replyFor(turn.said, turn.reply, recalled.memories)}`,
+    );
     const packed = packContext(sourcesFor(turn.said, recalled.memories), 200);
     console.log(
       `  window: ${packed.tokens} tokens  packed ${packed.packed.map((p) => p.id).join(", ") || "(nothing)"}` +
@@ -107,7 +134,9 @@ try {
   for (const turn of AFTER_FORGET as Turn[]) {
     const recalled = second.recall("sam", turn.query);
     console.log(`you: ${turn.said}`);
-    console.log(`assistant: ${turn.reply}`);
+    console.log(
+      `assistant: ${replyFor(turn.said, turn.reply, recalled.memories)}`,
+    );
     console.log(
       `  memories in hand: ${recalled.memories.map((m) => m.id).join(", ") || "(none)"}`,
     );

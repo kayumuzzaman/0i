@@ -1,5 +1,5 @@
 # pyright: reportMissingImports=false, reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false
-"""Project C's "Run it" command as a standalone, offline file.
+"""Project C's "Run it" command as a standalone file: offline, or live with LIVE=1.
 
 The region below is the code shown in projects/c-docs-qa.html.
 """
@@ -22,12 +22,15 @@ from documents import load_questions, load_users
 from provider import RecordedProvider
 from service import DocsQaService
 
+from shared.live import provider_from_env
+
 users = load_users()
 reader = next(u for u in users if u["id"] == "kestrel-platform-reader")
 questions = load_questions()
 question = next(q for q in questions if q["id"] == "KES-QUESTION-001")
 
-service = DocsQaService(RecordedProvider())
+# Offline: the recordings. With LIVE=1: a local model (see Run the code).
+service = DocsQaService(provider_from_env(RecordedProvider()))
 result = service.answer(question["text"], reader)
 print(result["answer"])
 print([(c["documentId"], c["chunkId"]) for c in result["citations"]])

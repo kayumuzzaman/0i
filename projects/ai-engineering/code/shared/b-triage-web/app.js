@@ -155,6 +155,20 @@
     },
   };
 
+  /**
+   * The recordings were made with prompt version 2. The backends refuse any other prompt
+   * ("no recording for this prompt"); the demo still shows an answer for version 1 so its
+   * prompt can be compared, but says plainly whose answer it is.
+   */
+  var RECORDED_VERSION = 2;
+  function recordingNote(version) {
+    return version === RECORDED_VERSION
+      ? ""
+      : " Note: no recording for prompt version " + version + ". The demo replays the " +
+          "answers recorded with version " + RECORDED_VERSION + ", so this is not what version " +
+          version + " would get. Run the backend with LIVE=1 against a local model to find out.";
+  }
+
   /** The ticket subject inside the request, as the backends read it. */
   function subjectOf(messages) {
     var user = messages.find(function (message) { return message.role === "user"; });
@@ -464,7 +478,7 @@
       var raw = provider.chat(messages);
       var triage = parseTriage(raw.text);
       showAnswer(triage, ticket, built);
-      setStatus("Classified with prompt version " + version + ".");
+      setStatus("Classified with prompt version " + version + "." + recordingNote(version));
     } catch (error) {
       showError(error);
       setStatus("The answer was refused: " + error.message);
@@ -504,7 +518,7 @@
     renderScores(matrix, accuracy(priorityPairs), accuracy(routePairs), wrong);
     setStatus(
       "Scored " + pairs.length + " held-out tickets: accuracy " + matrix.accuracy +
-        ", macro F1 " + matrix.macroF1 + ".",
+        ", macro F1 " + matrix.macroF1 + "." + recordingNote(version),
     );
   }
 

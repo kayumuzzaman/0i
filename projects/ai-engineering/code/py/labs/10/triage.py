@@ -3,10 +3,13 @@ measured score.
 
     uv run python labs/10/triage.py               # your starter, offline
     uv run python labs/10/triage.py --solution    # the reference code, offline
+    LIVE=1 uv run python labs/10/triage.py --solution   # a local model classifies
 
-Everything runs offline from the recorded replies in
-``assets/data/chapter10-tickets.js``. There is no network call, no API key and
-no provider.
+By default everything runs offline from the recorded replies in
+``assets/data/chapter10-tickets.js``: no network call, no API key and no
+provider. With ``LIVE=1`` each ticket goes to a local model with the lab's
+prompt instead (``shared.live``; see Run the code), and the score is that
+model's.
 """
 
 from __future__ import annotations

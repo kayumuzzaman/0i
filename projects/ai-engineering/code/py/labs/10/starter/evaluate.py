@@ -12,7 +12,17 @@ from typing import Any
 
 from metrics import accuracy, confusionMatrix, f1, precision, recall
 from prompt import PromptRegistry, buildPrompt
-from triage import CLASSES, POSITIVE_CLASS, PROVENANCE, TICKETS, classify
+from triage import (
+    CLASSES,
+    POSITIVE_CLASS,
+    PROVENANCE,
+    TICKETS,
+    Classification,
+    classify,
+    parse_structured_output,
+)
+
+from shared.live import live_provider
 
 #: The price the lab uses to price a prompt: $2.00 per million input tokens.
 PRICE_PER_MILLION_TOKENS = 2.0
@@ -49,10 +59,39 @@ TRIAGE_PROMPT: dict[str, Any] = {
 }
 
 
+#: The JSON schema a live model is asked to answer with.
+CLASSIFICATION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["label", "confidence", "reason"],
+    "properties": {
+        "label": {"type": "string", "enum": ["bug", "question", "feature-request"]},
+        "confidence": {"type": "number"},
+        "reason": {"type": "string"},
+    },
+}
+
+
+def classify_ticket(text: str) -> Classification:
+    """Offline: the recorded reply. With ``LIVE=1``: the triage prompt, sent to a
+    local model, and its reply parsed by the same strict parser. A reply the
+    parser refuses stops the run with the parser's message: that is the model
+    misbehaving, and the message says how.
+    """
+    live = live_provider()
+    if live is None:
+        return classify(text)
+    built = buildPrompt(TRIAGE_PROMPT)
+    reply = live.chat(
+        [{"role": "system", "content": built["text"]}, {"role": "user", "content": text}],
+        {"structuredOutput": {"name": "classification", "schema": CLASSIFICATION_SCHEMA}},
+    )
+    return parse_structured_output(reply["text"])
+
+
 def score_pairs() -> list[dict[str, str]]:
     """The pairs the classifier produced, one per recorded ticket."""
     return [
-        {"predicted": classify(ticket["text"])["label"], "actual": ticket["label"]}
+        {"predicted": classify_ticket(ticket["text"])["label"], "actual": ticket["label"]}
         for ticket in TICKETS
     ]
 

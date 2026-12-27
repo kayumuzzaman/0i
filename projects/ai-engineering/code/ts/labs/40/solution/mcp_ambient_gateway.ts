@@ -2,6 +2,7 @@
  * Lab 40 Solution: Model Context Protocol (MCP) Server with OAuth & Ambient Gateway
  */
 import { createHash, randomBytes } from "node:crypto";
+import { liveProvider } from "../../../shared/live/index.ts";
 
 const sha256 = (text: string): string =>
   createHash("sha256").update(text).digest("hex");
@@ -205,7 +206,22 @@ export class McpAmbientGateway {
     const highSev = events.filter(
       (e) => e.severity === "HIGH" || e.severity === "CRITICAL",
     );
-    const summary = `Team ${teamId} Ambient Digest: ${events.length} events processed, ${highSev.length} critical issues noted.`;
+    let summary = `Team ${teamId} Ambient Digest: ${events.length} events processed, ${highSev.length} critical issues noted.`;
+    const live = liveProvider();
+    if (live) {
+      // LIVE=1: a local model writes the digest (shared/live). The key, the cache
+      // and the counts above stay the lab's own.
+      summary = live.chatSync([
+        {
+          role: "system",
+          content: `Write a three-sentence digest of these incident events for team ${teamId}. ${highSev.length} of them are HIGH or CRITICAL.`,
+        },
+        {
+          role: "user",
+          content: events.map((e) => JSON.stringify(e)).join("\n"),
+        },
+      ]).text;
+    }
 
     this.ambientStore.set(lookup, { digestId, summary });
     return { digestId, summary, isCached: false };

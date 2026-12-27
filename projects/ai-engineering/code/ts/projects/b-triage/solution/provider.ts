@@ -33,7 +33,21 @@
  * The recorded answers are this project's **EXAMPLE** data: they are authored,
  * not measured. What *is* measured is the score of this fixture against the
  * held-out split's gold labels — that is a real measurement on synthetic data.
+ *
+ * ## A recording answers one prompt, not every prompt
+ *
+ * Each recording was made with one prompt: version 2 of the template. The key
+ * is the ticket's subject **and** a fingerprint of the prompt's instructions
+ * (the system prompt with its CONTEXT section, which holds the ticket, left
+ * out). A request with the same subject but different instructions — version
+ * 1, or a version 2 you edited — has no recording, and the provider says so
+ * instead of replaying an answer that was never given to that prompt.
+ * Otherwise two prompt versions would always score the same, and the
+ * comparison would look like a result when it is an artefact of the replay.
+ * To see what a model does with a changed prompt, run with `LIVE=1` against a
+ * local model (`shared/live`).
  */
+import { createHash } from "node:crypto";
 import type {
   ChatChunk,
   ChatOptions,
@@ -41,8 +55,14 @@ import type {
   Message,
   Provider,
 } from "../../../labs/07/solution/chatkit.ts";
+import { NO_RECORDING_HINT } from "../../../shared/live/index.ts";
 
 export type { Message };
+
+/** The ticket is recorded, but not with this prompt. */
+export class NoRecordingForPrompt extends Error {
+  override name = "NoRecordingForPrompt";
+}
 
 /** The structured answer the model returns. */
 export type TriageAnswer = {
@@ -52,10 +72,15 @@ export type TriageAnswer = {
   confidence: number;
 };
 
-/** One recorded exchange: the subject it answers, and the answer itself. */
+/** One recorded exchange: the subject it answers, the prompt it was made
+ * with, and the answer itself. */
 export type Recording = {
   /** The ticket subject this recording answers. */
   subject: string;
+  /** The prompt version the answer was recorded with. */
+  promptVersion: number;
+  /** That prompt's instructions fingerprint: see promptFingerprint(). */
+  promptFingerprint: string;
   /** The JSON the model returned. */
   answer: TriageAnswer;
   /**
@@ -65,6 +90,41 @@ export type Recording = {
    */
   wrong?: boolean;
 };
+
+// #region fingerprint
+/**
+ * The system prompt without its CONTEXT section: the prompt's instructions.
+ *
+ * The CONTEXT section holds the ticket, so it differs for every request;
+ * everything else is the template. Two requests built from the same template
+ * have the same instructions, whatever the ticket says.
+ */
+export function instructionsOf(system: string): string {
+  const kept: string[] = [];
+  let skipping = false;
+  for (const line of system.split("\n")) {
+    if (line.startsWith("## ")) skipping = line === "## CONTEXT";
+    if (!skipping) kept.push(line);
+  }
+  return kept.join("\n");
+}
+
+/** The first 16 hex digits of the SHA-256 of the prompt's instructions. */
+export function promptFingerprint(system: string): string {
+  return createHash("sha256")
+    .update(instructionsOf(system), "utf8")
+    .digest("hex")
+    .slice(0, 16);
+}
+// #endregion fingerprint
+
+/**
+ * The prompt every recording below was made with: version 2 of the template,
+ * whose instructions have this fingerprint. A test rebuilds version 2 and
+ * checks that the two still agree.
+ */
+export const RECORDED_PROMPT_VERSION = 2;
+export const RECORDED_PROMPT_FINGERPRINT = "7e3ad324e2632336";
 
 /**
  * The recorded answers, one per subject.
@@ -76,7 +136,7 @@ export type Recording = {
  * split, three families per category. Read the table with the gold labels in
  * `data/facts.json` and the confusion matrix can be counted on paper.
  */
-export const RECORDINGS: Recording[] = [
+const TABLE: Omit<Recording, "promptVersion" | "promptFingerprint">[] = [
   // Three bug families. All three are answered correctly.
   {
     subject: "Edited runbook absent from search (initial report)",
@@ -222,6 +282,12 @@ export const RECORDINGS: Recording[] = [
   },
 ];
 
+export const RECORDINGS: Recording[] = TABLE.map((r) => ({
+  ...r,
+  promptVersion: RECORDED_PROMPT_VERSION,
+  promptFingerprint: RECORDED_PROMPT_FINGERPRINT,
+}));
+
 /**
  * A provider that replays the recorded answers.
  *
@@ -243,9 +309,17 @@ export class RecordedProvider implements Provider {
     return alias;
   }
 
-  /** The recorded answer for a subject, or undefined when there is none. */
-  find(subject: string): TriageAnswer | undefined {
-    return this.recordings.find((r) => r.subject === subject)?.answer;
+  /**
+   * The recorded answer for a subject and a prompt, or undefined. With no
+   * fingerprint, any prompt matches: that is only for reading the table, never
+   * for answering a request.
+   */
+  find(subject: string, fingerprint?: string): TriageAnswer | undefined {
+    return this.recordings.find(
+      (r) =>
+        r.subject === subject &&
+        (fingerprint === undefined || r.promptFingerprint === fingerprint),
+    )?.answer;
   }
 
   async *streamChat(
@@ -254,10 +328,22 @@ export class RecordedProvider implements Provider {
   ): AsyncIterable<ChatChunk> {
     this.requests.push({ messages, options });
     const subject = subjectOf(messages);
-    const answer = this.find(subject);
-    if (!answer) {
+    const fingerprint = promptFingerprint(systemOf(messages));
+    const recorded = this.recordings.filter((r) => r.subject === subject);
+    const madeWith = recorded[0];
+    if (!madeWith) {
       throw new Error(
         `no recording for the ticket ${JSON.stringify(subject)}: the recorded provider answers only the tickets it was given`,
+      );
+    }
+    const answer = this.find(subject, fingerprint);
+    if (!answer) {
+      throw new NoRecordingForPrompt(
+        `no recording for this prompt: the ticket ${JSON.stringify(subject)} was ` +
+          `recorded with prompt version ${madeWith.promptVersion} ` +
+          `(instructions ${madeWith.promptFingerprint}), and this request's ` +
+          `instructions are ${fingerprint}. A recording cannot say what a model ` +
+          `would answer to a different prompt: ${NO_RECORDING_HINT}`,
       );
     }
     const text = JSON.stringify(answer);
@@ -293,6 +379,14 @@ export class RecordedProvider implements Provider {
       throw new Error("the recorded stream ended without a done chunk");
     return { ...final, text };
   }
+}
+
+/** The system prompt inside the request, or an empty string. */
+export function systemOf(messages: readonly Message[]): string {
+  return messages
+    .filter((message) => message.role === "system")
+    .map((message) => message.content)
+    .join("\n\n");
 }
 
 /**

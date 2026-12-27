@@ -7,6 +7,7 @@
  * eval gate, a feedback loop, shadow mode and flags.
  */
 import { createHash } from "node:crypto";
+import { isLive } from "../../../shared/live/index.ts";
 import { accuracy } from "../../../shared/metrics/index.ts";
 import {
   type ChatEvent,
@@ -14,6 +15,7 @@ import {
   RequestError,
 } from "../../a-chatbot/solution/chatbot.ts";
 import {
+  liveConnections,
   PROVIDERS,
   recordedConnections,
 } from "../../a-chatbot/solution/registry.ts";
@@ -132,8 +134,16 @@ export class ProductionChatbotService {
   private isReady = true;
   private sequence = 0;
 
-  /** The tests pass connections that fail; the default replays the recordings. */
-  constructor(private readonly connections = recordedConnections()) {}
+  /**
+   * The tests pass connections that fail; the default replays the recordings. With
+   * `LIVE=1` (and outside a test run) the default is Project A's live connections
+   * instead: the Ollama entry needs no key, the hosted ones read theirs.
+   */
+  constructor(
+    private readonly connections = isLive()
+      ? liveConnections()
+      : recordedConnections(),
+  ) {}
 
   setTenantPolicy(policy: TenantPolicy): void {
     this.tenantPolicies.set(policy.tenantId, policy);
@@ -148,7 +158,11 @@ export class ProductionChatbotService {
   }
 
   getRecordedRequests() {
-    return [...this.connections.log];
+    // A live run records nothing: its requests went to the network.
+    const { log } = this.connections as Partial<
+      ReturnType<typeof recordedConnections>
+    >;
+    return log ? [...log] : [];
   }
 
   clearCache(): void {

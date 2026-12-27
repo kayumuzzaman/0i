@@ -8,6 +8,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
+from shared.live import chat_text, live_provider
+
 CHALLENGE = (
     'resource_metadata="https://lore.example/.well-known/oauth-protected-resource"'
 )
@@ -195,6 +197,17 @@ class McpAmbientGateway:
             f"Team {team_id} Ambient Digest: {len(events)} events processed, "
             f"{critical_count} critical issues noted."
         )
+        live = live_provider()
+        if live is not None:
+            # LIVE=1: a local model writes the digest (shared.live). The key,
+            # the cache and the counts above stay the lab's own.
+            listed = "\n".join(json.dumps(vars(e), default=str) for e in events)
+            summary = chat_text(
+                live,
+                listed,
+                f"Write a three-sentence digest of these incident events for team {team_id}. "
+                f"{critical_count} of them are HIGH or CRITICAL.",
+            )
 
         self._ambient_store[lookup] = {
             "digestId": digest_id,

@@ -25,6 +25,14 @@
  * security ticket a billing question and routes it to support.
  *
  * Accuracy is 14/15, the macro F1 is (1 + 1 + 1 + 6/7 + 4/5) / 5.
+ *
+ * ## The recordings were made with prompt version 2
+ *
+ * A recording answers one ticket *with one prompt*. Asking the recorded
+ * provider about prompt version 1 is refused with "no recording for this
+ * prompt", because replaying version 2's answers would make the two versions
+ * score the same and call it a measurement. The version plumbing itself is
+ * tested with a small test double that answers any prompt.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { load } from "../../../scripts/target.ts";
@@ -37,7 +45,13 @@ const providerModule = await load<typeof ProviderModule>("provider");
 const triageModule = await load<typeof TriageModule>("triage");
 
 const { heldOutSlice, loadTickets, splitTickets, ticketInput } = dataset;
-const { RecordedProvider, RECORDINGS } = providerModule;
+const {
+  RecordedProvider,
+  RECORDINGS,
+  NoRecordingForPrompt,
+  RECORDED_PROMPT_FINGERPRINT,
+  promptFingerprint,
+} = providerModule;
 const {
   CATEGORIES,
   PROMPT_ID,
@@ -73,6 +87,42 @@ function setup() {
   const provider = new RecordedProvider();
   const service = new TriageService({ provider });
   return { provider, service };
+}
+
+/**
+ * A test double: one fixed, valid answer to every request, whatever the
+ * prompt. It exists only to test that the service selects and logs prompt
+ * versions; it says nothing about how either version would score.
+ */
+class AnyPromptProvider {
+  readonly id = "any-prompt";
+  readonly supportsStructuredOutput = true;
+  readonly supportsPromptCaching = false;
+  readonly supportsTools = false;
+  readonly requests: { messages: ProviderModule.Message[] }[] = [];
+  getModelId(alias: string): string {
+    return alias;
+  }
+  async *streamChat(): AsyncIterable<never> {
+    throw new Error("not used");
+  }
+  async chat(messages: ProviderModule.Message[]) {
+    this.requests.push({ messages });
+    return {
+      text: '{"category":"bug","priority":"P2","route":"engineering","confidence":0.5}',
+      toolCalls: [],
+      stopReason: "stop" as const,
+      providerStopReason: "stop",
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      },
+      model: "any-prompt",
+      droppedSettings: [],
+    };
+  }
 }
 
 /** The ticket the recorded provider answers with a deliberate mistake. */
@@ -181,7 +231,8 @@ describe("Project B acceptance", () => {
   });
 
   it("test_prompt_versions_are_selectable: the same ticket classified with two prompt versions records both", async () => {
-    const { service } = setup();
+    const provider = new AnyPromptProvider();
+    const service = new TriageService({ provider });
     const ticket = firstTicket();
 
     const first = await service.triage(ticket, 1);
@@ -203,6 +254,57 @@ describe("Project B acceptance", () => {
     expect(service.registry.ids()).toEqual([PROMPT_ID]);
     expect(service.registry.count(PROMPT_ID)).toBe(2);
     expect(service.versions().map((v) => v.version)).toEqual([1, 2]);
+    // Each request carried its own version's prompt.
+    expect(provider.requests.map((r) => r.messages[0]?.content)).toEqual([
+      first.prompt.text,
+      second.prompt.text,
+    ]);
+  });
+
+  it("test_prompt_versions_are_selectable: the recordings answer only their own prompt", async () => {
+    const { provider, service } = setup();
+    const ticket = firstTicket();
+
+    // Version 2 is the prompt the recordings were made with.
+    expect((await service.triage(ticket, 2)).triage.category).toBe("bug");
+    // Version 1 is not: no answer is replayed, and nothing is logged.
+    await expect(service.triage(ticket, 1)).rejects.toThrow(
+      NoRecordingForPrompt,
+    );
+    await expect(service.triage(ticket, 1)).rejects.toThrow(
+      /no recording for this prompt.*LIVE=1/,
+    );
+    expect(service.log.map((entry) => entry.promptVersion)).toEqual([2]);
+    // So version 1 cannot be scored offline either.
+    await expect(service.evaluate(heldOutSlice(TICKETS), 1)).rejects.toThrow(
+      NoRecordingForPrompt,
+    );
+
+    // An edited version 2 is a different prompt too.
+    service.registry.register(PROMPT_ID, {
+      ...triageModule.v2Parts(),
+      role: "You are a careful triage assistant.",
+    });
+    await expect(service.triage(ticket)).rejects.toThrow(
+      /recorded with prompt version 2/,
+    );
+    expect(provider.requests).toHaveLength(5);
+  });
+
+  it("test_prompt_versions_are_selectable: the recordings were made with version 2", async () => {
+    const { provider, service } = setup();
+    await service.evaluate(heldOutSlice(TICKETS), 2);
+    expect(provider.requests).toHaveLength(15);
+    for (const request of provider.requests) {
+      const system = request.messages[0]?.content ?? "";
+      expect(promptFingerprint(system)).toBe(RECORDED_PROMPT_FINGERPRINT);
+    }
+    expect(new Set(RECORDINGS.map((r) => r.promptFingerprint))).toEqual(
+      new Set([RECORDED_PROMPT_FINGERPRINT]),
+    );
+    expect(new Set(RECORDINGS.map((r) => r.promptVersion))).toEqual(
+      new Set([2]),
+    );
   });
 
   it("test_prompt_versions_are_selectable: an unknown version is refused, never silently replaced", async () => {

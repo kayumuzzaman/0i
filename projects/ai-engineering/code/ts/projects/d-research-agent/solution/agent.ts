@@ -20,7 +20,7 @@ import {
 import {
   assertSafeRequestPayload,
   authoredQuotes,
-  RecordedResearchProvider,
+  researchProviderFromEnv,
 } from "./provider.ts";
 import { createResearchToolRegistry, loadFullDocuments } from "./tools.ts";
 import type {
@@ -83,7 +83,8 @@ export class DeepResearchAgent {
   private onStep?: (event: StepEvent) => void;
 
   constructor(options: DeepResearchAgentOptions) {
-    this.provider = options.provider ?? new RecordedResearchProvider();
+    // Offline: the recordings. With LIVE=1: a local model (shared/live).
+    this.provider = options.provider ?? researchProviderFromEnv();
     this.tools =
       options.toolRegistry ?? createResearchToolRegistry(options.reader);
     this.maxIterations = options.maxIterations ?? 3;

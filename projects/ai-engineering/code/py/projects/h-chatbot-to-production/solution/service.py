@@ -25,8 +25,9 @@ for _path in (str(_CODE), str(_A)):
         sys.path.insert(0, _path)
 
 from chatbot import ChatService, RequestError
-from registry import PROVIDERS, RecordedConnections
+from registry import PROVIDERS, LiveConnections, RecordedConnections
 
+from shared.live import is_live
 from shared.metrics import accuracy
 
 
@@ -129,13 +130,19 @@ _HUMAN_REQUEST = re.compile(
 
 
 class ProductionChatbotService:
-    def __init__(self, connections: RecordedConnections | None = None) -> None:
-        """The tests pass connections that fail; the default replays the recordings."""
+    def __init__(self, connections: RecordedConnections | LiveConnections | None = None) -> None:
+        """The tests pass connections that fail; the default replays the recordings.
+
+        With ``LIVE=1`` (and outside a test run) the default is Project A's live
+        connections instead: the Ollama entry needs no key, the hosted ones read theirs.
+        """
         self.tenant_policies: dict[str, TenantPolicy] = {}
         self.tenant_usage: dict[str, int] = {}
         self.response_cache: dict[str, dict[str, str]] = {}
         self.traces: list[TraceSpan] = []
-        self.connections = connections or RecordedConnections()
+        self.connections = connections or (
+            LiveConnections() if is_live() else RecordedConnections()
+        )
         # One Project A service per tenant, user and conversation. A ChatService resends
         # its whole history, so a shared one would send one tenant's messages with
         # another's. In production, keep them in a session store with an expiry.
@@ -163,7 +170,8 @@ class ProductionChatbotService:
         return list(self.traces)
 
     def get_recorded_requests(self) -> list[dict[str, Any]]:
-        return list(self.connections.log)
+        # A live run records nothing: its requests went to the network.
+        return list(getattr(self.connections, "log", []))
 
     def clear_cache(self) -> None:
         self.response_cache.clear()

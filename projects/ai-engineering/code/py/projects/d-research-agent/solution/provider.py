@@ -21,9 +21,12 @@ from contracts import (
     EvidenceItem,
     ProviderRequest,
     ReflectionResult,
+    ReportSection,
     ResearchPlan,
     ResearchReport,
 )
+
+from shared.live import LiveProvider, live_provider, parse_json_reply
 
 
 class RecordedTopic(TypedDict):
@@ -445,3 +448,162 @@ class RecordedResearchProvider:
             quote = f' — "{ref["quote"]}"' if ref.get("quote") else ""
             lines.append(f"- **[{ref['docId']}]** *{ref['title']}*{quote}")
         return {**base, "question": question, "rawMarkdown": "\n".join(lines)}
+
+
+# ---------------------------------------------------------------------------
+# Live mode (LIVE=1): a local model plans, reflects and writes the report.
+# ---------------------------------------------------------------------------
+
+_STRINGS: dict[str, Any] = {"type": "array", "items": {"type": "string"}}
+
+PLAN_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["subqueries", "strategy"],
+    "properties": {"subqueries": _STRINGS, "strategy": {"type": "string"}},
+}
+REFLECT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["isComplete", "gaps", "followUpQueries", "critique"],
+    "properties": {
+        "isComplete": {"type": "boolean"},
+        "gaps": _STRINGS,
+        "followUpQueries": _STRINGS,
+        "critique": {"type": "string"},
+    },
+}
+REPORT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["title", "summary", "sections"],
+    "properties": {
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "sections": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["title", "content", "citations"],
+                "properties": {
+                    "title": {"type": "string"},
+                    "content": {"type": "string"},
+                    "citations": _STRINGS,
+                },
+            },
+        },
+    },
+}
+
+
+def _evidence_text(evidence: list[EvidenceItem]) -> str:
+    return "\n".join(f"[{e['docId']}] {e['title']}: {e['snippet']}" for e in evidence)
+
+
+def _strings(value: Any) -> list[str]:
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
+class LiveResearchProvider:
+    """The research provider over a local model (``LIVE=1``, ``shared.live``).
+
+    Each step asks for JSON with a schema and parses it; a reply that does not
+    parse raises, naming the step. The report's references are built from the
+    evidence the agent gathered, never from the model's say-so, and carry no
+    quote, so ``verify_citations`` still catches a cited id that was never
+    gathered.
+    """
+
+    def __init__(self, live: LiveProvider) -> None:
+        self.live = live
+        self.requests: list[ProviderRequest] = []
+
+    def _ask(self, kind: Literal["plan", "reflect", "synthesize"], system: str, prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        from datetime import UTC, datetime
+
+        self.requests.append(
+            {"type": kind, "payload": {"prompt": prompt}, "timestamp": datetime.now(UTC).isoformat()}
+        )
+        result = self.live.chat(
+            [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+            {"structuredOutput": {"name": kind, "schema": schema}},
+        )
+        data = parse_json_reply(result["text"])
+        if not isinstance(data, dict):
+            raise TypeError(f"the live model's {kind} answer is not a JSON object")
+        return cast(dict[str, Any], data)
+
+    def plan(self, question: str) -> ResearchPlan:
+        data = self._ask(
+            "plan",
+            "You plan research. Split the question into two to four search queries.",
+            question,
+            PLAN_SCHEMA,
+        )
+        return {
+            "question": question,
+            "subqueries": _strings(data.get("subqueries"))[:4] or [question],
+            "strategy": str(data.get("strategy", "")),
+        }
+
+    def reflect(
+        self, question: str, plan: ResearchPlan, evidence: list[EvidenceItem]
+    ) -> ReflectionResult:
+        data = self._ask(
+            "reflect",
+            "You check research for gaps. Say whether the evidence answers the question; "
+            "if not, give up to two follow-up search queries.",
+            f"Question: {question}\n\nEvidence:\n{_evidence_text(evidence)}",
+            REFLECT_SCHEMA,
+        )
+        return {
+            "isComplete": bool(data.get("isComplete")),
+            "gaps": _strings(data.get("gaps")),
+            "followUpQueries": _strings(data.get("followUpQueries"))[:2],
+            "critique": str(data.get("critique", "")),
+        }
+
+    def synthesize(
+        self, question: str, plan: ResearchPlan, evidence: list[EvidenceItem]
+    ) -> ResearchReport:
+        data = self._ask(
+            "synthesize",
+            "You write a short research report from the evidence only. Cite evidence by "
+            "its id in square brackets, such as KES-DOC-001.",
+            f"Question: {question}\n\nEvidence:\n{_evidence_text(evidence)}",
+            REPORT_SCHEMA,
+        )
+        raw_sections = cast(list[Any], data.get("sections") or [])
+        sections: list[ReportSection] = [
+            {
+                "title": str(section.get("title", "")),
+                "content": str(section.get("content", "")),
+                "citations": _strings(section.get("citations")),
+            }
+            for section in (cast(dict[str, Any], x) for x in raw_sections if isinstance(x, dict))
+        ]
+        cited = {c for section in sections for c in section["citations"]}
+        titles = {e["docId"]: e["title"] for e in evidence}
+        references = [{"docId": d, "title": titles.get(d, "(not gathered)")} for d in sorted(cited)]
+        title = str(data.get("title", question))
+        summary = str(data.get("summary", ""))
+        lines = [f"# {title}", "", f"> **Research Question:** {question}", "", "## Executive Summary", summary, ""]
+        for section in sections:
+            lines.extend([f"## {section['title']}", section["content"], ""])
+        lines.extend(["## References", ""])
+        lines.extend(f"- **[{r['docId']}]** *{r['title']}*" for r in references)
+        return cast(
+            ResearchReport,
+            {
+                "question": question,
+                "title": title,
+                "summary": summary,
+                "sections": sections,
+                "references": references,
+                "sourcesUsed": sorted(cited & set(titles)),
+                "rawMarkdown": "\n".join(lines),
+            },
+        )
+
+
+def research_provider_from_env() -> RecordedResearchProvider | LiveResearchProvider:
+    """Offline: the recorded provider. With ``LIVE=1``: a local model (``shared.live``)."""
+    live = live_provider()
+    return RecordedResearchProvider() if live is None else LiveResearchProvider(live)
