@@ -6,6 +6,8 @@
  * `prompt.ts` and `metrics.ts`, which the starter leaves for you to fill in and
  * the solution fills in from the shared layer.
  */
+
+import { liveProvider } from "../../../shared/live/index.ts";
 import {
   accuracy,
   confusionMatrix,
@@ -15,7 +17,6 @@ import {
   recall,
 } from "./metrics.ts";
 import { buildPrompt, type PromptParts, PromptRegistry } from "./prompt.ts";
-import { liveProvider } from "../../../shared/live/index.ts";
 import {
   CLASSES,
   type Classification,

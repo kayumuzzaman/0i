@@ -103,7 +103,7 @@ class AnyPromptProvider {
   getModelId(alias: string): string {
     return alias;
   }
-  async *streamChat(): AsyncIterable<never> {
+  streamChat(): AsyncIterable<never> {
     throw new Error("not used");
   }
   async chat(messages: ProviderModule.Message[]) {
