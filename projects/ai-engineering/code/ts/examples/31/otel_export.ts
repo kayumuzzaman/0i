@@ -245,10 +245,12 @@ export function checkLine(line: string): string[] {
       problems.push(`${s.name}: parent is not in this trace`);
     if (!Number.isInteger(s.kind))
       problems.push(`${s.name}: kind is not an integer`);
-    if (!(
-      typeof s.startTimeUnixNano === "string" &&
-      /^\d+$/.test(s.startTimeUnixNano)
-    )) {
+    if (
+      !(
+        typeof s.startTimeUnixNano === "string" &&
+        /^\d+$/.test(s.startTimeUnixNano)
+      )
+    ) {
       problems.push(`${s.name}: start time is not a decimal string`);
     }
     if (BigInt(s.endTimeUnixNano) < BigInt(s.startTimeUnixNano as string))

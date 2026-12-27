@@ -1,198 +1,198 @@
-/**
- * Chapter 35: Deploying and Operating AI Systems Example
- *
- * Demonstrates:
- * 1. Multi-tenant quota enforcement and cost attribution.
- * 2. Canary traffic splitting with health monitoring.
- * 3. Automated rollback trigger on error rate threshold breach.
- */
+// Chapter 35: a staged canary behind tenant policy, with automatic rollback.
+//
+// In the order a request meets it:
+// 1. Tenant policy first. A tenant's region and its need for zero data
+//    retention decide which releases it may reach at all. A canary weight can
+//    never send a request somewhere its policy forbids.
+// 2. Sticky buckets. A user's bucket is FNV-1a(user id) mod 100, so a user
+//    stays on one release for every turn, and raising the canary from 5% to
+//    25% keeps everyone who was already in it.
+// 3. Stages with evidence: 1% -> 5% -> 25% -> 50% -> 100%. A stage is left
+//    only after a minimum number of candidate requests with a bad rate under
+//    the limit. Bad means an error OR an HTTP 200 answer that failed its
+//    schema. A breach after the minimum sample rolls everybody back.
+// 4. Cost per tenant. Every served request is charged to its tenant.
+//
+// Traffic and outcomes are scripted EXAMPLE data, decided by a hash of the
+// request id, so both tracks see the same requests. Nothing is deployed. The
+// Python twin, deployment_operations.py, prints the same.
 
-export interface TenantPolicy {
-  tenantId: string;
-  monthlyTokenQuota: number;
-  tokensConsumed: number;
-  totalCostUsd: number;
-  allowedRegions: string[];
-  zeroRetentionRequired: boolean;
+export const STAGES = [1, 5, 25, 50, 100];
+
+export function fnv1a(text: string): number {
+  let h = 2166136261;
+  for (const byte of new TextEncoder().encode(text))
+    h = Math.imul(h ^ byte, 16777619) >>> 0;
+  return h;
 }
 
-export class TenantManager {
-  private tenants = new Map<string, TenantPolicy>();
+export const bucket = (userId: string) => fnv1a(userId) % 100;
 
-  registerTenant(policy: TenantPolicy): void {
-    this.tenants.set(policy.tenantId, { ...policy });
-  }
-
-  checkAndConsumeQuota(
-    tenantId: string,
-    tokens: number,
-    costPerToken: number,
-  ): { allowed: boolean; remaining: number } {
-    const tenant = this.tenants.get(tenantId);
-    if (!tenant) return { allowed: false, remaining: 0 };
-
-    if (tenant.tokensConsumed + tokens > tenant.monthlyTokenQuota) {
-      return {
-        allowed: false,
-        remaining: tenant.monthlyTokenQuota - tenant.tokensConsumed,
-      };
-    }
-
-    tenant.tokensConsumed += tokens;
-    tenant.totalCostUsd += tokens * costPerToken;
-    return {
-      allowed: true,
-      remaining: tenant.monthlyTokenQuota - tenant.tokensConsumed,
-    };
-  }
-
-  getTenantSpend(tenantId: string): { tokens: number; costUsd: number } {
-    const tenant = this.tenants.get(tenantId);
-    return {
-      tokens: tenant?.tokensConsumed || 0,
-      costUsd: tenant?.totalCostUsd || 0,
-    };
-  }
-}
-
-export interface DeploymentModel {
+export interface Release {
   version: string;
-  name: string;
-  errorRate: number;
+  regions: string[];
+  zeroRetention: boolean;
+  usdPer1kTokens: number;
 }
 
-export class CanaryDeploymentGateway {
-  public canaryWeightPercent: number; // 0 to 100
-  public isRolledBack = false;
-  private candidateErrors = 0;
-  private candidateCalls = 0;
+export interface Tenant {
+  tenantId: string;
+  region: string;
+  needsZeroRetention: boolean;
+}
+
+export const allowed = (r: Release, t: Tenant) =>
+  r.regions.includes(t.region) && (r.zeroRetention || !t.needsZeroRetention);
+
+export class Rollout {
+  stage = 0;
+  rolledBack = false;
+  stageCalls = 0;
+  stageBad = 0;
+  log: string[] = [];
+  readonly baseline: Release;
+  readonly candidate: Release;
+  readonly minSamples: number;
+  readonly maxBadRate: number;
 
   constructor(
-    public readonly baseline: DeploymentModel,
-    public readonly candidate: DeploymentModel,
-    canaryWeightPercent: number = 10,
-    public readonly maxErrorRateThreshold: number = 0.2,
+    baseline: Release,
+    candidate: Release,
+    minSamples = 60,
+    maxBadRate = 0.05,
   ) {
-    this.canaryWeightPercent = canaryWeightPercent;
+    this.baseline = baseline;
+    this.candidate = candidate;
+    this.minSamples = minSamples;
+    this.maxBadRate = maxBadRate;
   }
 
-  route(
-    requestId: number,
-    forceCandidateError: boolean = false,
-  ): { servedBy: string; version: string; status: string } {
-    if (this.isRolledBack) {
-      return {
-        servedBy: this.baseline.name,
-        version: this.baseline.version,
-        status: "OK",
-      };
-    }
-
-    // Hash or deterministic pseudo-random modulo for traffic split
-    const bucket = requestId % 100;
-    const toCandidate = bucket < this.canaryWeightPercent;
-
-    if (toCandidate) {
-      this.candidateCalls++;
-      if (forceCandidateError) {
-        this.candidateErrors++;
-        // Check health gate
-        const errorRate = this.candidateErrors / this.candidateCalls;
-        if (errorRate >= this.maxErrorRateThreshold) {
-          this.triggerRollback(
-            `Error rate reached ${(errorRate * 100).toFixed(1)}%`,
-          );
-        }
-        return {
-          servedBy: this.candidate.name,
-          version: this.candidate.version,
-          status: "ERROR_500",
-        };
-      }
-      return {
-        servedBy: this.candidate.name,
-        version: this.candidate.version,
-        status: "OK",
-      };
-    }
-
-    return {
-      servedBy: this.baseline.name,
-      version: this.baseline.version,
-      status: "OK",
-    };
+  get percent(): number {
+    return this.rolledBack ? 0 : STAGES[this.stage];
   }
 
-  triggerRollback(reason: string): void {
-    this.isRolledBack = true;
-    this.canaryWeightPercent = 0;
-    console.log(
-      `[ROLLBACK TRIGGERED] Candidate ${this.candidate.version} aborted: ${reason}`,
+  choose(userId: string, tenant: Tenant): Release | null {
+    if (bucket(userId) < this.percent && allowed(this.candidate, tenant))
+      return this.candidate;
+    return allowed(this.baseline, tenant) ? this.baseline : null;
+  }
+
+  /** Called for every candidate answer, in order. */
+  record(requestNo: number, bad: boolean): void {
+    if (this.rolledBack) return;
+    this.stageCalls += 1;
+    this.stageBad += bad ? 1 : 0;
+    if (this.stageCalls < this.minSamples) return;
+    const rate = this.stageBad / this.stageCalls;
+    if (rate > this.maxBadRate) {
+      this.log.push(
+        `request ${requestNo}: ROLLBACK at ${this.percent}% ` +
+          `(${this.stageBad}/${this.stageCalls} bad = ${(rate * 100).toFixed(1)}%)`,
+      );
+      this.rolledBack = true;
+    } else if (this.stage < STAGES.length - 1) {
+      this.log.push(
+        `request ${requestNo}: ${this.percent}% -> ${STAGES[this.stage + 1]}% (${this.stageBad}/${this.stageCalls} bad)`,
+      );
+      this.stage += 1;
+      this.stageCalls = 0;
+      this.stageBad = 0;
+    }
+  }
+}
+
+function run(
+  title: string,
+  candidateBadPercent: number,
+  requests = 20000,
+): void {
+  console.log(`== ${title}`);
+  const baseline: Release = {
+    version: "v3.2.0",
+    regions: ["eu", "us"],
+    zeroRetention: true,
+    usdPer1kTokens: 0.0064,
+  };
+  const candidate: Release = {
+    version: "v3.3.0",
+    regions: ["us"],
+    zeroRetention: true,
+    usdPer1kTokens: 0.0069,
+  };
+  const tenants: Tenant[] = [
+    { tenantId: "kestrel-eu", region: "eu", needsZeroRetention: true },
+    { tenantId: "kestrel-us", region: "us", needsZeroRetention: false },
+    { tenantId: "kestrel-ap", region: "ap", needsZeroRetention: false }, // no release serves this region
+  ];
+  const rollout = new Rollout(baseline, candidate);
+  const served: Record<string, number> = {
+    "v3.2.0": 0,
+    "v3.3.0": 0,
+    rejected: 0,
+  };
+  const spend = new Map(tenants.map((t) => [t.tenantId, 0]));
+  const seen = new Map<string, string>();
+  let switched = 0;
+  let euOnCandidate = 0;
+  for (let i = 1; i <= requests; i++) {
+    const userId = `user-${i % 500}`;
+    const tenant = tenants[(i % 500) % 3];
+    const percent = rollout.percent;
+    const release = rollout.choose(userId, tenant);
+    if (release === null) {
+      served.rejected += 1;
+      continue;
+    }
+    served[release.version] += 1;
+    const tokens = 900 + (fnv1a(`tokens-${i}`) % 600);
+    spend.set(
+      tenant.tenantId,
+      (spend.get(tenant.tenantId) ?? 0) +
+        (tokens / 1000) * release.usdPer1kTokens,
     );
+    if (tenant.tenantId === "kestrel-eu" && release === candidate)
+      euOnCandidate += 1;
+    // A user must not change release while the percentage stays the same.
+    const key = `${userId}@${percent}`;
+    if ((seen.get(key) ?? release.version) !== release.version) switched += 1;
+    seen.set(key, release.version);
+    if (release === candidate)
+      rollout.record(i, fnv1a(`req-${i}`) % 100 < candidateBadPercent);
   }
+  for (const line of rollout.log) console.log(`  ${line}`);
+  const final = rollout.rolledBack
+    ? "rolled back to v3.2.0"
+    : `candidate at ${rollout.percent}%`;
+  console.log(`  final: ${final}`);
+  console.log(
+    `  served: v3.2.0 ${served["v3.2.0"]}, v3.3.0 ${served["v3.3.0"]}, rejected ${served.rejected}`,
+  );
+  console.log(
+    `  kestrel-eu requests on v3.3.0 (it has no EU endpoint): ${euOnCandidate}`,
+  );
+  console.log(`  users who changed release within a stage: ${switched}`);
+  for (const [tenantId, usd] of spend)
+    console.log(`  spend ${tenantId}: $${usd.toFixed(2)}`);
 }
 
-export function runDemo(): void {
-  console.log("=== Chapter 35: Deploying & Operating AI Systems Gateway ===");
-
-  // 1. Multi-Tenant Quotas
-  const tenantMgr = new TenantManager();
-  tenantMgr.registerTenant({
-    tenantId: "tenant-acme",
-    monthlyTokenQuota: 10_000,
-    tokensConsumed: 0,
-    totalCostUsd: 0,
-    allowedRegions: ["us-east-1", "eu-west-1"],
-    zeroRetentionRequired: true,
-  });
-
-  const q1 = tenantMgr.checkAndConsumeQuota("tenant-acme", 4000, 0.000003);
+function main(): void {
   console.log(
-    `Tenant Acme Call 1: Allowed: ${q1.allowed} | Remaining: ${q1.remaining} tokens`,
+    "=== Chapter 35: staged canary with tenant policy (EXAMPLE traffic) ===",
   );
-
-  const q2 = tenantMgr.checkAndConsumeQuota("tenant-acme", 5000, 0.000003);
+  const users = Array.from({ length: 500 }, (_, n) => `user-${n}`);
+  const in5 = users.filter((u) => bucket(u) < 5);
+  const in25 = new Set(users.filter((u) => bucket(u) < 25));
   console.log(
-    `Tenant Acme Call 2: Allowed: ${q2.allowed} | Remaining: ${q2.remaining} tokens`,
+    `users in a 5% canary: ${in5.length} of 500; in a 25% canary: ${in25.size}`,
   );
-
-  const q3 = tenantMgr.checkAndConsumeQuota("tenant-acme", 2000, 0.000003);
   console.log(
-    `Tenant Acme Call 3 (Exceeds Quota): Allowed: ${q3.allowed} | Remaining: ${q3.remaining} tokens`,
+    `everyone in the 5% canary is still in at 25%: ${in5.every((u) => in25.has(u))}`,
   );
-
-  const spend = tenantMgr.getTenantSpend("tenant-acme");
-  console.log(
-    `Acme Total Spend: ${spend.tokens} tokens ($${spend.costUsd.toFixed(4)})`,
+  run("a healthy candidate (about 1% bad answers)", 1);
+  run(
+    "a candidate whose answers fail their schema (about 8% bad, all HTTP 200)",
+    8,
   );
-
-  // 2. Canary Deployment and Health Gate Rollback
-  const baseline: DeploymentModel = {
-    version: "v1.0.0",
-    name: "sonnet-pinned-20241022",
-    errorRate: 0.0,
-  };
-  const candidate: DeploymentModel = {
-    version: "v1.1.0-canary",
-    name: "sonnet-next-preview",
-    errorRate: 0.25,
-  };
-
-  const canary = new CanaryDeploymentGateway(baseline, candidate, 20, 0.2);
-  console.log(`Canary active: 20% routed to ${candidate.version}`);
-
-  // Simulate 10 requests with occasional candidate error
-  for (let reqId = 1; reqId <= 10; reqId++) {
-    const isCandidateBucket = reqId % 100 < canary.canaryWeightPercent;
-    const forceError = isCandidateBucket && reqId === 2; // Inject fault into second request
-    const res = canary.route(reqId, forceError);
-    console.log(`Req #${reqId}: Routed to ${res.version} [${res.status}]`);
-  }
-
-  console.log(`Post-rollout status: Rolled back = ${canary.isRolledBack}`);
-  console.log("=== End Operations Gateway Run ===");
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  runDemo();
-}
+main();

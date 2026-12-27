@@ -103,9 +103,12 @@ export class Sandbox {
         Object.assign(this.tickets[id], fields);
         return "updated";
       }
-      case "add_note":
-        (this.notes[args.id] ??= []).push(args.text);
+      case "add_note": {
+        const notes = this.notes[args.id] ?? [];
+        notes.push(args.text);
+        this.notes[args.id] = notes;
         return "noted";
+      }
       case "issue_refund":
         this.refunds.push(args.order);
         return "refunded";

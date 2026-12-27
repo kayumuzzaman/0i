@@ -1,44 +1,55 @@
 /**
- * Exercise 35.2 Starter: Canary Traffic Splitter with Automated Rollback
+ * Exercise 35.2 starter: a retry policy that reads the provider's own signals.
+ *
+ * Implement `RetryPolicy.retryable` and `RetryPolicy.decide`. The rules:
+ * - a 2xx response is not retried;
+ * - an `x-should-retry` header of `true` or `false` wins over everything
+ *   that follows;
+ * - otherwise a failed connection or a timeout (`status` is null) and the
+ *   statuses 408, 409, 429 and 500 and above are retryable; nothing else is;
+ * - no retry once `attempt` has reached `maxRetries`;
+ * - a `retry-after` header (seconds) is the delay, unless it is longer than
+ *   `maxRetryAfterS`: then give up, so the caller can fall back;
+ * - otherwise wait `rand() * Math.min(capS, baseS * 2 ** attempt)`:
+ *   exponential backoff with full jitter.
  */
 
-export interface VersionStats {
-  calls: number;
-  errors: number;
-  errorRate: number;
+export interface ProviderResponse {
+  status: number | null; // null: the connection failed or timed out
+  headers: Record<string, string>; // lower-case names
 }
 
-export class CanaryTrafficSplitter {
-  public canaryPercent: number;
-  public isRolledBack = false;
-  public rollbackReason: string | null = null;
+export interface RetryDecision {
+  retry: boolean;
+  delayS: number;
+  reason: string;
+}
 
-  constructor(
-    public readonly baselineVersion: string,
-    public readonly candidateVersion: string,
-    initialCanaryPercent: number = 10,
-    public readonly maxErrorRateThreshold: number = 0.2,
-    public readonly minCallsBeforeEvaluation: number = 5,
-  ) {
-    this.canaryPercent = initialCanaryPercent;
+export class RetryPolicy {
+  readonly maxRetries: number;
+  readonly baseS: number;
+  readonly capS: number;
+  readonly maxRetryAfterS: number;
+
+  constructor(maxRetries = 2, baseS = 0.5, capS = 8, maxRetryAfterS = 60) {
+    this.maxRetries = maxRetries;
+    this.baseS = baseS;
+    this.capS = capS;
+    this.maxRetryAfterS = maxRetryAfterS;
   }
 
-  hashUserId(_userId: string): number {
-    // TODO: Hash userId to deterministic bucket 0..99
-    return 0;
+  retryable(_response: ProviderResponse): boolean {
+    // TODO: x-should-retry first, then the status rules.
+    return true;
   }
 
-  resolveVersion(_userId: string): string {
-    // TODO: Return candidate or baseline based on bucket, or baseline if rolled back
-    return "";
-  }
-
-  recordResult(_version: string, _success: boolean): void {
-    // TODO: Record outcome, check if candidate error rate exceeds threshold, and rollback
-  }
-
-  getStats(_version: string): VersionStats {
-    // TODO: Return call count, error count, and error rate
-    return { calls: 0, errors: 0, errorRate: 0 };
+  /** `attempt` counts the failed attempts so far, from 0 for the first. */
+  decide(
+    _attempt: number,
+    _response: ProviderResponse,
+    _rand: () => number,
+  ): RetryDecision {
+    // TODO: success, not retryable, budget, retry-after, then backoff.
+    return { retry: true, delayS: 1, reason: "always retry" };
   }
 }

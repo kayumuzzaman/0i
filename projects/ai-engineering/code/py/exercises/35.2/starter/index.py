@@ -1,46 +1,52 @@
-"""Exercise 35.2 Starter: Canary Traffic Splitter with Automated Rollback."""
+"""Exercise 35.2 starter: a retry policy that reads the provider's own signals.
+
+Implement ``RetryPolicy.retryable`` and ``RetryPolicy.decide``. The rules:
+
+- a 2xx response is not retried;
+- an ``x-should-retry`` header of ``true`` or ``false`` wins over everything
+  else that follows;
+- otherwise a failed connection or a timeout (``status`` is None) and the
+  statuses 408, 409, 429 and 500 and above are retryable; nothing else is;
+- no retry once ``attempt`` has reached ``max_retries``;
+- a ``retry-after`` header (seconds) is the delay, unless it is longer than
+  ``max_retry_after_s``: then give up, so the caller can fall back;
+- otherwise wait ``rand() * min(cap_s, base_s * 2**attempt)``: exponential
+  backoff with full jitter.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 
-@dataclass
-class VersionStats:
-    calls: int
-    errors: int
-    error_rate: float
+@dataclass(frozen=True)
+class ProviderResponse:
+    status: int | None  # None: the connection failed or timed out
+    headers: dict[str, str] = field(default_factory=dict[str, str])  # lower-case names
 
 
-class CanaryTrafficSplitter:
-    def __init__(
-        self,
-        baseline_version: str,
-        candidate_version: str,
-        initial_canary_percent: int = 10,
-        max_error_rate_threshold: float = 0.2,
-        min_calls_before_evaluation: int = 5,
-    ) -> None:
-        self.baseline_version = baseline_version
-        self.candidate_version = candidate_version
-        self.canary_percent = initial_canary_percent
-        self.max_error_rate_threshold = max_error_rate_threshold
-        self.min_calls_before_evaluation = min_calls_before_evaluation
-        self.is_rolled_back = False
-        self.rollback_reason: str | None = None
+@dataclass(frozen=True)
+class RetryDecision:
+    retry: bool
+    delay_s: float
+    reason: str
 
-    def hash_user_id(self, user_id: str) -> int:
-        # TODO: Hash user_id to deterministic bucket 0..99
-        return 0
 
-    def resolve_version(self, user_id: str) -> str:
-        # TODO: Return candidate or baseline based on bucket, or baseline if rolled back
-        return ""
+@dataclass(frozen=True)
+class RetryPolicy:
+    max_retries: int = 2
+    base_s: float = 0.5
+    cap_s: float = 8.0
+    max_retry_after_s: float = 60.0
 
-    def record_result(self, version: str, success: bool) -> None:
-        # TODO: Record outcome, check if candidate error rate exceeds threshold, and rollback
-        pass
+    def retryable(self, response: ProviderResponse) -> bool:
+        # TODO: x-should-retry first, then the status rules.
+        return True
 
-    def get_stats(self, version: str) -> VersionStats:
-        # TODO: Return call count, error count, and error rate
-        return VersionStats(calls=0, errors=0, error_rate=0.0)
+    def decide(
+        self, attempt: int, response: ProviderResponse, rand: Callable[[], float]
+    ) -> RetryDecision:
+        """``attempt`` counts the failed attempts so far, from 0 for the first."""
+        # TODO: success, not retryable, budget, retry-after, then backoff.
+        return RetryDecision(True, 1.0, "always retry")

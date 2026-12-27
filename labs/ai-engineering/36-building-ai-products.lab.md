@@ -1,6 +1,6 @@
 ---
 title: Decide whether the feature is worth shipping
-minutes: 30
+minutes: 40
 goal: Price an AI feature including the handovers, make it beat a plain baseline and hand the right turns to a person.
 ---
 A team wants a support copilot. A person takes 12 minutes per ticket at $45 an hour, and 10,000 tickets arrive each month. The demo looks great. You write the numbers.
@@ -8,7 +8,7 @@ A team wants a support copilot. A person takes 12 minutes per ticket at $45 an h
 All prices and scores here are the chapter's assumed examples.
 
 ## number | economics | What it really saves
-see: mental-model
+see: economics
 
 The model uses 1,200 input tokens and 350 output tokens per ticket, at $2.50 and $10 per million. Fixed overhead is $250 a month. The build costs $15,000.
 
@@ -22,7 +22,7 @@ hint: Monthly AI cost is tokens for 10,000 tickets, plus overhead, plus 3,000 ti
 why: Leaving out the handover overstates the saving by $27,000 a month. A cheap model does not make a cheap feature if people redo its work.
 
 ## code | ship | Beat the baseline first
-see: mental-model
+see: wrong-tool
 
 Write `review(doc)`. Return the list of problems, in any order:
 
@@ -90,7 +90,7 @@ hint: The cost of one ticket is the model call plus `handover` of a person's tim
 why: If an 84% regex exists, an 84% model adds latency and a bill and nothing else.
 
 ## code | handoff | Hand over the right turns
-see: mental-model
+see: human-review
 
 Write `handoff(turn)`. Return the reason, or `null` to answer the user directly. Check in this order:
 
@@ -151,3 +151,17 @@ function handoff(turn: Turn): string | null {
 
 hint: One regular expression with the verb phrase, then `.*`, then the noun.
 why: A phrase list misses many ways of asking, so real products add a button. Matching a lone keyword is worse, because it floods the queue.
+
+## number | abtest | Read the test, then the guardrail
+see: measuring-value
+
+Kestrel ran the copilot as a controlled test for four weeks, split by customer. Arm A worked as before; arm B had the copilot's drafts. All counts are the chapter's EXAMPLE figures.
+
+Arm A resolved 1,560 of 2,400 tickets within 24 hours, and 78 of those 1,560 were reopened within 7 days. Arm B resolved 1,680 of 2,400, and 118 of those 1,680 were reopened.
+
+field: Lift in tickets resolved within 24 hours, B minus A || 5 || 0.05 || points
+field: Reopen rate in arm B || 7.02 || 0.05 || %
+field: Tickets resolved and not reopened per 1,000 in arm A || 617.5 || 0.5
+field: The same in arm B || 650.8 || 0.5
+hint: Resolved and not reopened is resolved minus reopened, per 2,400 tickets, times 1,000.
+why: The copilot closes more tickets and more of them come back. The net is still up, by about 33 tickets per 1,000, but only the guardrail tells you that, and the reopened tickets tell you what to fix.
