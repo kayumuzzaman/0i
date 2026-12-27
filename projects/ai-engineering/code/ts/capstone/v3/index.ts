@@ -4,8 +4,8 @@
  * The MCP revision is stateless: each request carries its protocol version in
  * params._meta and in the MCP-Protocol-Version header, and the two must be equal.
  * Authorisation failures are HTTP statuses (401 invalid token, 403 insufficient scope),
- * not JSON-RPC errors. Not checked here: the Mcp-Method and Mcp-Name headers, which the
- * same revision also requires.
+ * not JSON-RPC errors. The Mcp-Method header (and Mcp-Name for tools/call) must mirror
+ * the body too, so that a proxy that routes on headers sees what the server will run.
  */
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -71,6 +71,19 @@ export interface JsonRpcResponse {
 }
 
 /** What goes back over HTTP: a refused scope has a challenge, the rest has a body. */
+/** The body fields that the transport mirrors into headers. */
+export interface McpMirroredHeaders {
+  method?: string;
+  name?: string;
+}
+
+/** A header value may be `=?base64?…?=` when the plain text is not header-safe. */
+export function decodeMcpHeader(value: string | undefined): string | undefined {
+  const sentinel = /^=\?base64\?(.*)\?=$/.exec(value ?? "");
+  if (!sentinel) return value;
+  return Buffer.from(sentinel[1] ?? "", "base64").toString("utf8");
+}
+
 export interface McpHttpResponse {
   status: 200 | 400 | 403 | 404;
   wwwAuthenticate?: string;
@@ -170,6 +183,13 @@ export class LoreMcpServer {
     request: JsonRpcRequest,
     record: McpTokenRecord,
     headerVersion?: string,
+    mirrored: McpMirroredHeaders = {
+      method: request.method,
+      name:
+        typeof request.params?.name === "string"
+          ? request.params.name
+          : undefined,
+    },
   ): McpHttpResponse {
     const ok = (result: Record<string, unknown>): McpHttpResponse => ({
       status: 200,
@@ -213,13 +233,29 @@ export class LoreMcpServer {
         `Header mismatch: MCP-Protocol-Version is '${headerVersion ?? ""}', the body says '${version}'`,
       );
     }
+    const headerMismatch = (header: string, sent: unknown, body: unknown) =>
+      fail(
+        400,
+        -32020,
+        `Header mismatch: ${header} is '${String(sent ?? "")}', the body says '${String(body)}'`,
+      );
+    if (mirrored.method !== request.method) {
+      return headerMismatch("Mcp-Method", mirrored.method, request.method);
+    }
+    const bodyName = request.params?.name;
+    if (
+      request.method === "tools/call" &&
+      decodeMcpHeader(mirrored.name) !== bodyName
+    ) {
+      return headerMismatch("Mcp-Name", mirrored.name, bodyName);
+    }
+    // Only a request that says the same thing twice is checked for its version.
     if (version !== MCP_PROTOCOL_VERSION) {
       return fail(400, -32022, "Unsupported protocol version", {
         supported: [MCP_PROTOCOL_VERSION],
         requested: version,
       });
     }
-
     if (request.method === "server/discover") {
       return ok({
         supportedVersions: [MCP_PROTOCOL_VERSION],
@@ -434,9 +470,14 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
       });
 
       app.post("/mcp", async (c) => {
+        // DNS rebinding: a web page must not reach this endpoint through the browser.
+        // A request from another origin is refused before anything else is read.
+        const origin = c.req.header("Origin");
+        if (origin !== undefined && origin !== new URL(c.req.url).origin) {
+          return c.json({ error: "origin not allowed" }, 403);
+        }
         const header = c.req.header("Authorization") ?? "";
         const bearer = header.startsWith("Bearer ") ? header.slice(7) : "";
-        const body = await c.req.json<JsonRpcRequest>();
         const record = oauthOf(svc).verifyToken(bearer);
         if (!record) {
           // RFC 9728 section 5.1: the challenge names the metadata URL.
@@ -447,10 +488,16 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
           );
           return c.json({ error: "invalid or expired token" }, 401);
         }
+        // The body is read only once the caller is known.
+        const body = await c.req.json<JsonRpcRequest>();
         const reply = mcpOf(svc).handleMessage(
           body,
           record,
           c.req.header("MCP-Protocol-Version"),
+          {
+            method: c.req.header("Mcp-Method"),
+            name: c.req.header("Mcp-Name"),
+          },
         );
         if (reply.wwwAuthenticate) {
           c.header("WWW-Authenticate", reply.wwwAuthenticate);

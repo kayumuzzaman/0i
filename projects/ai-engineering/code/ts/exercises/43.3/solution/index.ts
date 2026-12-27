@@ -17,8 +17,10 @@ export function evaluateMigration(
   const cAvg =
     candidateScores.reduce((a, b) => a + b, 0) / (candidateScores.length || 1);
   const delta = Number((cAvg - bAvg).toFixed(4));
+  // No scores on either side is no evidence: never promote on it.
+  const hasScores = baselineScores.length > 0 && candidateScores.length > 0;
   return {
-    promote: delta >= minDelta,
+    promote: hasScores && delta >= minDelta,
     delta,
   };
 }

@@ -1,298 +1,342 @@
 /**
- * Chapter 40 Example: Lore Model Context Protocol (MCP), OAuth & Ambient Services
- * Demonstrates MCP JSON-RPC protocol, OAuth scoped tokens, and ambient scheduled digests.
+ * Chapter 40 example: the checks of Lore's MCP endpoint, in the order v3 runs them, and
+ * v4's idempotent ambient digest.
  *
- * Follows MCP revision 2026-07-28 in process. Left out: server/discover (Chapter 24)
- * and the comparison of the body with the MCP headers (capstone v3).
+ * 1. Tokens: 32 random bytes handed out once; only their SHA-256 is stored.
+ * 2. One POST to /mcp: token, JSON-RPC shape, _meta, the mirrored headers, the version,
+ *    then the method; a tool's scope, an unknown tool and a failing tool.
+ * 3. A digest keyed by (tenant, groups, key): a retry returns the stored digest.
+ *
+ * No HTTP server, no SDK and no model: each request is a plain object handed to a
+ * function, so the order of the checks is visible. The capstone's v3 and v4 do the same
+ * behind Hono or FastAPI. Run: node examples/40/lore_mcp.ts
  */
 import { createHash, randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
-export const MCP_VERSION = "2026-07-28";
+export const VERSION = "2026-07-28";
 const VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
-const CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities";
+const CAPS_KEY = "io.modelcontextprotocol/clientCapabilities";
 
-export interface McpTool {
-  name: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-  requiredScope: string;
-  execute: (args: Record<string, unknown>) => string;
+// #region tokens
+interface TokenRecord {
+  client: string;
+  tenantId: string;
+  scopes: string[];
+  expiresAt: number;
 }
 
-/** What goes back over HTTP. Authorisation failures are HTTP statuses with a
- *  WWW-Authenticate challenge, not JSON-RPC errors. */
-export interface McpResponse {
-  status: 200 | 400 | 401 | 403 | 404;
-  wwwAuthenticate?: string;
-  body?: {
-    jsonrpc: "2.0";
-    id: number | string;
-    result?: unknown;
-    error?: { code: number; message: string; data?: unknown };
-  };
-}
-
-export interface AmbientDigest {
-  digestId: string;
-  summary: string;
-  status: string;
-}
-
-const sha256 = (text: string): string =>
+const sha256 = (text: string) =>
   createHash("sha256").update(text).digest("hex");
 
-const RESOURCE_METADATA =
-  "https://lore.example/.well-known/oauth-protected-resource";
+/** The store holds hashes. A copy of it gives an attacker no token that works. */
+export class TokenStore {
+  readonly byHash = new Map<string, TokenRecord>();
 
-export class LoreMcpService {
-  private tools = new Map<string, McpTool>();
-  private digests = new Map<string, AmbientDigest>();
-  /** Keyed by the SHA-256 of the token: a leaked store holds no usable token. */
-  private activeTokens = new Map<
-    string,
-    { clientId: string; scopes: string[] }
-  >();
-
-  registerTool(tool: McpTool): void {
-    this.tools.set(tool.name, tool);
-  }
-
-  issueToken(clientId: string, scopes: string[]): string {
-    // 32 random bytes: nobody can guess the token from the client id or the time.
-    const token = `mcp_tok_${randomBytes(32).toString("base64url")}`;
-    this.activeTokens.set(sha256(token), { clientId, scopes });
+  issue(record: TokenRecord): string {
+    const token = `mcp_${randomBytes(32).toString("base64url")}`;
+    this.byHash.set(sha256(token), record);
     return token;
   }
 
-  handleJsonRpc(
-    request: {
-      jsonrpc: "2.0";
-      id: number | string;
-      method: string;
-      params?: Record<string, unknown>;
-    },
-    bearerToken?: string,
-  ): McpResponse {
-    const tokenRecord = bearerToken
-      ? this.activeTokens.get(sha256(bearerToken))
-      : undefined;
-    if (!tokenRecord) {
+  verify(token: string, now: number): TokenRecord | null {
+    const record = this.byHash.get(sha256(token));
+    return record && now < record.expiresAt ? record : null;
+  }
+}
+// #endregion tokens
+
+// #region endpoint
+export interface HttpRequest {
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+}
+
+export interface HttpReply {
+  status: number;
+  wwwAuthenticate?: string;
+  body?: Record<string, unknown>;
+}
+
+interface Tool {
+  scope: string;
+  run: (args: Record<string, unknown>, who: TokenRecord) => unknown;
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** One POST to /mcp. Each check that fails ends the request with its own answer. */
+export function handle(
+  req: HttpRequest,
+  tokens: TokenStore,
+  tools: Record<string, Tool>,
+  now: number,
+): HttpReply {
+  const id = req.body.id ?? null;
+  const fail = (status: number, code: number, message: string): HttpReply => ({
+    status,
+    body: { jsonrpc: "2.0", id, error: { code, message } },
+  });
+  const ok = (result: Record<string, unknown>): HttpReply => ({
+    status: 200,
+    body: { jsonrpc: "2.0", id, result: { resultType: "complete", ...result } },
+  });
+
+  // 1. Who is asking: an HTTP answer, not a JSON-RPC one.
+  const bearer = (req.headers.Authorization ?? "").replace(/^Bearer /, "");
+  const who = tokens.verify(bearer, now);
+  if (!who) {
+    return {
+      status: 401,
+      wwwAuthenticate:
+        'Bearer resource_metadata="https://lore.example/.well-known/oauth-protected-resource/mcp", error="invalid_token"',
+    };
+  }
+  // 2. A JSON-RPC request at all.
+  const { method, params } = req.body;
+  if (req.body.jsonrpc !== "2.0" || typeof method !== "string" || id === null) {
+    return fail(400, -32600, "Invalid Request");
+  }
+  // 3. Every request says which version it speaks, in params._meta.
+  const meta = isObject(params) && isObject(params._meta) ? params._meta : {};
+  const version = meta[VERSION_KEY];
+  if (typeof version !== "string" || !isObject(meta[CAPS_KEY])) {
+    return fail(400, -32602, "Invalid params: missing required _meta fields");
+  }
+  // 4. Headers a proxy may route on must say what the body says.
+  const name = isObject(params) ? params.name : undefined;
+  if (req.headers["MCP-Protocol-Version"] !== version) {
+    return fail(400, -32020, "Header mismatch: MCP-Protocol-Version");
+  }
+  if (req.headers["Mcp-Method"] !== method) {
+    return fail(400, -32020, "Header mismatch: Mcp-Method");
+  }
+  if (method === "tools/call" && req.headers["Mcp-Name"] !== name) {
+    return fail(400, -32020, "Header mismatch: Mcp-Name");
+  }
+  // 5. A version this server speaks.
+  if (version !== VERSION) {
+    return fail(400, -32022, `Unsupported protocol version: ${version}`);
+  }
+  // 6. The method.
+  if (method === "server/discover") {
+    return ok({ supportedVersions: [VERSION] });
+  }
+  if (method === "tools/list") {
+    return ok({ tools: Object.keys(tools) });
+  }
+  if (method === "tools/call") {
+    const tool = tools[String(name)];
+    if (!tool) return fail(200, -32602, `Unknown tool: ${String(name)}`);
+    if (!who.scopes.includes(tool.scope)) {
       return {
-        status: 401,
-        wwwAuthenticate: `Bearer resource_metadata="${RESOURCE_METADATA}"`,
+        status: 403,
+        wwwAuthenticate: `Bearer error="insufficient_scope", scope="${tool.scope}"`,
       };
     }
-    const reply = (result: Record<string, unknown>): McpResponse => ({
-      status: 200,
-      body: {
-        jsonrpc: "2.0",
-        id: request.id,
-        result: { resultType: "complete", ...result },
-      },
-    });
-    const fail = (
-      status: McpResponse["status"],
-      error: { code: number; message: string; data?: unknown },
-    ): McpResponse => ({
-      status,
-      body: { jsonrpc: "2.0", id: request.id, error },
-    });
-
-    // No handshake: every request states its version and its capabilities.
-    const meta = (request.params?._meta ?? {}) as Record<string, unknown>;
-    const version = meta[VERSION_KEY];
-    if (typeof version !== "string" || !(CAPABILITIES_KEY in meta)) {
-      return fail(400, { code: -32602, message: "Missing _meta fields" });
-    }
-    if (version !== MCP_VERSION) {
-      return fail(400, {
-        code: -32022,
-        message: "Unsupported protocol version",
-        data: { supported: [MCP_VERSION], requested: version },
+    const args =
+      isObject(params) && isObject(params.arguments) ? params.arguments : {};
+    try {
+      return ok({
+        content: [{ type: "text", text: JSON.stringify(tool.run(args, who)) }],
+        isError: false,
+      });
+    } catch (error) {
+      return ok({
+        content: [{ type: "text", text: (error as Error).message }],
+        isError: true,
       });
     }
-
-    if (request.method === "tools/list") {
-      const toolList = Array.from(this.tools.values()).map((t) => ({
-        name: t.name,
-        description: t.description,
-        inputSchema: t.inputSchema,
-      }));
-      // Clients may cache the list for five minutes, but not share it between tokens.
-      return reply({ tools: toolList, ttlMs: 300_000, cacheScope: "private" });
-    }
-
-    if (request.method === "tools/call") {
-      const toolName = String(request.params?.name ?? "");
-      const tool = this.tools.get(toolName);
-      if (!tool) {
-        // MCP reports an unknown tool as invalid params.
-        return fail(200, {
-          code: -32602,
-          message: `Unknown tool: ${toolName}`,
-        });
-      }
-
-      if (!tokenRecord.scopes.includes(tool.requiredScope)) {
-        return {
-          status: 403,
-          wwwAuthenticate: `Bearer error="insufficient_scope", scope="${tool.requiredScope}"`,
-        };
-      }
-
-      const args = (request.params?.arguments ?? {}) as Record<string, unknown>;
-      try {
-        const text = tool.execute(args);
-        return reply({ content: [{ type: "text", text }], isError: false });
-      } catch (error) {
-        // The tool ran and failed: a result the model can act on, not an error.
-        const text = `Tool failed: ${(error as Error).message}`;
-        return reply({ content: [{ type: "text", text }], isError: true });
-      }
-    }
-
-    return fail(404, {
-      code: -32601,
-      message: `Method not found: ${request.method}`,
-    });
   }
+  return fail(404, -32601, `Method not found: ${method}`);
+}
+// #endregion endpoint
 
-  /** A retry of the same scheduled run repeats its key and gets the stored digest. */
-  triggerAmbientDigest(
-    teamId: string,
-    eventCount: number,
-    idempotencyKey: string,
-  ): AmbientDigest {
-    // Every team may use the same key for the same hour, so the team is part of it.
-    const lookup = JSON.stringify([teamId, idempotencyKey]);
-    const stored = this.digests.get(lookup);
-    if (stored) return stored;
+// #region digest
+interface AmbientEvent {
+  source: string;
+  summary: string;
+  group?: string;
+}
+
+/** Keyed by tenant, groups and key: two teams, or two readers, never share a digest. */
+export class DigestStore {
+  readonly stored = new Map<string, { summary: string; sources: number }>();
+  calls = 0;
+
+  run(tenantId: string, groups: string[], key: string, events: AmbientEvent[]) {
+    const lookup = JSON.stringify([tenantId, [...new Set(groups)].sort(), key]);
+    const found = this.stored.get(lookup);
+    if (found) return { ...found, replay: true };
+    const visible = events.filter((e) => !e.group || groups.includes(e.group));
+    this.calls++; // the one place a summariser model would be called
     const digest = {
-      digestId: `digest_${teamId}_${sha256(lookup).slice(0, 8)}`,
-      summary: `Weekly Digest for Team ${teamId}: Processed ${eventCount} telemetry signals. 0 critical anomalies.`,
-      status: "DRAFT_READY",
+      summary: visible.map((e) => `[${e.source}] ${e.summary}`).join("; "),
+      sources: visible.length,
     };
-    this.digests.set(lookup, digest);
-    return digest;
+    this.stored.set(lookup, digest);
+    return { ...digest, replay: false };
   }
 }
+// #endregion digest
 
-/** A request as a client sends it: the protocol fields travel in params._meta. */
-export function mcpRequest(
-  id: number,
-  method: string,
-  params: Record<string, unknown> = {},
-) {
-  const _meta = { [VERSION_KEY]: MCP_VERSION, [CAPABILITIES_KEY]: {} };
-  return { jsonrpc: "2.0" as const, id, method, params: { ...params, _meta } };
-}
-
-export function runDemo(): void {
-  const service = new LoreMcpService();
-
-  service.registerTool({
-    name: "read_runbook",
-    description: "Fetch operational runbook procedures",
-    inputSchema: {
-      type: "object",
-      properties: { service: { type: "string" } },
-      required: ["service"],
-    },
-    requiredScope: "tools:read",
-    execute: (args) =>
-      `Runbook content for '${args.service}' found: step 1, verify pods.`,
+function main(): void {
+  const NOW = 1_000_000;
+  const tokens = new TokenStore();
+  const reader = tokens.issue({
+    client: "ide",
+    tenantId: "sre",
+    scopes: ["tools:read"],
+    expiresAt: NOW + 3600,
   });
-
-  service.registerTool({
-    name: "cordon_node",
-    description: "Cordon Kubernetes worker node",
-    inputSchema: {
-      type: "object",
-      properties: { node: { type: "string" } },
-      required: ["node"],
-    },
-    requiredScope: "tools:admin",
-    execute: (args) => `Node '${args.node}' cordoned successfully.`,
+  const expired = tokens.issue({
+    client: "old",
+    tenantId: "sre",
+    scopes: ["tools:read"],
+    expiresAt: NOW - 1,
   });
-
-  console.log("=== Lore Chapter 40: MCP Server, OAuth & Ambient Jobs ===");
-
-  // Step 1: Issue token
-  const token = service.issueToken("client-cursor-ide", ["tools:read"]);
-  console.log(`[1] Issued Scoped OAuth Token for 'client-cursor-ide'`);
-  console.log(`    Token: ${token.slice(0, "mcp_tok_".length)}[random]`);
-  console.log(`    Granted Scopes: [tools:read]\n`);
-
-  // Step 2: Query tools/list
-  console.log("[2] MCP JSON-RPC 'tools/list' Request:");
-  const listRes = service.handleJsonRpc(mcpRequest(1, "tools/list"), token);
-  const list = listRes.body?.result as {
-    tools: Array<{ name: string; inputSchema: { required: string[] } }>;
-    ttlMs: number;
-    cacheScope: string;
+  const tools: Record<string, Tool> = {
+    search_docs: {
+      scope: "tools:read",
+      run: (a, who) => ({
+        tenant: who.tenantId,
+        query: a.query,
+        hits: ["sre-01"],
+      }),
+    },
+    draft_ticket: {
+      scope: "tools:execute",
+      run: () => ({ status: "paused_for_approval" }),
+    },
+    get_metrics: {
+      scope: "tools:read",
+      run: () => {
+        throw new Error("metrics backend timed out");
+      },
+    },
   };
-  for (const t of list.tools) {
+
+  console.log("1. Tokens");
+  console.log(
+    `   a token is ${reader.length} characters; the store keeps ${tokens.byHash.size} hashes of 64 hex characters`,
+  );
+  console.log(
+    `   the store holds the token itself: ${[...tokens.byHash.keys()].includes(reader)}`,
+  );
+
+  const rpc = (
+    method: string,
+    params: Record<string, unknown> = {},
+    version = VERSION,
+  ) => ({
+    jsonrpc: "2.0",
+    id: 1,
+    method,
+    params: { ...params, _meta: { [VERSION_KEY]: version, [CAPS_KEY]: {} } },
+  });
+  const headersFor = (token: string, body: ReturnType<typeof rpc>) => {
+    const h: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      "MCP-Protocol-Version": String(body.params._meta[VERSION_KEY]),
+      "Mcp-Method": body.method,
+    };
+    const params: Record<string, unknown> = body.params;
+    if (typeof params.name === "string") h["Mcp-Name"] = params.name;
+    return h;
+  };
+  const show = (label: string, req: HttpRequest) => {
+    const reply = handle(req, tokens, tools, NOW);
+    const error = reply.body?.error as { code: number } | undefined;
+    const result = reply.body?.result as Record<string, unknown> | undefined;
+    let detail: string;
+    if (reply.wwwAuthenticate)
+      detail = reply.wwwAuthenticate.split(",")[0] ?? "";
+    else if (error) detail = `error ${error.code}`;
+    else if (Array.isArray(result?.tools))
+      detail = `tools ${result.tools.join(", ")}`;
+    else if (result?.isError !== undefined)
+      detail = `isError ${String(result.isError)}`;
+    else detail = `result ${JSON.stringify(result)}`;
+    console.log(`   ${label.padEnd(38)} ${reply.status}  ${detail}`);
+  };
+
+  console.log("\n2. POST /mcp, one request per line");
+  const call = rpc("tools/call", {
+    name: "search_docs",
+    arguments: { query: "pager" },
+  });
+  show("no token", { headers: {}, body: call });
+  show("expired token", { headers: headersFor(expired, call), body: call });
+  show("not JSON-RPC", {
+    headers: headersFor(reader, call),
+    body: { method: "tools/call" },
+  });
+  const noMeta = { ...call, params: { name: "search_docs" } };
+  show("no _meta", { headers: headersFor(reader, call), body: noMeta });
+  show("Mcp-Name says draft_ticket", {
+    headers: { ...headersFor(reader, call), "Mcp-Name": "draft_ticket" },
+    body: call,
+  });
+  const old = rpc("tools/list", {}, "2025-11-25");
+  show("version 2025-11-25", { headers: headersFor(reader, old), body: old });
+  const list = rpc("tools/list");
+  show("tools/list", { headers: headersFor(reader, list), body: list });
+  show("tools/call search_docs", {
+    headers: headersFor(reader, call),
+    body: call,
+  });
+  const write = rpc("tools/call", { name: "draft_ticket", arguments: {} });
+  show("tools/call draft_ticket (read token)", {
+    headers: headersFor(reader, write),
+    body: write,
+  });
+  const unknown = rpc("tools/call", { name: "drop_tables", arguments: {} });
+  show("tools/call drop_tables", {
+    headers: headersFor(reader, unknown),
+    body: unknown,
+  });
+  const failing = rpc("tools/call", { name: "get_metrics", arguments: {} });
+  show("tools/call get_metrics (fails)", {
+    headers: headersFor(reader, failing),
+    body: failing,
+  });
+  const nope = rpc("resources/list");
+  show("resources/list", { headers: headersFor(reader, nope), body: nope });
+
+  console.log("\n3. Ambient digest");
+  const digests = new DigestStore();
+  const events: AmbientEvent[] = [
+    { source: "pager", summary: "auth-service p99 1450 ms" },
+    { source: "deploy", summary: "canary 12 promoted" },
+    {
+      source: "incident",
+      summary: "root credential rotated",
+      group: "incidents",
+    },
+  ];
+  const print = (who: string, d: ReturnType<DigestStore["run"]>) =>
     console.log(
-      `    - Tool: ${t.name} (Arguments: ${t.inputSchema.required.join(", ")})`,
+      `   ${who.padEnd(22)} sources ${d.sources}, replay ${d.replay}: ${d.summary}`,
     );
-  }
-  console.log(
-    `    Cache: ttlMs=${list.ttlMs}, cacheScope=${list.cacheScope}\n`,
+  print("sre, key mon-09", digests.run("sre", ["sre"], "mon-09", events));
+  print("sre, key mon-09 again", digests.run("sre", ["sre"], "mon-09", events));
+  print(
+    "sre+incidents, mon-09",
+    digests.run("sre", ["incidents", "sre"], "mon-09", events),
   );
-
-  // Step 3: Call authorized tool
-  console.log("[3] MCP JSON-RPC 'tools/call' for 'read_runbook' (Authorized):");
-  const callRes = service.handleJsonRpc(
-    mcpRequest(2, "tools/call", {
-      name: "read_runbook",
-      arguments: { service: "kafka" },
-    }),
-    token,
+  print(
+    "payments, mon-09",
+    digests.run("payments", ["payments"], "mon-09", events.slice(0, 1)),
   );
-  const textOutput = (
-    callRes.body?.result as { content: Array<{ text: string }> } | undefined
-  )?.content[0].text;
-  console.log(`    Result: ${textOutput}\n`);
-
-  // Step 4: Call unauthorized tool
-  console.log(
-    "[4] MCP JSON-RPC 'tools/call' for 'cordon_node' (Unauthorized):",
-  );
-  const unauthRes = service.handleJsonRpc(
-    mcpRequest(3, "tools/call", {
-      name: "cordon_node",
-      arguments: { node: "worker-04" },
-    }),
-    token,
-  );
-  console.log(
-    `    HTTP ${unauthRes.status}, WWW-Authenticate: ${unauthRes.wwwAuthenticate}\n`,
-  );
-
-  // Step 5: Call a method that the server does not have
-  console.log("[5] MCP JSON-RPC 'tools/delete' (Unknown Method):");
-  const unknownRes = service.handleJsonRpc(
-    mcpRequest(4, "tools/delete"),
-    token,
-  );
-  const unknownError = unknownRes.body?.error;
-  console.log(
-    `    HTTP ${unknownRes.status}, error ${unknownError?.code}: ${unknownError?.message}\n`,
-  );
-
-  // Step 6: Ambient Scheduled Digest
-  console.log("[6] Cloud Scheduler Ambient Digest Trigger:");
-  const run = "weekly-digest:2026-11-23T08:00Z";
-  const digest = service.triggerAmbientDigest("platform", 42, run);
-  const retry = service.triggerAmbientDigest("platform", 42, run);
-  console.log(`    Digest ID: ${digest.digestId}`);
-  console.log(`    Summary: ${digest.summary}`);
-  console.log(`    Status: ${digest.status}`);
-  console.log(`    Retry returns the same digest: ${retry === digest}\n`);
-
-  console.log("Status: Protocol roundtrip and ambient job completed.");
+  console.log(`   summariser calls: ${digests.calls} for 4 requests`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  runDemo();
+const entry = process.argv[1];
+if (
+  entry &&
+  realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url))
+) {
+  main();
 }

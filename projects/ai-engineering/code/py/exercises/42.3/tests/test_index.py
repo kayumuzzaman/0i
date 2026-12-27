@@ -31,3 +31,15 @@ def test_rejects_unverified_or_incomplete_receipts() -> None:
         targets=[t for t in VALID_RECEIPT["targets"] if t["store"] != "VECTOR_INDEX"],
     )
     assert ex.audit_tombstones(missing_vector) is False
+
+
+def test_rejects_a_duplicate_store_an_empty_tombstone_and_a_late_purge() -> None:
+    pg, vec, redis = VALID_RECEIPT["targets"]
+    duplicate = dict(VALID_RECEIPT, targets=[pg, pg, redis])
+    assert ex.audit_tombstones(duplicate) is False
+    empty_tombstone = dict(
+        VALID_RECEIPT, targets=[pg, dict(vec, tombstoneId=""), redis]
+    )
+    assert ex.audit_tombstones(empty_tombstone) is False
+    late = dict(VALID_RECEIPT, targets=[pg, vec, dict(redis, purgedAt=1716000200)])
+    assert ex.audit_tombstones(late) is False

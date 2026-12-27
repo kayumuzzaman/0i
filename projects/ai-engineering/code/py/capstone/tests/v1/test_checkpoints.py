@@ -103,3 +103,16 @@ def test_mutation_granting_the_group_changes_the_provider_request() -> None:
         "/chat", headers=auth(narrow.token), json={"prompt": "restart"}
     )
     assert denied.status_code == 502
+
+
+def test_the_best_match_comes_first_not_the_first_document_added() -> None:
+    retriever = v1.LoreKnowledgeRetriever()
+    for doc_id, content in (
+        ("doc_weak", "restart notes"),
+        ("doc_strong", "restart the pager service"),
+    ):
+        retriever.add_document(
+            v1.KnowledgeDocument(doc_id, TENANT, doc_id, content, "public")
+        )
+    found = retriever.retrieve("restart the pager", TENANT, ["sre"], 1)
+    assert [r.doc_id for r in found] == ["doc_strong"]

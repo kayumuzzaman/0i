@@ -16,4 +16,9 @@ describe("Exercise 43.3: Model Migration Evaluator", () => {
     expect(res.promote).toBe(false);
     expect(res.delta).toBeLessThan(0.05);
   });
+
+  it("does not promote on an empty list of scores", () => {
+    expect(exMod.evaluateMigration([], [0.9], 0).promote).toBe(false);
+    expect(exMod.evaluateMigration([0.8], [], -1).promote).toBe(false);
+  });
 });

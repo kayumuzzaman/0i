@@ -177,6 +177,13 @@ class McpOAuthService:
         return record
 
 
+def decode_mcp_header(value: str | None) -> str | None:
+    """A header value may be `=?base64?...?=` when the plain text is not header-safe."""
+    if value and value.startswith("=?base64?") and value.endswith("?="):
+        return base64.b64decode(value[len("=?base64?") : -2]).decode("utf-8")
+    return value
+
+
 class LoreMcpServer:
     def __init__(self, oauth: McpOAuthService) -> None:
         self.oauth = oauth
@@ -204,6 +211,7 @@ class LoreMcpServer:
         request: dict[str, Any],
         record: McpTokenRecord,
         header_version: str | None = None,
+        mirrored: dict[str, str | None] | None = None,
     ) -> McpHttpResponse:
         req_id = request.get("id")
         method = request.get("method")
@@ -244,6 +252,29 @@ class LoreMcpServer:
                 -32020,
                 f"Header mismatch: MCP-Protocol-Version is '{header_version or ''}', the body says '{version}'",
             )
+        # Mcp-Method (and Mcp-Name for tools/call) must mirror the body, so that a proxy
+        # that routes on headers sees what the server will run.
+        body_name = params.get("name")
+        if mirrored is None:
+            mirrored = {"method": method, "name": body_name}
+        if mirrored.get("method") != method:
+            sent = mirrored.get("method") or ""
+            return fail(
+                400,
+                -32020,
+                f"Header mismatch: Mcp-Method is '{sent}', the body says '{method}'",
+            )
+        if (
+            method == "tools/call"
+            and decode_mcp_header(mirrored.get("name")) != body_name
+        ):
+            sent = mirrored.get("name") or ""
+            return fail(
+                400,
+                -32020,
+                f"Header mismatch: Mcp-Name is '{sent}', the body says '{body_name}'",
+            )
+        # Only a request that says the same thing twice is checked for its version.
         if version != MCP_PROTOCOL_VERSION:
             return fail(
                 400,
@@ -480,9 +511,13 @@ def create_app(
 
         @app.post("/mcp")
         async def mcp_route(request: Request):
+            # DNS rebinding: a web page must not reach this endpoint through the browser.
+            # A request from another origin is refused before anything else is read.
+            origin = request.headers.get("Origin")
+            if origin is not None and origin != _origin(request):
+                return JSONResponse({"error": "origin not allowed"}, 403)
             header = request.headers.get("Authorization", "")
             bearer = header[7:] if header.startswith("Bearer ") else ""
-            body = await _json(request)
             record = oauth_of(svc).verify_token(bearer)
             if not record:
                 # RFC 9728 section 5.1: the challenge names the metadata URL.
@@ -498,8 +533,16 @@ def create_app(
                         )
                     },
                 )
+            # The body is read only once the caller is known.
+            body = await _json(request)
             reply = mcp_of(svc).handle_message(
-                body, record, request.headers.get("MCP-Protocol-Version")
+                body,
+                record,
+                request.headers.get("MCP-Protocol-Version"),
+                {
+                    "method": request.headers.get("Mcp-Method"),
+                    "name": request.headers.get("Mcp-Name"),
+                },
             )
             challenge = reply.www_authenticate
             return JSONResponse(

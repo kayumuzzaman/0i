@@ -1,328 +1,214 @@
 /**
- * Chapter 41 Example: Lore Continuous Evals, Tracing & Drift Detection
- * Demonstrates offline eval suites, distributed trace root-cause analysis, and metric drift alerting.
+ * Chapter 41 example: measuring Lore the way v5 does.
+ *
+ * 1. Retrieval: recall@3 and MRR from the shared metrics layer, on a held-out set.
+ * 2. The agent: pass@1 against pass^k over recorded trials, with a Wilson interval.
+ * 3. Triage of bad answers: which half failed (retrieval, the handed context, generation).
+ * 4. Drift: the mean of a recent window against a baseline, with a threshold.
+ *
+ * The rankings, the trial outcomes and the answers are EXAMPLE data written for this
+ * book; every number printed is computed from them here. No model runs.
+ * Run: node examples/41/lore_evals.ts
  */
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  meanReciprocalRank,
+  recallAtKFromLists,
+} from "../../shared/metrics/index.ts";
 
-export interface SpanRecord {
-  name: string;
-  durationMs: number;
-  attributes: Record<string, unknown>;
-}
+// #region retrieval
+/** Held-out questions: what the retriever returned, and what a person marked relevant. */
+export const HELD_OUT = [
+  {
+    q: "restart the pager",
+    ranked: ["sre-01", "sre-04", "sre-02"],
+    relevant: ["sre-01"],
+  },
+  {
+    q: "deploy freeze",
+    ranked: ["sre-04", "sre-02", "sre-01"],
+    relevant: ["sre-02"],
+  },
+  {
+    q: "who is on call",
+    ranked: ["sre-02", "sre-01", "sre-09"],
+    relevant: ["sre-04"],
+  },
+  {
+    q: "credential rotation",
+    ranked: ["sre-03", "sre-01", "sre-04"],
+    relevant: ["sre-03"],
+  },
+  {
+    q: "batch size limit",
+    ranked: ["ing-01", "ing-02", "sre-01"],
+    relevant: ["ing-02", "ing-01"],
+  },
+];
+// #endregion retrieval
 
-export interface EvalMetrics {
-  recallAtK: number;
-  faithfulnessScore: number;
-  ungroundedCount: number;
-}
+// #region reliability
+/** Four recorded runs of each agent task: did the turn end with the right action? */
+export const TRIALS: Record<string, boolean[]> = {
+  "restart auth-service": [true, true, true, true],
+  "file a follow-up ticket": [true, true, false, true],
+  "find the deploy freeze": [true, true, true, true],
+  "rotate nothing (refuse)": [true, false, true, false],
+  "summarise the incident": [true, true, true, true],
+  "check p99 before acting": [false, true, true, true],
+};
 
-export type RootCauseType =
-  | "RETRIEVAL_MISS"
-  | "CONTEXT_EXCISION"
-  | "GENERATION_HALLUCINATION"
-  | "UNKNOWN";
+/** pass@1: the share of all trials that succeeded. */
+export const passAt1 = (cases: boolean[][]) => {
+  const all = cases.flat();
+  return all.filter(Boolean).length / all.length;
+};
 
-export interface RootCauseReport {
-  incidentId: string;
-  query: string;
-  output: string;
-  rootCause: RootCauseType;
-  details: string[];
-}
+/** n choose k, exact for the small counts of recorded trials; 0 when k > n. */
+const choose = (n: number, k: number) => {
+  let result = 1;
+  for (let i = 0; i < k; i++) result = (result * (n - i)) / (i + 1);
+  return result;
+};
 
-export interface DriftAlert {
-  metric: string;
-  baselineMean: number;
-  currentMean: number;
-  delta: number;
-  driftPercentage: number;
-  severity: "SEVERITY_LOW" | "SEVERITY_MEDIUM" | "SEVERITY_HIGH";
-  message: string;
-}
-
-export class LoreEvalEngine {
-  computeRecallAtK(
-    retrieved: string[][],
-    relevant: string[][],
-    k: number,
-  ): number {
-    if (retrieved.length === 0 || retrieved.length !== relevant.length)
-      return 0;
-    let totalRecall = 0;
-    for (let i = 0; i < retrieved.length; i++) {
-      const topK = retrieved[i].slice(0, k);
-      const rel = relevant[i];
-      if (rel.length === 0) continue;
-      const matched = topK.filter((id) => rel.includes(id));
-      totalRecall += matched.length / rel.length;
-    }
-    return totalRecall / retrieved.length;
+/**
+ * pass^k as tau-bench estimates it: for a task with c successes in n trials, the
+ * chance that k trials drawn from them all succeeded, C(c, k) / C(n, k); averaged over
+ * tasks. It does not depend on the order the trials ran in.
+ */
+export const passHatK = (cases: boolean[][], k: number) => {
+  let sum = 0;
+  for (const t of cases) {
+    sum += choose(t.filter(Boolean).length, k) / choose(t.length, k);
   }
+  return sum / cases.length;
+};
 
-  evaluateFaithfulness(
-    claims: string[],
-    context: string,
-  ): { score: number; ungrounded: string[] } {
-    if (claims.length === 0) return { score: 1.0, ungrounded: [] };
-    const contextLower = context.toLowerCase();
-    const ungrounded: string[] = [];
+/** The 95% Wilson score interval for s successes in n trials. */
+export function wilson(s: number, n: number, z = 1.96): [number, number] {
+  const p = s / n;
+  const centre = p + (z * z) / (2 * n);
+  const margin = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n));
+  const denominator = 1 + (z * z) / n;
+  return [(centre - margin) / denominator, (centre + margin) / denominator];
+}
+// #endregion reliability
 
-    const numbersInContext: string[] = context.match(/\b\d+\b/g) || [];
+// #region triage
+export type Fault = "retrieval_miss" | "context_lost" | "generation" | "ok";
 
-    for (const claim of claims) {
-      const words = claim
-        .toLowerCase()
-        .replace(/[^a-z0-9 ]/g, "")
-        .split(" ")
-        .filter((w) => w.length >= 3);
+/** Which half of the pipeline to fix: read the trace from the end backwards. */
+export function triage(c: {
+  expected: string;
+  retrieved: string[];
+  relevant: string;
+  handed: string;
+  answer: string;
+}): Fault {
+  if (c.answer.includes(c.expected)) return "ok";
+  if (!c.retrieved.includes(c.relevant)) return "retrieval_miss";
+  if (!c.handed.includes(c.expected)) return "context_lost";
+  return "generation";
+}
 
-      const numbersInClaim: string[] = claim.match(/\b\d+\b/g) || [];
-      const numbersMatch = numbersInClaim.every((num) =>
-        numbersInContext.includes(num),
-      );
+export const BAD_ANSWERS = [
+  {
+    id: "INC-402",
+    expected: "200",
+    retrieved: ["ing-02"],
+    relevant: "ing-02",
+    handed: "batches are capped at 200 records",
+    answer: "The batch size is 500 records.",
+  },
+  {
+    id: "INC-417",
+    expected: "Friday noon",
+    retrieved: ["sre-04"],
+    relevant: "sre-02",
+    handed: "The pager rota lives in the on-call sheet",
+    answer: "There is no freeze.",
+  },
+  {
+    id: "INC-420",
+    expected: "1000 ms",
+    retrieved: ["sre-12"],
+    relevant: "sre-12",
+    handed: "Restart auth-service when p99",
+    answer: "Restart when it is slow.",
+  },
+  {
+    id: "INC-431",
+    expected: "on-call sheet",
+    retrieved: ["sre-04"],
+    relevant: "sre-04",
+    handed: "The pager rota lives in the on-call sheet",
+    answer: "It is in the on-call sheet.",
+  },
+];
+// #endregion triage
 
-      const matches = words.filter((w) => contextLower.includes(w));
-      const ratio = words.length > 0 ? matches.length / words.length : 1;
-      if (ratio < 0.7 || !numbersMatch) {
-        ungrounded.push(claim);
-      }
-    }
+// #region drift
+export function drift(baseline: number, recent: number[], threshold: number) {
+  const mean = recent.reduce((a, b) => a + b, 0) / recent.length;
+  const drop = (baseline - mean) / baseline; // negative when it got better
+  return { mean, drop, alert: drop >= threshold };
+}
+// #endregion drift
 
-    const score = (claims.length - ungrounded.length) / claims.length;
-    return { score, ungrounded };
-  }
+const f = (x: number, d = 3) => x.toFixed(d);
 
-  diagnoseBadAnswer(
-    incidentId: string,
-    query: string,
-    output: string,
-    claims: string[],
-    retrievedDocs: Array<{ id: string; similarity: number; text: string }>,
-    promptContext: string,
-    requiredEvidence: string[],
-  ): RootCauseReport {
-    const details: string[] = [];
-
-    const normalize = (text: string) =>
-      text.toLowerCase().replace(/\s+/g, " ").trim();
-    const evidence = requiredEvidence.map(normalize).filter(Boolean);
-    if (evidence.length === 0) {
-      throw new Error("requiredEvidence must name what the answer needs");
-    }
-    const prompt = normalize(promptContext);
-    const delivered = evidence.every((needed) => prompt.includes(needed));
-    const relevant = retrievedDocs.filter((doc) => doc.similarity >= 0.7);
-    const retrieved = evidence.every((needed) =>
-      relevant.some((doc) => normalize(doc.text).includes(needed)),
+function main(): void {
+  console.log("1. Retrieval on 5 held-out questions");
+  const ranked = HELD_OUT.map((h) => h.ranked);
+  const relevant = HELD_OUT.map((h) => h.relevant);
+  console.log(
+    `   recall@1 ${f(recallAtKFromLists(ranked, relevant, 1))}   recall@3 ${f(recallAtKFromLists(ranked, relevant, 3))}`,
+  );
+  console.log(
+    `   MRR ${f(meanReciprocalRank(HELD_OUT.map((h) => ({ ranked: h.ranked, relevant: h.relevant }))))}`,
+  );
+  for (const h of HELD_OUT) {
+    const first = h.ranked.findIndex((id) => h.relevant.includes(id));
+    console.log(
+      `   ${h.q.padEnd(22)} first relevant at ${first < 0 ? "none" : first + 1}`,
     );
-
-    if (!delivered && !retrieved) {
-      details.push(
-        "Retrieval step did not return the evidence the answer needs.",
-      );
-      return {
-        incidentId,
-        query,
-        output,
-        rootCause: "RETRIEVAL_MISS",
-        details,
-      };
-    }
-
-    const topDoc = relevant[0];
-    details.push(
-      topDoc
-        ? `Retrieval Span: Retrieved doc '${topDoc.id}' with similarity ${topDoc.similarity.toFixed(2)}.`
-        : "Retrieval Span: No retrieved document; the prompt got the evidence elsewhere.",
-    );
-
-    if (!delivered) {
-      details.push(
-        "Retrieved evidence was dropped or excised during prompt assembly.",
-      );
-      return {
-        incidentId,
-        query,
-        output,
-        rootCause: "CONTEXT_EXCISION",
-        details,
-      };
-    }
-
-    details.push(
-      `Context Span: Prompt context included the evidence '${requiredEvidence.join("', '")}'.`,
-    );
-    const { ungrounded } = this.evaluateFaithfulness(claims, promptContext);
-    if (ungrounded.length > 0) {
-      details.push(
-        "Root Cause Classification: GENERATION_HALLUCINATION (groundedness mismatch)",
-      );
-      return {
-        incidentId,
-        query,
-        output,
-        rootCause: "GENERATION_HALLUCINATION",
-        details,
-      };
-    }
-
-    details.push("Root Cause Classification: UNKNOWN");
-    return { incidentId, query, output, rootCause: "UNKNOWN", details };
   }
 
-  /**
-   * For a metric where higher is better. Only the last `windowSize` values count,
-   * or old good values would hide a new problem. The drop keeps its sign: a metric
-   * that got better has a negative drift and fires no alert.
-   */
-  checkDrift(
-    metric: string,
-    baselineMean: number,
-    values: number[],
-    thresholdPercent = 0.15,
-    windowSize = 50,
-  ): DriftAlert | null {
-    if (values.length === 0) return null;
-    const window = values.slice(-windowSize);
-    const currentMean = window.reduce((a, b) => a + b, 0) / window.length;
-    const delta = baselineMean - currentMean;
-    const driftPercentage = baselineMean > 0 ? delta / baselineMean : 0;
+  console.log("\n2. The agent over 6 tasks x 4 recorded trials");
+  const cases = Object.values(TRIALS);
+  const successes = cases.flat().filter(Boolean).length;
+  const [low, high] = wilson(successes, cases.flat().length);
+  console.log(
+    `   pass@1 ${f(passAt1(cases))} (${successes}/24), 95% Wilson [${f(low)}, ${f(high)}]`,
+  );
+  for (const k of [1, 2, 4])
+    console.log(`   pass^${k} ${f(passHatK(cases, k))}`);
+  const flaky = Object.entries(TRIALS)
+    .filter(([, t]) => !t.every(Boolean))
+    .map(([name]) => name);
+  console.log(`   flaky tasks: ${flaky.join("; ")}`);
 
-    if (driftPercentage >= thresholdPercent) {
-      const severity =
-        driftPercentage > 0.18 ? "SEVERITY_HIGH" : "SEVERITY_MEDIUM";
-      const message = `${severity} - Metric ${metric} drifted ${(driftPercentage * 100).toFixed(2)}% below baseline (threshold: ${(thresholdPercent * 100).toFixed(2)}%)`;
-      return {
-        metric,
-        baselineMean,
-        currentMean,
-        delta,
-        driftPercentage,
-        severity,
-        message,
-      };
-    }
-    return null;
+  console.log("\n3. Which half failed");
+  for (const c of BAD_ANSWERS) console.log(`   ${c.id}: ${triage(c)}`);
+
+  console.log("\n4. Drift of recall@3 (baseline 0.92, alert at a 15% drop)");
+  const windows = {
+    "last week": [0.94, 0.9, 0.92, 0.93],
+    "this week": [0.8, 0.74, 0.7, 0.72],
+  };
+  for (const [name, recent] of Object.entries(windows)) {
+    const d = drift(0.92, recent, 0.15);
+    console.log(
+      `   ${name.padEnd(10)} mean ${f(d.mean)}, drop ${f(d.drop * 100, 1)}%, alert ${d.alert}`,
+    );
   }
 }
 
-export function runDemo(): string {
-  const engine = new LoreEvalEngine();
-  const lines: string[] = [];
-  lines.push(
-    "=== Lore Chapter 41: Continuous Evals, Tracing & Drift Detection ===",
-  );
-
-  // 1. Continuous Offline Eval Suite
-  const retrievedQueries = [
-    ["doc_runbook_auth", "doc_runbook_tokens", "doc_runbook_vault"],
-  ];
-  const relevantQueries = [
-    ["doc_runbook_auth", "doc_runbook_tokens", "doc_runbook_vault"],
-  ];
-  const recall = engine.computeRecallAtK(retrievedQueries, relevantQueries, 3);
-  const faith = engine.evaluateFaithfulness(
-    ["The authentication gateway requires OAuth2 bearer tokens."],
-    "The authentication gateway requires OAuth2 bearer tokens stored in the secure vault.",
-  );
-
-  lines.push("[1] Continuous Offline Eval Suite:");
-  lines.push(
-    `    Recall@3: ${recall.toFixed(2)} (3 of 3 relevant documents retrieved)`,
-  );
-  lines.push(
-    `    Faithfulness Score: ${faith.score.toFixed(2)} (${faith.ungrounded.length} ungrounded claims detected)`,
-  );
-  lines.push("");
-
-  // 2. Distributed Trace Span Waterfall
-  const spans: SpanRecord[] = [
-    { name: "query_expansion", durationMs: 12, attributes: {} },
-    { name: "hybrid_retrieval", durationMs: 34, attributes: { docs: 3 } },
-    { name: "rerank_and_filter", durationMs: 18, attributes: { docs: 2 } },
-    {
-      name: "llm_generation",
-      durationMs: 145,
-      attributes: { prompt_tokens: 310, completion_tokens: 82 },
-    },
-  ];
-
-  lines.push("[2] Distributed Trace Span Waterfall:");
-  lines.push(
-    `    - Span: ${spans[0].name} (Duration: ${spans[0].durationMs}ms)`,
-  );
-  lines.push(
-    `    - Span: ${spans[1].name} (Duration: ${spans[1].durationMs}ms, docs: 3)`,
-  );
-  lines.push(
-    `    - Span: ${spans[2].name} (Duration: ${spans[2].durationMs}ms, docs: 2)`,
-  );
-  lines.push(
-    `    - Span: ${spans[3].name} (Duration: ${spans[3].durationMs}ms, prompt_tokens: 310, completion_tokens: 82)`,
-  );
-  lines.push("");
-
-  // 3. Root-Causing Bad Answer
-  const badQuery =
-    "What is the maximum allowed batch size for the ingestion queue?";
-  const badOutput = "The batch size is 500 records.";
-  const claims = ["The batch size is 500 records."];
-  const retrievedDocs = [
-    {
-      id: "doc_ingestion_v2",
-      similarity: 0.91,
-      text: "The ingestion queue batch size is capped at 200 records per worker thread.",
-    },
-  ];
-  const promptContext =
-    "The ingestion queue batch size is capped at 200 records per worker thread.";
-  const diagnosis = engine.diagnoseBadAnswer(
-    "INC-402",
-    badQuery,
-    badOutput,
-    claims,
-    retrievedDocs,
-    promptContext,
-    ["capped at 200 records"],
-  );
-
-  lines.push("[3] Root-Causing Bad Answer (Audit Incident INC-402):");
-  lines.push(`    Query: '${diagnosis.query}'`);
-  lines.push(
-    `    Output: '${diagnosis.output}' (WRONG - actual runbook says 200)`,
-  );
-  lines.push("    Diagnostic Analysis:");
-  lines.push(`    - ${diagnosis.details[0]}`);
-  lines.push(`    - ${diagnosis.details[1]}`);
-  lines.push(`    - ${diagnosis.details[2]}`);
-  lines.push("");
-
-  // 4. Metric Drift Detection & Alerting
-  // 200 good queries, then 50 bad ones: the mean of all 250 would hide the drop.
-  const recallScores = [...Array(200).fill(0.92), ...Array(50).fill(0.74)];
-  const alert = engine.checkDrift(
-    "retrieval_recall_at_3",
-    0.92,
-    recallScores,
-    0.15,
-  );
-
-  lines.push("[4] Metric Drift Detection & Alerting:");
-  lines.push("    Metric: retrieval_recall_at_3");
-  lines.push("    Baseline Mean: 0.92");
-  lines.push("    Current Window Mean (last 50 queries): 0.74");
-  lines.push("    Degradation Delta: 0.18 (19.57% drift)");
-  if (alert) {
-    lines.push(`    Alert Fired: ${alert.message}`);
-  }
-  lines.push("");
-  lines.push(
-    "Status: Evals, root-cause trace diagnostics, and drift alerts completed.",
-  );
-
-  return lines.join("\n");
-}
-
-if (import.meta.url.endsWith(process.argv[1] || "")) {
-  const output = runDemo();
-  console.log(output);
+const entry = process.argv[1];
+if (
+  entry &&
+  realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url))
+) {
+  main();
 }

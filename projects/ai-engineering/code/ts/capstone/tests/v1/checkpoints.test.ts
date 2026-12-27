@@ -143,4 +143,22 @@ describe("Capstone v1 = v0 + access-filtered RAG", () => {
     });
     expect(denied.status).toBe(502);
   });
+
+  it("ranks the best match first, not the first document added", () => {
+    const retriever = new v1.LoreKnowledgeRetriever();
+    const add = (id: string, content: string) =>
+      retriever.addDocument({
+        id,
+        tenantId: TENANT,
+        title: id,
+        content,
+        confidentiality: "public",
+      });
+    add("doc_weak", "restart notes");
+    add("doc_strong", "restart the pager service");
+    const ids = retriever
+      .retrieve("restart the pager", TENANT, ["sre"], 1)
+      .map((r) => r.docId);
+    expect(ids).toEqual(["doc_strong"]);
+  });
 });

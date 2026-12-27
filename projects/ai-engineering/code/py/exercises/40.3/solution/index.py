@@ -18,6 +18,7 @@ class AmbientVoiceDigestService:
         self, team_id: str, signals: list[dict[str, Any]]
     ) -> dict[str, Any]:
         alerts = [s for s in signals if s.get("isAlert")]
+        # Sorted, so the digest does not depend on the order the signals arrived in.
         subsystems = sorted({s["subsystem"] for s in signals})
 
         return {

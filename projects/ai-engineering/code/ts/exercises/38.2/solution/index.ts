@@ -1,7 +1,7 @@
 /**
  * Exercise 38.2 Solution: JWT Auth & Team Tenant Isolation Filter
  */
-import { createHmac } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 export interface UserClaims {
   userId: string;
@@ -40,8 +40,22 @@ export class JwtTenantFilter {
       .update(`${header}.${payload}`)
       .digest("base64url");
 
-    if (sig !== expectedSig) {
+    // Compare in constant time, so the time taken says nothing about the right bytes.
+    const given = Buffer.from(sig);
+    const wanted = Buffer.from(expectedSig);
+    if (given.length !== wanted.length || !timingSafeEqual(given, wanted)) {
       return { valid: false, error: "Invalid signature" };
+    }
+    // Trust only the algorithm this service signs with: never "none", never another.
+    try {
+      const head = JSON.parse(
+        Buffer.from(header, "base64url").toString("utf-8"),
+      );
+      if (head.alg !== "HS256") {
+        return { valid: false, error: "Unexpected algorithm" };
+      }
+    } catch {
+      return { valid: false, error: "Malformed JWT token" };
     }
 
     try {

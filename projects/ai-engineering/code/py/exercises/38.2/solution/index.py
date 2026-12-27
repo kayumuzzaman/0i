@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import json
 import time
-from typing import Any
+from typing import Any, cast
 
 
 class JwtTenantFilter:
@@ -54,8 +54,17 @@ class JwtTenantFilter:
                 self.secret_key, f"{header}.{payload}".encode(), hashlib.sha256
             ).digest()
         )
-        if sig != expected_sig:
+        # Compare in constant time, so the time taken says nothing about the right bytes.
+        if not hmac.compare_digest(sig, expected_sig):
             return {"valid": False, "error": "Invalid signature"}
+        # Trust only the algorithm this service signs with: never "none", never another.
+        try:
+            head = json.loads(self._b64url_decode(header).decode("utf-8"))
+        except ValueError:
+            return {"valid": False, "error": "Malformed JWT token"}
+        alg = cast(dict[str, Any], head).get("alg") if isinstance(head, dict) else None
+        if alg != "HS256":
+            return {"valid": False, "error": "Unexpected algorithm"}
 
         try:
             claims = json.loads(self._b64url_decode(payload).decode("utf-8"))

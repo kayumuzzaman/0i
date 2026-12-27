@@ -170,7 +170,7 @@ export interface ProviderRequest {
   tenantId: string;
   /** True when retrieved documents were added: such calls must never enter a gateway cache. */
   contextual?: boolean;
-  messages: Array<{ role: "system" | "user"; content: string }>;
+  messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
 }
 
 export interface ProviderResponse {

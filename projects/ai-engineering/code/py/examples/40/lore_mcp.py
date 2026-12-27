@@ -1,272 +1,282 @@
-"""Chapter 40 Example: Lore Model Context Protocol (MCP), OAuth & Ambient Services.
+"""Chapter 40 example: the checks of Lore's MCP endpoint, in the order v3 runs them, and
+v4's idempotent ambient digest.
 
-Demonstrates MCP JSON-RPC protocol, OAuth scoped tokens, and ambient scheduled digests.
+1. Tokens: 32 random bytes handed out once; only their SHA-256 is stored.
+2. One POST to /mcp: token, JSON-RPC shape, _meta, the mirrored headers, the version,
+   then the method; a tool's scope, an unknown tool and a failing tool.
+3. A digest keyed by (tenant, groups, key): a retry returns the stored digest.
 
-Follows MCP revision 2026-07-28 in process. Left out: server/discover (Chapter 24)
-and the comparison of the body with the MCP headers (capstone v3).
+No HTTP server, no SDK and no model: each request is a plain dict handed to a function,
+so the order of the checks is visible. The capstone's v3 and v4 do the same behind
+FastAPI. Run: python examples/40/lore_mcp.py
 """
 
+from __future__ import annotations
+
+import base64
 import hashlib
 import json
 import secrets
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any, cast
 
-MCP_VERSION = "2026-07-28"
+VERSION = "2026-07-28"
 VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
-CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+CAPS_KEY = "io.modelcontextprotocol/clientCapabilities"
 
 
-class McpTool:
-    def __init__(
-        self,
-        name: str,
-        description: str,
-        input_schema: dict[str, Any],
-        required_scope: str,
-        execute: Callable[[dict[str, Any]], str],
-    ) -> None:
-        self.name = name
-        self.description = description
-        self.input_schema = input_schema
-        self.required_scope = required_scope
-        self.execute = execute
+def _json(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _obj(value: Any) -> dict[str, Any]:
+    """The value if it is a JSON object, otherwise an empty one."""
+    return cast("dict[str, Any]", value) if isinstance(value, dict) else {}
+
+
+# region tokens
+@dataclass(frozen=True)
+class TokenRecord:
+    client: str
+    tenant_id: str
+    scopes: list[str]
+    expires_at: int
 
 
 def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
-RESOURCE_METADATA = "https://lore.example/.well-known/oauth-protected-resource"
+@dataclass
+class TokenStore:
+    """The store holds hashes. A copy of it gives an attacker no token that works."""
 
+    by_hash: dict[str, TokenRecord] = field(default_factory=dict[str, TokenRecord])
 
-class LoreMcpService:
-    def __init__(self) -> None:
-        self._tools: dict[str, McpTool] = {}
-        self._digests: dict[str, dict[str, Any]] = {}
-        # Keyed by the SHA-256 of the token: a leaked store holds no usable token.
-        self._active_tokens: dict[str, dict[str, Any]] = {}
-
-    def register_tool(self, tool: McpTool) -> None:
-        self._tools[tool.name] = tool
-
-    def issue_token(self, client_id: str, scopes: list[str]) -> str:
-        # 32 random bytes: nobody can guess the token from the client id or the time.
-        token = f"mcp_tok_{secrets.token_urlsafe(32)}"
-        self._active_tokens[_sha256(token)] = {"clientId": client_id, "scopes": scopes}
+    def issue(self, record: TokenRecord) -> str:
+        raw = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
+        token = f"mcp_{raw}"
+        self.by_hash[_sha256(token)] = record
         return token
 
-    def handle_json_rpc(
-        self,
-        request: dict[str, Any],
-        bearer_token: str | None = None,
-    ) -> dict[str, Any]:
-        # Authorisation failures are HTTP statuses with a WWW-Authenticate
-        # challenge, not JSON-RPC errors.
-        token_record = (
-            self._active_tokens.get(_sha256(bearer_token)) if bearer_token else None
-        )
-        if not token_record:
-            return {
-                "status": 401,
-                "wwwAuthenticate": f'Bearer resource_metadata="{RESOURCE_METADATA}"',
-            }
-        req_id = request.get("id")
-        method = request.get("method")
-        params = cast(dict[str, Any], request.get("params") or {})
-
-        def reply(**result: Any) -> dict[str, Any]:
-            body = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"resultType": "complete", **result},
-            }
-            return {"status": 200, "body": body}
-
-        def fail(status: int, **error: Any) -> dict[str, Any]:
-            return {
-                "status": status,
-                "body": {"jsonrpc": "2.0", "id": req_id, "error": error},
-            }
-
-        # No handshake: every request states its version and its capabilities.
-        meta = cast(dict[str, Any], params.get("_meta") or {})
-        version = meta.get(VERSION_KEY)
-        if not isinstance(version, str) or CAPABILITIES_KEY not in meta:
-            return fail(400, code=-32602, message="Missing _meta fields")
-        if version != MCP_VERSION:
-            return fail(
-                400,
-                code=-32022,
-                message="Unsupported protocol version",
-                data={"supported": [MCP_VERSION], "requested": version},
-            )
-
-        if method == "tools/list":
-            tool_list = [
-                {
-                    "name": t.name,
-                    "description": t.description,
-                    "inputSchema": t.input_schema,
-                }
-                for t in self._tools.values()
-            ]
-            # Clients may cache the list for five minutes, but not share it between tokens.
-            return reply(tools=tool_list, ttlMs=300_000, cacheScope="private")
-
-        if method == "tools/call":
-            tool_name = str(params.get("name") or "")
-            tool = self._tools.get(tool_name)
-            if not tool:
-                # MCP reports an unknown tool as invalid params.
-                return fail(200, code=-32602, message=f"Unknown tool: {tool_name}")
-
-            if tool.required_scope not in token_record["scopes"]:
-                return {
-                    "status": 403,
-                    "wwwAuthenticate": (
-                        f'Bearer error="insufficient_scope", scope="{tool.required_scope}"'
-                    ),
-                }
-
-            tool_args = cast(dict[str, Any], params.get("arguments") or {})
-            try:
-                text = tool.execute(tool_args)
-                return reply(content=[{"type": "text", "text": text}], isError=False)
-            except Exception as error:  # noqa: BLE001
-                # The tool ran and failed: a result the model can act on, not an error.
-                text = f"Tool failed: {error}"
-                return reply(content=[{"type": "text", "text": text}], isError=True)
-
-        return fail(404, code=-32601, message=f"Method not found: {method}")
-
-    def trigger_ambient_digest(
-        self, team_id: str, event_count: int, idempotency_key: str
-    ) -> dict[str, Any]:
-        """A retry of the same scheduled run repeats its key and gets the stored digest."""
-        # Every team may use the same key for the same hour, so the team is part of it.
-        lookup = json.dumps([team_id, idempotency_key], separators=(",", ":"))
-        if lookup in self._digests:
-            return self._digests[lookup]
-        digest = {
-            "digestId": f"digest_{team_id}_{_sha256(lookup)[:8]}",
-            "summary": f"Weekly Digest for Team {team_id}: Processed {event_count} telemetry signals. 0 critical anomalies.",
-            "status": "DRAFT_READY",
-        }
-        self._digests[lookup] = digest
-        return digest
+    def verify(self, token: str, now: int) -> TokenRecord | None:
+        record = self.by_hash.get(_sha256(token))
+        return record if record and now < record.expires_at else None
 
 
-def mcp_request(
-    req_id: int, method: str, params: dict[str, Any] | None = None
+# endregion tokens
+
+
+# region endpoint
+@dataclass
+class Tool:
+    scope: str
+    run: Callable[[dict[str, Any], TokenRecord], Any]
+
+
+def handle(
+    headers: dict[str, str],
+    body: dict[str, Any],
+    tokens: TokenStore,
+    tools: dict[str, Tool],
+    now: int,
 ) -> dict[str, Any]:
-    """A request as a client sends it: the protocol fields travel in params._meta."""
-    meta: dict[str, Any] = {VERSION_KEY: MCP_VERSION, CAPABILITIES_KEY: {}}
-    return {
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "method": method,
-        "params": {**(params or {}), "_meta": meta},
-    }
+    """One POST to /mcp. Each check that fails ends the request with its own answer."""
+    rid = body.get("id")
+
+    def fail(status: int, code: int, message: str) -> dict[str, Any]:
+        error = {"code": code, "message": message}
+        return {"status": status, "body": {"jsonrpc": "2.0", "id": rid, "error": error}}
+
+    def ok(**result: Any) -> dict[str, Any]:
+        full = {"resultType": "complete", **result}
+        return {"status": 200, "body": {"jsonrpc": "2.0", "id": rid, "result": full}}
+
+    # 1. Who is asking: an HTTP answer, not a JSON-RPC one.
+    bearer = headers.get("Authorization", "").removeprefix("Bearer ")
+    who = tokens.verify(bearer, now)
+    if who is None:
+        metadata = "https://lore.example/.well-known/oauth-protected-resource/mcp"
+        challenge = f'Bearer resource_metadata="{metadata}", error="invalid_token"'
+        return {"status": 401, "www_authenticate": challenge}
+    # 2. A JSON-RPC request at all.
+    method, params = body.get("method"), _obj(body.get("params"))
+    if body.get("jsonrpc") != "2.0" or not isinstance(method, str) or rid is None:
+        return fail(400, -32600, "Invalid Request")
+    # 3. Every request says which version it speaks, in params._meta.
+    meta = _obj(params.get("_meta"))
+    version = meta.get(VERSION_KEY)
+    if not isinstance(version, str) or not isinstance(meta.get(CAPS_KEY), dict):
+        return fail(400, -32602, "Invalid params: missing required _meta fields")
+    # 4. Headers a proxy may route on must say what the body says.
+    name = params.get("name")
+    if headers.get("MCP-Protocol-Version") != version:
+        return fail(400, -32020, "Header mismatch: MCP-Protocol-Version")
+    if headers.get("Mcp-Method") != method:
+        return fail(400, -32020, "Header mismatch: Mcp-Method")
+    if method == "tools/call" and headers.get("Mcp-Name") != name:
+        return fail(400, -32020, "Header mismatch: Mcp-Name")
+    # 5. A version this server speaks.
+    if version != VERSION:
+        return fail(400, -32022, f"Unsupported protocol version: {version}")
+    # 6. The method.
+    if method == "server/discover":
+        return ok(supportedVersions=[VERSION])
+    if method == "tools/list":
+        return ok(tools=list(tools))
+    if method == "tools/call":
+        tool = tools.get(str(name))
+        if tool is None:
+            return fail(200, -32602, f"Unknown tool: {name}")
+        if tool.scope not in who.scopes:
+            challenge = f'Bearer error="insufficient_scope", scope="{tool.scope}"'
+            return {"status": 403, "www_authenticate": challenge}
+        try:
+            text = _json(tool.run(_obj(params.get("arguments")), who))
+            return ok(content=[{"type": "text", "text": text}], isError=False)
+        except Exception as error:  # noqa: BLE001 - a failing tool is a tool result
+            return ok(content=[{"type": "text", "text": str(error)}], isError=True)
+    return fail(404, -32601, f"Method not found: {method}")
 
 
-def run_demo() -> None:
-    service = LoreMcpService()
+# endregion endpoint
 
-    service.register_tool(
-        McpTool(
-            name="read_runbook",
-            description="Fetch operational runbook procedures",
-            input_schema={
-                "type": "object",
-                "properties": {"service": {"type": "string"}},
-                "required": ["service"],
-            },
-            required_scope="tools:read",
-            execute=lambda args: f"Runbook content for '{args.get('service')}' found: step 1, verify pods.",
-        )
-    )
 
-    service.register_tool(
-        McpTool(
-            name="cordon_node",
-            description="Cordon Kubernetes worker node",
-            input_schema={
-                "type": "object",
-                "properties": {"node": {"type": "string"}},
-                "required": ["node"],
-            },
-            required_scope="tools:admin",
-            execute=lambda args: f"Node '{args.get('node')}' cordoned successfully.",
-        )
-    )
+# region digest
+@dataclass
+class DigestStore:
+    """Keyed by tenant, groups and key: two teams, or two readers, never share a digest."""
 
-    print("=== Lore Chapter 40: MCP Server, OAuth & Ambient Jobs ===")
+    stored: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
+    calls: int = 0
 
-    # Step 1: Issue token
-    token = service.issue_token("client-cursor-ide", ["tools:read"])
-    print("[1] Issued Scoped OAuth Token for 'client-cursor-ide'")
-    print(f"    Token: {token[: len('mcp_tok_')]}[random]")
-    print("    Granted Scopes: [tools:read]\n")
+    def run(
+        self, tenant_id: str, groups: list[str], key: str, events: list[dict[str, str]]
+    ) -> dict[str, Any]:
+        lookup = _json([tenant_id, sorted(set(groups)), key])
+        found = self.stored.get(lookup)
+        if found:
+            return {**found, "replay": True}
+        visible = [e for e in events if not e.get("group") or e["group"] in groups]
+        self.calls += 1  # the one place a summariser model would be called
+        digest = {
+            "summary": "; ".join(f"[{e['source']}] {e['summary']}" for e in visible),
+            "sources": len(visible),
+        }
+        self.stored[lookup] = digest
+        return {**digest, "replay": False}
 
-    # Step 2: Query tools/list
-    print("[2] MCP JSON-RPC 'tools/list' Request:")
-    list_res = service.handle_json_rpc(mcp_request(1, "tools/list"), token)
-    tool_list = list_res["body"]["result"]
-    for t in tool_list["tools"]:
-        arguments = ", ".join(t["inputSchema"]["required"])
-        print(f"    - Tool: {t['name']} (Arguments: {arguments})")
+
+# endregion digest
+
+
+def main() -> None:
+    now = 1_000_000
+    tokens = TokenStore()
+    reader = tokens.issue(TokenRecord("ide", "sre", ["tools:read"], now + 3600))
+    expired = tokens.issue(TokenRecord("old", "sre", ["tools:read"], now - 1))
+
+    def failing(_args: dict[str, Any], _who: TokenRecord) -> Any:
+        raise TimeoutError("metrics backend timed out")
+
+    tools = {
+        "search_docs": Tool("tools:read", lambda a, who: {"tenant": who.tenant_id, "query": a.get("query"), "hits": ["sre-01"]}),
+        "draft_ticket": Tool("tools:execute", lambda _a, _who: {"status": "paused_for_approval"}),
+        "get_metrics": Tool("tools:read", failing),
+    }  # fmt: skip
+
+    print("1. Tokens")
     print(
-        f"    Cache: ttlMs={tool_list['ttlMs']}, cacheScope={tool_list['cacheScope']}\n"
+        f"   a token is {len(reader)} characters; "
+        f"the store keeps {len(tokens.by_hash)} hashes of 64 hex characters"
     )
+    holds = "true" if reader in tokens.by_hash else "false"
+    print(f"   the store holds the token itself: {holds}")
 
-    # Step 3: Call authorized tool
-    print("[3] MCP JSON-RPC 'tools/call' for 'read_runbook' (Authorized):")
-    call_res = service.handle_json_rpc(
-        mcp_request(
-            2,
-            "tools/call",
-            {"name": "read_runbook", "arguments": {"service": "kafka"}},
-        ),
-        token,
+    def rpc(method: str, params: dict[str, Any] | None = None, version: str = VERSION) -> dict[str, Any]:  # fmt: skip
+        meta: dict[str, Any] = {VERSION_KEY: version, CAPS_KEY: {}}
+        return {"jsonrpc": "2.0", "id": 1, "method": method, "params": {**(params or {}), "_meta": meta}}  # fmt: skip
+
+    def headers_for(token: str, body: dict[str, Any]) -> dict[str, str]:
+        h = {
+            "Authorization": f"Bearer {token}",
+            "MCP-Protocol-Version": body["params"]["_meta"][VERSION_KEY],
+            "Mcp-Method": body["method"],
+        }
+        if isinstance(body["params"].get("name"), str):
+            h["Mcp-Name"] = body["params"]["name"]
+        return h
+
+    def show(label: str, headers: dict[str, str], body: dict[str, Any]) -> None:
+        reply = handle(headers, body, tokens, tools, now)
+        rbody = _obj(reply.get("body"))
+        error, result = rbody.get("error"), _obj(rbody.get("result"))
+        if reply.get("www_authenticate"):
+            detail = reply["www_authenticate"].split(",")[0]
+        elif error:
+            detail = f"error {error['code']}"
+        elif isinstance(result.get("tools"), list):
+            detail = "tools " + ", ".join(result["tools"])
+        elif "isError" in result:
+            detail = f"isError {'true' if result['isError'] else 'false'}"
+        else:
+            detail = f"result {_json(result)}"
+        print(f"   {label:<38} {reply['status']}  {detail}")
+
+    print("\n2. POST /mcp, one request per line")
+    call = rpc("tools/call", {"name": "search_docs", "arguments": {"query": "pager"}})
+    show("no token", {}, call)
+    show("expired token", headers_for(expired, call), call)
+    show("not JSON-RPC", headers_for(reader, call), {"method": "tools/call"})
+    show(
+        "no _meta",
+        headers_for(reader, call),
+        {**call, "params": {"name": "search_docs"}},
     )
-    text_output = call_res["body"]["result"]["content"][0]["text"]
-    print(f"    Result: {text_output}\n")
+    wrong = {**headers_for(reader, call), "Mcp-Name": "draft_ticket"}
+    show("Mcp-Name says draft_ticket", wrong, call)
+    old = rpc("tools/list", {}, "2025-11-25")
+    show("version 2025-11-25", headers_for(reader, old), old)
+    listing = rpc("tools/list")
+    show("tools/list", headers_for(reader, listing), listing)
+    show("tools/call search_docs", headers_for(reader, call), call)
+    write = rpc("tools/call", {"name": "draft_ticket", "arguments": {}})
+    show("tools/call draft_ticket (read token)", headers_for(reader, write), write)
+    unknown = rpc("tools/call", {"name": "drop_tables", "arguments": {}})
+    show("tools/call drop_tables", headers_for(reader, unknown), unknown)
+    fails = rpc("tools/call", {"name": "get_metrics", "arguments": {}})
+    show("tools/call get_metrics (fails)", headers_for(reader, fails), fails)
+    nope = rpc("resources/list")
+    show("resources/list", headers_for(reader, nope), nope)
 
-    # Step 4: Call unauthorized tool
-    print("[4] MCP JSON-RPC 'tools/call' for 'cordon_node' (Unauthorized):")
-    unauth_res = service.handle_json_rpc(
-        mcp_request(
-            3,
-            "tools/call",
-            {"name": "cordon_node", "arguments": {"node": "worker-04"}},
-        ),
-        token,
+    print("\n3. Ambient digest")
+    digests = DigestStore()
+    events = [
+        {"source": "pager", "summary": "auth-service p99 1450 ms"},
+        {"source": "deploy", "summary": "canary 12 promoted"},
+        {
+            "source": "incident",
+            "summary": "root credential rotated",
+            "group": "incidents",
+        },
+    ]
+
+    def report(who: str, d: dict[str, Any]) -> None:
+        replay = "true" if d["replay"] else "false"
+        print(f"   {who:<22} sources {d['sources']}, replay {replay}: {d['summary']}")
+
+    report("sre, key mon-09", digests.run("sre", ["sre"], "mon-09", events))
+    report("sre, key mon-09 again", digests.run("sre", ["sre"], "mon-09", events))
+    report(
+        "sre+incidents, mon-09",
+        digests.run("sre", ["incidents", "sre"], "mon-09", events),
     )
-    print(
-        f"    HTTP {unauth_res['status']}, WWW-Authenticate: {unauth_res['wwwAuthenticate']}\n"
+    report(
+        "payments, mon-09", digests.run("payments", ["payments"], "mon-09", events[:1])
     )
-
-    # Step 5: Call a method that the server does not have
-    print("[5] MCP JSON-RPC 'tools/delete' (Unknown Method):")
-    unknown_res = service.handle_json_rpc(mcp_request(4, "tools/delete"), token)
-    unknown_error = unknown_res["body"]["error"]
-    print(
-        f"    HTTP {unknown_res['status']}, error {unknown_error['code']}: {unknown_error['message']}\n"
-    )
-
-    # Step 6: Ambient Scheduled Digest
-    print("[6] Cloud Scheduler Ambient Digest Trigger:")
-    run = "weekly-digest:2026-11-23T08:00Z"
-    digest = service.trigger_ambient_digest("platform", 42, run)
-    retry = service.trigger_ambient_digest("platform", 42, run)
-    print(f"    Digest ID: {digest['digestId']}")
-    print(f"    Summary: {digest['summary']}")
-    print(f"    Status: {digest['status']}")
-    print(f"    Retry returns the same digest: {str(retry is digest).lower()}\n")
-
-    print("Status: Protocol roundtrip and ambient job completed.")
+    print(f"   summariser calls: {digests.calls} for 4 requests")
 
 
 if __name__ == "__main__":
-    run_demo()
+    main()
