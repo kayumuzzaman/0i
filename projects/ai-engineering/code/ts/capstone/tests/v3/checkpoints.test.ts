@@ -30,18 +30,32 @@ async function setup() {
     content: "runbook steps",
     confidentiality: "public",
   });
-  const issued = await prepared.app.request("/oauth/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      grantType: "client_credentials",
-      clientId: "reader",
-      clientSecret: "reader-secret",
-      scope: "tools:read",
-    }),
+  const issued = await requestToken(prepared.app, {
+    grant_type: "client_credentials",
+    client_id: "reader",
+    client_secret: "reader-secret",
+    scope: "tools:read",
   });
-  const { accessToken } = (await issued.json()) as { accessToken: string };
-  return { ...prepared, mcpToken: accessToken };
+  const { access_token } = (await issued.json()) as { access_token: string };
+  return { ...prepared, mcpToken: access_token };
+}
+
+/** RFC 6749 section 4.4.2: a form-encoded token request. */
+function requestToken(
+  app: {
+    request: (path: string, init: RequestInit) => Response | Promise<Response>;
+  },
+  fields: Record<string, string>,
+  headers: Record<string, string> = {},
+) {
+  return app.request("/oauth/token", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      ...headers,
+    },
+    body: new URLSearchParams(fields).toString(),
+  });
 }
 
 const VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
@@ -288,5 +302,105 @@ describe("Capstone v3 = v2 + MCP over Streamable HTTP", () => {
     expect(failed.status).toBe(200);
     expect(failed.result?.isError).toBe(true);
     expect(failed.result?.content?.[0]?.text).toContain("backend offline");
+  });
+  it("issues tokens the way RFC 6749 asks, and refuses the rest", async () => {
+    const prepared = await setup();
+    const ok = await requestToken(prepared.app, {
+      grant_type: "client_credentials",
+      client_id: "reader",
+      client_secret: "reader-secret",
+      scope: "tools:read",
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("Cache-Control")).toBe("no-store");
+    const body = (await ok.json()) as Record<string, unknown>;
+    expect(body.token_type).toBe("Bearer");
+    expect(body.expires_in).toBe(3600);
+    expect(body.scope).toBe("tools:read");
+    expect(String(body.access_token)).toMatch(/^mcp_/);
+
+    // The same client, authenticated with HTTP Basic instead of the body.
+    const basic = await requestToken(
+      prepared.app,
+      { grant_type: "client_credentials", scope: "tools:read" },
+      {
+        Authorization: `Basic ${Buffer.from("reader:reader-secret").toString("base64")}`,
+      },
+    );
+    expect(basic.status).toBe(200);
+
+    const error = async (res: Response) =>
+      [res.status, ((await res.json()) as { error: string }).error] as const;
+    // A JSON body is not a token request.
+    const json = await prepared.app.request("/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_type: "client_credentials" }),
+    });
+    expect(await error(json)).toEqual([400, "invalid_request"]);
+    expect(
+      await error(
+        await requestToken(prepared.app, {
+          grant_type: "password",
+          client_id: "reader",
+          client_secret: "reader-secret",
+        }),
+      ),
+    ).toEqual([400, "unsupported_grant_type"]);
+    expect(
+      await error(
+        await requestToken(prepared.app, {
+          grant_type: "client_credentials",
+          client_id: "reader",
+          client_secret: "wrong",
+          scope: "tools:read",
+        }),
+      ),
+    ).toEqual([401, "invalid_client"]);
+    expect(
+      await error(
+        await requestToken(prepared.app, {
+          grant_type: "client_credentials",
+          client_id: "reader",
+          client_secret: "reader-secret",
+          scope: "tools:execute",
+        }),
+      ),
+    ).toEqual([400, "invalid_scope"]);
+  });
+
+  it("names its protected resource metadata in the 401, as RFC 9728 asks", async () => {
+    const prepared = await setup();
+    const anonymous = await send(
+      { ...prepared, mcpToken: "bad-token" },
+      rpc("tools/list"),
+    );
+    expect(anonymous.status).toBe(401);
+    const match = /resource_metadata="([^"]+)"/.exec(anonymous.challenge ?? "");
+    expect(match, "the 401 names no resource_metadata").not.toBeNull();
+    const url = new URL(match?.[1] ?? "");
+    expect(url.pathname).toBe("/.well-known/oauth-protected-resource/mcp");
+
+    const metadata = (await (
+      await prepared.app.request(url.pathname)
+    ).json()) as {
+      resource: string;
+      authorization_servers: string[];
+      scopes_supported: string[];
+    };
+    expect(new URL(metadata.resource).pathname).toBe("/mcp");
+    expect(metadata.scopes_supported).toContain("tools:read");
+    const root = await prepared.app.request(
+      "/.well-known/oauth-protected-resource",
+    );
+    expect(await root.json()).toEqual(metadata);
+
+    // The authorization server it names says where its token endpoint is.
+    const issuer = new URL(metadata.authorization_servers[0] ?? "");
+    const server = (await (
+      await prepared.app.request("/.well-known/oauth-authorization-server")
+    ).json()) as { issuer: string; token_endpoint: string };
+    expect(server.issuer).toBe(issuer.origin);
+    expect(new URL(server.token_endpoint).pathname).toBe("/oauth/token");
   });
 });

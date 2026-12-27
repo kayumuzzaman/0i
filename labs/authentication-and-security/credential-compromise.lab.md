@@ -31,10 +31,10 @@ function liveTokens(log: string[], idp: Idp): string[] {
 ```
 
 ```ts tests
-const line = (t: string) => `grant_type=refresh_token&client_id=ws-mobile&refresh_token=${t}`;
+const line = (t: string) => `grant_type=refresh_token&client_id=ws-mobile-legacy&refresh_token=${t}`;
 function world() {
   const log = ['POST https://id.worksphere.example/token', line('EXAMPLE-rt-1'), line('EXAMPLE-rt-2'),
-    'net.error #4471 timeout', `refresh_token=EXAMPLE-rt-3&client_id=ws-mobile`, line('EXAMPLE-rt-4') + ' (retry)'];
+    'net.error #4471 timeout', `refresh_token=EXAMPLE-rt-3&client_id=ws-mobile-legacy`, line('EXAMPLE-rt-4') + ' (retry)'];
   const idp = new Idp(new Map<string, Status>([[hash('EXAMPLE-rt-1'), 'rotated'], [hash('EXAMPLE-rt-2'), 'rotated'],
     [hash('EXAMPLE-rt-3'), 'revoked'], [hash('EXAMPLE-rt-4'), 'live']]));
   return { log, idp };

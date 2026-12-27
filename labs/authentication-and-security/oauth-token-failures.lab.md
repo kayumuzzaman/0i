@@ -233,7 +233,7 @@ const SECRET_NAMES = ['authorization', 'cookie', 'set-cookie', 'code', 'refresh_
 
 ```ts starter
 function redact(value: unknown): unknown {
-  // Stage 11: the debug build logged exactly what it was given.
+  // Stage 11: the diagnostics mode logged exactly what it was given.
   return value;
 }
 ```

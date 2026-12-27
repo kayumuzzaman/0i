@@ -1,17 +1,22 @@
+// The finished query holds no object that could still be changed. Object.freeze is shallow, and a Date
+// inside a frozen object can still be moved with setTime, so each date is kept as milliseconds since 1970.
 export type PhotoQuery = Readonly<{
   owner: string;
-  from: Date | null;
-  to: Date | null;
+  from: number | null;
+  to: number | null;
   tags: readonly string[];
   newestFirst: boolean;
   limit: number;
 }>;
 
-function checked(query: PhotoQuery): PhotoQuery {
-  if (query.from && query.to && query.from > query.to) throw new Error("the start date is after the end date");
-  if (query.limit < 1 || query.limit > 200) throw new Error("the limit must be between 1 and 200");
-  const copy = (date: Date | null) => (date ? new Date(date) : null); // a Date cannot be frozen, so do not share it
-  return Object.freeze({ ...query, from: copy(query.from), to: copy(query.to), tags: Object.freeze([...query.tags]) });
+type Choices = { owner: string; from: Date | null; to: Date | null; tags: readonly string[]; newestFirst: boolean; limit: number };
+
+function checked(choices: Choices): PhotoQuery {
+  const from = choices.from ? choices.from.getTime() : null;
+  const to = choices.to ? choices.to.getTime() : null;
+  if (from !== null && to !== null && from > to) throw new Error("the start date is after the end date");
+  if (choices.limit < 1 || choices.limit > 200) throw new Error("the limit must be between 1 and 200");
+  return Object.freeze({ ...choices, from, to, tags: Object.freeze([...choices.tags]) });
 }
 
 // The builder: collects choices one call at a time, and checks them together at the end.

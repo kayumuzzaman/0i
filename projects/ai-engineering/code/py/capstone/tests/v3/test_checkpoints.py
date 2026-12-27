@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import re
 from typing import Any
+from urllib.parse import urlencode, urlparse
 
 from bookrun.target import load
 from capstone.tests._harness import (
@@ -26,16 +29,30 @@ def setup():
     prepared.service.state["retriever"].add_document(
         v3.KnowledgeDocument("doc_1", TENANT, "Runbook", "runbook steps", "public")
     )
-    issued = prepared.client.post(
-        "/oauth/token",
-        json={
-            "grantType": "client_credentials",
-            "clientId": "reader",
-            "clientSecret": "reader-secret",
+    issued = request_token(
+        prepared.client,
+        {
+            "grant_type": "client_credentials",
+            "client_id": "reader",
+            "client_secret": "reader-secret",
             "scope": "tools:read",
         },
     )
-    return prepared, issued.json()["accessToken"]
+    return prepared, issued.json()["access_token"]
+
+
+def request_token(
+    client: Any, fields: dict[str, str], headers: dict[str, str] | None = None
+) -> Any:
+    """RFC 6749 section 4.4.2: a form-encoded token request."""
+    return client.post(
+        "/oauth/token",
+        content=urlencode(fields),
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            **(headers or {}),
+        },
+    )
 
 
 VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
@@ -229,3 +246,71 @@ def test_tool_failures_are_iserror_results() -> None:
     body = failed.json()
     assert body["result"]["isError"] is True
     assert "backend offline" in body["result"]["content"][0]["text"]
+
+
+def test_issues_tokens_the_way_rfc_6749_asks_and_refuses_the_rest() -> None:
+    prepared, _token = setup()
+    reader = {
+        "grant_type": "client_credentials",
+        "client_id": "reader",
+        "client_secret": "reader-secret",
+        "scope": "tools:read",
+    }
+    ok = request_token(prepared.client, reader)
+    assert ok.status_code == 200
+    assert ok.headers["Cache-Control"] == "no-store"
+    body = ok.json()
+    assert body["token_type"] == "Bearer"
+    assert body["expires_in"] == 3600
+    assert body["scope"] == "tools:read"
+    assert body["access_token"].startswith("mcp_")
+
+    # The same client, authenticated with HTTP Basic instead of the body.
+    basic = base64.b64encode(b"reader:reader-secret").decode()
+    via_basic = request_token(
+        prepared.client,
+        {"grant_type": "client_credentials", "scope": "tools:read"},
+        {"Authorization": f"Basic {basic}"},
+    )
+    assert via_basic.status_code == 200
+
+    def error(res: Any) -> tuple[int, str]:
+        return res.status_code, res.json()["error"]
+
+    # A JSON body is not a token request.
+    as_json = prepared.client.post(
+        "/oauth/token", json={"grant_type": "client_credentials"}
+    )
+    assert error(as_json) == (400, "invalid_request")
+    password = {**reader, "grant_type": "password"}
+    assert error(request_token(prepared.client, password)) == (
+        400,
+        "unsupported_grant_type",
+    )
+    wrong = {**reader, "client_secret": "wrong"}
+    assert error(request_token(prepared.client, wrong)) == (401, "invalid_client")
+    too_much = {**reader, "scope": "tools:execute"}
+    assert error(request_token(prepared.client, too_much)) == (400, "invalid_scope")
+
+
+def test_names_its_protected_resource_metadata_in_the_401() -> None:
+    prepared, _token = setup()
+    anonymous = post(prepared.client, "bad-token", rpc("tools/list"))
+    assert anonymous.status_code == 401
+    match = re.search(
+        r'resource_metadata="([^"]+)"', anonymous.headers["WWW-Authenticate"]
+    )
+    assert match, "the 401 names no resource_metadata"
+    path = urlparse(match.group(1)).path
+    assert path == "/.well-known/oauth-protected-resource/mcp"
+
+    metadata = prepared.client.get(path).json()
+    assert urlparse(metadata["resource"]).path == "/mcp"
+    assert "tools:read" in metadata["scopes_supported"]
+    root = prepared.client.get("/.well-known/oauth-protected-resource").json()
+    assert root == metadata
+
+    # The authorization server it names says where its token endpoint is.
+    server = prepared.client.get("/.well-known/oauth-authorization-server").json()
+    assert server["issuer"] == metadata["authorization_servers"][0]
+    assert urlparse(server["token_endpoint"]).path == "/oauth/token"

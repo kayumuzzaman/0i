@@ -46,7 +46,7 @@ def evaluate_pairwise(
 def compute_win_rate_ci(
     wins_a: int, total_trials: int, z: float = 1.96
 ) -> ConfidenceInterval:
-    # TODO: Compute win rate and confidence interval
+    # TODO: Compute the win rate and its 95% Wilson score interval, to 4 places
     return ConfidenceInterval(
         win_rate=0.0,
         ci_lower=0.0,

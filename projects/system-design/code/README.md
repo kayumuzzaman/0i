@@ -1,12 +1,21 @@
-# Code for Parts IX to XIII
+# Code for the book
 
 Every TypeScript listing in the low-level design chapters (Parts IX and X) is an excerpt of a file in
 this folder. In the high-level case studies (Part XI) and the chapters on AI systems (Part XII) the code
 is small, seeded simulations and models that make each chapter's numbers checkable. The course track
 (Part XIII, chapters 103 to 108) follows one shoe shop through the patterns of a video course, with
-the same kind of seeded simulation. Every result a
-chapter quotes ("in a test, …", "in the simulation, …") is the output of the `test*.ts` file beside it,
-or of the `figures.ts` file that prints the data its figures are drawn from.
+the same kind of seeded simulation. Every result those chapters quote ("in a test, …", "in the simulation, …")
+is the output of the `test*.ts` file beside it, or of the `figures.ts` file that prints the data its
+figures are drawn from.
+
+Parts I to VIII have code here for four chapters so far, where a chapter reports what its own listing did
+in a test: `32-probabilistic-structures` (the Bloom filter's false positives, the missing mixing step and
+the count-min sketch), `42-resilience-patterns` (the circuit breaker, the token bucket and the boundary
+burst), `48-observability` (merged histograms and head sampling) and `54-cryptography-in-practice` (the
+signed request). Their listings in the chapters are these files. Other results in those parts are not
+here yet, and some cannot be: the load test of chapter 49 and the point-in-time restore of chapter 50 ran
+on a PostgreSQL 16 server, and the passkey check of chapter 51 and the markup test of chapter 55 ran in a
+browser.
 
 ```
 npm install      # typescript and @types/node, nothing else

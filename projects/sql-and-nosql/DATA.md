@@ -226,7 +226,7 @@ Dates are stored in UTC (MongoDB has no time zone type): 10:15 in Dhaka is `04:1
 |---|---|---|---|
 | `product:{id}` | string (JSON) | cached product page data, read with cache-aside | 300 s |
 | `cart:{customer_id}` | hash, field = product id, value = quantity | the shopping cart | 7 days |
-| `session:{token}` | hash (`customer_id`, `created_at`) | login session | 30 min, refreshed on use |
+| `session:{token_hash}` | hash (`customer_id`, `created_at`); the key holds the SHA-256 of the cookie token, never the token | login session | 30 min, refreshed on use; ended by the app 12 h after `created_at` |
 | `rate:{customer_id}:{yyyymmddhhmm}` | string counter | requests in the current minute (limit 60) | 60 s |
 | `bestsellers:2026-10` | sorted set, member = `product:{id}`, score = units sold | leaderboard | none |
 | `recent:{customer_id}` | list of product ids, newest first, at most 5 | recently viewed | none |

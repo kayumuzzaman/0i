@@ -337,6 +337,7 @@ export async function acs(form: { SAMLResponse: string; RelayState?: string }, t
 </pre>
 <p><b>Assumptions:</b> option and profile names follow the current <code>@node-saml/node-saml</code> documentation (checked December 2026), so check that your version has <code>rejectReplayedAssertions</code>; <code>samlStore</code> is a shared store with expiry that also implements <code>saveIfAbsentAsync</code>; <code>txn</code> is the pending login found through this browser’s transaction cookie, because the library knows only that <em>some</em> pending request was answered. Version 5.2 does not enforce <code>Recipient</code> and <code>Destination</code>: it writes a debug line, which announces a refusal for the next major version, and accepts the response. Until you run a version that refuses it, the audience check carries that load, so test a wrong <code>Recipient</code> too and check it yourself. <b>Left out:</b> metadata generation, single logout, certificate rotation automation and decryption of encrypted assertions. <b>Test</b> it with the wrapping corpus above, an assertion one second past <code>NotOnOrAfter</code> plus skew, a wrong audience, an unknown and a reused <code>InResponseTo</code>, and a reused assertion ID, and assert that each produces a refusal and a log line with the reason.</p>
 
+<div class="note production"><p><span class="label">In production: the library is part of the attack surface.</span> Handing validation to a library moves the risk; it does not remove it, and every CVE above was in a maintained one. WorkSphere’s routine for the handful of packages that decide who is signed in (the SAML library inside the broker, <code>jose</code>, the OpenID client, the WebAuthn server library): exact versions in the lockfile, and an upgrade to any of them is reviewed as a security change, with its changelog read, never merged by a bot alone. An advisory feed for exactly those packages (GitHub’s advisory database or OSV) pages the identity team, and a fix for an authentication bypass ships within 48 hours. The hostile-document corpus from the list above and the token test suites of <x-ref to="testing-and-observability"></x-ref> run on every upgrade, so a release that loosens a default fails in CI rather than in production. A software bill of materials per service answers “do we run the affected version anywhere?” in minutes. And the count is kept small on purpose: one SAML parser, one JOSE library, one place that verifies tokens per service, because every extra copy is one more advisory to track.</p></div>
 <h2 id="initiated">SP-initiated versus IdP-initiated SSO</h2>
 <p>Everything so far started at WorkSphere: the service provider sent a request, and the response answered it. SAML also allows the IdP to start: Acme’s employee portal shows a WorkSphere tile, and clicking it posts a fresh, unsolicited Response straight to the ACS. The Profiles specification allows this, and such a response must not contain <code>InResponseTo</code>. Many enterprise IT teams expect it, because portals are how their employees find applications.</p>
 <p>The four scenes compare the two flows, show what an attacker does with an ACS that accepts unsolicited responses, and show how WorkSphere supports portal tiles without accepting them.</p>
@@ -487,7 +488,7 @@ id.worksphere.example --> Browser : 302 Globex /authorize @ 302 to Globex || The
 <h2 id="authz">Federation is not authorization</h2>
 <p>When Acme’s IdP says “this is Dana”, it answers one question. It does not say what Dana may do in WorkSphere, and it says nothing at all about workspaces other than Acme’s. Three rules keep that separation intact.</p>
 <ol>
-<li><b>A connection vouches only for its own workspace.</b> The Acme connection can create or match users whose email is in Acme’s verified domains, and it can grant a membership only in <code>w_acme</code>. That limits what the connection can create, not yet what a session can open. Dana is also an admin at Studio North, so a compromised Acme IdP could sign in as Dana and reach Studio North with the same session. The blast radius is one workspace only if a session that came through Acme’s connection opens no other workspace until the user also signs in the way that workspace accepts.</li>
+<li><b>A connection vouches only for its own workspace.</b> The Acme connection can create or match users whose email is in Acme’s verified domains, and it can grant a membership only in <code>w_acme</code>. That limits what the connection can create, not yet what a session can open. Dana is also an admin at Studio North, so a compromised Acme IdP could sign in as Dana and reach Studio North with the same session. WorkSphere therefore adds the second half: <b>a session established through connection X admits only workspace X</b>. Every other workspace asks for the sign-in it accepts (a WorkSphere password or passkey, or its own connection) before it serves anything, and the check runs at access time from the connections recorded on the session, shown in <code>authz/workspace-access.ts</code> below. With both halves, a compromised Acme IdP reaches <code>w_acme</code> and nothing else.</li>
 <li><b>Signing in grants the default role, not the IdP’s opinion.</b> A first login creates a <code>member</code> of <code>w_acme</code>. Membership gives access only to what the authorization model of Part II allows: workspace-visible projects and explicit grants. Priya’s private <code>p_12</code> “Q3 roadmap” stays private to Dana even though both signed in through the same IdP.</li>
 <li><b>Attributes become roles only through explicit mapping.</b> An assertion that says <code>groups=admins</code> grants nothing unless Acme’s workspace has a mapping from that group to <code>admin</code>, configured by an Acme owner. <code>owner</code> is never granted by an IdP. <x-ref to="provisioning-and-linking"></x-ref> designs the mapping.</li>
 </ol>
@@ -508,13 +509,29 @@ export async function onFederatedLogin(conn: Connection, ext: { subject: string;
   const role = conn.groupRoleMap.resolve(ext.groups) ?? conn.defaultRole;              // ✓ explicit mapping, default 'member'
   if (role === 'owner') throw new FederationError('owner is never assigned by an IdP');
   await memberships.ensure(user.id, conn.workspaceId, role);                           // ✓ only this connection's workspace
-  return { user, amr: ext.amr, viaConnection: conn.id };                               // recorded on the session
+  return { user, amr: ext.amr, viaConnection: conn.id };                               // ✓ added to the session's via list
 }
 </pre>
 
 <h3 id="sso-required">Verified domains and the “SSO required” policy</h3>
 <p>Routing a user to the right IdP is called home realm discovery. WorkSphere routes by email domain, and only verified domains route. Acme’s owner proves control of <code>acme.example</code> by publishing a DNS TXT record (<code>_worksphere-verify.acme.example TXT "ws-verify=EXAMPLE-3f9c"</code>); the broker checks it at setup and daily after. Without that step, anyone could create a workspace, claim <code>acme.example</code>, and route Acme’s employees to an IdP of their choosing.</p>
 <p>A workspace with <b>SSO required</b> admits a session to its data only if that session was established through its connection. The check runs at access time, the same pattern as <code>requireFreshEnough</code> in <x-ref to="session-lifecycle"></x-ref>: Dana’s single WorkSphere session can be used for Studio North after a password login, and opening Acme’s workspace from it sends her through Acme’s IdP first. The policy is enforced where data is served, not only on the sign-in page, because a session can be created through any connection or with a password. How existing local accounts and the owners’ emergency access fit with this policy is designed in <x-ref to="provisioning-and-linking"></x-ref>.</p>
+<p>The same check closes the other direction from rule 1. The session keeps a <code>via</code> list: each sign-in it has completed, <code>password</code> or <code>passkey</code> for WorkSphere’s own, or the id of the connection it came through. A workspace with SSO required needs its own connection in that list. A workspace without the policy needs a WorkSphere sign-in or its own optional connection, and another customer’s connection does not count. Dana arriving through Acme’s IdP and clicking over to Studio North is sent to enter her password (and TOTP) once; the session then lists both, and both workspaces work for the rest of its life. Account settings get the same rule: a session that lists only a connection cannot add a password or passkey, change the email address or turn off MFA for a user who has other memberships, because that would turn one IdP’s word into a WorkSphere sign-in and reopen the path to Studio North.</p>
+<pre data-lang="ts" data-kind="illustrative" data-title="authz/workspace-access.ts: a connection vouches for its own workspace only">
+type Via = 'password' | 'passkey' | `conn_${string}`;                    // what this session has completed
+const LOCAL: Via[] = ['password', 'passkey'];
+
+export function requireAdmitted(s: { via: Via[] }, ws: { id: string; connectionId?: string; ssoRequired: boolean }) {
+  const ownIdp = ws.connectionId !== undefined &amp;&amp; s.via.includes(ws.connectionId as Via);
+  const local = s.via.some((v) => LOCAL.includes(v));
+  const admitted = ws.ssoRequired ? ownIdp : ownIdp || local;           // ✓ another customer's connection never counts
+  if (!admitted) throw new ReauthRequired({ workspaceId: ws.id, reason: ws.ssoRequired ? 'sso-required' : 'local-sign-in' });
+}
+// Runs next to requireFreshEnough on every route under /w/:workspaceId. A completed sign-in appends to
+// via and rotates the session identifier. The IdP copies via into the tokens it issues, so the API runs
+// the same check for the mobile app. Deprovisioning revokes the whole session (Chapter 21).
+</pre>
+<p><span class="claim trade">Trade-off</span> The cost is one extra sign-in for people who belong to several organizations, and a support question when Dana does not see why Studio North asks for her password after she came in through Acme; the reauth page says which workspace asked and why. The alternative, one session that opens everything once any trusted IdP has vouched, makes every customer’s IdP a key to every other customer’s workspace that shares a member. <b>How to test:</b> a session whose <code>via</code> holds only <code>conn_acme</code> must be refused by Studio North and by an SSO-required Globex, and admitted by Acme; adding <code>password</code> must admit Studio North and still refuse Globex.</p>
 
 <div class="mcq" data-qid="enterprise-sso-q3" data-answer="d">
 <p class="mcq-q">Globex’s IdP starts sending <code>groups: ["worksphere-admins"]</code> for Omar. Globex’s workspace has no group mapping configured. What does Omar get at his next login?</p>
@@ -549,6 +566,7 @@ export async function onFederatedLogin(conn: Connection, ext: { subject: string;
 <li><x-ref to="sessions"></x-ref>: login CSRF, which unsolicited responses reopen.</li>
 <li><x-ref to="provisioning-and-linking"></x-ref>: how external identities become WorkSphere users, and how leavers lose access.</li>
 <li><x-ref to="refresh-and-revocation"></x-ref>: what revoking a federated user’s tokens can and cannot stop.</li>
+<li>Elsewhere on 0i: the Fieldbook’s <a href="../system-design/oauth-and-sso.html#sso">Single sign-on</a>, the shorter overview of SAML, OIDC and federation.</li>
 </ul></div>
 
 <section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
@@ -558,7 +576,7 @@ export async function onFederatedLogin(conn: Connection, ext: { subject: string;
 <li>Signature wrapping attacks the gap between the code that verifies and the code that reads. Maintained libraries have had it as recently as 2025: configure strictly, test with hostile documents, patch fast.</li>
 <li>Unsolicited (IdP-initiated) responses cannot be bound to the browser, which reopens login CSRF. A bookmark tile that starts an SP-initiated flow gives the same experience.</li>
 <li>In multi-tenant IdPs the issuer, not the signing key, identifies the customer.</li>
-<li>Federation says who; WorkSphere’s memberships, default roles and explicit group mappings say what. SSO-required policy is enforced where data is served.</li>
+<li>Federation says who; WorkSphere’s memberships, default roles and explicit group mappings say what. SSO-required policy is enforced where data is served, and so is its mirror: a session established through one customer’s connection opens only that customer’s workspace.</li>
 </ul></section>
 
 <section class="quiz"><h2 id="check">Check yourself</h2>

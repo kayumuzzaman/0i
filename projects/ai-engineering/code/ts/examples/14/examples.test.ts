@@ -11,7 +11,7 @@ const run = (args: string[]) =>
     timeout: 20_000,
   });
 
-for (const name of ["pipeline", "graph"]) {
+for (const name of ["pipeline", "graph", "chunking"]) {
   test(`${name} matches its recording and the Python track`, () => {
     const expected = readFileSync(
       new URL(`${name}.txt`, import.meta.url),
@@ -58,4 +58,17 @@ test("the graph example runs three components in order", () => {
   expect(out).toContain("3. generator");
   // The prompt the builder assembled, measured by the shared builder.
   expect(out).toContain("235 tokens");
+});
+
+test("the chunking example shows the cut deciding the evidence", () => {
+  const out = run(["examples/14/chunking.ts"]);
+  // The passage is long enough to split, so the cut changes the chunks...
+  expect(out).toContain("fixed, chunk size 120, overlap 40: 8 chunks");
+  // ...and whether the chunk ranked first carries the whole answer.
+  const verdicts = out
+    .split("\n")
+    .filter((line) => line.includes("the model is handed the whole answer"))
+    .map((line) => line.split(": ").pop());
+  expect(verdicts).toContain("yes");
+  expect(verdicts).toContain("no");
 });

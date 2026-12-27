@@ -32,9 +32,11 @@ export class DatasetCurator {
    * Format: <|im_start|>role\ncontent<|im_end|>
    */
   toChatML(messages: Message[]): string {
+    // Blank turns are dropped, but a kept turn's content is not trimmed: in
+    // training data the whitespace is part of the target.
     return messages
       .filter((m) => m.content && m.content.trim().length > 0)
-      .map((m) => `<|im_start|>${m.role}\n${m.content.trim()}<|im_end|>`)
+      .map((m) => `<|im_start|>${m.role}\n${m.content}<|im_end|>`)
       .join("\n");
   }
 

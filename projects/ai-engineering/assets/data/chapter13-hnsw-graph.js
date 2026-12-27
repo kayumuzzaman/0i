@@ -7,13 +7,13 @@ window.CH13_HNSW_GRAPH = {
   "provenance": "EXAMPLE: the shipped Kestrel corpus with its precomputed vectors. The graph is built by code/py/labs/13/hnsw.py, and the vectors come from code/shared/retrieval/corpus.json. No model runs and no network call is made.",
   "checked": "2026-11-19",
   "dimensions": 64,
-  "levels": 7,
+  "levels": 6,
   "documentCount": 40,
   "documents": [
     {
       "id": "KES-DOC-001",
       "title": "Platform service map",
-      "level": 6
+      "level": 5
     },
     {
       "id": "KES-DOC-002",
@@ -213,16 +213,10 @@ window.CH13_HNSW_GRAPH = {
   ],
   "layers": [
     {
-      "level": 6,
-      "count": 1,
-      "members": [
-        "KES-DOC-001"
-      ]
-    },
-    {
       "level": 5,
-      "count": 1,
+      "count": 2,
       "members": [
+        "KES-DOC-001",
         "KES-DOC-033"
       ]
     },
@@ -361,20 +355,6 @@ window.CH13_HNSW_GRAPH = {
       "level": 5,
       "to": [
         "KES-DOC-033"
-      ]
-    },
-    {
-      "from": "KES-DOC-001",
-      "level": 6,
-      "to": [
-        "KES-DOC-026",
-        "KES-DOC-013",
-        "KES-DOC-003",
-        "KES-DOC-008",
-        "KES-DOC-034",
-        "KES-DOC-029",
-        "KES-DOC-019",
-        "KES-DOC-035"
       ]
     },
     {

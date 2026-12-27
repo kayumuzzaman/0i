@@ -31,7 +31,9 @@ def format_chat_message(message: Any) -> str:
     if not isinstance(content, str) or not content.strip():
         raise ValueError("Message content cannot be empty")
 
-    return f"<|im_start|>{role}\n{content.strip()}<|im_end|>"
+    # The content is kept exactly as written: in training data the whitespace
+    # is part of the target (indented code, a trailing newline).
+    return f"<|im_start|>{role}\n{content}<|im_end|>"
 
 
 def format_chatml(messages: Any) -> str:

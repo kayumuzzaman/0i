@@ -25,6 +25,7 @@
 
 import {
   buildCorpusIndex,
+  buildIndex,
   buildHnsw,
   embed,
   hnswNeighbours,
@@ -65,7 +66,7 @@ for (let level = graph.levels - 1; level >= 0; level -= 1) {
   );
 }
 console.log(
-  `Note: the bottom-layer beam is HNSW_EF = 64, wider than this ${index.ids.length}-document corpus, so the floor visits every document.`,
+  `Every link joins two documents on the same layer. The bottom-layer beam is HNSW_EF = 64, wider than this ${index.ids.length}-document corpus, so on this corpus the floor visits every document.`,
 );
 console.log("");
 
@@ -108,3 +109,62 @@ console.log(
   }`,
 );
 // #endregion walk
+
+// #region scale
+/** Deterministic points in [-1, 1), from a linear congruential generator. */
+function syntheticPoints(
+  count: number,
+  dimensions: number,
+  seed: number,
+): number[][] {
+  let state = seed;
+  const points: number[][] = [];
+  for (let i = 0; i < count; i += 1) {
+    const point: number[] = [];
+    for (let d = 0; d < dimensions; d += 1) {
+      // Math.imul keeps the low 32 bits exactly: Python's
+      // (state * 1103515245 + 12345) % 2**31.
+      state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff;
+      point.push(state / 1073741824 - 1);
+    }
+    points.push(point);
+  }
+  return points;
+}
+
+const POINTS = syntheticPoints(500, 8, 13);
+const POINT_IDS = POINTS.map(
+  (_, position) => `P${String(position).padStart(3, "0")}`,
+);
+const QUERIES = syntheticPoints(20, 8, 777);
+const bigGraph = buildHnsw(POINTS, POINT_IDS);
+const bigIndex = buildIndex(POINTS, POINT_IDS);
+
+console.log("");
+console.log(
+  "EXAMPLE data: 500 synthetic points in 8 dimensions, the ones exercise 13.2 tests on.",
+);
+console.log(`Layers in the HNSW graph: ${bigGraph.levels}`);
+const sizes: number[] = [];
+for (let level = bigGraph.levels - 1; level >= 0; level -= 1) {
+  sizes.push(POINT_IDS.filter((id) => layerOf(bigGraph, id) >= level).length);
+}
+console.log(`Documents present on each layer, top down: ${sizes.join(", ")}`);
+console.log(`Averages over ${QUERIES.length} queries, 10 results each:`);
+console.log("  ef   points looked at   recall@10");
+for (const ef of [10, 16, 32, 64]) {
+  let lookedAt = 0;
+  let found = 0;
+  for (const point of QUERIES) {
+    const walk = searchHnsw(bigGraph, point, 10, ef);
+    lookedAt += new Set(walk.steps.flatMap((step) => step.visited)).size;
+    const truth = new Set(
+      searchIndex(bigIndex, point, 10).map((hit) => hit.id),
+    );
+    found += walk.hits.filter((hit) => truth.has(hit.id)).length;
+  }
+  console.log(
+    `  ${String(ef).padEnd(4)} ${(lookedAt / QUERIES.length).toFixed(1).padStart(6)} of ${POINTS.length}      ${(found / (10 * QUERIES.length)).toFixed(2)}`,
+  );
+}
+// #endregion scale

@@ -11,7 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("name", ["pipeline", "graph"])
+@pytest.mark.parametrize("name", ["pipeline", "graph", "chunking"])
 def test_recorded_output_and_track_parity(name: str) -> None:
     result = subprocess.run(
         [sys.executable, str(ROOT / "examples" / "14" / f"{name}.py")],
@@ -29,3 +29,23 @@ def test_recorded_output_and_track_parity(name: str) -> None:
     assert expected == (
         ROOT.parent / "ts" / "examples" / "14" / f"{name}.txt"
     ).read_text(encoding="utf-8")
+
+
+def test_the_chunking_example_shows_the_cut_deciding_the_evidence() -> None:
+    out = subprocess.run(
+        [sys.executable, str(ROOT / "examples" / "14" / "chunking.py")],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=True,
+        cwd=ROOT,
+    ).stdout
+    # The passage is long enough to split, so the cut changes the chunks...
+    assert "fixed, chunk size 120, overlap 40: 8 chunks" in out
+    # ...and whether the chunk ranked first carries the whole answer.
+    verdicts = [
+        line.rsplit(": ", 1)[1]
+        for line in out.splitlines()
+        if "the model is handed the whole answer" in line
+    ]
+    assert "yes" in verdicts and "no" in verdicts

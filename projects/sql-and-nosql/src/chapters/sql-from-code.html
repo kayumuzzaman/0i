@@ -253,6 +253,40 @@ select "o"."id", "c"."name", "o"."status" from "orders" as "o" inner join "custo
 
 <p>Passing <code>' OR '1'='1</code> as the city gave the same text, with that string inside the parameter list: it stays a value. An ORM writes the SQL for you too, from models and relations. It is quick to start with, but the SQL is hidden, so a loop can hide many statements (next section). None of these replaces knowing SQL: read what they send. Each has an escape hatch for raw SQL, and the hatch is where injection returns.</p>
 
+<h3 id="nextjs">In a Next.js or serverless app</h3>
+<p>A typical Next.js app reaches PostgreSQL through an ORM such as Drizzle or Prisma, and it often runs as serverless functions. Three things surprise developers who arrive that way.</p>
+<table>
+<thead><tr><th>Surprise</th><th>Why</th><th>What to do</th></tr></thead>
+<tbody>
+<tr><td><code>count(*)</code> arrives as the string <code>"28"</code></td><td><code>count</code> returns <code>bigint</code>, and node-postgres returns 64-bit integers as strings, since a JavaScript number cannot hold every one</td><td>Cast in SQL (<code>count(*)::int</code>), use the ORM’s own count helper, or convert in code</td></tr>
+<tr><td>“Too many connections” under load</td><td>Each function instance opens its own pool, and hundreds of instances can start at once</td><td>Connect through a pooler, such as PgBouncer or your provider’s pooled connection string</td></tr>
+<tr><td><code>SET</code> seems to be forgotten</td><td>A pooler in transaction mode gives each transaction whichever server connection is free</td><td>Use <code>SET LOCAL</code> inside a transaction; run migrations over a direct connection</td></tr>
+</tbody>
+</table>
+<p>Here is the city report in Drizzle, written from its documentation and not run for this book. The table is described once in TypeScript, and the query reads like the SQL it sends. Drizzle documents its <code>count()</code> helper as the same as <code>sql`count(*)`.mapWith(Number)</code>, so it arrives as a number. A raw <code>sql`count(*)`</code> without <code>mapWith</code> arrives as a string; the Drizzle documentation says so and casts it to <code>int</code> in its own examples.</p>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="report.ts with Drizzle (not run here)">
+import { drizzle } from "drizzle-orm/node-postgres";
+import { pgTable, integer, text } from "drizzle-orm/pg-core";
+import { count, ne } from "drizzle-orm";
+
+const orders = pgTable("orders", {
+  id: integer("id").primaryKey(),
+  status: text("status").notNull(),
+  shipCity: text("ship_city").notNull(),
+});
+
+const db = drizzle(process.env.DATABASE_URL!);
+
+const perCity = await db
+  .select({ city: orders.shipCity, orders: count() })   // ✓ count() is a number here
+  .from(orders)
+  .where(ne(orders.status, "cancelled"))
+  .groupBy(orders.shipCity);
+</pre>
+
+<p>On serverless platforms the pool in each function instance is small, but the instances are many, and PostgreSQL has a fixed connection limit. Hosted services put a pooler in front: Neon runs PgBouncer in transaction mode behind a connection string whose host contains <code>-pooler</code>, and Supabase’s shared pooler offers transaction mode on port 6543, which its documentation recommends for serverless and edge functions. In transaction mode a server connection is yours only until <code>COMMIT</code>, so session settings, <code>LISTEN</code> and session-level advisory locks do not survive; Supabase’s shared pooler also does not support prepared statements there, and Neon’s documentation says protocol-level ones from a driver work. Keep a direct connection for migrations, which need one continuous session.</p>
+
 <h2 id="n-plus-one">The N+1 problem</h2>
 <p>The operations screen lists every order with its products. The natural code loads the orders, then loads each order’s lines. Each query is correct and fast. The page is not.</p>
 
@@ -419,6 +453,96 @@ lock held during VALIDATE CONSTRAINT    : ShareUpdateExclusiveLock
 
 <p><code>SET NOT NULL</code> always takes the strongest lock, but with the <code>CHECK</code> in place it holds it only briefly, with no scan. On 30 rows you cannot see a timing difference, and this book claims none; the messages show which path the server took. PostgreSQL 18, which runs inside this page, has a shorter route: <code>ADD CONSTRAINT … NOT NULL channel NOT VALID</code> and then <code>VALIDATE CONSTRAINT</code>, with no <code>CHECK</code> to add and drop. Read the <code>ALTER TABLE</code> page for your version.</p>
 
+<h3 id="lock-queue">A fast ALTER can still stop the shop</h3>
+<p>Each <code>ALTER TABLE</code> above finishes quickly once it has its lock, and that is the catch. <code>ADD COLUMN</code> and <code>SET NOT NULL</code> take an <code>ACCESS EXCLUSIVE</code> lock, which conflicts with every other lock, even the one a plain <code>SELECT</code> holds. If any transaction has read <code>orders</code> and is still open, a slow report or a request stuck after <code>BEGIN</code>, the <code>ALTER</code> waits. Every session that arrives after it then waits behind the <code>ALTER</code>. Three sessions on a PostgreSQL 16 server:</p>
+
+<pre data-lang="text" data-kind="session" data-title="A waiting ALTER blocks the readers behind it (PostgreSQL 16)">
+A> BEGIN
+A> SELECT count(*) FROM orders
+ count
+-------
+    30
+B> ALTER TABLE orders ADD COLUMN channel text
+   (B waits for A)
+C> SELECT count(*) FROM orders
+   (C waits too: it is in line behind B)
+A> COMMIT
+   (B continues)
+ALTER TABLE
+   (C continues)
+ count
+-------
+    30
+</pre>
+
+<p>C only wanted to read, and A would have let it; C waited because B’s request was ahead of it. On a live shop, every checkout and product page that touches <code>orders</code> joins that line until A finishes. The defense is to give up quickly and try again later, with <code>lock_timeout</code> (<x-ref to="transactions"></x-ref>):</p>
+
+<pre data-lang="text" data-kind="session" data-title="The same migration with a lock timeout (PostgreSQL 16)">
+A> BEGIN
+A> SELECT count(*) FROM orders
+ count
+-------
+    30
+B> SET lock_timeout = '2s'
+SET
+B> ALTER TABLE orders ADD COLUMN note text
+   (B waits for 2 seconds)
+ERROR:  canceling statement due to lock timeout
+C> SELECT count(*) FROM orders
+ count
+-------
+    30
+</pre>
+
+<p>B failed and C was served at once. The runner turns that failure into a retry. The error’s SQLSTATE is <code>55P03</code>; a <code>statement_timeout</code> gives <code>57014</code>.</p>
+
+<pre data-lang="ts" data-kind="illustrative" data-title="migrate.ts: one migration, with a lock timeout and retries">
+for (let attempt = 1; ; attempt++) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '2s'");       // ✓ give up instead of blocking the line
+    await client.query("SET LOCAL statement_timeout = '30s'");  // ✓ and never run for ever
+    await client.query(migration.sql);
+    await client.query("INSERT INTO schema_migrations (version) VALUES ($1)", [migration.version]);
+    await client.query("COMMIT");
+    return;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    if (err.code !== "55P03" || attempt === 5) throw err;       // only a lock timeout is retried
+    await new Promise((r) => setTimeout(r, attempt * 2000));
+  } finally {
+    client.release();
+  }
+}
+</pre>
+
+<p><code>SET LOCAL</code> lasts until the end of the transaction, so the limit cannot leak into the next query that borrows the connection. Five failures in a row mean something holds the table for a long time: find it in <code>pg_stat_activity</code> before you try again.</p>
+
+<h3 id="live-ops">Indexes and backups on a live database</h3>
+<p>A plain <code>CREATE INDEX</code> lets other sessions read the table but blocks their writes until the build is finished. On a large table that stops checkouts. <code>CREATE INDEX CONCURRENTLY</code> builds the index without blocking writes; the documentation says it scans the table twice and waits for existing transactions that could use the index, so it takes longer. It also cannot run inside a transaction block:</p>
+
+<pre data-lang="sql" data-run="shop" data-expect="error" data-title="CONCURRENTLY inside a transaction">
+BEGIN;
+CREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);
+COMMIT;
+</pre>
+
+<p>So a runner that wraps each migration in <code>BEGIN</code> needs a way to mark one migration as “run outside a transaction”. If a concurrent build fails, a deadlock or a duplicate in a unique index, it leaves an index marked <code>INVALID</code> that still slows writes: drop it and build it again.</p>
+<p>Before a migration that could lose data, have a backup that you have restored at least once. <code>pg_dump</code> writes a consistent snapshot of one database while it stays in use; the documentation says it does not block other work, except operations that need an exclusive lock, such as most forms of <code>ALTER TABLE</code>.</p>
+
+<pre data-lang="sh" data-kind="session" data-title="A dump, restored into a scratch database (PostgreSQL 16)">
+$ pg_dump --format=custom --file=jhuri.dump jhuri
+$ createdb jhuri_restore_test
+$ pg_restore --dbname=jhuri_restore_test jhuri.dump
+$ psql -d jhuri_restore_test -c "SELECT count(*) FROM orders"
+ count
+-------
+    30
+</pre>
+
+<p>A dump is a copy as of one moment, so a restore loses everything written after it. <em>Point-in-time recovery</em> closes that gap: a base backup of the server’s files plus an archive of its write-ahead log lets you restore “to its state at any time since your base backup was taken”, in the documentation’s words, for example to one minute before a bad <code>DELETE</code>. Managed PostgreSQL services offer it as a setting. How the log and replicas work is in <a href="../system-design/replication.html">Replication</a> in The System Design Fieldbook.</p>
+
 <div class="note pitfall"><p><span class="label">Common mistake.</span> Editing a migration that has already run somewhere. <code>schema_migrations</code> says it is done, so it is skipped there, and your laptop and production now disagree without any error. Once a migration has run outside your machine, never change it. Add a new one.</p></div>
 
 <div class="note production"><p><span class="label">In production.</span> Run migrations before the new code starts, and write each so the previous code still works: add the column, deploy code that writes it, backfill, then require it. During a rolling deploy, old and new code share one schema.</p></div>
@@ -445,6 +569,7 @@ lock held during VALIDATE CONSTRAINT    : ShareUpdateExclusiveLock
 <li><x-ref to="joins"></x-ref>: the join that replaces the N+1 loop, and the fan-out to watch for with a second child.</li>
 <li><x-ref to="indexes-explain"></x-ref>: when one statement is slow, read its plan rather than blaming the application.</li>
 <li><x-ref to="changing-data"></x-ref>: the <code>NOT NULL</code> and <code>CHECK</code> constraints the migration leans on.</li>
+<li>Same topic elsewhere on 0i: <a href="../system-design/schema-design.html">Schema design, normalization and migrations</a> in The System Design Fieldbook.</li>
 </ul></div>
 
 <section class="takeaways"><h2 id="takeaways">Key points</h2><ul>
@@ -453,6 +578,7 @@ lock held during VALIDATE CONSTRAINT    : ShareUpdateExclusiveLock
 <li>SQL injection happens when input is pasted into SQL text. Send values as parameters (<code>$1</code>): the server parses the statement before it sees them.</li>
 <li>A parameter is a value only. For a column or direction, choose from an allow-list in your code. <code>ORDER BY $1</code> sorts by nothing.</li>
 <li>Query builders and ORMs write parameterized SQL, but you must read what they send. A query per row in a loop is the N+1 problem: fetch children with a join or <code>= ANY($1)</code>.</li>
+<li>A quick <code>ALTER TABLE</code> still waits for its lock, and everything behind it waits too. Set <code>lock_timeout</code> and retry; build indexes on live tables with <code>CONCURRENTLY</code>; keep a backup you have restored.</li>
 <li>A migration is a versioned, recorded schema change. When old rows need their own values, add a nullable column, backfill in batches, then require it with a validated <code>CHECK</code> so <code>SET NOT NULL</code> skips the scan.</li>
 </ul></section>
 
@@ -464,11 +590,13 @@ lock held during VALIDATE CONSTRAINT    : ShareUpdateExclusiveLock
 </section>
 
 <section class="sources"><h2 id="sources">Sources and further reading</h2><ol>
-  <li>Brian Carlson and contributors, <a href="https://node-postgres.com/features/queries">node-postgres documentation: Queries</a>, on parameterized queries and identifiers.</li>
+  <li>Brian Carlson and contributors, <a href="https://node-postgres.com/features/queries">node-postgres documentation: Queries</a>, on parameterized queries and identifiers, and the <a href="https://www.npmjs.com/package/pg-types">pg-types README</a>, on 64-bit integers returned as strings.</li>
   <li>Brian Carlson and contributors, <a href="https://node-postgres.com/features/pooling">node-postgres documentation: Pooling</a>, and the <a href="https://node-postgres.com/apis/pool">Pool API</a> for option defaults.</li>
   <li>Brian Carlson and contributors, <a href="https://node-postgres.com/features/transactions">node-postgres documentation: Transactions</a>.</li>
   <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/16/protocol-flow.html">PostgreSQL 16 documentation: Message flow</a>, simple and extended query protocols.</li>
   <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/16/sql-prepare.html">PostgreSQL 16 documentation: PREPARE</a>.</li>
   <li>PostgreSQL Global Development Group, <a href="https://www.postgresql.org/docs/16/sql-altertable.html">PostgreSQL 16 documentation: ALTER TABLE</a>, on <code>SET NOT NULL</code>, <code>ADD COLUMN</code>, <code>NOT VALID</code> and lock levels.</li>
+  <li>PostgreSQL Global Development Group, PostgreSQL 18 documentation: <a href="https://www.postgresql.org/docs/18/runtime-config-client.html">Client connection defaults</a> (<code>lock_timeout</code>, <code>statement_timeout</code>), <a href="https://www.postgresql.org/docs/18/sql-createindex.html">CREATE INDEX</a> (building concurrently), <a href="https://www.postgresql.org/docs/18/backup-dump.html">SQL dump</a> and <a href="https://www.postgresql.org/docs/18/continuous-archiving.html">Continuous archiving and point-in-time recovery</a>.</li>
+  <li>Drizzle Team, <a href="https://orm.drizzle.team/docs/select">Drizzle ORM documentation: Select</a>; Neon, <a href="https://neon.com/docs/connect/connection-pooling">Connection pooling</a>; Supabase, <a href="https://supabase.com/docs/guides/database/connecting-to-postgres">Connect to your database</a>.</li>
   <li>OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html">SQL Injection Prevention Cheat Sheet</a>.</li>
 </ol></section>

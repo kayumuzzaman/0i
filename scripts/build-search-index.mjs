@@ -138,14 +138,14 @@ function rec(book, kind, title, crumb, url, snip, extra = {}) {
 /* ------------------------------------------------------------ book catalog */
 
 // Shelf counts come from the same built sources the home shelf uses: the AI
-// chapters folder + book.json labs, each Node book's own search-index chapter
+// chapters folder + book.json projects, each Node book's own search-index chapter
 // records, and URL to Pixels' stage sections. Nothing is invented here.
 function shelfCount(id) {
   if (id === 'ai-engineering') {
     const chapters = fs.readdirSync(path.join(PUBLIC, 'ai-engineering', 'chapters'))
       .filter((f) => f.endsWith('.html')).length;
     const data = JSON.parse(read('ai-engineering/data/book.json'));
-    return `${chapters} chapters · ${(data.projects || []).length} labs`;
+    return `${chapters} chapters · ${(data.projects || []).length} projects`;
   }
   if (id === 'url-to-pixels') {
     const html = read('url-to-pixels/index.html');

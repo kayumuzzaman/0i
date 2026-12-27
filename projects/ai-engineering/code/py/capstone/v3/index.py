@@ -9,6 +9,7 @@ checked here: the Mcp-Method and Mcp-Name headers, which the same revision also 
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import secrets
@@ -17,6 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, unquote
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -128,6 +130,11 @@ class McpOAuthService:
             tenant_id,
             list(access_groups or []),
         )
+
+    def authenticates(self, client_id: str, client_secret: str) -> bool:
+        """Whether the client exists and the secret is its own."""
+        client = self.clients.get(client_id)
+        return client is not None and self._hash(client_secret) == client.secret_hash
 
     def issue_token(
         self,
@@ -331,6 +338,7 @@ def create_service(**options: Any) -> LoreService:
         search,
         "tools:read",
     )
+
     def draft_ticket(args: dict[str, Any], record: McpTokenRecord) -> dict[str, str]:
         # The same queue as /agent/turn: /agent/approve decides, not the MCP client.
         session = UserSession(
@@ -365,24 +373,110 @@ def create_app(
     extend: Callable[[FastAPI, LoreService], None] | None = None,
 ) -> FastAPI:
     def extend_routes(app: FastAPI, svc: LoreService) -> None:
+        # RFC 9728: where a client learns which authorization server guards
+        # /mcp. Served at the path-inserted URI for the resource and at the
+        # root, which MCP clients try when the 401 names no metadata URL.
+        def resource_metadata(request: Request) -> dict[str, Any]:
+            origin = _origin(request)
+            return {
+                "resource": f"{origin}/mcp",
+                "authorization_servers": [origin],
+                "scopes_supported": ["tools:read", "tools:execute"],
+                "bearer_methods_supported": ["header"],
+            }
+
+        @app.get("/.well-known/oauth-protected-resource/mcp")
+        async def mcp_resource_metadata(request: Request):
+            return resource_metadata(request)
+
+        @app.get("/.well-known/oauth-protected-resource")
+        async def root_resource_metadata(request: Request):
+            return resource_metadata(request)
+
+        # RFC 8414: the authorization server's own metadata, so a client can
+        # find the token endpoint from the issuer named above.
+        @app.get("/.well-known/oauth-authorization-server")
+        async def authorization_server_metadata(request: Request):
+            origin = _origin(request)
+            return {
+                "issuer": origin,
+                "token_endpoint": f"{origin}/oauth/token",
+                "grant_types_supported": ["client_credentials"],
+                "token_endpoint_auth_methods_supported": [
+                    "client_secret_basic",
+                    "client_secret_post",
+                ],
+                "scopes_supported": ["tools:read", "tools:execute"],
+            }
+
+        # RFC 6749 section 4.4: a form-encoded body with grant_type, and the
+        # client's credentials in HTTP Basic or in the body (section 2.3.1).
         @app.post("/oauth/token")
         async def token(request: Request):
-            body = await _json(request)
-            if (
-                body.get("grantType") != "client_credentials"
-                or not body.get("clientId")
-                or body.get("clientSecret") is None
-                or not body.get("scope")
-            ):
+            def oauth_error(status: int, error: str, description: str) -> JSONResponse:
+                headers = {"Cache-Control": "no-store"}
+                if status == 401:
+                    headers["WWW-Authenticate"] = 'Basic realm="lore"'
                 return JSONResponse(
-                    {"error": "invalid client_credentials request"}, 400
+                    {"error": error, "error_description": description},
+                    status,
+                    headers=headers,
+                )
+
+            content_type = request.headers.get("Content-Type", "")
+            if not content_type.startswith("application/x-www-form-urlencoded"):
+                return oauth_error(
+                    400,
+                    "invalid_request",
+                    "the body must be application/x-www-form-urlencoded",
+                )
+            raw = (await request.body()).decode("utf-8")
+            form = {key: values[0] for key, values in parse_qs(raw).items()}
+            client_id = form.get("client_id", "")
+            client_secret = form.get("client_secret")
+            basic = request.headers.get("Authorization", "")
+            if basic.startswith("Basic "):
+                try:
+                    decoded = base64.b64decode(basic[6:]).decode("utf-8")
+                except ValueError:
+                    decoded = ""
+                name, colon, secret = decoded.partition(":")
+                if colon and name:
+                    client_id, client_secret = unquote(name), unquote(secret)
+            grant_type = form.get("grant_type")
+            if not grant_type:
+                return oauth_error(400, "invalid_request", "grant_type is missing")
+            if grant_type != "client_credentials":
+                return oauth_error(
+                    400,
+                    "unsupported_grant_type",
+                    "only client_credentials is supported",
+                )
+            if not client_id or client_secret is None:
+                return oauth_error(
+                    401, "invalid_client", "client authentication failed"
+                )
+            scope = form.get("scope", "")
+            if not scope:
+                return oauth_error(400, "invalid_scope", "scope is required")
+            oauth = oauth_of(svc)
+            if not oauth.authenticates(client_id, client_secret):
+                return oauth_error(
+                    401, "invalid_client", "client authentication failed"
                 )
             try:
-                return oauth_of(svc).issue_token(
-                    str(body["clientId"]), str(body["clientSecret"]), str(body["scope"])
-                )
+                issued = oauth.issue_token(client_id, client_secret, scope)
             except ValueError as error:
-                return JSONResponse({"error": str(error)}, 401)
+                return oauth_error(400, "invalid_scope", str(error))
+            return JSONResponse(
+                {
+                    "access_token": issued["accessToken"],
+                    "token_type": issued["tokenType"],
+                    "expires_in": issued["expiresIn"],
+                    "scope": scope,
+                },
+                headers={"Cache-Control": "no-store"},
+            )
 
         @app.post("/mcp")
         async def mcp_route(request: Request):
@@ -391,10 +485,18 @@ def create_app(
             body = await _json(request)
             record = oauth_of(svc).verify_token(bearer)
             if not record:
+                # RFC 9728 section 5.1: the challenge names the metadata URL.
+                metadata = (
+                    f"{_origin(request)}/.well-known/oauth-protected-resource/mcp"
+                )
                 return JSONResponse(
                     {"error": "invalid or expired token"},
                     401,
-                    headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+                    headers={
+                        "WWW-Authenticate": (
+                            f'Bearer resource_metadata="{metadata}", error="invalid_token"'
+                        )
+                    },
                 )
             reply = mcp_of(svc).handle_message(
                 body, record, request.headers.get("MCP-Protocol-Version")
@@ -413,3 +515,8 @@ def create_app(
 
 
 _json = _P._json
+
+
+def _origin(request: Request) -> str:
+    """The scheme and host the request came to, for absolute metadata URLs."""
+    return f"{request.url.scheme}://{request.url.netloc}"

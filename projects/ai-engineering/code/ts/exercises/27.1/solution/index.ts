@@ -27,7 +27,9 @@ export function formatChatMessage(message: ChatMessage): string {
   ) {
     throw new Error("Message content cannot be empty");
   }
-  return `<|im_start|>${role}\n${message.content.trim()}<|im_end|>`;
+  // The content is kept exactly as written: in training data the whitespace
+  // is part of the target (indented code, a trailing newline).
+  return `<|im_start|>${role}\n${message.content}<|im_end|>`;
 }
 
 export function formatChatML(messages: ChatMessage[]): string {

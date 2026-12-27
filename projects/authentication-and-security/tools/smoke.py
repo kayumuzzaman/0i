@@ -171,6 +171,8 @@ def check(page, slug, label):
         qs = page.locator(sel)
         for i in range(qs.count()):
             q = qs.nth(i); q.scroll_into_view_if_needed()
+            reveal = q.locator('details.ex-reveal > summary')   # options hidden until the reader asks
+            if reveal.count(): reveal.first.click()
             q.locator('.mcq-opt').first.click()
             if sel == '.mcq' and not q.locator('.mcq-fb').is_visible(): problems.append(f'{slug} {label}: question {i+1} shows no feedback')
             if sel == '.exercise' and not q.locator('.ex-analysis').is_visible(): problems.append(f'{slug} {label}: exercise {i+1} analysis did not open')

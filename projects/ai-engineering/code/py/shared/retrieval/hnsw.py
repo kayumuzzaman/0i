@@ -20,8 +20,9 @@ It is a **deterministic, offline teaching index**, not a production vector
 database. Layer assignment depends only on a document's position, and the
 greedy walk starts at the nearest top-layer document rather than sampling an
 entry point; that makes the trace reproducible across both language tracks
-and across runs. The bottom layer searches with a beam of width ``HNSW_EF``,
-which is the speed-versus-recall knob.
+and across runs. The bottom layer searches with a beam of width ``ef`` (``HNSW_EF``
+by default), which is the speed-versus-recall knob. Every link joins two
+documents on the same layer.
 
 The TypeScript twin is ``code/ts/shared/retrieval/hnsw.ts``; the two agree
 name for name, argument for argument and value for value.
@@ -113,10 +114,11 @@ def build_hnsw(vectors: list[list[float]], ids: list[str]) -> HnswGraph:
     ``HNSW_M`` documents nearest to it on that layer, which keeps the edges
     short.
 
-    On the bottom layer the nearest neighbours come from the whole corpus, so
-    the floor stays connected. On an upper layer they come from that layer's
-    own members. A document that stands alone on its layer -- the entry point
-    on the top layer -- links to the whole corpus so the descent can leave it.
+    The nearest neighbours always come from the members of the same layer:
+    the bottom layer holds the whole corpus, and an upper layer holds only
+    its own members, so no link ever crosses from one layer to another. The
+    number of layers is chosen so that the top layer holds at least two
+    documents, which gives the walk somewhere to go from the first layer on.
 
     **Edge cases.** An empty pair of lists gives a one-level empty graph;
     mismatched lengths and non-string ids are refused.
@@ -139,9 +141,10 @@ def build_hnsw(vectors: list[list[float]], ids: list[str]) -> HnswGraph:
     neighbours: dict[str, dict[int, list[str]]] = {}
     position = {entry_id: index for index, entry_id in enumerate(ids)}
 
-    # One layer per doubling of the corpus: the top layer holds a handful of
-    # documents and the bottom holds all of them.
-    levels = max(1, math.ceil(math.log2(max(2, len(ids)))) + 1)
+    # One layer per doubling of the corpus. Layer L holds every 2**L-th
+    # document, so the top layer, the largest L with 2**L < n, holds at
+    # least two documents and the bottom holds all of them.
+    levels = 1 if len(ids) < 3 else math.floor(math.log2(len(ids) - 1)) + 1
     for index, entry_id in enumerate(ids):
         levels_of[entry_id] = _layer_for(index, levels)
         neighbours[entry_id] = {}
@@ -149,13 +152,11 @@ def build_hnsw(vectors: list[list[float]], ids: list[str]) -> HnswGraph:
     for layer in range(levels):
         members = [entry_id for entry_id in ids if levels_of[entry_id] >= layer]
         for entry_id in members:
+            # Links stay inside the layer: a neighbour on layer L is itself
+            # on layer L.
             same_layer = [other for other in members if other != entry_id]
-            if layer == 0 or not same_layer:
-                pool = list(ids)
-            else:
-                pool = same_layer
             neighbours[entry_id][layer] = _nearest_within(
-                entry_id, pool, vectors, position, HNSW_M
+                entry_id, same_layer, vectors, position, HNSW_M
             )
 
     return {
@@ -181,21 +182,26 @@ def hnsw_neighbours(graph: HnswGraph, id: str) -> list[str]:
     return list(graph["neighbours"].get(id, {}).get(level, []))
 
 
-def search_hnsw(graph: HnswGraph, query: list[float], k: int) -> HnswSearchTrace:
+def search_hnsw(
+    graph: HnswGraph, query: list[float], k: int, ef: int = HNSW_EF
+) -> HnswSearchTrace:
     """Search the HNSW graph for the ``k`` nearest documents, and report the walk.
 
     Every layer but the bottom is a greedy walk: move to the closer neighbour
     and stop when no neighbour is closer. The layers are visited top down and
     the node the walk finishes on is where the next layer starts. The bottom
-    layer is a beam of width ``HNSW_EF`` (never narrower than ``k``); it keeps
-    going while the best candidate can still beat the worst result.
+    layer is a beam of width ``ef`` (``HNSW_EF`` unless you pass another, and
+    never narrower than ``k``); it keeps going while the best candidate can
+    still beat the worst result.
 
-    **Edge cases.** An empty graph returns no hits and no steps. ``k`` below 1
-    is refused. Hits are ordered by descending score, with the index's own
+    **Edge cases.** An empty graph returns no hits and no steps. ``k`` or
+    ``ef`` below 1 is refused. Hits are ordered by descending score, with the index's own
     order as the tie-break -- the same rule the exact search uses.
     """
     if not isinstance(k, int) or isinstance(k, bool) or k < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ValueError("k must be a number of at least 1")
+    if not isinstance(ef, int) or isinstance(ef, bool) or ef < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueError("ef must be a number of at least 1")
     ids = graph["ids"]
     if not ids:
         return {"hits": [], "steps": []}
@@ -251,7 +257,9 @@ def search_hnsw(graph: HnswGraph, query: list[float], k: int) -> HnswSearchTrace
             continue
 
         # The bottom layer: a beam of width max(ef, k).
-        results, visited_bottom = _beam_search(graph, query, position, entry, layer, k)
+        results, visited_bottom = _beam_search(
+            graph, query, position, entry, layer, k, ef
+        )
         visited.extend(visited_bottom)
 
         final_best = results[0]["id"] if results else entry
@@ -265,9 +273,11 @@ def search_hnsw(graph: HnswGraph, query: list[float], k: int) -> HnswSearchTrace
     return {"hits": [], "steps": steps}
 
 
-def hnsw_search(graph: HnswGraph, query: list[float], k: int) -> list[ScoredId]:
+def hnsw_search(
+    graph: HnswGraph, query: list[float], k: int, ef: int = HNSW_EF
+) -> list[ScoredId]:
     """Search the HNSW graph for the ``k`` nearest documents, best first."""
-    return search_hnsw(graph, query, k)["hits"]
+    return search_hnsw(graph, query, k, ef)["hits"]
 
 
 # The camelCase aliases let a caller use the same names as the TypeScript
@@ -286,8 +296,9 @@ def _beam_search(
     entry: str,
     layer: int,
     k: int,
+    ef: int,
 ) -> tuple[list[ScoredId], list[str]]:
-    """Search the bottom layer with a beam of width ``ef``.
+    """Search the bottom layer with a beam of width ``max(ef, k)``.
 
     The beam keeps two lists: the candidates still to look at and the best
     results found so far. It stops when the best candidate cannot beat the
@@ -295,7 +306,7 @@ def _beam_search(
     than a fixed cost. It returns the results and the documents it looked at.
     """
     vectors = graph["vectors"]
-    width = max(HNSW_EF, k)
+    width = max(ef, k)
 
     def score_of(entry_id: str) -> float:
         return cosine_similarity(query, vectors[position[entry_id]])

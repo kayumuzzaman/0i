@@ -66,6 +66,13 @@ export function evaluatePairwise(
   };
 }
 
+/**
+ * The win rate and its Wilson score interval, rounded to 4 places.
+ *
+ * The Wilson interval stays inside [0, 1] and keeps a real width at 0/n and
+ * n/n, where the Wald interval p ± z·sqrt(p(1−p)/n) collapses to a point: ten
+ * wins out of ten give [0.7225, 1] here, and [1, 1] under Wald.
+ */
 export function computeWinRateCI(
   winsA: number,
   totalTrials: number,
@@ -75,18 +82,23 @@ export function computeWinRateCI(
     return { winRate: 0.0, ciLower: 0.0, ciUpper: 0.0, sampleSize: 0 };
   }
 
-  const p = winsA / totalTrials;
-  // Standard error for proportion
-  const se = Math.sqrt((p * (1 - p)) / totalTrials);
-  const margin = z * se;
+  const n = totalTrials;
+  const p = winsA / n;
+  const z2 = z * z;
+  const denominator = 1 + z2 / n;
+  const centre = (p + z2 / (2 * n)) / denominator;
+  const halfWidth =
+    (z / denominator) * Math.sqrt((p * (1 - p)) / n + z2 / (4 * n * n));
+  const round4 = (value: number): number => Math.round(value * 10000) / 10000;
 
-  const ciLower = Math.max(0.0, Math.round((p - margin) * 100) / 100);
-  const ciUpper = Math.min(1.0, Math.round((p + margin) * 100) / 100);
+  // Round last: rounding first and clamping after can move a bound.
+  const ciLower = Math.max(0.0, round4(centre - halfWidth));
+  const ciUpper = Math.min(1.0, round4(centre + halfWidth));
 
   return {
-    winRate: Math.round(p * 100) / 100,
+    winRate: round4(p),
     ciLower,
     ciUpper,
-    sampleSize: totalTrials,
+    sampleSize: n,
   };
 }

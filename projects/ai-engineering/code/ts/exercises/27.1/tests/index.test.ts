@@ -41,4 +41,14 @@ describe("Exercise 27.1: ChatML Formatter", () => {
       exMod.formatChatMessage({ role: "user", content: "   " });
     }).toThrow(/cannot be empty/);
   });
+
+  it("keeps the content exactly as written", () => {
+    // Whitespace in a training sample is part of what the model learns.
+    const code = "def f():\n    return 1\n";
+    const formatted = exMod.formatChatMessage({
+      role: "assistant",
+      content: code,
+    });
+    expect(formatted).toBe(`<|im_start|>assistant\n${code}<|im_end|>`);
+  });
 });

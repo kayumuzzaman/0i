@@ -30,6 +30,17 @@ assert.throws(() => new PhotoQueryBuilder("ana").limit(5000).build(), /between 1
 assert.throws(() => photoQuery({ owner: "ana", limit: 0 }), /between 1 and 200/);
 assert.throws(() => { (built as { limit: number }).limit = 9; }, TypeError);
 assert.throws(() => { (built.tags as string[]).push("x"); }, TypeError);
+{
+  // Nothing inside the query can change either: changing the Date that was passed in, or the query's
+  // own fields, leaves the dates where build() checked them.
+  const start = d("2026-05-01");
+  const q = new PhotoQueryBuilder("ana").takenBetween(start, d("2026-05-31")).build();
+  start.setTime(Date.parse("2027-01-01"));
+  assert.equal(q.from, Date.parse("2026-05-01"));
+  assert.ok(q.from !== null && q.to !== null && q.from <= q.to);
+  assert.throws(() => { (q as { from: number }).from = Date.parse("2027-01-01"); }, TypeError);
+  assert.ok(Object.values(q).every((v) => v === null || typeof v !== "object" || Object.isFrozen(v)), "every object inside is frozen");
+}
 console.log("builder:", JSON.stringify(built), "| frozen:", Object.isFrozen(built));
 
 // --- singleton: the race

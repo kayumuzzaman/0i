@@ -127,16 +127,16 @@ see: builder
 
 Write `searchQuery(options)`. Defaults: `tags` empty, `limit` 50. `limit` must be from 1 to 200, and `from` must not be after `to`. Throw when a rule is broken.
 
-The result must be frozen, its `tags` too, and nothing the caller still holds may be able to change it, including the arrays and dates they passed in.
+The result must be frozen, its `tags` too, and nothing may be able to change it afterward: not the arrays and dates the caller passed in, and not anything reached through the query itself. That is why the query keeps each date as a number, milliseconds since 1970, and not as a `Date`.
 
 ```ts setup
 type Options = { owner: string; from?: Date; to?: Date; tags?: string[]; limit?: number };
-type Query = Readonly<{ owner: string; from: Date | null; to: Date | null; tags: readonly string[]; limit: number }>;
+type Query = Readonly<{ owner: string; from: number | null; to: number | null; tags: readonly string[]; limit: number }>;
 ```
 
 ```ts starter
 function searchQuery(options: Options): Query {
-  return { from: null, to: null, tags: [], limit: 50, ...options };
+  return { from: null, to: null, tags: [], limit: 50, ...options } as unknown as Query;
 }
 ```
 
@@ -160,67 +160,66 @@ test('adding to the array you passed in does not change the query', () => {
   tags.push('porto');
   assert.deepEqual([...q.tags], ['lisbon']);
 });
-test('changing a date you passed in does not break the range', () => {
+test('the dates are kept as numbers, which nothing can move', () => {
   const from = may(1);
   const q = searchQuery({ owner: 'ana', from, to: may(31) });
+  assert.equal(q.from, Date.UTC(2026, 4, 1), 'from should be milliseconds: a Date inside a frozen object can still be moved with setTime');
+  assert.equal(q.to, Date.UTC(2026, 4, 31), 'to should be milliseconds: a Date inside a frozen object can still be moved with setTime');
   from.setUTCFullYear(2030);
-  assert.equal(q.from?.getUTCFullYear(), 2026, 'the query shares your Date object');
-  const to = may(31);
-  const r = searchQuery({ owner: 'ana', from: may(1), to });
-  to.setUTCFullYear(2020);
-  assert.equal(r.to?.getUTCFullYear(), 2026, 'the query shares the Date you passed as to');
+  assert.equal(q.from, Date.UTC(2026, 4, 1), 'changing the Date you passed in changed the query');
 });
 test('the edges of both rules are allowed', () => {
   assert.equal(searchQuery({ owner: 'ana', limit: 1 }).limit, 1);
   assert.equal(searchQuery({ owner: 'ana', limit: 200 }).limit, 200);
   const day = searchQuery({ owner: 'ana', from: may(1), to: may(1) });
-  assert.equal(day.from?.getTime(), day.to?.getTime(), 'from may equal to: it must only not be after it');
+  assert.equal(day.from, day.to, 'from may equal to: it must only not be after it');
 });
 ```
 
 ```ts solution
 function searchQuery(options: Options): Query {
   const limit = options.limit ?? 50;
-  const from = options.from ? new Date(options.from) : null;
-  const to = options.to ? new Date(options.to) : null;
+  const from = options.from ? options.from.getTime() : null;
+  const to = options.to ? options.to.getTime() : null;
   if (limit < 1 || limit > 200) throw new Error('the limit must be between 1 and 200');
-  if (from && to && from > to) throw new Error('the start date is after the end date');
+  if (from !== null && to !== null && from > to) throw new Error('the start date is after the end date');
   return Object.freeze({ owner: options.owner, from, to, limit, tags: Object.freeze([...(options.tags ?? [])]) });
 }
 ```
 
 ```ts wrong | Freezes the object and shares what is inside it
 function searchQuery(options: Options): Query {
-  const q = { owner: options.owner, from: options.from ?? null, to: options.to ?? null, tags: options.tags ?? [], limit: options.limit ?? 50 };
+  const q = { owner: options.owner, from: options.from?.getTime() ?? null, to: options.to?.getTime() ?? null, tags: options.tags ?? [], limit: options.limit ?? 50 };
   if (q.limit < 1 || q.limit > 200) throw new Error('limit');
-  if (q.from && q.to && q.from > q.to) throw new Error('range');
+  if (q.from !== null && q.to !== null && q.from > q.to) throw new Error('range');
   Object.freeze(q.tags);
   return Object.freeze(q);
 }
 ```
 
-```ts wrong | Copies the tags and forgets that a Date can be changed
-function searchQuery(options: Options): Query {
-  const q = { owner: options.owner, from: options.from ?? null, to: options.to ?? null, tags: Object.freeze([...(options.tags ?? [])]), limit: options.limit ?? 50 };
-  if (q.limit < 1 || q.limit > 200) throw new Error('limit');
-  if (q.from && q.to && q.from > q.to) throw new Error('range');
-  return Object.freeze(q);
-}
-```
-
-```ts wrong | Copies the first date and shares the second
+```ts wrong | Copies each Date, and a copied Date can still be moved through the query
 function searchQuery(options: Options): Query {
   const from = options.from ? new Date(options.from) : null;
-  const q = { owner: options.owner, from, to: options.to ?? null, tags: Object.freeze([...(options.tags ?? [])]), limit: options.limit ?? 50 };
+  const to = options.to ? new Date(options.to) : null;
+  const q = { owner: options.owner, from, to, tags: Object.freeze([...(options.tags ?? [])]), limit: options.limit ?? 50 };
   if (q.limit < 1 || q.limit > 200) throw new Error('limit');
   if (q.from && q.to && q.from > q.to) throw new Error('range');
-  return Object.freeze(q);
+  return Object.freeze(q) as unknown as Query;
 }
 ```
 
-hint: Copy first, then check the copies, then freeze.
-hint: `Object.freeze` is shallow and does nothing to what a `Date` holds. `new Date(other)` makes an independent copy.
-why: Checking once is enough only if nothing can change afterward. A shared array or date is a back door into an object that looks frozen.
+```ts wrong | Converts the first date and keeps the second as a Date
+function searchQuery(options: Options): Query {
+  const q = { owner: options.owner, from: options.from?.getTime() ?? null, to: options.to ?? null, tags: Object.freeze([...(options.tags ?? [])]), limit: options.limit ?? 50 };
+  if (q.limit < 1 || q.limit > 200) throw new Error('limit');
+  if (q.from !== null && q.to && q.from > q.to.getTime()) throw new Error('range');
+  return Object.freeze(q) as unknown as Query;
+}
+```
+
+hint: Convert first, then check the converted values, then freeze.
+hint: `Object.freeze` is shallow and does nothing to what a `Date` holds: `q.from.setTime(...)` still works on a frozen query. `date.getTime()` gives a number, which cannot change.
+why: Checking once is enough only if nothing can change afterward. A shared array, or any Date at all, is a back door into an object that looks frozen.
 
 ## code | preset | Clone a preset with its filters
 see: prototype

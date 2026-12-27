@@ -45,7 +45,7 @@ export function computeWinRateCI(
   totalTrials: number,
   _z = 1.96,
 ): ConfidenceInterval {
-  // TODO: Compute proportion and 95% confidence interval
+  // TODO: Compute the proportion and its 95% Wilson score interval, to 4 places
   return {
     winRate: 0.0,
     ciLower: 0.0,

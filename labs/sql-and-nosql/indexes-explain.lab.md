@@ -155,7 +155,7 @@ WHERE placed_at BETWEEN '2026-07-01' AND '2026-07-01 23:59:59';
 
 hint: The index is sorted by `placed_at`. It knows nothing about the order of `date(placed_at)`.
 hint: One day is a range: from its first moment up to, and not including, the first moment of the next day.
-why: The usual other fix, an expression index on `date(placed_at)`, is refused here: "functions in index expression must be marked IMMUTABLE". Which day a `timestamptz` falls on depends on the session's time zone, so PostgreSQL will not store the answer. A half-open range works for every date column.
+why: The usual other fix, an expression index on `date(placed_at)`, is refused here: "functions in index expression must be marked IMMUTABLE". Which day a `timestamptz` falls on depends on the session's time zone, so PostgreSQL will not store the answer. An index on `((placed_at AT TIME ZONE 'Asia/Dhaka')::date)` is accepted, but it is a new index, which the task rules out. A half-open range works for every date column and uses the index you have.
 
 db: big
 

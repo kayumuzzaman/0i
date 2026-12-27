@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from shared.retrieval import (
     build_corpus_index,
+    build_index,
     buildHnsw,
     embed,
     hnswNeighbours,
@@ -68,8 +69,9 @@ for level in range(graph["levels"] - 1, -1, -1):
     count = sum(1 for entry_id in index["ids"] if layerOf(graph, entry_id) >= level)
     print(f"  layer {level}: {count} {'document' if count == 1 else 'documents'}")
 print(
-    "Note: the bottom-layer beam is HNSW_EF = 64, wider than this "
-    f"{len(index['ids'])}-document corpus, so the floor visits every document."
+    "Every link joins two documents on the same layer. The bottom-layer beam "
+    f"is HNSW_EF = 64, wider than this {len(index['ids'])}-document corpus, so "
+    "on this corpus the floor visits every document."
 )
 print()
 
@@ -106,3 +108,54 @@ print(
     f"{'yes' if ','.join(approximate) == ','.join(exact) else 'no'}"
 )
 # endregion walk
+
+
+# region scale
+def synthetic_points(count: int, dimensions: int, seed: int) -> list[list[float]]:
+    """Deterministic points in [-1, 1), from a linear congruential generator."""
+    state = seed
+    points: list[list[float]] = []
+    for _ in range(count):
+        point: list[float] = []
+        for _ in range(dimensions):
+            state = (state * 1103515245 + 12345) % 2147483648
+            point.append(state / 1073741824 - 1)
+        points.append(point)
+    return points
+
+
+POINTS = synthetic_points(500, 8, seed=13)
+POINT_IDS = [f"P{position:03d}" for position in range(len(POINTS))]
+QUERIES = synthetic_points(20, 8, seed=777)
+big_graph = buildHnsw(POINTS, POINT_IDS)
+big_index = build_index(POINTS, POINT_IDS)
+
+print()
+print(
+    "EXAMPLE data: 500 synthetic points in 8 dimensions, the ones exercise 13.2 tests on."
+)
+print(f"Layers in the HNSW graph: {big_graph['levels']}")
+sizes = [
+    sum(1 for entry_id in POINT_IDS if layerOf(big_graph, entry_id) >= level)
+    for level in range(big_graph["levels"] - 1, -1, -1)
+]
+print(
+    f"Documents present on each layer, top down: {', '.join(str(size) for size in sizes)}"
+)
+print(f"Averages over {len(QUERIES)} queries, 10 results each:")
+print("  ef   points looked at   recall@10")
+for ef in (10, 16, 32, 64):
+    looked_at = 0
+    found = 0
+    for point in QUERIES:
+        walk = searchHnsw(big_graph, point, 10, ef)
+        looked_at += len(
+            {entry_id for step in walk["steps"] for entry_id in step["visited"]}
+        )
+        truth = {str(hit["id"]) for hit in search_index(big_index, point, 10)}
+        found += len(truth & {str(hit["id"]) for hit in walk["hits"]})
+    print(
+        f"  {ef:<4} {looked_at / len(QUERIES):>6.1f} of {len(POINTS)}"
+        f"      {found / (10 * len(QUERIES)):.2f}"
+    )
+# endregion scale
