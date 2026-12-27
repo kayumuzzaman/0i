@@ -14,7 +14,6 @@ const WIDGET_PAGES = [
   "chapters/04-inside-an-llm.html",
   "chapters/13-vector-databases.html",
   "chapters/31-observability.html",
-  "chapters/33-privacy-governance-and-compliance.html",
   "chapters/34-cost-latency-and-reliability.html",
   "chapters/36-building-ai-products.html",
   "chapters/37-agent-front-ends-and-channels.html",

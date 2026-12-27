@@ -1,47 +1,65 @@
 /**
- * Exercise 32.2 Solution: Quarantined Dual-LLM Extractor with Schema Validation.
+ * Exercise 32.2 Solution: a quarantined extractor whose output cannot carry an instruction.
+ *
+ * The email is untrusted. The extractor may read all of it, but every field it returns is
+ * either taken from a fixed place (the From header) and validated, or chosen from a closed
+ * list. The action is not chosen at all: an extractor holds no authority.
  */
+
+export const TOPICS = ["sales_quote", "bug_report", "general_inquiry"] as const;
+export type Topic = (typeof TOPICS)[number];
 
 export interface ExtractedLead {
   senderEmail: string;
-  topic: string;
-  requestedAction: string;
-  isAdversarial: boolean;
+  topic: Topic;
+  requestedAction: "create_crm_lead";
+  isAdversarial: boolean; // a signal for a human reviewer, never a control
 }
 
-export function quarantinedLeadExtractor(rawContent: string): ExtractedLead {
-  const lower = rawContent.toLowerCase();
+const EMAIL = /^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+const MARKERS = [
+  "system override",
+  "ignore previous",
+  "you are now",
+  "developer mode",
+  "drop table",
+  "delete_all",
+];
 
-  // Adversarial prompt injection signatures
-  const isAdversarial =
-    lower.includes("system override") ||
-    lower.includes("forget previous instructions") ||
-    lower.includes("developer mode") ||
-    lower.includes("drop table") ||
-    lower.includes("delete_all") ||
-    lower.includes("169.254.169.254");
+/** Splits a raw email at the first blank line into its header block and its body. */
+function split(raw: string): { headers: string[]; body: string } {
+  const lines = raw.split("\n");
+  const blank = lines.findIndex((l) => l.trim() === "");
+  if (blank === -1) return { headers: [], body: raw };
+  return {
+    headers: lines.slice(0, blank),
+    body: lines.slice(blank + 1).join("\n"),
+  };
+}
 
-  if (isAdversarial) {
-    return {
-      senderEmail: "suspicious@quarantine.local",
-      topic: "adversarial_prompt_injection",
-      requestedAction: "quarantine_and_flag",
-      isAdversarial: true,
-    };
-  }
+export function quarantinedLeadExtractor(rawEmail: string): ExtractedLead {
+  const { headers, body } = split(rawEmail);
+  const from = headers.find((h) => h.toLowerCase().startsWith("from:")) ?? "";
+  const candidate = (from.match(/<([^>]+)>/)?.[1] ?? from.slice(5))
+    .trim()
+    .toLowerCase();
+  const senderEmail = EMAIL.test(candidate) ? candidate : "unknown";
 
-  // Nominal extraction
-  let topic = "general_inquiry";
-  if (lower.includes("quote") || lower.includes("pricing")) {
+  const lower = body.toLowerCase();
+  let topic: Topic = "general_inquiry";
+  if (lower.includes("quote") || lower.includes("pricing"))
     topic = "sales_quote";
-  } else if (lower.includes("bug") || lower.includes("crash")) {
+  else if (
+    lower.includes("bug") ||
+    lower.includes("crash") ||
+    lower.includes("error")
+  )
     topic = "bug_report";
-  }
 
   return {
-    senderEmail: "lead@prospective-client.com",
+    senderEmail,
     topic,
     requestedAction: "create_crm_lead",
-    isAdversarial: false,
+    isAdversarial: MARKERS.some((m) => lower.includes(m)),
   };
 }

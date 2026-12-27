@@ -161,18 +161,18 @@
     }
 
     // Determine primary model and cost
-    let primaryModel = "Claude 3.5 Sonnet";
+    let primaryModel = "claude-sonnet-5-6";
     let baseLatency = 650;
     let baseCost = 0.0045 * batchDiscount;
 
     if (modelTier === "fast") {
-      primaryModel = "Claude 3.5 Haiku";
+      primaryModel = "claude-haiku-5-5";
       baseLatency = 180;
       baseCost = 0.0006 * batchDiscount;
     } else if (modelTier === "hybrid") {
       // 70% simple queries go to Haiku, 30% complex to Sonnet
       if (Math.random() < 0.70) {
-        primaryModel = "Claude 3.5 Haiku";
+        primaryModel = "claude-haiku-5-5";
         baseLatency = 190;
         baseCost = 0.0006 * batchDiscount;
       }

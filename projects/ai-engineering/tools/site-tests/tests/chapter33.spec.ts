@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "./fixtures";
+import { expectLanguage, selectPythonTab } from "./code-tabs-helpers";
 
 const CHAPTER = "chapters/33-privacy-governance-and-compliance.html";
 const FROM_DISK = new URL(`../../../${CHAPTER}`, import.meta.url).href;
@@ -62,51 +63,35 @@ test("the figures carry titles, descriptions, and captions", async ({ page }) =>
   }
 });
 
-test("the playground lets reader redact PII, evaluate bias, and cascade deletion", async ({
+// The rewrite replaced the old privacy explorer widget with worked examples in both
+// languages, so this checks the synced code and two of the recorded outputs instead.
+test("synced code and output blocks are populated and toggle with language tabs", async ({
   page,
 }) => {
   await page.goto(CHAPTER);
-  const root = page.locator("#privacy-audit-explorer");
-  await expect(root).toBeVisible();
+  const tsCode = page.locator('pre.code[data-lang-only="ts"]').first();
+  const pyCode = page.locator('pre.code[data-lang-only="py"]').first();
 
-  const btnScanPii = root.locator("#btn-scan-pii");
-  const btnEvalBias = root.locator("#btn-eval-bias");
-  const btnForgetUser = root.locator("#btn-forget-user");
-  const redactedDisplay = root.locator("#privacy-redacted-display");
-  const auditDisplay = root.locator("#privacy-audit-display");
+  await expect(tsCode).toBeVisible();
+  expect((await tsCode.innerText()).trim().length).toBeGreaterThan(0);
+  expect((await pyCode.innerText()).trim().length).toBeGreaterThan(0);
 
-  // 1. Scan PII
-  await btnScanPii.click();
-  await expect(redactedDisplay).toContainText("<REDACTED_EMAIL>");
-  await expect(redactedDisplay).toContainText("<REDACTED_API_KEY>");
-  await expect(auditDisplay).toContainText("PII Scan Complete");
+  await selectPythonTab(page);
+  await expectLanguage(page, "py");
+  await expect(pyCode).toBeVisible();
+});
 
-  // 2. Evaluate Counterfactual Bias: a changed pair fails, and so does a low ratio (S-I16).
-  await btnEvalBias.click();
-  await expect(auditDisplay).toContainText("PASSED_COMPLIANT");
-  await expect(auditDisplay).toContainText("Disparate Impact Ratio");
-  await expect(auditDisplay).toContainText("EXAMPLE");
-
-  const auditData = root.locator("#fairness-data-select");
-  await auditData.selectOption("cancel");
-  await btnEvalBias.click();
-  await expect(auditDisplay).toContainText("FLAGGED_BIAS_VIOLATION");
-  await expect(auditDisplay).toContainText("even though the ratio holds");
-
-  await auditData.selectOption("unequal");
-  const slider = root.locator("#fairness-ratio-slider");
-  await slider.fill("0.95");
-  await expect(root.locator("#fairness-val")).toHaveText("0.95");
-  await btnEvalBias.click();
-  await expect(auditDisplay).toContainText("FLAGGED_BIAS_VIOLATION");
-  await expect(auditDisplay).toContainText("flagged for adverse-impact review");
-
-  // 3. Cascade Forget User: sample output is labelled as simulated, not claimed
-  // to be a real deletion across live stores.
-  await btnForgetUser.click();
-  await expect(auditDisplay).toContainText("Cascading Deletion Executed");
-  await expect(auditDisplay).toContainText("SIMULATED");
-  await expect(auditDisplay).toContainText("not a real deletion across live stores");
+test("the recorded outputs show the pair count failing a model the ratio passes, and an incomplete deletion", async ({
+  page,
+}) => {
+  await page.goto(CHAPTER);
+  await expect(page.locator("#examples-33-fairness-ts")).toContainText(
+    /offsetting\s+urgent A 67%\s+B 67%\s+ratio 1\.00\s+changed pairs 2\s+FAIL/,
+  );
+  const receipt = page.locator("#examples-33-deletion-forget-2-ts");
+  await expect(receipt).toContainText("provider.logs");
+  await expect(receipt).toContainText("expires by 2027-01-19");
+  await expect(receipt).toContainText("complete: false; raw user id in receipt: false");
 });
 
 test("accessibility: axe scan reveals no critical violations", async ({

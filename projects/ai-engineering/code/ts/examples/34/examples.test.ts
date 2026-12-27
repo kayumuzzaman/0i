@@ -1,78 +1,114 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { answerCacheKey, layoutA, layoutB, simulate } from "./caching.ts";
+import { blendedCost, PRICES, requestCost } from "./cost.ts";
+import { mulberry32, percentile } from "./latency.ts";
 import {
-  AdaptiveModelRouter,
   CircuitBreaker,
-  ExactPromptCache,
-  runDemo,
-} from "./cost_reliability.ts";
+  callWithRetries,
+  EmailService,
+  retryable,
+  ScriptedProvider,
+} from "./reliability.ts";
 
-describe("Chapter 34 examples (TypeScript track)", () => {
-  it("matches the recorded output", () => {
-    const recorded = readFileSync(
-      resolve(__dirname, "cost_reliability.txt"),
-      "utf-8",
-    ).trim();
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const run = (args: string[]) =>
+  execFileSync(process.execPath, ["node_modules/tsx/dist/cli.mjs", ...args], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+const recorded = (name: string, lang: "ts" | "py") =>
+  readFileSync(
+    new URL(`../../../${lang}/examples/34/${name}.txt`, import.meta.url),
+    "utf8",
+  );
 
-    const logs: string[] = [];
-    const spy = vi
-      .spyOn(console, "log")
-      .mockImplementation((line: string) => void logs.push(line));
-    runDemo();
-    spy.mockRestore();
-
-    expect(logs.join("\n").trim()).toBe(recorded);
+describe("Chapter 34 examples", () => {
+  it("match their recordings and the Python track", () => {
+    const cases: [string, string, string | undefined][] = [
+      ["cost", "cost", undefined],
+      ["caching-key", "caching", "key"],
+      ["caching-prefix", "caching", "prefix"],
+      ["latency-percentiles", "latency", "percentiles"],
+      ["latency-budget", "latency", "budget"],
+      ["latency-capacity", "latency", "capacity"],
+      ["reliability-retry", "reliability", "retry"],
+      ["reliability-breaker", "reliability", "breaker"],
+      ["reliability-fallback", "reliability", "fallback"],
+    ];
+    for (const [txt, file, section] of cases) {
+      expect(
+        run([`examples/34/${file}.ts`, ...(section ? [section] : [])]),
+      ).toBe(recorded(txt, "ts"));
+      expect(recorded(txt, "ts")).toBe(recorded(txt, "py"));
+    }
   });
 
-  const sonnet = {
-    name: "claude-sonnet-5-5",
-    inputCostPer1M: 2.0,
-    outputCostPer1M: 10.0,
-    averageLatencyMs: 650,
-  };
-
-  it("prices an estimate of tokens (characters / 4), not characters", () => {
-    const router = new AdaptiveModelRouter(
-      sonnet,
-      sonnet,
-      new ExactPromptCache(),
+  it("prices a request from the price list", () => {
+    const u = { cachedPrefix: 5000, freshInput: 1500, output: 350 };
+    expect(requestCost(u, PRICES.sonnet, "none")).toBeCloseTo(0.0165, 10);
+    expect(requestCost(u, PRICES.sonnet, "hit")).toBeCloseTo(0.007, 10);
+    expect(requestCost(u, PRICES.sonnet, "none", true)).toBeCloseTo(
+      0.00825,
+      10,
     );
-    const res = router.route("x".repeat(400), "t1", []);
-    // 100 input and 80 output tokens at $2 and $10 per million.
-    expect(res.costUsd).toBeCloseTo(0.001, 9);
+    expect(blendedCost(u, PRICES.sonnet, 1)).toBeCloseTo(0.007, 10);
   });
 
-  it("keys the cache on tenant, access scope and the whole prompt", () => {
-    const cache = new ExactPromptCache(500);
-    cache.set("az", "t1", ["hr", "staff"], "answer", 10, 0.001, 0);
-    expect(cache.get("az", "t1", ["staff", "hr"], 1)?.response).toBe("answer");
-    expect(cache.get("az", "t1", ["staff"], 1)).toBeNull();
-    expect(cache.get("az", "t2", ["hr", "staff"], 1)).toBeNull();
-    // "az" and "b[" collide in a 32-bit multiply-by-31 hash.
-    expect(cache.get("b[", "t1", ["hr", "staff"], 1)).toBeNull();
+  it("keys the answer cache on scope, and prompt order decides prefix hits", () => {
+    const q = {
+      text: "x",
+      tenant: "t",
+      groups: ["a", "b"],
+      model: "m",
+      promptVersion: "v1",
+    };
+    expect(answerCacheKey(q)).toBe(
+      answerCacheKey({ ...q, groups: ["b", "a"] }),
+    );
+    expect(answerCacheKey(q)).not.toBe(answerCacheKey({ ...q, groups: ["a"] }));
+    expect(simulate(layoutA, 60, 20).hits).toBe(0);
+    expect(simulate(layoutB, 60, 20).hits).toBe(19);
+    expect(simulate(layoutB, 400, 20).hits).toBe(0);
   });
 
-  it("handles circuit breaker state transitions correctly", () => {
-    const breaker = new CircuitBreaker(2, 500, 1);
-    expect(breaker.state).toBe("CLOSED");
-    breaker.recordFailure(100);
-    expect(breaker.state).toBe("CLOSED");
-    breaker.recordFailure(200);
-    expect(breaker.state).toBe("OPEN");
-
-    expect(breaker.canExecute(300)).toBe(false);
-    expect(breaker.canExecute(750)).toBe(true);
-    expect(breaker.state).toBe("HALF_OPEN");
-
-    breaker.recordSuccess();
-    expect(breaker.state).toBe("CLOSED");
+  it("computes nearest-rank percentiles and a repeatable generator", () => {
+    expect(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 95)).toBe(10);
+    expect(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 50)).toBe(5);
+    const a = mulberry32(1);
+    const b = mulberry32(1);
+    expect([a(), a()]).toEqual([b(), b()]);
   });
 
-  it("expires cache entries after TTL", () => {
-    const cache = new ExactPromptCache(500);
-    cache.set("query1", "t1", [], "ans1", 100, 0.001, 1000);
-    expect(cache.get("query1", "t1", [], 1200)?.response).toBe("ans1");
-    expect(cache.get("query1", "t1", [], 1600)).toBeNull();
+  it("retries only what is retryable, and the breaker probes once", () => {
+    expect(retryable(529)).toBe(true);
+    expect(retryable(400)).toBe(false);
+    const log: string[] = [];
+    const p = new ScriptedProvider("p", [{ status: 400, latencyMs: 10 }]);
+    const policy = {
+      maxAttempts: 4,
+      baseMs: 500,
+      capMs: 8000,
+      attemptTimeoutMs: 5000,
+      deadlineMs: 15000,
+    };
+    expect(callWithRetries(p, policy, mulberry32(1), log)).toBe(false);
+    expect(p.calls).toBe(1);
+    const br = new CircuitBreaker(2, 1000);
+    br.failure(0);
+    br.failure(10);
+    expect(br.state).toBe("OPEN");
+    expect(br.allow(500)).toBe(false);
+    expect(br.allow(1010)).toBe(true);
+    expect(br.allow(1011)).toBe(false); // only one probe in flight
+  });
+
+  it("an idempotency key makes a retried write happen once", () => {
+    const mail = new EmailService();
+    expect(mail.send("x", "k")).toBe(mail.send("x", "k"));
+    expect(mail.sent).toBe(1);
   });
 });

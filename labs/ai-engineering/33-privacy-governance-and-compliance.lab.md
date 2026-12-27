@@ -8,7 +8,7 @@ User `u1` of the Kestrel team asks to be forgotten. Their data is in the databas
 The stores are small arrays in memory. They stand in for PostgreSQL, pgvector and Redis.
 
 ## code | redact | Redact before anything is logged
-see: mental-model
+see: redaction
 
 Write `redact(text)`. Replace every email address with `<REDACTED_EMAIL>`, every US Social Security number written as `123-45-6789` with `<REDACTED_SSN>` and every secret key (`sk-` followed by 15 or more letters, digits or `-`) with `<REDACTED_API_KEY>`. Leave everything else as it is.
 
@@ -59,7 +59,7 @@ hint: Three patterns, each with the `g` flag. End the email pattern with a dot a
 why: A pattern like this never finds "I am Dr Thorne and I live at 44 Orchard Way". High-risk systems add a named-entity model on top.
 
 ## code | forget | Delete from every store, then check
-see: mental-model
+see: deletion
 
 Write `forget(stores, userId)`. Delete every record owned by `userId` from **every** store. Then look again, and return one receipt per store: `{ store, purged, verified }`, where `purged` is how many of the user's records are gone and `verified` is true only if none is left. A store can refuse deletes, as a replica that is down would. Do not let that stop the others.
 
@@ -176,7 +176,7 @@ hint: Count before, delete inside `try`, count again. The receipt comes from the
 why: A receipt that is written without reading the store back is a claim, not evidence.
 
 ## code | ratio | Screen two approval rates
-see: check-yourself
+see: fairness
 
 Write `screen(a, b)` for two lists of yes or no decisions on paired inputs that differ only in a demographic marker. Return `{ ratio, flagged }`: the lower approval rate divided by the higher, flagged when it is below 0.8. If neither group has any approval, the ratio is 1.
 
