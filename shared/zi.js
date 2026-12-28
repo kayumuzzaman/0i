@@ -261,6 +261,35 @@
      result panels and charts) must be scrollable from the keyboard and named,
      and a cross-reference link inside a <summary> cannot itself be focusable
      (the <summary> owns that focus). The link stays visible and clickable. */
+  function cleanText(node) {
+    if (!node) return '';
+    var copy = node.cloneNode(true);
+    var drop = copy.querySelectorAll('.zi-anchor, .anchor, .heading-anchor, [aria-hidden="true"], .visually-hidden, .sr-only');
+    Array.prototype.forEach.call(drop, function (n) { n.parentNode.removeChild(n); });
+    var text = (copy.textContent || '').replace(/\s+/g, ' ').replace(/\s*#\s*$/, '').trim();
+    if (text.length > 80) text = text.slice(0, 79) + '\u2026';
+    return text;
+  }
+
+  // The nearest heading above an element, for naming a block that has no title of its own.
+  function headingAbove(el) {
+    var node = el;
+    while (node && node !== document.body) {
+      var prev = node.previousElementSibling;
+      while (prev) {
+        if (/^H[1-4]$/.test(prev.tagName)) return cleanText(prev);
+        var inner = prev.querySelectorAll ? prev.querySelectorAll('h1, h2, h3, h4') : [];
+        if (inner.length) return cleanText(inner[inner.length - 1]);
+        prev = prev.previousElementSibling;
+      }
+      node = node.parentElement;
+    }
+    return '';
+  }
+
+  // Each scroll container is a landmark for a screen reader, so each needs its own name:
+  // the figure's caption, the code block's title or the table's caption where there is one,
+  // otherwise what the block is and the heading it sits under.
   function scrollLabel(el) {
     if (el.getAttribute('aria-label')) return el.getAttribute('aria-label');
     var caption = el.querySelector('figcaption, .zi-caption, [data-zi-caption], .caption');
@@ -268,14 +297,34 @@
       var figure = el.closest('figure, .fig, [data-zi-figure]');
       if (figure) caption = figure.querySelector('figcaption, .zi-caption, [data-zi-caption], .caption, h2, h3, h4');
     }
-    var text = caption && caption.textContent
-      ? caption.textContent.replace(/\s+/g, ' ').trim() : '';
-    if (text.length > 80) text = text.slice(0, 79) + '\u2026';
-    return text ? 'Scrollable figure: ' + text : 'Scrollable region';
+    var text = cleanText(caption);
+    if (text) return 'Scrollable figure: ' + text;
+    var isCode = el.tagName === 'PRE';
+    var kind = isCode ? (/\boutput\b/.test(el.className) ? 'Output' : 'Code')
+      : (el.classList && el.classList.contains('table-wrap') ? 'Table' : 'Scrollable region');
+    var block = el.closest ? el.closest('.zi-code, .code') : null;
+    var title = block && block.querySelector('.code-title, .zi-code-title');
+    if (title && cleanText(title)) return kind + ': ' + cleanText(title);
+    var tableCaption = el.querySelector('caption');
+    if (tableCaption && cleanText(tableCaption)) return kind + ': ' + cleanText(tableCaption);
+    var heading = headingAbove(block || el);
+    return heading ? kind + ' under \u201c' + heading + '\u201d' : kind;
+  }
+
+  // Two regions with the same name are told apart by a number.
+  function uniqueLabel(label, used) {
+    var count = (used[label] || 0) + 1;
+    used[label] = count;
+    return count === 1 ? label : label + ' (' + count + ')';
   }
 
   function initAccessibleFocus() {
     var blocks = document.querySelectorAll('pre, .table-wrap, .zi-stage, .frame, .qr-scroll, .chart');
+    var used = {};
+    Array.prototype.forEach.call(document.querySelectorAll('[role="region"][aria-label]'), function (r) {
+      var name = r.getAttribute('aria-label');
+      used[name] = (used[name] || 0) + 1;
+    });
     Array.prototype.forEach.call(blocks, function (block) {
       if (block.hasAttribute('tabindex')) return;
       if (block.scrollWidth <= block.clientWidth + 1 &&
@@ -283,7 +332,7 @@
       block.setAttribute('tabindex', '0');
       if (!block.hasAttribute('role')) block.setAttribute('role', 'region');
       if (!block.hasAttribute('aria-label') && !block.hasAttribute('aria-labelledby')) {
-        block.setAttribute('aria-label', scrollLabel(block));
+        block.setAttribute('aria-label', uniqueLabel(scrollLabel(block), used));
       }
     });
     // Authored diagrams keep their links; role=img would forbid focusable
