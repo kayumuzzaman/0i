@@ -54,11 +54,11 @@ export class Device {
     const req = { path, parentRev: f.baseRev, blocks: chunks.map((c) => c.hash), size: f.bytes.length, device: this.name, time: this.clock() };
     let r = this.server.meta.commit(req);
     if (r.kind === "need-blocks") {
-      // Upload only the blocks the server has never seen, then commit again.
+      // Upload only the blocks this account does not hold yet, then commit again.
       const missing = new Set(r.missing);
       for (const c of chunks) {
         if (!missing.has(c.hash)) continue;
-        this.server.blocks.put(c.hash, f.bytes.subarray(c.offset, c.offset + c.length));
+        this.server.blocks.put(c.hash, f.bytes.subarray(c.offset, c.offset + c.length), this.server.meta.account);
         this.uploaded += c.length;
         missing.delete(c.hash);
       }
@@ -114,7 +114,7 @@ export class Device {
     const parts = v.blocks.map((h) => {
       let b = this.cache.get(h);
       if (!b) {
-        b = this.server.blocks.get(h);
+        b = this.server.blocks.get(h, this.server.meta.account);
         this.downloaded += b.length;
         this.cache.set(h, b);
       }

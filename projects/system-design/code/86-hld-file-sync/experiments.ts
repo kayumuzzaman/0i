@@ -129,7 +129,7 @@ const decode = (b: Uint8Array | undefined) => new Set(b && b.length ? new TextDe
 export function simulateFolder(o: FolderOptions) {
   const random = seeded(o.seed);
   const blocks = new BlockStore();
-  const meta = new Namespace(blocks, o.policy);
+  const meta = new Namespace(blocks, "team", o.policy);
   let now = 0;
   const devices = Array.from({ length: o.devices }, (_, i) => {
     const skew = (random() * 2 - 1) * o.skewMinutes;

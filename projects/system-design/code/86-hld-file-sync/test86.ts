@@ -63,15 +63,17 @@ const join = (parts: Uint8Array[]) => {
 {
   const store = new BlockStore();
   const b = new TextEncoder().encode("hello");
-  assert.throws(() => store.put(sha256(new TextEncoder().encode("other")), b), /does not match/);
-  store.put(sha256(b), b);
-  assert.deepEqual(store.missing([sha256(b), "ab"]), ["ab"]);
+  assert.throws(() => store.put(sha256(new TextEncoder().encode("other")), b, "ana"), /does not match/);
+  store.put(sha256(b), b, "ana");
+  assert.deepEqual(store.missing([sha256(b), "ab"], "ana"), ["ab"]);
+  assert.deepEqual(store.missing([sha256(b)], "ben"), [sha256(b)]); // stored, but not by ben
+  assert.throws(() => store.get(sha256(b), "ben"), /holds no block/);
 }
 
 // --- the protocol: upload only what is missing, download only what is new
 {
   const blocks = new BlockStore();
-  const meta = new Namespace(blocks);
+  const meta = new Namespace(blocks, "ben");
   const server = { meta, blocks };
   const cdc = new ContentDefinedChunker(64 * KiB);
   const laptop = new Device("laptop", server, cdc, () => 1);
@@ -91,13 +93,21 @@ const join = (parts: Uint8Array[]) => {
   assert.deepEqual(laptop.read("report.pdf"), edited);
   console.log(`a 4 MiB file with 15 bytes inserted: the phone uploaded ${kib(phone.uploaded)}, the laptop downloaded ${kib(laptop.downloaded)}`);
   assert.ok(phone.uploaded < 300 * KiB && laptop.downloaded < 300 * KiB);
-  // another user's copy of the same file: nothing to upload
-  const other = new Namespace(blocks);
+  // another user's copy of the same file: the bytes go up again, and are stored once
+  const stored = blocks.storedBytes();
+  const other = new Namespace(blocks, "ana");
   const ana = new Device("ana", { meta: other, blocks }, cdc, () => 3);
   ana.write("same.pdf", file);
   ana.push();
-  assert.equal(ana.uploaded, 0);
-  console.log(`the same 4 MiB file saved by another user: ${ana.uploaded} bytes uploaded`);
+  assert.equal(ana.uploaded, file.length);
+  assert.equal(blocks.storedBytes(), stored);
+  console.log(`the same 4 MiB file saved by another user: ${kib(ana.uploaded)} uploaded, ${blocks.storedBytes() - stored} bytes more stored`);
+  // a hash is not a key: an account that never uploaded the bytes can neither commit nor download them
+  const hashes = chunk(file, cdc).map((c) => c.hash);
+  const thief = new Namespace(blocks, "mallory");
+  const claim = thief.commit({ path: "stolen.pdf", parentRev: null, blocks: hashes, size: file.length, device: "m", time: 4 });
+  assert.equal(claim.kind, "need-blocks");
+  assert.throws(() => blocks.get(hashes[0] as string, "mallory"), /holds no block/);
   // garbage collection: drop the first version, and only its unshared blocks go
   const v1 = chunk(file, cdc).map((c) => c.hash);
   blocks.releaseRefs(v1); // version 1 of report.pdf leaves the history
@@ -110,7 +120,7 @@ const join = (parts: Uint8Array[]) => {
 // --- a conflict: two devices edit the same version while offline
 {
   const blocks = new BlockStore();
-  const meta = new Namespace(blocks);
+  const meta = new Namespace(blocks, "ben");
   const server = { meta, blocks };
   const fixed = new FixedChunker(4 * MiB);
   const laptop = new Device("Laptop", server, fixed, () => 1);
@@ -137,7 +147,7 @@ const join = (parts: Uint8Array[]) => {
 // --- the journal is read a page at a time without missing or repeating anything
 {
   const blocks = new BlockStore();
-  const meta = new Namespace(blocks);
+  const meta = new Namespace(blocks, "ben");
   const d = new Device("d", { meta, blocks }, new FixedChunker(4 * MiB), () => 0);
   for (let i = 0; i < 250; i += 1) d.write(`f${i}`, new Uint8Array([i % 256]));
   d.push();

@@ -25,20 +25,24 @@ export type Page = { readonly versions: Version[]; readonly cursor: number; read
 export type Policy = "revision" | "last-write-wins";
 
 // The metadata of one namespace (a user's files, or one shared folder): the current version of
-// every path, and a journal of every committed version in order.
+// every path, and a journal of every committed version in order. `account` is the user or
+// organization whose blocks it may use.
 export class Namespace {
+  readonly account: string;
   private readonly current = new Map<string, Version>();
   private readonly journal: Version[] = [];
   private readonly blocks: BlockStore;
   private readonly policy: Policy;
-  constructor(blocks: BlockStore, policy: Policy = "revision") {
+  constructor(blocks: BlockStore, account: string, policy: Policy = "revision") {
     this.blocks = blocks;
+    this.account = account;
     this.policy = policy;
   }
 
   commit(req: CommitRequest): CommitResult {
-    // A version may only refer to blocks that are already stored.
-    const missing = this.blocks.missing(req.blocks);
+    // A version may only refer to blocks this account already holds. A block stored by someone
+    // else counts as missing: otherwise knowing a hash would be enough to read the content.
+    const missing = this.blocks.missing(req.blocks, this.account);
     if (missing.length > 0) return { kind: "need-blocks", missing };
     const cur = this.current.get(req.path) ?? null;
     if (this.policy === "revision") {
