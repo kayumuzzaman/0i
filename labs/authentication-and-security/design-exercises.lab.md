@@ -80,7 +80,7 @@ why: Reuse detection had already contained every family, so the question left wa
 ## code | sso | Make SSO a rule of the workspace
 see: sso
 
-Dana's colleague has one account and two workspaces. Write `canEnter(session, workspace)`. A person needs a membership. When the workspace has `requiresIdp`, the session must have signed in **through that identity provider**. A workspace without it accepts any session of a member.
+Dana's colleague has one account and two workspaces. Write `canEnter(session, workspace)`. A person needs a membership. When the workspace has `requiresIdp`, the session must have signed in **through that identity provider**. A workspace without it accepts a member who signed in with a WorkSphere password or passkey (no `idp`), but not a session that came through another company's identity provider: Globex's IdP vouches only for Globex's workspace, so a Globex sign-in alone must not open Studio North, as the Enterprise SSO chapter sets out.
 
 Then write `deprovision(account, sessions, workspace)` for Globex removing a leaver: delete that workspace's membership and return the sessions that survive, which are all except those that signed in through that workspace's identity provider.
 
@@ -117,6 +117,11 @@ test('Globex requires its own sign-in, Studio North does not', () => {
   assert.equal(canEnter(w.other, globex), false, 'a sign-in through a different provider');
   assert.equal(canEnter(w.local, studio), true, 'Studio North must not lose access');
 });
+test("another company's sign-in does not open Studio North", () => {
+  const w = make();
+  assert.equal(canEnter(w.sso, studio), false, 'a Globex SSO session alone must not reach Studio North');
+  assert.equal(canEnter(w.other, studio), false, 'nor a sign-in through any other provider');
+});
 test('signing in with SSO gives no membership', () => {
   const w = make();
   w.account.memberships.delete('w_globex');
@@ -139,7 +144,8 @@ test('removal from a workspace without SSO ends no session', () => {
 ```ts solution
 function canEnter(session: Session, workspace: Workspace): boolean {
   if (!session.account.memberships.has(workspace.id)) return false;
-  return workspace.requiresIdp === undefined || session.idp === workspace.requiresIdp;
+  if (workspace.requiresIdp === undefined) return session.idp === undefined; // another company's IdP never counts here
+  return session.idp === workspace.requiresIdp;
 }
 function deprovision(account: Account, sessions: Session[], workspace: Workspace): Session[] {
   account.memberships.delete(workspace.id);
@@ -150,7 +156,8 @@ function deprovision(account: Account, sessions: Session[], workspace: Workspace
 ```ts wrong | Accepts any SSO session where SSO is required
 function canEnter(session: Session, workspace: Workspace): boolean {
   if (!session.account.memberships.has(workspace.id)) return false;
-  return workspace.requiresIdp === undefined || session.idp !== undefined;
+  if (workspace.requiresIdp === undefined) return session.idp === undefined;
+  return session.idp !== undefined;
 }
 function deprovision(account: Account, sessions: Session[], workspace: Workspace): Session[] {
   account.memberships.delete(workspace.id);
@@ -161,7 +168,8 @@ function deprovision(account: Account, sessions: Session[], workspace: Workspace
 ```ts wrong | Signs the person out of everything
 function canEnter(session: Session, workspace: Workspace): boolean {
   if (!session.account.memberships.has(workspace.id)) return false;
-  return workspace.requiresIdp === undefined || session.idp === workspace.requiresIdp;
+  if (workspace.requiresIdp === undefined) return session.idp === undefined; // another company's IdP never counts here
+  return session.idp === workspace.requiresIdp;
 }
 function deprovision(account: Account, sessions: Session[], workspace: Workspace): Session[] {
   account.memberships.delete(workspace.id);
@@ -169,8 +177,19 @@ function deprovision(account: Account, sessions: Session[], workspace: Workspace
 }
 ```
 
-hint: Both functions need `workspace.requiresIdp`, and both have to treat "not set" as its own case.
-why: Because the rule belongs to the workspace and is checked at access time, one person can satisfy two companies' rules, and neither company controls the other's access.
+```ts wrong | Lets a Globex sign-in open Studio North, a workspace without SSO required
+function canEnter(session: Session, workspace: Workspace): boolean {
+  if (!session.account.memberships.has(workspace.id)) return false;
+  return workspace.requiresIdp === undefined || session.idp === workspace.requiresIdp;
+}
+function deprovision(account: Account, sessions: Session[], workspace: Workspace): Session[] {
+  account.memberships.delete(workspace.id);
+  return sessions.filter((s) => workspace.requiresIdp === undefined || s.idp !== workspace.requiresIdp);
+}
+```
+
+hint: Both functions need `workspace.requiresIdp`, and both have to treat "not set" as its own case. "Not set" does not mean "any sign-in": a session that came only through another company's identity provider proves nothing to this workspace.
+why: Because the rule belongs to the workspace and is checked at access time, one person can satisfy two companies' rules, and neither company controls the other's access. The looser rule, where a workspace without SSO accepts any session, turns every customer's identity provider into a key to every other workspace that shares a member: a compromised Globex IdP could sign in as this person and open Studio North.
 
 ## code | partner | Answer a partner's API call
 see: partners
