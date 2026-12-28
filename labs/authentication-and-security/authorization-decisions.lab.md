@@ -188,7 +188,7 @@ why: Counting calls to `authorize` proves that a question was asked. Refusing ev
 ## code | outage | Survive an outage without failing open
 see: decision
 
-It is a year later. Memberships live in a separate service that is down for a few minutes twice a month. Build the enforcement side of option C from the chapter's exercise: a cache of facts with a hard limit.
+It is a year later. Memberships live in a separate service that is down for a few minutes twice a month. Build the enforcement side of option D from the chapter's exercise: a cache of facts with a hard limit.
 
 Write the class `Facts`. Times are in seconds. `get(userId, now)` works like this:
 
