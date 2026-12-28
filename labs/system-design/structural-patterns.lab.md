@@ -25,7 +25,10 @@ interface BlobClient {
 
 ```ts starter
 class BlobPhotoStore implements PhotoStore {
-  constructor(private readonly client: BlobClient) {}
+  private readonly client: BlobClient;
+  constructor(client: BlobClient) {
+    this.client = client;
+  }
 
   async save(id: string, bytes: number[]) {
     await this.client.put(id, btoa(String.fromCharCode(...bytes)));
@@ -83,7 +86,10 @@ test('every other status is an error too, not only the ones from 500 up', async 
 
 ```ts solution
 class BlobPhotoStore implements PhotoStore {
-  constructor(private readonly client: BlobClient) {}
+  private readonly client: BlobClient;
+  constructor(client: BlobClient) {
+    this.client = client;
+  }
 
   async save(id: string, bytes: number[]) {
     const reply = await this.client.put(`photos/${id}`, btoa(String.fromCharCode(...bytes)));
@@ -101,7 +107,10 @@ class BlobPhotoStore implements PhotoStore {
 
 ```ts wrong | Turns every failure into a missing photo
 class BlobPhotoStore implements PhotoStore {
-  constructor(private readonly client: BlobClient) {}
+  private readonly client: BlobClient;
+  constructor(client: BlobClient) {
+    this.client = client;
+  }
   async save(id: string, bytes: number[]) {
     const reply = await this.client.put(`photos/${id}`, btoa(String.fromCharCode(...bytes)));
     if (reply.status !== 200) throw new Error('save failed');
@@ -116,7 +125,10 @@ class BlobPhotoStore implements PhotoStore {
 
 ```ts wrong | Treats only a status of 500 or more as a failure
 class BlobPhotoStore implements PhotoStore {
-  constructor(private readonly client: BlobClient) {}
+  private readonly client: BlobClient;
+  constructor(client: BlobClient) {
+    this.client = client;
+  }
   async save(id: string, bytes: number[]) {
     const reply = await this.client.put(`photos/${id}`, btoa(String.fromCharCode(...bytes)));
     if (reply.status >= 500) throw new Error('save failed');
@@ -146,7 +158,14 @@ see: proxy
 interface Reader { load(id: string): Promise<string | null> }
 type MaySee = (user: string, id: string) => boolean;
 class Guarded implements Reader {
-  constructor(private readonly inner: Reader, private readonly user: string, private readonly maySee: MaySee) {}
+  private readonly inner: Reader;
+  private readonly user: string;
+  private readonly maySee: MaySee;
+  constructor(inner: Reader, user: string, maySee: MaySee) {
+    this.inner = inner;
+    this.user = user;
+    this.maySee = maySee;
+  }
   async load(id: string) {
     return this.maySee(this.user, id) ? this.inner.load(id) : null;
   }
@@ -156,7 +175,12 @@ type Cache = Map<string, Promise<string | null>>;
 
 ```ts starter
 class Caching implements Reader {
-  constructor(private readonly inner: Reader, private readonly cache: Cache) {}
+  private readonly inner: Reader;
+  private readonly cache: Cache;
+  constructor(inner: Reader, cache: Cache) {
+    this.inner = inner;
+    this.cache = cache;
+  }
   async load(id: string): Promise<string | null> {
     return this.inner.load(id);
   }
@@ -229,7 +253,12 @@ test('a failed read of one photo leaves the others in the cache', async () => {
 
 ```ts solution
 class Caching implements Reader {
-  constructor(private readonly inner: Reader, private readonly cache: Cache) {}
+  private readonly inner: Reader;
+  private readonly cache: Cache;
+  constructor(inner: Reader, cache: Cache) {
+    this.inner = inner;
+    this.cache = cache;
+  }
   load(id: string): Promise<string | null> {
     let found = this.cache.get(id);
     if (!found) {
@@ -250,7 +279,12 @@ function readerFor(user: string, disk: Reader, maySee: MaySee, cache: Cache): Re
 
 ```ts wrong | Caches outside the permission check
 class Caching implements Reader {
-  constructor(private readonly inner: Reader, private readonly cache: Cache) {}
+  private readonly inner: Reader;
+  private readonly cache: Cache;
+  constructor(inner: Reader, cache: Cache) {
+    this.inner = inner;
+    this.cache = cache;
+  }
   load(id: string): Promise<string | null> {
     let found = this.cache.get(id);
     if (!found) {
@@ -267,7 +301,12 @@ function readerFor(user: string, disk: Reader, maySee: MaySee, cache: Cache): Re
 
 ```ts wrong | Orders the layers correctly and keeps failures in the cache
 class Caching implements Reader {
-  constructor(private readonly inner: Reader, private readonly cache: Cache) {}
+  private readonly inner: Reader;
+  private readonly cache: Cache;
+  constructor(inner: Reader, cache: Cache) {
+    this.inner = inner;
+    this.cache = cache;
+  }
   load(id: string): Promise<string | null> {
     const found = this.cache.get(id) ?? this.inner.load(id);
     this.cache.set(id, found);
@@ -281,7 +320,14 @@ function readerFor(user: string, disk: Reader, maySee: MaySee, cache: Cache): Re
 
 ```ts wrong | Keeps the cache outside and gives every user entries of their own
 class Caching implements Reader {
-  constructor(private readonly inner: Reader, private readonly cache: Cache, private readonly user: string) {}
+  private readonly inner: Reader;
+  private readonly cache: Cache;
+  private readonly user: string;
+  constructor(inner: Reader, cache: Cache, user: string) {
+    this.inner = inner;
+    this.cache = cache;
+    this.user = user;
+  }
   load(id: string): Promise<string | null> {
     const key = `${this.user}/${id}`;
     let found = this.cache.get(key);
@@ -314,7 +360,10 @@ interface Item {
 class Photo implements Item {
   parent: Item | null = null;
   asked = 0;
-  constructor(private readonly size: number) {}
+  private readonly size: number;
+  constructor(size: number) {
+    this.size = size;
+  }
   bytes() { this.asked += 1; return this.size; }
 }
 ```

@@ -19,7 +19,12 @@ class Lru {
   private map = new Map<string, Entry>();
   private head = {} as Entry; // sentinel before the newest
   private tail = {} as Entry; // sentinel after the oldest
-  constructor(private capacity: number) { this.head.older = this.tail; this.tail.newer = this.head; }
+  private capacity: number;
+  constructor(capacity: number) {
+    this.capacity = capacity;
+    this.head.older = this.tail;
+    this.tail.newer = this.head;
+  }
   get mapSize() { return this.map.size; }
   get(key: string): number | undefined {
     const node = this.map.get(key);
@@ -75,7 +80,12 @@ class Lru {
   private map = new Map<string, Entry>();
   private head = {} as Entry;
   private tail = {} as Entry;
-  constructor(private capacity: number) { this.head.older = this.tail; this.tail.newer = this.head; }
+  private capacity: number;
+  constructor(capacity: number) {
+    this.capacity = capacity;
+    this.head.older = this.tail;
+    this.tail.newer = this.head;
+  }
   get mapSize() { return this.map.size; }
   get(key: string): number | undefined {
     const node = this.map.get(key);
@@ -110,7 +120,12 @@ class Lru {
   private map = new Map<string, Entry>();
   private head = {} as Entry;
   private tail = {} as Entry;
-  constructor(private capacity: number) { this.head.older = this.tail; this.tail.newer = this.head; }
+  private capacity: number;
+  constructor(capacity: number) {
+    this.capacity = capacity;
+    this.head.older = this.tail;
+    this.tail.newer = this.head;
+  }
   get mapSize() { return this.map.size; }
   get(key: string): number | undefined { return this.map.get(key)?.value; }
   put(key: string, value: number): void {
@@ -140,7 +155,10 @@ Thumbnails differ in size. Write `WeightedLru` with `put(key, weight)`, `has(key
 class WeightedLru {
   private entries = new Map<string, number>();
   total = 0;
-  constructor(private capacity: number) {}
+  private capacity: number;
+  constructor(capacity: number) {
+    this.capacity = capacity;
+  }
 
   has(key: string) { return this.entries.has(key); }
   touch(key: string) {}
@@ -188,7 +206,10 @@ test('touching a key that is not held does nothing', () => {
 class WeightedLru {
   private entries = new Map<string, number>();
   total = 0;
-  constructor(private capacity: number) {}
+  private capacity: number;
+  constructor(capacity: number) {
+    this.capacity = capacity;
+  }
 
   has(key: string) { return this.entries.has(key); }
   touch(key: string) {
@@ -218,7 +239,10 @@ class WeightedLru {
 class WeightedLru {
   private entries = new Map<string, number>();
   total = 0;
-  constructor(private capacity: number) {}
+  private capacity: number;
+  constructor(capacity: number) {
+    this.capacity = capacity;
+  }
   has(key: string) { return this.entries.has(key); }
   touch(key: string) { const w = this.entries.get(key); if (w !== undefined) { this.entries.delete(key); this.entries.set(key, w); } }
   put(key: string, weight: number) {
@@ -243,7 +267,12 @@ Plain LFU collapses when the popular set moves. Write `request(key)`: return `tr
 ```ts starter
 class AgingLfu {
   private entries = new Map<string, number>(); // key -> count, least recently used first
-  constructor(private capacity: number, private window: number) {}
+  private capacity: number;
+  private window: number;
+  constructor(capacity: number, window: number) {
+    this.capacity = capacity;
+    this.window = window;
+  }
 
   request(key: string): boolean {
     return false;
@@ -291,7 +320,12 @@ test('a hit adds to the count, and moves the entry to the end of the line', () =
 class AgingLfu {
   private entries = new Map<string, number>();
   private requests = 0;
-  constructor(private capacity: number, private window: number) {}
+  private capacity: number;
+  private window: number;
+  constructor(capacity: number, window: number) {
+    this.capacity = capacity;
+    this.window = window;
+  }
 
   request(key: string): boolean {
     const count = this.entries.get(key);
@@ -315,7 +349,12 @@ class AgingLfu {
 ```ts wrong | Never ages, so yesterday's favorites stay for ever
 class AgingLfu {
   private entries = new Map<string, number>();
-  constructor(private capacity: number, private window: number) {}
+  private capacity: number;
+  private window: number;
+  constructor(capacity: number, window: number) {
+    this.capacity = capacity;
+    this.window = window;
+  }
   request(key: string): boolean {
     const count = this.entries.get(key);
     if (count !== undefined) this.entries.delete(key);

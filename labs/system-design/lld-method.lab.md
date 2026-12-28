@@ -34,7 +34,10 @@ class BookingError extends Error {}
 
 ```ts starter
 class Office {
-  constructor(private limit = 2) {}
+  private limit: number;
+  constructor(limit = 2) {
+    this.limit = limit;
+  }
 
   book(room: string, person: string, start: number, end: number, now: number): string {
     return 'b1';
@@ -107,7 +110,10 @@ type Booking = { room: string; person: string; start: number; end: number };
 class Office {
   private bookings = new Map<string, Booking>();
   private count = 0;
-  constructor(private limit = 2) {}
+  private limit: number;
+  constructor(limit = 2) {
+    this.limit = limit;
+  }
 
   book(room: string, person: string, start: number, end: number, now: number): string {
     if (end <= start || start < now) throw new BookingError('impossible time');
@@ -130,7 +136,10 @@ class Office {
 class Office {
   private bookings = new Map<string, { room: string; person: string; start: number; end: number }>();
   private count = 0;
-  constructor(private limit = 2) {}
+  private limit: number;
+  constructor(limit = 2) {
+    this.limit = limit;
+  }
   book(room: string, person: string, start: number, end: number, now: number): string {
     if (end <= start || start < now) throw new BookingError('time');
     const all = [...this.bookings.values()];
@@ -151,7 +160,10 @@ class Office {
 class Office {
   private bookings = new Map<string, { room: string; person: string; start: number; end: number }>();
   private count = 0;
-  constructor(private limit = 2) {}
+  private limit: number;
+  constructor(limit = 2) {
+    this.limit = limit;
+  }
   book(room: string, person: string, start: number, end: number, now: number): string {
     if (end <= start || start < now) throw new BookingError('time');
     const all = [...this.bookings.values()];
@@ -171,7 +183,10 @@ class Office {
 ```ts wrong | Numbers a booking by how many there are, so an id comes back after a cancellation
 class Office {
   private bookings = new Map<string, { room: string; person: string; start: number; end: number }>();
-  constructor(private limit = 2) {}
+  private limit: number;
+  constructor(limit = 2) {
+    this.limit = limit;
+  }
   book(room: string, person: string, start: number, end: number, now: number): string {
     if (end <= start || start < now) throw new BookingError('time');
     const all = [...this.bookings.values()];
@@ -192,7 +207,10 @@ class Office {
 class Office {
   private bookings = new Map<string, { room: string; person: string; start: number; end: number }>();
   private count = 0;
-  constructor(private limit = 2) {}
+  private limit: number;
+  constructor(limit = 2) {
+    this.limit = limit;
+  }
   book(room: string, person: string, start: number, end: number, now: number): string {
     if (end <= start || start < now) throw new BookingError('time');
     const all = [...this.bookings.values()];

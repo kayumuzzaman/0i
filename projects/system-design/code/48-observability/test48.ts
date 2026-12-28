@@ -9,8 +9,8 @@ import { childOf, formatTraceparent, parseTraceparent, startTrace } from "./trac
   const b = new Histogram(bounds);
   // Bucket counts from the figure. Each value is placed inside its bucket; only the bucket matters to the estimate.
   const fill = (h: Histogram, upTo: number, n: number) => { for (let i = 0; i < n; i++) h.observe(upTo - 0.5); };
-  fill(a, 25, 8_038); fill(a, 50, 1_912); fill(a, 100, 50);
-  fill(b, 100, 50); fill(b, 1000, 50);
+  fill(a, 25, 8_000); fill(a, 50, 1_900); fill(a, 100, 100);
+  fill(b, 25, 38); fill(b, 50, 12); fill(b, 1000, 50);
   const both = a.merge(b);
   assert.deepEqual(both.counts, [0, 8_038, 1_912, 100, 0, 0, 50, 0]);
   const p99 = both.quantile(0.99);
@@ -19,6 +19,8 @@ import { childOf, formatTraceparent, parseTraceparent, startTrace } from "./trac
   assert.equal(p99, 74.5);
   // Percentiles do not add: no single server's 99th percentile says this.
   console.log(`  server A alone: ${a.quantile(0.99).toFixed(1)} ms; server B alone: ${b.quantile(0.99).toFixed(1)} ms`);
+  assert.equal(a.quantile(0.99), 50);
+  assert.equal(b.quantile(0.99), 990);
 }
 
 // --- head sampling decided once from the trace ID, and followed downstream

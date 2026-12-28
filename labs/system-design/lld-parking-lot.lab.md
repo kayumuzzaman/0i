@@ -12,7 +12,12 @@ see: gates
 
 ```ts starter
 class Gate {
-  constructor(private free: string[], private print: (spot: string) => Promise<void>) {}
+  private free: string[];
+  private print: (spot: string) => Promise<void>;
+  constructor(free: string[], print: (spot: string) => Promise<void>) {
+    this.free = free;
+    this.print = print;
+  }
 
   async enter(): Promise<string | null> {
     const spot = this.free[0];
@@ -52,7 +57,12 @@ test('a full lot prints nothing', async () => {
 
 ```ts solution
 class Gate {
-  constructor(private free: string[], private print: (spot: string) => Promise<void>) {}
+  private free: string[];
+  private print: (spot: string) => Promise<void>;
+  constructor(free: string[], print: (spot: string) => Promise<void>) {
+    this.free = free;
+    this.print = print;
+  }
 
   async enter(): Promise<string | null> {
     const spot = this.free.shift();
@@ -70,7 +80,12 @@ class Gate {
 
 ```ts wrong | Claims first, but loses the spot when the printer fails
 class Gate {
-  constructor(private free: string[], private print: (spot: string) => Promise<void>) {}
+  private free: string[];
+  private print: (spot: string) => Promise<void>;
+  constructor(free: string[], print: (spot: string) => Promise<void>) {
+    this.free = free;
+    this.print = print;
+  }
   async enter(): Promise<string | null> {
     const spot = this.free.shift();
     if (!spot) return null;
