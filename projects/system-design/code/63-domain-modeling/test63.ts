@@ -40,6 +40,7 @@ for (const bad of [0, -1, 1.5]) assert.throws(() => order.addPrints(photoId("p3"
 assert.throws(() => order.addPrints(photoId("p1"), "10x15", 96, eur(25)), /at most 100/);
 assert.throws(() => order.addPrints(photoId("p3"), "10x15", 1, Money.of(25, "USD")), /priced in EUR/);
 (order.items as unknown[]).push("junk"); assert.equal(order.items.length, 2); // callers get a copy
+(order.items[0] as { quantity: number }).quantity = 40; assert.equal(String(order.total), "5.75 EUR"); // of each line too
 const full = new Order(orderId("o2"), ana);
 for (let i = 0; i < 50; i += 1) full.addPrints(photoId(`p${i}`), "10x15", 1, eur(25));
 assert.throws(() => full.addPrints(photoId("p50"), "10x15", 1, eur(25)), /at most 50 lines/);

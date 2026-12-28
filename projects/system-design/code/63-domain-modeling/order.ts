@@ -43,7 +43,7 @@ export class Order {
     return this.state;
   }
   get items(): readonly OrderLine[] {
-    return [...this.lines];
+    return this.lines.map((line) => ({ ...line })); // copies of the lines, not only of the list
   }
   // Derived every time it is asked for, so it cannot disagree with the lines.
   get total(): Money {

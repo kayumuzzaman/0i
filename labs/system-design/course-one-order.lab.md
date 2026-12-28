@@ -154,7 +154,7 @@ why: A new event type is a change to every projection that reads its topic. Comp
 ## text | timeout | Choose the payment timeout
 see: step-28-one-order
 
-In the run, one lost reply cost Ana 2,830 ms. Choose a better timeout from a sample of 1,000 card holds:
+In the run, one lost reply cost Ana 2,830 ms, the 2,000 ms timeout and an 830 ms wait, and the second hold then took 300 ms more: 3,130 ms until she had an answer. Choose a better timeout from a sample of 1,000 card holds:
 
 | Holds | Answer |
 |---|---|
@@ -163,7 +163,7 @@ In the run, one lost reply cost Ana 2,830 ms. Choose a better timeout from a sam
 | 10 | after 1,800 ms |
 | 20 | never: the reply is lost |
 
-When the timeout passes, the service waits 830 ms and asks again under the same key, and that answer takes 300 ms. Set the timeout so that a lost reply costs at most 2,500 ms in all, and no more than 1% of holds are retried although their answer was coming.
+When the timeout passes, the service waits 830 ms and asks again under the same key, and that answer takes 300 ms. Set the timeout so that a lost reply costs at most 2,500 ms in all, counted up to the second hold's answer, and no more than 1% of holds are retried although their answer was coming.
 
 ```json starter
 { "paymentTimeoutMs": 2000 }
