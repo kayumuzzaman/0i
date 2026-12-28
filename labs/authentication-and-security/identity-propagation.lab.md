@@ -171,7 +171,8 @@ Write `billingAccepts(token, peer, now)` for billing's internal plan-limits rout
 
 - `403` when `peer` is not `ws-svc-projects`;
 - `401` when there is no token, it has expired, its `aud` is not billing's internal audience, or its **current** actor is not `peer`;
-- `403` when it lacks `billing:read`, or `sub` is not a member of `w_studio`;
+- `403` when it lacks `billing:read`;
+- `404` when `sub` is not a member of `w_studio`, the answer WorkSphere gives for a workspace the caller does not belong to;
 - `200` otherwise.
 
 ```ts setup
@@ -182,7 +183,7 @@ const MEMBERS = new Set(['u_42']); // members of w_studio
 ```
 
 ```ts starter
-function billingAccepts(token: Token | null, peer: string | null, now: number): 200 | 401 | 403 {
+function billingAccepts(token: Token | null, peer: string | null, now: number): 200 | 401 | 403 | 404 {
   return token ? 200 : 401;
 }
 ```
@@ -212,31 +213,33 @@ test('only the current actor counts, not the history', () => {
   assert.equal(billingAccepts({ ...good, act: { sub: 'ws-svc-search', act: { sub: P } } }, P, NOW), 401, 'projects appears only as a prior actor');
 });
 test('a valid token carries authority, and the resource check still runs', () => {
-  assert.equal(billingAccepts({ ...good, sub: 'u_7' }, P, NOW), 403, 'Priya is not in Studio North');
+  assert.equal(billingAccepts({ ...good, sub: 'u_7' }, P, NOW), 404, 'Priya is not in Studio North');
   assert.equal(billingAccepts({ ...good, scope: 'billing:readonly' }, P, NOW), 403);
 });
 ```
 
 ```ts solution
-function billingAccepts(token: Token | null, peer: string | null, now: number): 200 | 401 | 403 {
+function billingAccepts(token: Token | null, peer: string | null, now: number): 200 | 401 | 403 | 404 {
   if (peer !== 'ws-svc-projects') return 403;
   if (!token || token.exp <= now || token.aud !== BILLING || token.act?.sub !== peer) return 401;
-  if (!token.scope.split(' ').includes('billing:read') || !MEMBERS.has(token.sub)) return 403;
+  if (!token.scope.split(' ').includes('billing:read')) return 403;
+  if (!MEMBERS.has(token.sub)) return 404;
   return 200;
 }
 ```
 
 ```ts wrong | Accepts any actor found anywhere in the chain
-function billingAccepts(token: Token | null, peer: string | null, now: number): 200 | 401 | 403 {
+function billingAccepts(token: Token | null, peer: string | null, now: number): 200 | 401 | 403 | 404 {
   if (peer !== 'ws-svc-projects') return 403;
   if (!token || token.exp <= now || token.aud !== BILLING || !JSON.stringify(token.act ?? {}).includes(peer)) return 401;
-  if (!token.scope.split(' ').includes('billing:read') || !MEMBERS.has(token.sub)) return 403;
+  if (!token.scope.split(' ').includes('billing:read')) return 403;
+  if (!MEMBERS.has(token.sub)) return 404;
   return 200;
 }
 ```
 
 ```ts wrong | Trusts the token and skips the membership check
-function billingAccepts(token: Token | null, peer: string | null, now: number): 200 | 401 | 403 {
+function billingAccepts(token: Token | null, peer: string | null, now: number): 200 | 401 | 403 | 404 {
   if (peer !== 'ws-svc-projects') return 403;
   if (!token || token.exp <= now || token.aud !== BILLING || token.act?.sub !== peer) return 401;
   return token.scope.split(' ').includes('billing:read') ? 200 : 403;

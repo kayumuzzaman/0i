@@ -100,9 +100,9 @@ Write `answer(o)` for the API. It returns the status and, where the chapter asks
 
 - no token: `401` with `WWW-Authenticate: Bearer realm="api"`, with no error code;
 - a token that fails validation: `401`, and the header contains `error="invalid_token"`. The reason is never sent;
+- a missing scope: `403` with `error="insufficient_scope"`. This check reads only the token, so it comes before any lookup;
 - the decision cannot be made: `503` with `Retry-After`;
 - the caller may not know that the object exists: `404`;
-- a missing scope: `403` with `error="insufficient_scope"`;
 - the action is not allowed: `403`;
 - the sign-in is too old for this action: `401` with `error="insufficient_user_authentication"`;
 - otherwise `200`.
@@ -145,7 +145,7 @@ test('an outage is not a refusal', () => {
 });
 test('hidden, under-scoped and forbidden are three answers', () => {
   assert.equal(run({ visible: false, allowed: false }).status, 404);
-  assert.equal(run({ visible: false, scope: false }).status, 404, 'a missing scope must not reveal that the object exists');
+  assert.equal(run({ visible: false, scope: false }).status, 403, 'the scope check reads only the token, so it runs first and says nothing about the object');
   const s = run({ scope: false });
   assert.equal(s.status, 403);
   assert.match(challenge(s), /error="insufficient_scope"/);
@@ -165,9 +165,9 @@ function answer(o: Outcome): Answer {
   const challenge = (status: number, value: string): Answer => ({ status, headers: { 'WWW-Authenticate': value } });
   if (o.token === 'none') return challenge(401, 'Bearer realm="api"');
   if (o.token !== 'ok') return challenge(401, 'Bearer error="invalid_token"');
+  if (!o.scope) return challenge(403, 'Bearer error="insufficient_scope"');
   if (o.facts === 'unavailable') return { status: 503, headers: { 'Retry-After': '5' } };
   if (!o.visible) return { status: 404 };
-  if (!o.scope) return challenge(403, 'Bearer error="insufficient_scope"');
   if (!o.allowed) return { status: 403 };
   if (!o.freshEnough) return challenge(401, 'Bearer error="insufficient_user_authentication"');
   return { status: 200 };
@@ -179,9 +179,9 @@ function answer(o: Outcome): Answer {
   const challenge = (status: number, value: string): Answer => ({ status, headers: { 'WWW-Authenticate': value } });
   if (o.token === 'none') return challenge(401, 'Bearer realm="api"');
   if (o.token !== 'ok') return challenge(401, 'Bearer error="invalid_token"');
+  if (!o.scope) return challenge(403, 'Bearer error="insufficient_scope"');
   if (o.facts === 'unavailable') return { status: 403 };
   if (!o.visible) return { status: 404 };
-  if (!o.scope) return challenge(403, 'Bearer error="insufficient_scope"');
   if (!o.allowed) return { status: 403 };
   if (!o.freshEnough) return challenge(401, 'Bearer error="insufficient_user_authentication"');
   return { status: 200 };
@@ -260,7 +260,7 @@ why: A denylist fails on the field that nobody has thought of yet. An allowlist 
 ## code | skew | Find the host with the wrong clock
 see: evidence
 
-Dana's sign-ins fail about one time in three. Write `skewedHosts(rejections, issued)`. For each rejection with the reason `expired`, find its token in the issuer's records by `jti`. If the token's `exp` is **more than 30 seconds after** the gateway's time for that request, the token cannot really have expired, so the host that rejected it is suspect. Return each suspect host once.
+Dana's sign-ins fail about one time in three. Write `skewedHosts(rejections, issued)`. For each rejection with the reason `expired`, find its token in the issuer's records by `jti`. Tokens are accepted until 30 seconds after `exp`. If the gateway's time for that request is still **before `exp` plus those 30 seconds**, a host with a correct clock would have accepted the token, so the host that rejected it is suspect. Return each suspect host once.
 
 ```ts setup
 interface Rejection { host: string; jti: string; reason: string; gatewayTime: number }
@@ -274,14 +274,15 @@ function skewedHosts(rejections: Rejection[], issued: Issued): string[] {
 ```
 
 ```ts tests
-const issued: Issued = { a: { exp: 1300 }, b: { exp: 1300 }, c: { exp: 900 }, d: { exp: 1300 }, e: { exp: 1000 } };
+const issued: Issued = { a: { exp: 1300 }, b: { exp: 1300 }, c: { exp: 900 }, d: { exp: 1300 }, e: { exp: 1000 }, f: { exp: 970 } };
 const r = (host: string, jti: string, reason: string, gatewayTime = 1000): Rejection => ({ host, jti, reason, gatewayTime });
 test('the host that calls a fresh token expired', () => {
   assert.deepEqual(skewedHosts([r('api-3', 'a', 'expired'), r('api-3', 'b', 'expired')], issued), ['api-3']);
+  assert.deepEqual(skewedHosts([r('api-4', 'e', 'expired')], issued), ['api-4'], 'at exp the tolerance has 30 seconds left, so a correct clock accepts');
 });
 test('a token that really had expired is the client\'s problem', () => {
   assert.deepEqual(skewedHosts([r('api-1', 'c', 'expired')], issued), []);
-  assert.deepEqual(skewedHosts([r('api-1', 'e', 'expired')], issued), [], 'inside the tolerance either answer is possible');
+  assert.deepEqual(skewedHosts([r('api-1', 'f', 'expired')], issued), [], 'the tolerance had run out by the gateway\'s clock');
 });
 test('other reasons say nothing about the clock', () => {
   assert.deepEqual(skewedHosts([r('api-2', 'd', 'audience'), r('api-3', 'a', 'expired')], issued), ['api-3']);
@@ -295,7 +296,7 @@ test('a token the issuer never issued is not evidence', () => {
 function skewedHosts(rejections: Rejection[], issued: Issued): string[] {
   const suspects = rejections.filter((r) => {
     const token = issued[r.jti];
-    return r.reason === 'expired' && token !== undefined && token.exp - r.gatewayTime > 30;
+    return r.reason === 'expired' && token !== undefined && r.gatewayTime < token.exp + 30;
   });
   return [...new Set(suspects.map((r) => r.host))];
 }
