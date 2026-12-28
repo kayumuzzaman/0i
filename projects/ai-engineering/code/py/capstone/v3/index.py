@@ -21,7 +21,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 _CAPSTONE = Path(__file__).resolve().parent.parent
 if str(_CAPSTONE) not in sys.path:
@@ -509,6 +509,15 @@ def create_app(
                 headers={"Cache-Control": "no-store"},
             )
 
+        # Revision 2026-07-28 has no GET stream and no sessions to DELETE.
+        @app.get("/mcp")
+        async def mcp_get() -> Response:
+            return Response(status_code=405, headers={"Allow": "POST"})
+
+        @app.delete("/mcp")
+        async def mcp_delete() -> Response:
+            return Response(status_code=405, headers={"Allow": "POST"})
+
         @app.post("/mcp")
         async def mcp_route(request: Request):
             # DNS rebinding: a web page must not reach this endpoint through the browser.
@@ -545,6 +554,12 @@ def create_app(
                 },
             )
             challenge = reply.www_authenticate
+            if challenge:
+                # A 403 names the metadata URL too, so a client can ask for the missing scope.
+                metadata = (
+                    f"{_origin(request)}/.well-known/oauth-protected-resource/mcp"
+                )
+                challenge = f'{challenge}, resource_metadata="{metadata}"'
             return JSONResponse(
                 reply.body or {"error": "insufficient scope"},
                 reply.status,

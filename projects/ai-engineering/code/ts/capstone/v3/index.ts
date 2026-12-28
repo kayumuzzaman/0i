@@ -469,6 +469,12 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
         }
       });
 
+      // Revision 2026-07-28 has no GET stream and no sessions to DELETE.
+      app.on(["GET", "DELETE"], "/mcp", (c) => {
+        c.header("Allow", "POST");
+        return c.body(null, 405);
+      });
+
       app.post("/mcp", async (c) => {
         // DNS rebinding: a web page must not reach this endpoint through the browser.
         // A request from another origin is refused before anything else is read.
@@ -500,7 +506,12 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
           },
         );
         if (reply.wwwAuthenticate) {
-          c.header("WWW-Authenticate", reply.wwwAuthenticate);
+          // A 403 names the metadata URL too, so a client can ask for the missing scope.
+          const metadata = `${new URL(c.req.url).origin}/.well-known/oauth-protected-resource/mcp`;
+          c.header(
+            "WWW-Authenticate",
+            `${reply.wwwAuthenticate}, resource_metadata="${metadata}"`,
+          );
         }
         return c.json(
           reply.body ?? { error: "insufficient scope" },
