@@ -485,7 +485,7 @@ export class DistilAndServeService {
       while (!blockOk) {
         // Evict the youngest request, so the oldest always moves on. When this one
         // is the youngest, it goes back to the queue itself.
-        const victim = pending.pop() ?? req;
+        const victim: ActiveRequest = pending.pop() ?? req;
         this.blockManager.freeRequest(victim.id);
         this.waitingQueue.unshift({
           id: victim.id,

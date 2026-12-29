@@ -83,7 +83,7 @@ test("the playground lets reader simulate voice turn, inspect waterfall, and tri
   await expect(statusPanel).toContainText("Voice Turn Completed");
   await expect(statusPanel).toContainText("Real-Time Factor");
   await expect(waterfall).toContainText(
-    "RTF: 0.20 (266ms to make 1330ms of audio",
+    "RTF: 0.10 (133ms to make 1330ms of audio",
   );
   await expect(waterfall).toContainText("1. VAD Detection");
   await expect(waterfall).toContainText("2. STT Transcription");

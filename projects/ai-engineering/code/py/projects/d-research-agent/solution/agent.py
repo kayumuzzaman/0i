@@ -151,6 +151,7 @@ class DeepResearchAgent:
                             "docId": doc["id"],
                             "title": doc["title"],
                             "snippet": hit["snippet"],
+                            "text": doc["text"],
                             "query": query,
                         }
                     )
@@ -213,20 +214,26 @@ class DeepResearchAgent:
                 unverified_quotes.append(doc_id or "<missing docId>")
         unverified_quotes = sorted(unverified_quotes)
 
+        # A sentence of a gathered document is a source, so a model may read and copy it.
+        gathered = [item.get("text", item["snippet"]) for item in evidence]
         all_requests = list(self.provider.requests if requests is None else requests)
         forbidden_text = [
             *authored_quotes(),
             *[section["content"] for section in report.get("sections", [])],
             *[ref.get("quote", "") for ref in report.get("references", [])],
         ]
-        forbidden_text = [text for text in forbidden_text if len(text) > 0]
+        forbidden_text = [
+            text
+            for text in forbidden_text
+            if len(text) > 0 and not any(text in source for source in gathered)
+        ]
         authored_text_in_requests = False
         for request in all_requests:
             payload = json.dumps(request["payload"])
             if any(text in payload for text in forbidden_text):
                 authored_text_in_requests = True
             try:
-                assert_safe_request_payload(request["payload"])
+                assert_safe_request_payload(request["payload"], gathered)
             except ValueError:
                 authored_text_in_requests = True
 

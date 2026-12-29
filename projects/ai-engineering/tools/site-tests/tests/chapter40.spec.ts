@@ -75,24 +75,35 @@ test("the playground lets reader dispatch JSON-RPC messages and test scope permi
   // 1. tools/list
   await actionSelect.selectOption("list");
   await sendBtn.click();
-  await expect(resDisplay).toContainText("read_runbook");
+  await expect(resDisplay).toContainText("search_docs");
+  // Every POST names its method in a header, as section 40.2 asks.
+  const reqDisplay = root.locator("#mcp-req-display");
+  await expect(reqDisplay).toContainText("Mcp-Method: tools/list");
 
   // 2. tools/call authorized for cursor client
   await clientSelect.selectOption("cursor");
-  await actionSelect.selectOption("read_runbook");
+  await actionSelect.selectOption("search_docs");
   await sendBtn.click();
+  await expect(reqDisplay).toContainText("Mcp-Name: search_docs");
   await expect(resDisplay).toContainText("Runbook: Restart consumer group");
 
   // 3. tools/call unauthorized for cursor client (lacks tools:execute)
-  await actionSelect.selectOption("restart_pods");
+  await actionSelect.selectOption("draft_ticket");
   await sendBtn.click();
   await expect(resDisplay).toContainText("HTTP 403");
   await expect(resDisplay).toContainText('error="insufficient_scope", scope="tools:execute"');
+  await expect(resDisplay).toContainText("resource_metadata=");
+
+  // A write with the scope waits for a person: nothing runs yet.
+  await clientSelect.selectOption("slackbot");
+  await sendBtn.click();
+  await expect(resDisplay).toContainText("paused_for_approval");
 
   // 4. an expired token is an HTTP status too, and an unknown tool is a JSON-RPC error
   await clientSelect.selectOption("expired");
   await sendBtn.click();
   await expect(resDisplay).toContainText("HTTP 401");
+  await expect(resDisplay).toContainText("resource_metadata=");
   await clientSelect.selectOption("slackbot");
   await actionSelect.selectOption("unknown_tool");
   await sendBtn.click();

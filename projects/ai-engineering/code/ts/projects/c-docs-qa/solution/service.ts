@@ -384,7 +384,9 @@ export class DocsQaService {
   ): Promise<RelatedArticle[]> {
     const documents = loadDocuments();
     const read = documents.find((document) => document.id === documentId);
-    if (!read) {
+    // The same answer for an unknown document and for one that this user may not
+    // read: a list of neighbours would say that it exists and what it is about.
+    if (!read || !this.mayRead(user, read)) {
       throw new DocsQaError(404, `no document named ${documentId}`);
     }
     const corpus = loadCorpus();
@@ -492,14 +494,14 @@ function allows(
  * - `KES-DOC-001` (Platform service map) is related to the documents about
  *   structured logs, the Atlas release and the retrieval authorization: the
  *   platform's own machinery.
- * - `KES-DOC-034` (Commerce privileged access) is related to the documents
- *   about retrieval authorization, the durable backlog and the platform
- *   service map.
+ * - `KES-DOC-008` (Platform retrieval authorization) is related to the
+ *   documents about the Atlas release, the platform service map and the
+ *   ingestion checklist.
  *
  * The `crossGroupDocumentId` names a document the similarity ranks but the
- * reader may not see: `KES-DOC-035` is a Commerce document in the `security`
- * group, and the platform reader holds neither the Commerce tenant nor the
- * security group. The recommender must not suggest it.
+ * reader may not see: `KES-DOC-035` and `KES-DOC-034` are Commerce documents
+ * in the `security` group, and the platform reader holds neither the Commerce
+ * tenant nor the security group. The recommender must not suggest them.
  */
 export const RELATED_FIXTURE: RelatedFixture[] = [
   {
@@ -508,9 +510,9 @@ export const RELATED_FIXTURE: RelatedFixture[] = [
     crossGroupDocumentId: "KES-DOC-035",
   },
   {
-    documentId: "KES-DOC-034",
-    relatedDocIds: ["KES-DOC-008", "KES-DOC-019", "KES-DOC-001"],
-    crossGroupDocumentId: "KES-DOC-035",
+    documentId: "KES-DOC-008",
+    relatedDocIds: ["KES-DOC-003", "KES-DOC-001", "KES-DOC-010"],
+    crossGroupDocumentId: "KES-DOC-034",
   },
 ];
 

@@ -53,9 +53,10 @@ export interface TraceSpan {
 /** One case of the held-out set that the eval gate runs before a release. */
 export interface EvalCase {
   caseId: string;
-  /** The label. It stays in the case set and never reaches a prompt. */
+  /** The question. It is the only part of the case that is sent to the provider. */
+  prompt: string;
+  /** The label. True: the reply must carry the marker. False: it must not. */
   expected: boolean;
-  /** What the reply must carry for the case to pass; empty when nothing was found. */
   marker: string;
 }
 
@@ -92,7 +93,10 @@ export class ProductionChatbotService {
 
   configureCanary(_canaryModel: string, _splitPercentage: number): void {}
 
-  recordCanaryOutcome(_success: boolean): void {}
+  recordCanaryOutcome(_success: boolean): void {
+    // TODO: trip the breaker when more than 30% of the latest 20 calls failed, but not
+    // before the tenth call.
+  }
 
   isCircuitBreakerTripped(): boolean {
     return false;
@@ -110,14 +114,14 @@ export class ProductionChatbotService {
 
   addEvalCase(_testCase: EvalCase): void {}
 
-  runEvalGate(minPassRate: number): {
+  async runEvalGate(minPassRate: number): Promise<{
     passed: boolean;
     passRate: number;
     cases: number;
     minPassRate: number;
-  } {
-    // TODO: a case passes when its marker was found exactly when it was expected.
-    // No cases is not a pass.
+  }> {
+    // TODO: send each case's prompt to the chatbot. A case passes when the reply carries
+    // the marker exactly when that was expected. A failed call or no cases is not a pass.
     return { passed: false, passRate: 0, cases: 0, minPassRate };
   }
 

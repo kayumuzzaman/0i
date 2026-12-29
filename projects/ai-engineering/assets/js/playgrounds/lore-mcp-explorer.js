@@ -35,8 +35,8 @@
           <label for="mcp-action-select" style="display: block; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.25rem;">Request</label>
           <select id="mcp-action-select" style="width: 100%; padding: 0.4rem; border-radius: 4px; border: 1px solid var(--color-border); background: var(--color-bg); color: var(--color-text);">
             <option value="list">tools/list (Inspect available tools)</option>
-            <option value="read_runbook">tools/call: read_runbook (Requires tools:read)</option>
-            <option value="restart_pods">tools/call: restart_pods (Requires tools:execute)</option>
+            <option value="search_docs">tools/call: search_docs (Requires tools:read)</option>
+            <option value="draft_ticket">tools/call: draft_ticket (Requires tools:execute)</option>
             <option value="unknown_tool">tools/call: drop_tables (No such tool)</option>
             <option value="unknown_method">tools/delete (No such method)</option>
             <option value="voice_transcribe">POST /media/transcribe (Requires media:read)</option>
@@ -89,25 +89,26 @@
 
   const VERSION = "2026-07-28";
   const tools = {
-    read_runbook: {
-      description: "Fetch incident runbook",
-      argument: "service",
+    search_docs: {
+      description: "Search the tenant's documents",
+      argument: "query",
       scope: "tools:read",
       run: () => "Runbook: Restart consumer group if lag > 10000 ms.",
     },
-    restart_pods: {
-      description: "Restart Kubernetes pods",
-      argument: "deployment",
+    draft_ticket: {
+      description: "Draft a ticket. A person approves it before it is created",
+      argument: "title",
       scope: "tools:execute",
-      run: (args) => `Pods in deployment '${args.deployment}' rolling restart initiated.`,
+      // A write waits for a person: the client gets an id to ask again with, and nothing runs yet.
+      run: () => JSON.stringify({ status: "paused_for_approval", callId: "call_7f3a" }),
     },
   };
 
   // MCP goes to one endpoint. Speech and digests are ordinary HTTP routes of Lore.
   const requests = {
     list: { id: 101, method: "tools/list" },
-    read_runbook: { id: 102, method: "tools/call", name: "read_runbook", args: { service: "kafka-broker" } },
-    restart_pods: { id: 103, method: "tools/call", name: "restart_pods", args: { deployment: "auth-service" } },
+    search_docs: { id: 102, method: "tools/call", name: "search_docs", args: { query: "kafka consumer lag" } },
+    draft_ticket: { id: 103, method: "tools/call", name: "draft_ticket", args: { title: "Restart auth-service" } },
     unknown_tool: { id: 104, method: "tools/call", name: "drop_tables", args: {} },
     unknown_method: { id: 105, method: "tools/delete" },
     voice_transcribe: {
@@ -147,11 +148,13 @@
       .filter(Boolean)
       .join("\n");
 
-  const forbidden = (scope) => http("403 Forbidden", null, `error="insufficient_scope", scope="${scope}"`);
+  // Both refusals name the page that says how to get a token (section 40.4).
+  const METADATA = 'resource_metadata="https://lore.example/.well-known/oauth-protected-resource/mcp"';
+  const forbidden = (scope) => http("403 Forbidden", null, `error="insufficient_scope", scope="${scope}", ${METADATA}`);
 
   function answer(request, client) {
     // The token comes first, whatever the request asks for.
-    if (client === clients.expired) return http("401 Unauthorized", null, 'error="invalid_token"');
+    if (client === clients.expired) return http("401 Unauthorized", null, `${METADATA}, error="invalid_token"`);
     if (request.path) {
       return client.scopes.includes(request.scope) ? http("200 OK", request.result) : forbidden(request.scope);
     }
@@ -185,7 +188,9 @@
       if (request.header) headers.push(request.header);
       return `${headers.join("\n")}\n\n${JSON.stringify(request.body, null, 2)}`;
     }
-    headers.push(`MCP-Protocol-Version: ${VERSION}`);
+    // The headers say what the body says, so a proxy can route on them (section 40.2).
+    headers.push(`MCP-Protocol-Version: ${VERSION}`, `Mcp-Method: ${request.method}`);
+    if (request.name) headers.push(`Mcp-Name: ${request.name}`);
     const params = {
       ...(request.name ? { name: request.name, arguments: request.args } : {}),
       _meta: {

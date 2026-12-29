@@ -262,14 +262,18 @@ export function authoredQuotes(): string[] {
 
 /**
  * Fail closed if a request payload would carry authored report text.
- * The graph must send only the question, subqueries and gathered document ids.
+ * A quote that stands in one of the `gathered` documents came from there.
  */
 export function assertSafeRequestPayload(
   payload: Record<string, unknown>,
+  gathered: readonly string[] = [],
 ): void {
   const serialized = JSON.stringify(payload);
   for (const quote of authoredQuotes()) {
-    if (serialized.includes(quote)) {
+    if (
+      serialized.includes(quote) &&
+      !gathered.some((source) => source.includes(quote))
+    ) {
       throw new Error("Authored quote leaked into a provider request payload");
     }
   }
@@ -434,7 +438,7 @@ export const REPORT_SCHEMA: Record<string, unknown> = {
 
 function evidenceText(evidence: readonly EvidenceItem[]): string {
   return evidence
-    .map((e) => `[${e.docId}] ${e.title}: ${e.snippet}`)
+    .map((e) => `[${e.docId}] ${e.title}: ${e.text ?? e.snippet}`)
     .join("\n");
 }
 

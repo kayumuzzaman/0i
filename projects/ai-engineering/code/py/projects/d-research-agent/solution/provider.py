@@ -15,6 +15,7 @@ agent.py enforces that.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any, Literal, TypedDict, cast
 
 from contracts import (
@@ -347,11 +348,14 @@ FORBIDDEN_KEYS = {
 }
 
 
-def assert_safe_request_payload(payload: dict[str, Any]) -> None:
-    """Fail closed if a request payload would carry authored report text."""
+def assert_safe_request_payload(payload: dict[str, Any], gathered: Sequence[str] = ()) -> None:
+    """Fail closed if a request payload would carry authored report text.
+
+    A quote that stands in one of the ``gathered`` documents came from there.
+    """
     serialized = json.dumps(payload)
     for quote in authored_quotes():
-        if quote in serialized:
+        if quote in serialized and not any(quote in source for source in gathered):
             raise ValueError("Authored quote leaked into a provider request payload")
 
     def walk(value: object) -> None:
@@ -494,7 +498,7 @@ REPORT_SCHEMA: dict[str, Any] = {
 
 
 def _evidence_text(evidence: list[EvidenceItem]) -> str:
-    return "\n".join(f"[{e['docId']}] {e['title']}: {e['snippet']}" for e in evidence)
+    return "\n".join(f"[{e['docId']}] {e['title']}: {e.get('text', e['snippet'])}" for e in evidence)
 
 
 def _strings(value: Any) -> list[str]:

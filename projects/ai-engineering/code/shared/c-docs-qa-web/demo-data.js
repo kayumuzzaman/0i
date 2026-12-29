@@ -958,48 +958,48 @@ window.DOCSQA_DEMO = {
       ]
     },
     {
-      "documentId": "KES-DOC-034",
-      "title": "Commerce privileged access",
+      "documentId": "KES-DOC-008",
+      "title": "Platform retrieval authorization",
       "related": [
         {
-          "documentId": "KES-DOC-008",
-          "title": "Platform retrieval authorization",
-          "score": 0.4099457958749615
-        },
-        {
-          "documentId": "KES-DOC-019",
-          "title": "Durable backlog checkpoints",
-          "score": 0.392837100659193
+          "documentId": "KES-DOC-003",
+          "title": "Atlas release and rollback",
+          "score": 0.38924947208076155
         },
         {
           "documentId": "KES-DOC-001",
           "title": "Platform service map",
-          "score": 0.3849001794597506
+          "score": 0.38729833462074176
+        },
+        {
+          "documentId": "KES-DOC-010",
+          "title": "Mixed-format ingestion checklist",
+          "score": 0.3450327796711772
         }
       ],
       "unfiltered": [
         {
-          "documentId": "KES-DOC-029",
-          "title": "Tax rounding and display",
-          "score": 0.5251050315105038,
+          "documentId": "KES-DOC-034",
+          "title": "Commerce privileged access",
+          "score": 0.4099457958749615,
           "tenantId": "kestrel-commerce",
           "accessGroups": [
-            "finance"
+            "security"
           ]
         },
         {
           "documentId": "KES-DOC-023",
           "title": "Scoped MCP tool credentials",
-          "score": 0.49276372832628734,
+          "score": 0.40683810217248634,
           "tenantId": "kestrel-platform",
           "accessGroups": [
             "security"
           ]
         },
         {
-          "documentId": "KES-DOC-008",
-          "title": "Platform retrieval authorization",
-          "score": 0.4099457958749615,
+          "documentId": "KES-DOC-003",
+          "title": "Atlas release and rollback",
+          "score": 0.38924947208076155,
           "tenantId": "kestrel-platform",
           "accessGroups": [
             "engineering",

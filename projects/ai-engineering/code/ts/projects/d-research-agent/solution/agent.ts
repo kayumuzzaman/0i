@@ -145,11 +145,16 @@ export class DeepResearchAgent {
         });
         if (!fetchResult.isError && fetchResult.result) {
           seenDocIds.add(hit.id);
-          const doc = fetchResult.result as { id: string; title: string };
+          const doc = fetchResult.result as {
+            id: string;
+            title: string;
+            text: string;
+          };
           gathered.push({
             docId: doc.id,
             title: doc.title,
             snippet: hit.snippet,
+            text: doc.text,
             query,
           });
         }
@@ -227,21 +232,23 @@ export class DeepResearchAgent {
     }
 
     // Strengthened boundary: authored text must never have been sent to a model.
+    // A sentence of a gathered document is a source, so a model may read and copy it.
+    const gathered = evidence.map((item) => item.text ?? item.snippet);
     const forbiddenText = [
       ...authoredQuotes(),
       ...report.sections.map((section) => section.content),
       ...report.references.map((ref) => ref.quote ?? ""),
-    ].filter((text) => text.length > 0);
+    ].filter(
+      (text) =>
+        text.length > 0 && !gathered.some((source) => source.includes(text)),
+    );
     let authoredTextInRequests = false;
     for (const request of requests) {
       const payload = JSON.stringify(request.payload);
       if (forbiddenText.some((text) => payload.includes(text)))
         authoredTextInRequests = true;
-      for (const quote of authoredQuotes()) {
-        if (payload.includes(quote)) authoredTextInRequests = true;
-      }
       try {
-        assertSafeRequestPayload(request.payload);
+        assertSafeRequestPayload(request.payload, gathered);
       } catch {
         authoredTextInRequests = true;
       }

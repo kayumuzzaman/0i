@@ -265,7 +265,11 @@ describe("Lab 35: multi-tenant deployment gateway & canary rollouts", () => {
       [retaining.version]: canary,
     };
     // The policy decides which releases may serve the tenant, before the canary or a flag chooses.
-    for (const flags of [{}, { "force_candidate:u1": true }]) {
+    const cases: Record<string, boolean>[] = [
+      {},
+      { "force_candidate:u1": true },
+    ];
+    for (const flags of cases) {
       const gateway = new labMod.DeploymentGateway(
         baseline,
         retaining,

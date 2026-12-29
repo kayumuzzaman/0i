@@ -62,6 +62,16 @@
   let consecutiveErrors = 0;
   let circuitBreakerTripped = false;
   let tokensConsumed = 3200;
+  let nextUser = 0;
+  const TOKENS_PER_QUERY = 125;
+
+  // The share is of users, not of requests: a stable hash puts a user in one of 100
+  // buckets, so the same user always gets the same model (section 43.4).
+  function bucketOf(user) {
+    let hash = 2166136261;
+    for (const char of user) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+    return (hash >>> 0) % 100;
+  }
 
   weightSlider.addEventListener("input", function () {
     weightLabel.textContent = weightSlider.value + "%";
@@ -102,7 +112,7 @@
           ⚠️ Canary Error Injected (${consecutiveErrors}/3)
         </div>
         <p style="margin: 0; font-size: 0.85rem; color: var(--color-text-muted);">
-          One more consecutive failure will trigger an automated emergency rollback.
+          ${3 - consecutiveErrors} more consecutive failure${consecutiveErrors === 2 ? "" : "s"} will trigger an automated emergency rollback.
         </p>
       `;
     }
@@ -110,31 +120,37 @@
 
   btnDispatch.addEventListener("click", function () {
     const weight = parseInt(weightSlider.value, 10);
-    const quota = parseInt(quotaInput.value, 10) || 10000;
-    tokensConsumed += 1250;
+    const typed = parseInt(quotaInput.value, 10);
+    const quota = Number.isNaN(typed) ? 10000 : typed;
 
     let primaryCount = 0;
     let canaryCount = 0;
+    let refusedCount = 0;
 
     for (let i = 0; i < 10; i++) {
-      if (circuitBreakerTripped) {
-        primaryCount++;
+      const user = `user-${nextUser}`;
+      nextUser = (nextUser + 1) % 100;
+      // The quota comes first: a query that does not fit gets 429 and never reaches a model.
+      if (tokensConsumed + TOKENS_PER_QUERY > quota) {
+        refusedCount++;
+        continue;
+      }
+      tokensConsumed += TOKENS_PER_QUERY;
+      if (!circuitBreakerTripped && bucketOf(user) < weight) {
+        canaryCount++;
       } else {
-        const hash = Math.floor(Math.random() * 100);
-        if (hash < weight) {
-          canaryCount++;
-        } else {
-          primaryCount++;
-        }
+        primaryCount++;
       }
     }
+    // A canary call that succeeds ends a run of consecutive errors.
+    if (canaryCount > 0) consecutiveErrors = 0;
 
     const cost = ((tokensConsumed / 1000) * 0.002).toFixed(4);
-    const isExceeded = tokensConsumed > quota;
+    const isExceeded = refusedCount > 0;
 
     panel.innerHTML = `
       <div style="font-weight: 700; color: ${isExceeded ? "var(--warn)" : "var(--fig-sig)"}; margin-bottom: 0.5rem; font-size: 1rem;">
-        ${isExceeded ? "⚠️ TENANT QUOTA EXCEEDED" : "✓ TRAFFIC DISPATCH SUCCESSFUL"}
+        ${isExceeded ? `⚠️ TENANT QUOTA EXCEEDED: ${refusedCount} of 10 refused with 429, provider not called` : "✓ TRAFFIC DISPATCH SUCCESSFUL"}
       </div>
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; margin: 0.75rem 0;">
         <div style="background: var(--color-surface); padding: 0.5rem; border-radius: 4px; border: 1px solid var(--color-border);">

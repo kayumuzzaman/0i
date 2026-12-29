@@ -19,7 +19,12 @@ const toolsModule = await load<typeof ToolsModule>("tools");
 const _typesModule = await load<typeof TypesModule>("types");
 
 const { DeepResearchAgent } = agentModule;
-const { RecordedResearchProvider, RECORDED_TOPICS } = providerModule;
+const {
+  LiveResearchProvider,
+  RecordedResearchProvider,
+  RECORDED_TOPICS,
+  authoredQuotes,
+} = providerModule;
 const { createResearchToolRegistry, createCorpusSearchTool } = toolsModule;
 
 /** An operator of the platform tenant: the recorded reports cite documents of two groups. */
@@ -440,6 +445,50 @@ describe("Project D: Deep Research Agent Acceptance", () => {
     const mutated = agent.verifyCitations(report, evidence, provider.requests);
     expect(mutated.valid).toBe(false);
     expect(mutated.authoredTextInRequests).toBe(true);
+  });
+
+  it("live mode reads whole documents and may quote them", async () => {
+    const quoted: string[] = [];
+    // A scripted model in the place of the local one.
+    const chat = async (
+      messages: { content: string }[],
+      options: { structuredOutput: { name: string } },
+    ) => {
+      const prompt = messages.at(-1)?.content ?? "";
+      const kind = options.structuredOutput.name;
+      if (kind === "plan")
+        return {
+          text: '{"subqueries":["Relay webhook delivery contract"],"strategy":"s"}',
+        };
+      if (kind === "reflect") return { text: '{"isComplete":true}' };
+      quoted.push(
+        ...authoredQuotes().filter((quote) => prompt.includes(quote)),
+      );
+      const docId = /\[(KES-DOC-\d+)\]/.exec(prompt)?.[1];
+      const section = {
+        title: "Delivery",
+        content: quoted[0],
+        citations: [docId],
+      };
+      return {
+        text: JSON.stringify({
+          title: "Report",
+          summary: "s",
+          sections: [section],
+        }),
+      };
+    };
+    const live = { chat } as unknown as ConstructorParameters<
+      typeof LiveResearchProvider
+    >[0];
+    const agent = new DeepResearchAgent({
+      reader,
+      provider: new LiveResearchProvider(live),
+    });
+    const report = await agent.run("How does Relay deliver webhooks?");
+    // The sentences that the recorded reports quote stand past the first 300 characters.
+    expect(quoted.length).toBeGreaterThan(0);
+    expect(report.sections[0]?.content).toBe(quoted[0]);
   });
 
   it("MUTATION: hosted search fails closed for an unrecorded query", async () => {

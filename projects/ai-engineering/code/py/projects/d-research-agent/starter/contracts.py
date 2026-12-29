@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, Protocol, TypedDict
+from typing import Any, Literal, NotRequired, Protocol, TypedDict
 
 StepType = Literal["planning", "searching", "reading", "reflecting", "synthesizing"]
 
@@ -25,6 +25,8 @@ class EvidenceItem(TypedDict):
     docId: str
     title: str
     snippet: str
+    # The whole document. A live model reads this; the recorded one needs only the id.
+    text: NotRequired[str]
     query: str
 
 
