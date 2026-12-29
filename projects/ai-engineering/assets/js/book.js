@@ -491,7 +491,7 @@
    * side, so it can wrap only between its parts. The text is unchanged (a
    * <wbr> has none), so copying and screen readers read the same token. The
    * capstone's test commands (td.cmds) stay on one line by design. */
-  var BREAK_AFTER = /[_.\/:=&?(,]/;
+  var BREAK_AFTER = /[_.\/:=&?(,-]/;
   function tokenParts(token) {
     if (token.length < 16) return [token];
     var parts = [];
@@ -508,8 +508,8 @@
     parts.push(current);
     return parts;
   }
-  function wireTableCodeBreaks() {
-    each(".table-scroll td code, .table-scroll th code", function (code) {
+  function breakTableCode(root) {
+    root.querySelectorAll(".table-scroll td code, .table-scroll th code").forEach(function (code) {
       if (code.closest(".cmds") || code.querySelector("wbr")) return;
       var walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
       var nodes = [];
@@ -526,6 +526,18 @@
         });
         text.parentNode.replaceChild(frag, text);
       });
+    });
+  }
+  // Playgrounds fill some tables after this script has run (chapter 6's model list),
+  // so the break points are added again whenever a table's rows change. A chip that
+  // already has its <wbr>s, or has no long token, is left alone, so the observer's own
+  // change does not start another round.
+  function wireTableCodeBreaks() {
+    breakTableCode(document);
+    if (!("MutationObserver" in window)) return;
+    each(".table-scroll", function (wrap) {
+      new MutationObserver(function () { breakTableCode(wrap); })
+        .observe(wrap, { childList: true, subtree: true });
     });
   }
 
@@ -550,7 +562,24 @@
         }
       });
     }
+    // The first measurement can come before the final layout (WebKit often lays out
+    // the figures' SVGs late), so measure again on load, once the fonts are in, and
+    // whenever a figure or its drawing changes size.
     figureStops();
+    window.addEventListener("load", figureStops);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(figureStops);
+    if ("ResizeObserver" in window) {
+      var pending = false;
+      var observer = new ResizeObserver(function () {
+        if (pending) return;
+        pending = true;
+        requestAnimationFrame(function () { pending = false; figureStops(); });
+      });
+      each(".chapter-figure", function (fig) {
+        observer.observe(fig);
+        if (fig.firstElementChild) observer.observe(fig.firstElementChild);
+      });
+    }
     var timer = null;
     window.addEventListener("resize", function () {
       clearTimeout(timer);
