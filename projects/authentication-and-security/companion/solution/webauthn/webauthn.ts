@@ -10,7 +10,7 @@ import type { Session } from '../sessions.ts';
 import { randomToken, sameText, sha256hex } from '../util.ts';
 import { decodeCbor, decodeCborAll, type Cbor } from './cbor.ts';
 
-export interface EcJwk { kty: 'EC'; crv: 'P-256'; x: string; y: string }
+export type EcJwk = { kty: 'EC'; crv: 'P-256'; x: string; y: string };   // a type, not an interface, so it fits node's JsonWebKey
 export class WebAuthnError extends Error {}
 
 const fromB64url = (s: unknown, what: string): Buffer => {

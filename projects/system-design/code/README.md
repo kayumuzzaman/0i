@@ -65,6 +65,12 @@ Notes on particular chapters:
 - Other timings are measured in Node alone and also differ between machines:
   `95-hld-digital-wallet/measure.ts`, `98-hld-metrics-and-logging/logbench.ts` and the `bench.ts` files.
 - The `.mmd` files in `58-uml-diagrams` are the Mermaid sources shown in that chapter.
+- `npm test` runs none of the files in the three items above. The repository's
+  `.github/workflows/run-untested.yml` check runs them on GitHub's `ubuntu-latest` runner: every
+  `figures.ts`, the measurement files that need only Node, and the four server scripts against
+  PostgreSQL 18.7 and Redis 8.12.2 containers, with the runner's own `pgbench`. It checks that each
+  file runs, that the server scripts print valid JSON and that no committed file changes. It does not
+  compare the numbers with the chapters, which quote one run on another machine.
 
 ## Course track (103 to 108)
 

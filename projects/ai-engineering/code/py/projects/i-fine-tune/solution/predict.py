@@ -6,11 +6,14 @@ NOT RUN FOR THIS BOOK. The ``transformers`` route needs torch, transformers and
 peft (pinned in ``../requirements.txt``) and the model download; the
 ``--ollama`` route needs a running Ollama with the merged model imported
 (step 5). Neither ran on the book's machine, so the book shows no
-predictions and no scores from them. The code follows the documented APIs of
-the pinned versions, checked on 27 December 2026: ``apply_chat_template`` with
-``add_generation_prompt=True`` and ``return_dict=True``, greedy ``generate``,
-``PeftModel.from_pretrained``, and Ollama's OpenAI-compatible
-``/v1/chat/completions`` endpoint.
+predictions and no scores from them. The repository's run-untested.yml check runs
+the ``transformers`` route on a CPU for 4 tickets (``--limit 4``), with the base
+model and with the adapter of its short smoke run of train.py, to show that it
+writes one row per ticket; the ``--ollama`` route is not run. The code follows
+the documented APIs of the pinned versions, checked on 27 December 2026:
+``apply_chat_template`` with ``add_generation_prompt=True`` and
+``return_dict=True``, greedy ``generate``, ``PeftModel.from_pretrained``, and
+Ollama's OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
     python predict.py data before.jsonl                      # the base model
     python predict.py data after.jsonl --adapter out/kestrel-triage-lora
@@ -71,12 +74,20 @@ def with_ollama(prompts: list[list[dict[str, str]]], model: str) -> list[str]:
     return out
 
 
+def at_least_one(text: str) -> int:
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be 1 or more, not {n}")
+    return n
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("data_dir")
     parser.add_argument("out")
     parser.add_argument("--adapter")
     parser.add_argument("--ollama")
+    parser.add_argument("--limit", type=at_least_one, help="only the first N held-out tickets: a quick smoke run, not a score")
     args = parser.parse_args()
     # The ids are in the order data.py wrote the test split; the record holds no id.
     from data import load_tickets, prepare
@@ -85,6 +96,8 @@ def main() -> None:
     rows = records(args.data_dir)
     if len(rows) != len(tickets):
         raise SystemExit("the data folder was written from a different ticket file")
+    if args.limit is not None:
+        tickets, rows = tickets[: args.limit], rows[: args.limit]
     prompts = [r["prompt"] for r in rows]
     texts = with_ollama(prompts, args.ollama) if args.ollama else with_transformers(prompts, args.adapter)
     lines = [json.dumps({"id": t["id"], "text": text}) for t, text in zip(tickets, texts, strict=True)]

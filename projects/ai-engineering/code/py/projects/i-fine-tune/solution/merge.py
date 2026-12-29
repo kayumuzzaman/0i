@@ -5,7 +5,10 @@
 NOT RUN FOR THIS BOOK: it needs torch, transformers and peft (pinned in
 ``../requirements.txt``) and the model download. It follows PEFT 0.22.0's
 documented ``merge_and_unload()``, which returns a new model with the adapter
-folded into the weights (it is not in place, so keep the return value).
+folded into the weights (it is not in place, so keep the return value). The
+repository's run-untested.yml check runs it on the adapter of its short CPU smoke
+run of train.py, to show that it writes a loadable model folder; that is all it
+shows.
 
 Merge into a base in 16 bits, not into a 4-bit one: PEFT's documentation warns
 that merging into a quantised base re-quantises the weights, so the merged

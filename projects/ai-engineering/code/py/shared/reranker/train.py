@@ -3,6 +3,11 @@
 Run with ``uv run python -m shared.reranker.train`` from ``code/py``. It reads
 only the shipped Kestrel corpus and writes ``model.json`` (the shared artifact
 both language tracks load). No model is downloaded and no network is used.
+``model.json`` is a link to ``code/ts/shared/reranker/model.json``, so this
+writes the TypeScript track's file. The trainer writes plain indented JSON;
+the committed file is the same JSON in Biome's layout, so run
+``pnpm exec biome format --write shared/reranker/model.json`` from ``code/ts``
+afterwards, and ``git diff`` shows only a change in the model itself.
 
 ## What is trained
 

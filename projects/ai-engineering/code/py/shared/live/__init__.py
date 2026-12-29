@@ -8,6 +8,8 @@ that speaks OpenAI's Chat Completions API, by default Ollama on this machine.
     LIVE_BASE_URL               default http://localhost:11434/v1 (Ollama)
     LIVE_MODEL                  default llama3.2
     LIVE_API_KEY                default "ollama" (Ollama ignores it; clients must send one)
+    LIVE_TIMEOUT                default 120: seconds to wait for one answer
+    LIVE_MAX_TOKENS             default unset: a cap on the tokens of each answer
 
 The switch is :func:`provider_from_env`. It returns Chapter 7's ``Provider``
 contract either way, so the code that calls it cannot tell which one it got:
@@ -30,6 +32,7 @@ The TypeScript twin is ``code/ts/shared/live/index.ts``.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -91,6 +94,36 @@ def is_live(env: Mapping[str, str] | None = None) -> bool:
     return not under_test(env) or source.get("LIVE_IN_TESTS") == "1"
 
 
+def _positive(source: Mapping[str, str], name: str) -> float | None:
+    """A positive number from the environment, ``None`` when unset or empty."""
+    raw = source.get(name)
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        raise LiveError(f"{name} must be a positive number, not {raw!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise LiveError(f"{name} must be a positive number, not {raw!r}")
+    return value
+
+
+def live_timeout(env: Mapping[str, str] | None = None) -> float:
+    """Seconds to wait for one answer: ``LIVE_TIMEOUT``, else 120.
+
+    A small model on a laptop CPU can take longer than that for a long prompt.
+    """
+    source, _ = _environment(env)
+    return _positive(source, "LIVE_TIMEOUT") or DEFAULT_TIMEOUT
+
+
+def live_max_tokens(env: Mapping[str, str] | None = None) -> int | None:
+    """``LIVE_MAX_TOKENS``: a cap on each answer's tokens, or ``None`` for no cap."""
+    source, _ = _environment(env)
+    value = _positive(source, "LIVE_MAX_TOKENS")
+    return None if value is None else max(1, int(value))
+
+
 def live_config(env: Mapping[str, str] | None = None) -> LiveConfig:
     """The endpoint, model and key a live run uses."""
     source, _ = _environment(env)
@@ -135,11 +168,14 @@ class LiveProvider:
         model: str = DEFAULT_MODEL,
         api_key: str = DEFAULT_API_KEY,
         timeout: float = DEFAULT_TIMEOUT,
+        max_tokens: int | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
+        #: ``LIVE_MAX_TOKENS``: no answer is longer, whatever the caller asked for.
+        self.max_tokens = max_tokens
         #: Every request body sent, so a caller can see what the model was asked.
         self.requests: list[Json] = []
 
@@ -156,6 +192,9 @@ class LiveProvider:
         dropped: list[str] = []
         if "maxTokens" in opts:
             body["max_tokens"] = opts["maxTokens"]
+        cap = self.max_tokens
+        if cap is not None:
+            body["max_tokens"] = min(body.get("max_tokens", cap), cap)
         if "temperature" in opts:
             body["temperature"] = opts["temperature"]
         if "topP" in opts:
@@ -281,7 +320,13 @@ def live_provider(env: Mapping[str, str] | None = None) -> LiveProvider | None:
     if not is_live(env):
         return None
     config = live_config(env)
-    return LiveProvider(config["baseUrl"], config["model"], config["apiKey"])
+    return LiveProvider(
+        config["baseUrl"],
+        config["model"],
+        config["apiKey"],
+        live_timeout(env),
+        live_max_tokens(env),
+    )
 
 
 def provider_from_env(recorded: Any = None, env: Mapping[str, str] | None = None) -> Any:
@@ -495,7 +540,9 @@ __all__ = [
     "chat_text",
     "is_live",
     "live_config",
+    "live_max_tokens",
     "live_provider",
+    "live_timeout",
     "parse_json_reply",
     "provider_from_env",
     "responses_seam_from_env",

@@ -22,8 +22,8 @@ What it does, in order:
 captured from a model. Each recorded reply is keyed by the SHA-256 of the exact
 prompt it answers, so changing a prompt without recording again is an error,
 not a silent mismatch. With ``LIVE=1`` the replies come from a local model
-through the book's shared live switch instead (see Run the code); that mode was
-not run for this book.
+through the book's shared live switch instead (see Run the code); that mode is
+run only by the repository's CI, on a 0.5B stand-in model, and no output is shown.
 """
 
 from __future__ import annotations
@@ -147,7 +147,7 @@ def recorded_judge(recordings: dict[str, Any]) -> Callable[[str, str], str]:
 
 
 def live_judge() -> Callable[[str, str], str]:
-    """LIVE=1: ask a local model through the shared live switch (not run for this book)."""
+    """LIVE=1: ask a local model through the shared live switch (CI runs it; no output shown)."""
     live = importlib.import_module("shared.live")
     provider = live.provider_from_env()
 

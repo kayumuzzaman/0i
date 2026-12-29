@@ -21,8 +21,9 @@
  * calls are not made: their token counts and timings are EXAMPLE values, and a
  * fixed clock and seeded ids make the output repeatable. `--out FILE` writes
  * the export. `--send URL` posts it to an OTLP/HTTP endpoint such as a local
- * collector on `http://localhost:4318/v1/traces`; that was not run for this
- * book.
+ * collector on `http://localhost:4318/v1/traces`; the repository's
+ * run-untested.yml check does that against a real collector, which the book's
+ * machine does not have.
  */
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
