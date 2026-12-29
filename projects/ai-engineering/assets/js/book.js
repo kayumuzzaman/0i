@@ -483,6 +483,52 @@
     }
   }
 
+  /* A table cell never breaks inside a word (book.css), so a long identifier
+   * in a code chip, such as test_the_prompt_is_the_subject_and_body_and_the_answer_is_the_gold_labels
+   * or gen_ai.client.inference.duration, would set its column's least width
+   * and push a table past the reading column. Give such a token a break chance
+   * after each _ . / : = & ? ( or , that has two or more characters on each
+   * side, so it can wrap only between its parts. The text is unchanged (a
+   * <wbr> has none), so copying and screen readers read the same token. The
+   * capstone's test commands (td.cmds) stay on one line by design. */
+  var BREAK_AFTER = /[_.\/:=&?(,]/;
+  function tokenParts(token) {
+    if (token.length < 16) return [token];
+    var parts = [];
+    var current = "";
+    for (var i = 0; i < token.length; i++) {
+      current += token.charAt(i);
+      var next = token.charAt(i + 1);
+      if (BREAK_AFTER.test(token.charAt(i)) && next && !BREAK_AFTER.test(next) &&
+          current.length >= 2 && token.length - i - 1 >= 2) {
+        parts.push(current);
+        current = "";
+      }
+    }
+    parts.push(current);
+    return parts;
+  }
+  function wireTableCodeBreaks() {
+    each(".table-scroll td code, .table-scroll th code", function (code) {
+      if (code.closest(".cmds") || code.querySelector("wbr")) return;
+      var walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+      var nodes = [];
+      for (var node = walker.nextNode(); node; node = walker.nextNode()) nodes.push(node);
+      nodes.forEach(function (text) {
+        var pieces = text.nodeValue.split(/(\s+)/);
+        if (!pieces.some(function (piece) { return tokenParts(piece).length > 1; })) return;
+        var frag = document.createDocumentFragment();
+        pieces.forEach(function (piece) {
+          tokenParts(piece).forEach(function (part, i) {
+            if (i > 0) frag.appendChild(document.createElement("wbr"));
+            frag.appendChild(document.createTextNode(part));
+          });
+        });
+        text.parentNode.replaceChild(frag, text);
+      });
+    });
+  }
+
   function wireScrollableRegions() {
     each("pre, .table-scroll", function (el) {
       if (!el.hasAttribute("tabindex")) {
@@ -633,6 +679,7 @@
     });
     wireFork();
     wireFiles();
+    wireTableCodeBreaks();
     wireScrollableRegions();
     wireListen();
     recordLast();

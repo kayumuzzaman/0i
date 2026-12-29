@@ -14,6 +14,7 @@ import {
   type Box,
   type Point,
 } from "./live-check-helpers";
+import { pages } from "./pages";
 
 // Guards for the layout problems that the by-eye check of the live site on 29 December 2026
 // found in the AI Engineering book (chapters 16-43, Project I and the capstone): playgrounds
@@ -80,15 +81,18 @@ test.describe("at 1280 px", () => {
   });
 
   // The selects sat in 12rem grid columns, narrower than their options, so the option was cut
-  // ("Refund Calculation (Stanc", "Implement cache warmin").
+  // ("Refund Calculation (Stanc", "Implement cache warmin"). Chapter 34 draws its own grid
+  // (cost-latency-simulator.js). Every option is checked, not only the one shown on load,
+  // since the reader can pick a longer one.
   for (const [n, id] of [
     [17, "agent-patterns-playground"],
     [18, "agent-loop-playground"],
     [20, "multi-agent-orchestrator"],
     [25, "multimodal-vision-explorer"],
     [27, "dataset-distillation-loss"],
+    [34, "cost-latency-simulator"],
   ] as const) {
-    test(`chapter ${n}: every playground select shows its whole chosen option`, async ({ page }) => {
+    test(`chapter ${n}: every playground select has room for each of its options`, async ({ page }) => {
       await open(page, chapterPath(n));
       const cut = await page.locator(`#${id}`).evaluate((root) => {
         const found: string[] = [];
@@ -98,14 +102,48 @@ test.describe("at 1280 px", () => {
         for (const select of selects) {
           const s = getComputedStyle(select);
           ctx.font = `${s.fontStyle} ${s.fontWeight} ${s.fontSize} ${s.fontFamily}`;
-          const text = select.options[select.selectedIndex]?.text ?? "";
-          const need = ctx.measureText(text).width;
           const room = select.clientWidth - Number.parseFloat(s.paddingLeft) - Number.parseFloat(s.paddingRight);
-          if (need > room + 1) found.push(`#${select.id}: "${text}" needs ${need.toFixed(0)}px, has ${room.toFixed(0)}px`);
+          for (const option of select.options) {
+            const need = ctx.measureText(option.text).width;
+            if (need > room + 1) found.push(`#${select.id}: "${option.text}" needs ${need.toFixed(0)}px, has ${room.toFixed(0)}px`);
+          }
         }
         return found;
       });
       expect(cut).toEqual([]);
+    });
+  }
+
+  // The full-row select rule above is for chapters 16-28, whose options are sentences. The
+  // earlier playgrounds keep their row of 12rem columns, as on main: chapter 6's seven
+  // filters fill about three rows (several labels per row), and chapter 8's model, effort
+  // and volume and chapter 9's turn, template and speed each sit in one row.
+  for (const [n, id, maxRows] of [
+    [6, "model-chooser", 3],
+    [8, "effort-playground", 1],
+    [9, "browser-replay", 1],
+  ] as const) {
+    test(`chapter ${n}: the playground controls keep their row of columns`, async ({ page }) => {
+      await open(page, chapterPath(n));
+      const controls = page.locator(`#${id} .playground-controls`).first();
+      await expect(controls, `no #${id} .playground-controls`).toHaveCount(1);
+      const layout = await controls.evaluate((grid) => {
+        const width = grid.clientWidth;
+        const items = [...grid.children].filter((el) => el.getClientRects().length) as HTMLElement[];
+        const tops: number[] = [];
+        for (const el of items) {
+          const top = Math.round(el.getBoundingClientRect().top);
+          if (!tops.some((t) => Math.abs(t - top) <= 2)) tops.push(top);
+        }
+        return {
+          items: items.length,
+          rows: tops.length,
+          fullRow: items.filter((el) => el.getBoundingClientRect().width > 0.6 * width).map((el) => el.textContent!.trim().slice(0, 30)),
+        };
+      });
+      expect(layout.items, `#${id} has no controls`).toBeGreaterThan(1);
+      expect(layout.fullRow, `#${id}: a control takes the whole row`).toEqual([]);
+      expect(layout.rows, `#${id}: the controls take ${layout.rows} rows`).toBeLessThanOrEqual(maxRows);
     });
   }
 
@@ -225,6 +263,7 @@ test.describe("at 1280 px", () => {
         list.map((el) => `${el.id || "(no id)"}: ${getComputedStyle(el).accentColor}`),
       );
       sliders += accents.length;
+      expect(accents.length, `chapter ${n} drew no sliders`).toBeGreaterThan(0);
       expect(accents.filter((a) => a.endsWith(": auto")), `chapter ${n} has sliders in the browser's colour`).toEqual([]);
     }
     expect(sliders, "no sliders found").toBeGreaterThan(0);
@@ -422,10 +461,13 @@ test.describe("at 1280 px", () => {
       const figures = await page.locator("main figure").evaluateAll((list) =>
         list.map((fig) => ({
           label: (fig.querySelector("figcaption strong")?.textContent ?? "").trim(),
+          id: fig.id,
           border: Number.parseFloat(getComputedStyle(fig).borderTopWidth),
         })),
       );
       expect(figures.map((f) => f.label)).toEqual(figures.map((_, i) => `FIG ${n}.${i + 1}`));
+      // A link to #fig-19-2 lands on FIG 19.2.
+      expect(figures.map((f) => f.id)).toEqual(figures.map((_, i) => `fig-${n}-${i + 1}`));
       // Chapter 19's figures were plain <figure>s, without the book's figure frame.
       for (const f of figures) expect(f.border, `${f.label} has no figure frame`).toBeGreaterThan(0);
     });
@@ -552,6 +594,47 @@ test.describe("at 1280 px", () => {
     expect(wrapper).toMatch(/auto|scroll/);
     await expectCommandsOnOneLine(page);
   });
+
+  // ---- Tables at desktop ---------------------------------------------------------------------
+
+  // Table cells never break inside a word, so a long code identifier (Project I's
+  // test_the_prompt_is_the_subject_and_body_and_the_answer_is_the_gold_labels) once set its
+  // column's least width and pushed six tables past the 46rem column at 1280 px. Every table in
+  // the chapters, the projects and the capstone fits its column there. A table listed in
+  // SCROLLS_BY_DESIGN is allowed to scroll inside its wrapper; none of these pages has one on main.
+  const SCROLLS_BY_DESIGN: string[] = [];
+  test("no table in the chapters, projects or capstone is wider than the text column", async ({ page }) => {
+    test.setTimeout(240_000);
+    const paths = pages().filter((path) => /^(chapters|projects)\//.test(path) || path === "capstone.html");
+    const wide: string[] = [];
+    let checked = 0;
+    for (const path of paths) {
+      await open(page, path);
+      const found = await page.evaluate(() => {
+        const column = document.querySelector("main")!;
+        const out: { name: string; width: number; room: number; column: number }[] = [];
+        for (const table of document.querySelectorAll("main table")) {
+          const wrap = (table.closest(".table-scroll") ?? table.parentElement) as HTMLElement;
+          const name = ((table as HTMLTableElement).caption?.textContent ?? wrap.getAttribute("aria-label") ?? "a table").trim().slice(0, 50);
+          out.push({
+            name,
+            width: table.getBoundingClientRect().width,
+            room: wrap.clientWidth,
+            column: wrap.getBoundingClientRect().right - column.getBoundingClientRect().right,
+          });
+        }
+        return out;
+      });
+      checked += found.length;
+      for (const t of found) {
+        if (SCROLLS_BY_DESIGN.includes(`${path}: ${t.name}`)) continue;
+        if (t.width > t.room + 1) wide.push(`${path}: "${t.name}" is ${t.width.toFixed(0)}px in a ${t.room.toFixed(0)}px column`);
+        if (t.column > 1) wide.push(`${path}: the wrapper of "${t.name}" runs ${t.column.toFixed(0)}px past the column`);
+      }
+    }
+    expect(checked, "no tables found").toBeGreaterThan(20);
+    expect(wide).toEqual([]);
+  });
 });
 
 /** Each command in the capstone versions table renders on a single line. */
@@ -619,6 +702,11 @@ test.describe("at a 390 px phone", () => {
   // Every .table-scroll table had a 32rem floor, wider than a phone column, so even a
   // three-column table was cut off and needed a sideways scroll. A table of three columns or
   // fewer must be no wider than its wrapper, unless its longest words leave it no choice.
+  // "Its longest words" is measured with the page's own word-breaking rules switched off and
+  // replaced by plain word wrapping (break at spaces, hyphens and <wbr>, never inside a word),
+  // on the table, its cells and everything inside them. A rule that raises a table's least
+  // width (nowrap, keep-all, a min-width on the table, a cell or a code chip) then makes the table wider
+  // than this reference, and the test fails.
   test("tables of three columns or fewer fit the phone column when their words allow it", async ({ page }) => {
     test.setTimeout(180_000);
     const wide: string[] = [];
@@ -627,18 +715,26 @@ test.describe("at a 390 px phone", () => {
       await open(page, path);
       const found = await page.evaluate(() => {
         const out: { name: string; actual: number; room: number; least: number }[] = [];
+        const RESET: [string, string][] = [
+          ["white-space", "normal"],
+          ["overflow-wrap", "normal"],
+          ["word-break", "normal"],
+        ];
         for (const wrap of document.querySelectorAll("main .table-scroll")) {
           const table = wrap.querySelector(":scope > table") as HTMLTableElement | null;
           if (!table) continue;
           const columns = Math.max(...[...table.rows].map((row) => row.cells.length));
           if (columns > 3) continue;
           const actual = table.getBoundingClientRect().width;
-          const saved = table.getAttribute("style");
+          const touched = [table, ...table.querySelectorAll("*")] as HTMLElement[];
+          const saved = touched.map((el) => el.getAttribute("style"));
+          for (const el of touched) {
+            for (const [prop, value] of RESET) el.style.setProperty(prop, value, "important");
+            if (el.matches("table, th, td, code")) el.style.setProperty("min-width", "0px", "important");
+          }
           table.style.setProperty("width", "0px", "important");
-          table.style.setProperty("min-width", "0px", "important");
           const least = table.getBoundingClientRect().width;
-          if (saved === null) table.removeAttribute("style");
-          else table.setAttribute("style", saved);
+          touched.forEach((el, i) => (saved[i] === null ? el.removeAttribute("style") : el.setAttribute("style", saved[i]!)));
           const name = (table.caption?.textContent ?? wrap.getAttribute("aria-label") ?? "a table").trim().slice(0, 50);
           out.push({ name, actual, room: (wrap as HTMLElement).clientWidth, least });
         }
@@ -647,7 +743,7 @@ test.describe("at a 390 px phone", () => {
       checked += found.length;
       for (const t of found) {
         if (t.actual > Math.max(t.room, t.least) + 1) {
-          wide.push(`${path}: "${t.name}" is ${t.actual.toFixed(0)}px in a ${t.room.toFixed(0)}px column (it could be ${t.least.toFixed(0)}px)`);
+          wide.push(`${path}: "${t.name}" is ${t.actual.toFixed(0)}px in a ${t.room.toFixed(0)}px column (its words need ${t.least.toFixed(0)}px)`);
         }
       }
       // Whatever its width, a table never makes the page scroll: its wrapper scrolls.
@@ -673,7 +769,7 @@ test.describe("at a 390 px phone", () => {
         for (const cell of t.querySelectorAll("th[scope='row'], td code")) {
           const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
           for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-            for (const m of (node.textContent ?? "").matchAll(/[\p{L}\p{N}_]{2,}/gu)) {
+            for (const m of (node.textContent ?? "").matchAll(/[\p{L}\p{N}]{2,}/gu)) {
               words++;
               const range = document.createRange();
               range.setStart(node, m.index!);
@@ -689,6 +785,57 @@ test.describe("at a 390 px phone", () => {
       expect(split.words, "no words checked").toBeGreaterThan(0);
       expect(split.found).toEqual([]);
       if (path === "capstone.html") await expectCommandsOnOneLine(page);
+    });
+  }
+});
+
+test.describe("at 500 px", () => {
+  test.use({ viewport: { width: 500, height: 900 } });
+
+  // The live check found these five tables cut off at 500 px, their last column behind a
+  // sideways scroll. Each one fits its wrapper there now, with no word split inside (the
+  // mid-word test above), because its long identifiers wrap between their parts.
+  for (const [path, label] of [
+    [chapterPath(24), "MCP error codes"],
+    [chapterPath(27), "When a prompt is enough and when a fine-tune earns its place"],
+    [chapterPath(30), "The example's tasks"],
+    [chapterPath(41), "v5 routes"],
+    ["projects/i-fine-tune.html", "Requirements and acceptance checks"],
+  ] as const) {
+    test(`${path}: the "${label}" table fits its wrapper without a sideways scroll`, async ({ page }) => {
+      await open(page, path);
+      const wrap = page.locator(`main .table-scroll[aria-label="${label}"]`);
+      await expect(wrap, `no table "${label}"`).toHaveCount(1);
+      const fit = await wrap.evaluate((el) => ({ scroll: el.scrollWidth, room: el.clientWidth }));
+      expect(fit.scroll, `"${label}" needs ${fit.scroll}px in a ${fit.room}px wrapper`).toBeLessThanOrEqual(fit.room + 1);
+    });
+  }
+});
+
+test.describe("in print", () => {
+  // A printed A4 page is about 658 px wide, which matches max-width: 50rem. Paper cannot scroll,
+  // so the phone rule that keeps a figure 44rem wide and scrolls it must not apply in print: a
+  // printed figure and a printed table fit the page instead of losing their right-hand side.
+  test.use({ viewport: { width: 658, height: 900 } });
+  for (const path of [chapterPath(24), chapterPath(35), "projects/i-fine-tune.html"]) {
+    test(`${path}: figures and tables fit a printed page`, async ({ page }) => {
+      await page.emulateMedia({ media: "print" });
+      await open(page, path);
+      const cut = await page.evaluate(() => {
+        const found: string[] = [];
+        for (const svg of document.querySelectorAll("main figure svg")) {
+          const fig = svg.closest("figure")!;
+          const w = svg.getBoundingClientRect().width;
+          if (w > fig.clientWidth + 1) found.push(`${fig.id || "a figure"}: ${w.toFixed(0)}px in ${fig.clientWidth}px`);
+        }
+        for (const wrap of document.querySelectorAll("main .table-scroll")) {
+          const table = wrap.querySelector("table")!;
+          const w = table.getBoundingClientRect().width;
+          if (w > (wrap as HTMLElement).clientWidth + 1) found.push(`${wrap.getAttribute("aria-label")}: ${w.toFixed(0)}px in ${(wrap as HTMLElement).clientWidth}px`);
+        }
+        return found;
+      });
+      expect(cut).toEqual([]);
     });
   }
 });
