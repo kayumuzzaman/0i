@@ -18,6 +18,7 @@
 //     it explains itself where the browser has no passkey support or no passkey is used,
 //     and with a virtual authenticator a passkey is added and then used to sign in, on an
 //     account whose address was confirmed with the link from the outbox.
+//   - the menu, the search and the keys of a figure, on one page, since all pages share them.
 // Screenshots go to page-check/: the whole of each new page and the first screen of the others, as
 // JPEG, plus PNGs of the parts it pressed.
 //
@@ -325,6 +326,55 @@ async function checkPage(browser, entry, width) {
   return result;
 }
 
+// The parts that every page shares. This job runs for every change, so a broken menu or
+// search cannot go live with the checks green.
+async function checkShell(browser) {
+  const entry = 'system-design/caching.html';
+  const where = `the shell on ${entry}`;
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: 'reduce' });
+  const tab = await context.newPage();
+  watch(tab, where);
+  try {
+    await tab.goto(`http://127.0.0.1:${PORT}${PREFIX}${entry}`, { waitUntil: 'load', timeout: 60000 });
+    await tab.locator('[data-zi-drawer-open]').first().click();
+    await tab.locator('#zi-drawer').waitFor({ state: 'visible', timeout: 5000 });
+    if (!(await tab.locator('#zi-drawer a').count())) fail(where, 'the menu has no links');
+    await tab.keyboard.press('Escape');
+    await tab.locator('#zi-drawer').waitFor({ state: 'hidden', timeout: 5000 });
+
+    // Two-letter acronyms are ordinary searches.
+    await tab.keyboard.press('/');
+    for (const query of ['cache', 'AI', 'CI', 'IP']) {
+      await tab.keyboard.press('ControlOrMeta+a');
+      await tab.keyboard.type(query);
+      const found = await tab.waitForFunction((q) => {
+        const { state, search } = window.__zisearch;
+        return state.open && state.query === q && search(q, 'all').rows.length > 0;
+      }, query, { timeout: 15000 }).catch(() => null);
+      if (!found) fail(where, `the search finds nothing for "${query}"`);
+    }
+    await tab.keyboard.press('Escape');
+
+    // The browser's own shortcuts still work while a figure has the focus.
+    const taken = await tab.locator('figure[data-player]').first().evaluate((figure) => {
+      const target = figure.querySelector('[data-zi-next]');
+      const press = (init) => {
+        const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+        target.dispatchEvent(event);
+        return event.defaultPrevented;
+      };
+      return { arrow: press({ key: 'ArrowRight' }), reload: press({ key: 'r', ctrlKey: true }), back: press({ key: 'ArrowLeft', altKey: true }) };
+    });
+    if (!taken.arrow) fail(where, 'the right arrow does not step a figure');
+    if (taken.reload || taken.back) fail(where, 'a figure takes Ctrl+R or Alt+Left from the browser');
+  } catch (e) {
+    fail(where, `could not finish: ${e.message.split('\n')[0]}`);
+  } finally {
+    await context.close();
+  }
+  console.log('page-check: menu, search and figure keys done');
+}
+
 function startCompanion() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'companion-'));
   const child = spawn(process.execPath, [path.join(COMPANION, 'solution', 'server.ts')], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -444,6 +494,7 @@ async function main() {
       console.log(`page-check: ${entry.file} done${last.decide ? `, ${last.decide} decide-first` : ''}${last.followups ? `, ${last.followups} follow-up answers` : ''}${last.bare ? `, ${last.bare} problem-only tasks` : ''}`);
     }
     if (!FILTER || 'companion'.includes(FILTER)) await checkPasskeys(browser);
+    if (!FILTER || 'shell'.includes(FILTER)) await checkShell(browser);
   } finally {
     await browser.close();
     await new Promise((resolve) => server.close(resolve));

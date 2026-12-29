@@ -491,6 +491,8 @@
 
     function onKey(event) {
       if (!el.contains(event.target)) return;
+      // Ctrl+R, Alt+Left and the like belong to the browser.
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.key === 'ArrowRight') { event.preventDefault(); api.next(); }
       else if (event.key === 'ArrowLeft') { event.preventDefault(); api.prev(); }
       else if (event.key === 'r' || event.key === 'R') { event.preventDefault(); api.replay(); }

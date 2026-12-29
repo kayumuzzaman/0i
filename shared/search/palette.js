@@ -204,7 +204,7 @@
   }
   function highlight(raw, tokens) {
     const safe = escapeHtml(raw);
-    const usable = tokens.filter((t) => t.length >= 3);
+    const usable = tokens.filter((t) => t.length >= 3 || state.acronyms.has(t));
     if (!usable.length) return safe;
     // Mark whole words only: "rag" must not light up "storage" (A3·9).
     const re = new RegExp(`(^|[^\\p{L}\\p{N}])(${usable.map(escapeRe).join('|')})(?=$|[^\\p{L}\\p{N}])`, 'giu');
@@ -241,6 +241,21 @@
     for (let i = 0; i < tokens.length; i += 1) {
       const tok = tokens[i];
       let part = 0;
+      // Two letters stand inside many words ("ai" in "chain"), so an acronym
+      // must be a word of its own.
+      if (tok.length < 3) {
+        const word = wordRes[i];
+        if (t === tok) part = 130;
+        else if (word.test(t)) part = t.startsWith(tok) ? 100 : 70;
+        else if (a && word.test(a)) part = 40;
+        else if (word.test(c)) part = 16;
+        else if (word.test(s)) part = 8;
+        else if (any) continue;
+        else return -1;
+        hits += 1;
+        total += part;
+        continue;
+      }
       if (t === tok) part = 130;
       else if (t.startsWith(tok)) part = 100;
       else if (wordRes[i].test(t)) part = 70;
@@ -265,7 +280,6 @@
     for (const r of state.records) {
       for (const word of String(r.title || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean)) {
         vocab.set(word, (vocab.get(word) || 0) + 1);
-        if (/^[A-Z]{2,6}$/.test(word)) state.acronyms.add(word.toLowerCase());
       }
       for (const alias of r.aliases || []) {
         const key = normalize(alias);
@@ -277,7 +291,7 @@
   }
 
   function scorePool(pool, tokens) {
-    const wordRes = tokens.map((tok) => new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRe(tok)}`, 'u'));
+    const wordRes = tokens.map((tok) => new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRe(tok)}${tok.length < 3 ? '(?=$|[^\\p{L}\\p{N}])' : ''}`, 'u'));
     const t0 = performance.now();
     const scored = [];
     for (const r of pool) {
@@ -341,6 +355,10 @@
 
   function prepare(rows) {
     for (const r of rows) {
+      // Learn the acronyms (AI, CI, IP) here, while the title still has its capitals.
+      for (const word of String(r.title || '').split(/[^\p{L}\p{N}]+/u)) {
+        if (/^[A-Z]{2,6}$/.test(word)) state.acronyms.add(word.toLowerCase());
+      }
       r._t = normalize(r.title);
       r._c = normalize(r.crumb);
       r._s = normalize(r.snippet);
