@@ -244,7 +244,9 @@ test("a reader with no access groups is shown no document at all", async ({ page
   await expect(page.locator("#citations")).toContainText("No document may be read");
   await expect(page.locator("#citations li")).toHaveCount(1);
   await expect(page.locator("#citations")).not.toContainText("KES-DOC-020");
-  await expect(page.locator("#related-list")).toContainText("none is suggested");
+  // The document being read is refused as well, so no related article is suggested for it.
+  await expect(page.locator("#related-list li")).toHaveCount(1);
+  await expect(page.locator("#related-list")).toContainText("404");
   expect(seen.errors).toEqual([]);
 });
 
