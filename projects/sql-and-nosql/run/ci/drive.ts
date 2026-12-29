@@ -10,10 +10,14 @@ const only = process.argv[2];
 
 if (!only || only === "mongodb") {
   const m = await import("../extracted/mongo.ts");
-  const tea = await m.teaOrders(2);
-  assert.ok(tea.length > 0, "teaOrders(2) found no order");
-  const months = await m.revenueByMonth();
-  assert.ok(months.length > 0 && months.every((x) => /^\d{4}-\d{2}$/.test(x._id)), "revenueByMonth");
+  // The answers the chapter prints for the shell versions of these two queries.
+  assert.deepEqual(await m.teaOrders(3), [{ _id: 1011 }, { _id: 1014 }, { _id: 1029 }], "teaOrders(3)");
+  assert.deepEqual(await m.revenueByMonth(), [
+    { _id: "2026-07", orders: 6, revenue: 14460 },
+    { _id: "2026-08", orders: 7, revenue: 38870 },
+    { _id: "2026-09", orders: 8, revenue: 26110 },
+    { _id: "2026-10", orders: 7, revenue: 38410 },
+  ], "revenueByMonth");
   await m.restock(9, 1);
   await m.restock(9, -1);
   await assert.rejects(m.restock(999, 1), /no product 999/);

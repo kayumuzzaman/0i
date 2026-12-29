@@ -32,6 +32,7 @@ The TypeScript twin is ``code/ts/shared/live/index.ts``.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -102,7 +103,7 @@ def _positive(source: Mapping[str, str], name: str) -> float | None:
         value = float(raw)
     except ValueError:
         raise LiveError(f"{name} must be a positive number, not {raw!r}") from None
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         raise LiveError(f"{name} must be a positive number, not {raw!r}")
     return value
 

@@ -68,7 +68,9 @@ for (const width of WIDTHS) {
   }
 
   // Every tab shows its own panel and hides its siblings.
-  for (const id of await tab.$$eval('[role="tab"]', (all) => all.map((t) => t.id))) {
+  const tabIds = await tab.$$eval('[role="tab"]', (all) => all.map((t) => t.id));
+  if (!tabIds.length) fail(where, 'no tabs found');
+  for (const id of tabIds) {
     const t = tab.locator(`#${id}`);
     await t.scrollIntoViewIfNeeded();
     await t.click();
@@ -89,7 +91,8 @@ for (const width of WIDTHS) {
 
   // The enlarged chart opens and closes.
   const enlarge = tab.locator('[data-fig-enlarge]').first();
-  if (await enlarge.count()) {
+  if (!(await enlarge.count())) fail(where, 'no enlarge button found');
+  else {
     await enlarge.scrollIntoViewIfNeeded();
     await enlarge.click();
     const dialog = tab.locator('#fig-enlarge-dialog');
@@ -100,7 +103,7 @@ for (const width of WIDTHS) {
 
   const sideways = await tab.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   if (width.isMobile && sideways > 1) fail(where, `the page scrolls sideways by ${sideways}px`);
-  console.log(`${where}: ${stages.length} stages, tabs, reading levels and the chart checked`);
+  console.log(`${where}: ${stages.length} stages, ${tabIds.length} tabs, reading levels and the chart checked`);
   await context.close();
 }
 

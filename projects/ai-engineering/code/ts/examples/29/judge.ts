@@ -24,7 +24,8 @@
  * exact prompt it answers, so changing a prompt without recording again is an
  * error, not a silent mismatch. With `LIVE=1` the replies come from a local
  * model through the book's shared live switch instead (see Run the code); that
- * mode was not run for this book.
+ * mode is run only by the repository's CI, on a 0.5B stand-in model, and no
+ * output is shown.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -184,7 +185,7 @@ export function recordedJudge(recordings: Record<string, Recording>): Ask {
   };
 }
 
-/** LIVE=1: ask a local model through the shared live switch (not run for this book). */
+/** LIVE=1: ask a local model through the shared live switch (CI runs it; no output shown). */
 function liveJudge(): Ask {
   const provider = providerFromEnv();
   return (_key, prompt) => chatText(provider, prompt);

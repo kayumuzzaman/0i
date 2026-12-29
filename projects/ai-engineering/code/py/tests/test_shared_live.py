@@ -129,6 +129,9 @@ def test_live_timeout_and_max_tokens_come_from_the_environment() -> None:
     assert live_max_tokens({"LIVE_MAX_TOKENS": "256"}) == 256
     with pytest.raises(LiveError, match="LIVE_TIMEOUT"):
         live_timeout({"LIVE_TIMEOUT": "soon"})
+    for raw in ("nan", "inf", "-1"):
+        with pytest.raises(LiveError, match="LIVE_TIMEOUT"):
+            live_timeout({"LIVE_TIMEOUT": raw})
     with pytest.raises(LiveError, match="LIVE_MAX_TOKENS"):
         live_max_tokens({"LIVE_MAX_TOKENS": "0"})
     provider = provider_from_env(
