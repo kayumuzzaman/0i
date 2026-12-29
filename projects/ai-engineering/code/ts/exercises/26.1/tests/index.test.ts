@@ -34,4 +34,14 @@ describe("Exercise 26.1: Audio Chunk Resampler", () => {
     const same = [0.1, -0.2, 0.3];
     expect(exMod.resampleAudioChunk(same, 16000, 16000)).toEqual(same);
   });
+
+  it("interpolates between the neighbours", () => {
+    expect(exMod.resampleAudioChunk([0, 1], 1, 2)).toEqual([0, 0.5, 1, 1]);
+    expect(exMod.resampleAudioChunk([0, 0.1, 0.2, 0.3], 2, 1)).toEqual([
+      0, 0.2,
+    ]);
+    expect(exMod.resampleAudioChunk([0, 1, 0], 2, 3)).toEqual([
+      0, 0.6667, 0.6667, 0,
+    ]);
+  });
 });

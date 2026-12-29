@@ -189,3 +189,49 @@ def test_informs_model_of_operator_rejection() -> None:
     assert resumed["status"] == "completed"
     assert env.refund_issued is False
     assert "rejected by management" in (resumed.get("finalAnswer") or "")
+
+
+def test_every_call_of_one_turn_gets_a_result_and_each_protected_one_is_asked() -> None:
+    env = EnvironmentHelper()
+    dropped: list[str] = []
+    env.tools.register(
+        {
+            "name": "drop_table",
+            "description": "Irreversible",
+            "parameters": {"type": "object"},
+            "execute": lambda: dropped.append("dropped"),
+        }
+    )
+    provider = MockAgentProvider(
+        [
+            {
+                "role": "assistant",
+                "content": "Three things at once.",
+                "toolCalls": [
+                    {"id": "c1", "name": "check_balance", "arguments": {}},
+                    {"id": "c2", "name": "issue_refund", "arguments": {"amount": 50}},
+                    {"id": "c3", "name": "drop_table", "arguments": {}},
+                ],
+            },
+            {"role": "assistant", "content": "Refunded; the table stays."},
+        ]
+    )
+    agent = GatedAgent(
+        tools=env.tools,
+        provider=provider,
+        protected_tools=["issue_refund", "drop_table"],
+    )
+
+    assert agent.run("Do it all.")["pendingApproval"]["id"] == "c2"
+    second = agent.resume({"approved": True})
+    assert second["status"] == "paused_for_approval"
+    assert second["pendingApproval"]["id"] == "c3"
+    done = agent.resume({"approved": False, "reason": "too risky"})
+
+    assert done["status"] == "completed"
+    assert dropped == []
+    results = {m["toolResult"]["callId"]: m for m in done["messages"] if m["role"] == "tool"}
+    assert sorted(results) == ["c1", "c2", "c3"]
+    # The rejection reaches the model as an error with the operator's reason in it.
+    assert results["c3"]["toolResult"]["isError"] is True
+    assert "too risky" in results["c3"]["content"]

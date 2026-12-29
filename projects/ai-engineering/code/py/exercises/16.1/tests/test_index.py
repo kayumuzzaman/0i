@@ -6,6 +6,7 @@ The TypeScript twin is in ``code/ts/exercises/16.1/tests/index.test.ts``.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from typing import Any
 
@@ -134,3 +135,19 @@ def test_runs_parallel_turn_end_to_end() -> None:
     assert len(turn["messages"]) == 2
     assert turn["results"][0]["result"] == "echo:hello"
     assert turn["results"][1]["result"] == "echo:world"
+
+
+def test_the_calls_run_at_the_same_time() -> None:
+    # Each call waits until all three have started, so calls run one by one never get through.
+    together = threading.Barrier(3)
+
+    def meet(**_kwargs: Any) -> str:
+        together.wait(timeout=5)
+        return "met"
+
+    registry = ToolRegistry().register(
+        {"name": "meet", "description": "Waits for the others", "parameters": {"type": "object"}, "execute": meet}
+    )
+    calls: list[ToolCall] = [{"id": f"c{n}", "name": "meet", "arguments": {}} for n in range(3)]
+    results = ex.execute_parallel_with_isolation(registry, calls)
+    assert [r.get("result") for r in results] == ["met"] * 3

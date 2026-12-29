@@ -24,7 +24,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 # The provider follows Chapter 7's contract (examples/07/contract.py): chat() returns a
 # ChatResult dict with text, toolCalls, stopReason and usage.
@@ -113,9 +113,13 @@ def run_tool(name: str, arg_text: str) -> tuple[bool, str]:
     if tool is None:
         return False, f"error: no tool {name}; available: {', '.join(t['name'] for t in TOOLS)}"
     try:
-        args = json.loads(arg_text)
+        parsed: object = json.loads(arg_text)
     except json.JSONDecodeError:
         return False, "error: arguments are not valid JSON"
+    # null, a number or a list is valid JSON too, but it holds no named arguments.
+    if not isinstance(parsed, dict):
+        return False, "error: arguments must be a JSON object"
+    args = cast(dict[str, Any], parsed)
     spec = tool["parameters"]
     for key in spec["required"]:
         if key not in args:

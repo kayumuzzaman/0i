@@ -116,7 +116,10 @@ export const TOOLS: AgentTool[] = [
   },
 ];
 
-function runTool(name: string, argText: string): { ok: boolean; text: string } {
+export function runTool(
+  name: string,
+  argText: string,
+): { ok: boolean; text: string } {
   const tool = TOOLS.find((t) => t.name === name);
   if (!tool)
     return {
@@ -129,6 +132,9 @@ function runTool(name: string, argText: string): { ok: boolean; text: string } {
   } catch {
     return { ok: false, text: "error: arguments are not valid JSON" };
   }
+  // null, a number or a list is valid JSON too, but it holds no named arguments.
+  if (typeof args !== "object" || args === null || Array.isArray(args))
+    return { ok: false, text: "error: arguments must be a JSON object" };
   const spec = tool.parameters as {
     properties: Record<string, { enum?: string[] }>;
     required: string[];

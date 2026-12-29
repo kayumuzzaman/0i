@@ -180,4 +180,51 @@ describe("Exercise 18.3: Human-in-the-Loop Approval Gate", () => {
     expect(wasRefundIssued()).toBe(false);
     expect(resumed.finalAnswer).toContain("rejected by management");
   });
+
+  it("gives every call of one turn a result, and asks once for each protected one", async () => {
+    const { tools } = setupTestEnvironment();
+    const dropped: string[] = [];
+    tools.register({
+      name: "drop_table",
+      description: "Irreversible",
+      parameters: { type: "object" },
+      execute: () => dropped.push("dropped"),
+    });
+    const provider = new MockAgentProvider([
+      {
+        role: "assistant",
+        content: "Three things at once.",
+        toolCalls: [
+          { id: "c1", name: "check_balance", arguments: {} },
+          { id: "c2", name: "issue_refund", arguments: { amount: 50 } },
+          { id: "c3", name: "drop_table", arguments: {} },
+        ],
+      },
+      { role: "assistant", content: "Refunded; the table stays." },
+    ]);
+    const agent = new GatedAgent({
+      tools,
+      provider,
+      protectedTools: ["issue_refund", "drop_table"],
+    });
+
+    expect((await agent.run("Do it all.")).pendingApproval?.id).toBe("c2");
+    const second = await agent.resume({ approved: true });
+    expect(second.status).toBe("paused_for_approval");
+    expect(second.pendingApproval?.id).toBe("c3");
+    const done = await agent.resume({ approved: false, reason: "too risky" });
+
+    expect(done.status).toBe("completed");
+    expect(dropped).toEqual([]);
+    const results = done.messages.filter((m) => m.role === "tool");
+    expect(results.map((m) => m.toolResult?.callId).sort()).toEqual([
+      "c1",
+      "c2",
+      "c3",
+    ]);
+    // The rejection reaches the model as an error with the operator's reason in it.
+    const rejected = results.find((m) => m.toolResult?.callId === "c3");
+    expect(rejected?.toolResult?.isError).toBe(true);
+    expect(rejected?.content).toContain("too risky");
+  });
 });

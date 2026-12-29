@@ -481,10 +481,11 @@ export async function runAgentTurnWithResponses(options: {
       input: toResponsesItems(messages) as ResponsesParams["input"],
       tools: responsesTools,
     });
-    const [parsed] = fromResponsesItems(response.output);
-    if (!parsed) break;
-    messages.push(parsed);
-    const calls = parsed.toolCalls ?? [];
+    // One response can hold several messages: reasoning, then text, then calls.
+    const parsed = fromResponsesItems(response.output);
+    if (parsed.length === 0) break;
+    messages.push(...parsed);
+    const calls = parsed.flatMap((message) => message.toolCalls ?? []);
     if (calls.length === 0) {
       return { messages, step, maxSteps, status: "completed" };
     }

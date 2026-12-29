@@ -34,4 +34,16 @@ describe("Exercise 20.3: Multi-Agent Consensus Aggregator", () => {
     expect(result.rejections).toBe(2);
     expect(result.ratio).toBeCloseTo(0.33, 2);
   });
+
+  it("approves nothing when nobody voted", () => {
+    const abstain: ExModule.AgentVote[] = [
+      { agent: "Security", decision: "abstain" },
+      { agent: "Compliance", decision: "abstain" },
+    ];
+    for (const votes of [[], abstain]) {
+      for (const threshold of [0, 0.5]) {
+        expect(exMod.evaluateConsensus(votes, threshold).approved).toBe(false);
+      }
+    }
+  });
 });

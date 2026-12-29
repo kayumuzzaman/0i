@@ -25,3 +25,10 @@ def test_appends_attributed_notes_and_renders_transcript() -> None:
 
     transcript = pad.format_transcript()
     assert transcript == "[Architect] Propose schema migration\n[Security] LGTM with index on id"
+
+
+def test_get_notes_returns_a_copy() -> None:
+    pad = ex.SharedScratchpad()
+    pad.append_note("Architect", "Propose schema migration")
+    pad.get_notes().clear()
+    assert len(pad.get_notes()) == 1

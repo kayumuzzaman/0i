@@ -352,3 +352,23 @@ def test_mock_agent_provider():
 
     s3 = provider.generate_next([])
     assert "End of scripted responses" in (s3.get("content") or "")
+
+
+def test_the_text_parts_of_a_responses_message_are_joined() -> None:
+    from shared.agents import from_responses_items
+
+    parts = [{"type": "output_text", "text": "It is "}, {"type": "output_text", "text": "fixed."}]
+    items: list[Any] = [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Well?"}]},
+        {"type": "message", "role": "assistant", "content": parts},
+    ]
+    assert [m.get("content") for m in from_responses_items(items)] == ["Well?", "It is fixed."]
+
+
+def test_arguments_that_are_json_but_not_an_object_give_an_error_result() -> None:
+    registry = ToolRegistry()
+    registry.register(
+        {"name": "ping", "description": "Answers", "parameters": {"type": "object"}, "execute": lambda: "pong"}
+    )
+    results = [registry.execute({"id": "c", "name": "ping", "arguments": args}) for args in ("null", "5", "[]", '"x"', "{}")]
+    assert [r.get("isError") for r in results] == [True, True, True, True, False]

@@ -7,6 +7,7 @@
  * a run can be inspected and resumed with a real graph state.
  */
 
+import { randomUUID } from "node:crypto";
 import {
   Annotation,
   END,
@@ -267,8 +268,7 @@ export class MultiAgentSupervisor {
       .addEdge("consolidate", END)
       .compile({ checkpointer: this.checkpointer });
 
-    const threadId =
-      options.threadId ?? `workflow-${steps.length}-${Date.now()}`;
+    const threadId = options.threadId ?? `workflow-${randomUUID()}`;
     const final = await graph.invoke(
       {
         steps,

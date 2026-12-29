@@ -37,3 +37,10 @@ def test_rejects_when_approval_ratio_below_threshold() -> None:
     assert result["approvals"] == 1
     assert result["rejections"] == 2
     assert result["ratio"] == pytest.approx(0.33, 0.01)
+
+
+def test_a_panel_where_nobody_voted_has_approved_nothing() -> None:
+    everyone_abstains = [{"agent": "Security", "decision": "abstain"}, {"agent": "Compliance", "decision": "abstain"}]
+    for votes in ([], everyone_abstains):
+        for threshold in (0.0, 0.5):
+            assert ex.evaluate_consensus(votes, threshold)["approved"] is False

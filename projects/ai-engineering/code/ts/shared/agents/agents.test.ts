@@ -307,6 +307,49 @@ describe("Responses API converters", () => {
   });
 });
 
+describe("What a real API returns", () => {
+  it("joins the text parts of a Responses message", () => {
+    const messages = fromResponsesItems([
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "Well?" }],
+      },
+      {
+        type: "message",
+        role: "assistant",
+        content: [
+          { type: "output_text", text: "It is " },
+          { type: "output_text", text: "fixed." },
+        ],
+      },
+    ]);
+    expect(messages.map((m) => m.content)).toEqual(["Well?", "It is fixed."]);
+  });
+
+  it("answers arguments that are JSON but not an object with an error result", async () => {
+    const registry = new ToolRegistry().register({
+      name: "ping",
+      description: "Answers",
+      parameters: { type: "object", required: ["host"] },
+      execute: () => "pong",
+    });
+    const calls = ["null", "5", "[]", '"x"', '{"host":"a"}'].map((args, n) => ({
+      id: `c${n}`,
+      name: "ping",
+      arguments: args,
+    }));
+    const results = await registry.executeParallel(calls);
+    expect(results.map((r) => r.isError)).toEqual([
+      true,
+      true,
+      true,
+      true,
+      false,
+    ]);
+  });
+});
+
 describe("MockAgentProvider", () => {
   it("iterates through scripted multi-turn responses", async () => {
     const provider = new MockAgentProvider([

@@ -28,3 +28,9 @@ def test_returns_identical_copy_when_rates_match_or_empty() -> None:
     assert ex.resample_audio_chunk([], 48000, 16000) == []
     same = [0.1, -0.2, 0.3]
     assert ex.resample_audio_chunk(same, 16000, 16000) == same
+
+
+def test_interpolates_between_the_neighbours() -> None:
+    assert ex.resample_audio_chunk([0.0, 1.0], 1, 2) == [0.0, 0.5, 1.0, 1.0]
+    assert ex.resample_audio_chunk([0.0, 0.1, 0.2, 0.3], 2, 1) == [0.0, 0.2]
+    assert ex.resample_audio_chunk([0.0, 1.0, 0.0], 2, 3) == [0.0, 0.6667, 0.6667, 0.0]

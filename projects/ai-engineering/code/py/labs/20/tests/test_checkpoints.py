@@ -173,3 +173,9 @@ def test_different_recordings_produce_different_workflows() -> None:
         ),
     )
     assert recording_a["order"] != recording_b["order"]
+
+
+def test_runs_without_a_thread_id_never_share_a_thread() -> None:
+    supervisor, steps = _setup()
+    ids = [supervisor.run_workflow(steps)["thread_id"] for _ in range(12)]
+    assert len(set(ids)) == len(ids)

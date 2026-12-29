@@ -109,3 +109,13 @@ def test_changed_recorded_call_changes_action() -> None:
     joined = "\n".join(lines)
     assert 'get_disk_usage({"partition":"/other"})' in joined
     assert "Partition /other not found" in joined
+
+
+def test_arguments_that_are_not_an_object_become_an_observation() -> None:
+    import runpy
+
+    run_tool = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples" / "18" / "loop.py"))["run_tool"]
+    for args in ("null", "5", "[]", '"issue_id"'):
+        ok, text = run_tool("incident_for_issue", args)
+        assert not ok, args
+        assert "JSON object" in text

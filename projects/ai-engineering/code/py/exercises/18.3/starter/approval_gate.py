@@ -52,7 +52,8 @@ class GatedAgent:
         raise NotImplementedError("TODO: implement GatedAgent.get_state")
 
     def run(self, _task: str) -> GatedAgentState:
-        # TODO: Implement run logic with pause check on protected tools
+        # TODO: Implement run logic with pause check on protected tools. A turn can hold several
+        # calls: run the safe ones, and stop once for each protected one.
         raise NotImplementedError("TODO: implement GatedAgent.run")
 
     def resume(self, _decision: ApprovalDecision) -> GatedAgentState:

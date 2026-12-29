@@ -289,4 +289,38 @@ describe("Lab 16: Checkpoint 5 - recorded Responses provider seam", () => {
       true,
     );
   });
+
+  it("runs the call of a turn that also holds reasoning and text", async () => {
+    const registry = new ToolRegistry().register(
+      tools.createSearchIssuesTool(),
+    );
+    const text = (value: string) => ({
+      type: "message",
+      role: "assistant",
+      content: [{ type: "output_text", text: value }],
+    });
+    const provider = tools.recordedResponsesProvider([
+      [
+        { type: "reasoning", id: "rs_1", summary: [] },
+        text("I will look."),
+        {
+          type: "function_call",
+          call_id: "call_r1",
+          name: "search_issues",
+          arguments: '{"query":"workspace","limit":1}',
+        },
+      ],
+      [text("Found a workspace issue.")],
+    ]);
+    const state = await tools.runAgentTurnWithResponses({
+      registry,
+      provider,
+      tools: [tools.createSearchIssuesTool() as ToolDefinition],
+      messages: [{ role: "user", content: "Any workspace bugs?" }],
+    });
+    expect(state.status).toBe("completed");
+    expect(state.step).toBe(2);
+    expect(state.messages.some((m) => m.role === "tool")).toBe(true);
+    expect(state.messages.at(-1)?.content).toBe("Found a workspace issue.");
+  });
 });

@@ -110,11 +110,7 @@ export function loadConfig(env: Env): [ServiceConfig | null, string[]] {
   if ((provider === "anthropic" || provider === "openai") && apiKey === "") {
     problems.push("LLM_API_KEY is missing (needed for a hosted provider)");
   }
-  if (
-    problems.length > 0 ||
-    maxTokens === null ||
-    timeout === null
-  ) {
+  if (problems.length > 0 || maxTokens === null || timeout === null) {
     return [null, problems];
   }
   return [
