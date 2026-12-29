@@ -239,7 +239,7 @@ POST /v1/events/e-77/holds        Authorization: Bearer eyJ…
 <ol class="steps" data-scene="hotel" data-label="Hotel">
   <li data-msg="none">The app makes a reservation id when the guest opens the booking form, so that a retry is the same reservation.</li>
   <li data-msg="POST /reservations" data-state="Nights 12 to 14: 51, 49, 51 of 52 taken">The request names the room type, the three nights and the id.</li>
-  <li data-msg="UPDATE … 3 rows" data-state="Nights 12 to 14: 52, 50, 52 of 52 taken">One transaction: every night gets one more reservation, or none does.</li>
+  <li data-msg="UPDATE … 3 rows" data-state="Nights 12 to 14: 52, 50, 52 of 52 taken">One transaction: the reservation id is inserted, then every night gets one more reservation, or none does.</li>
   <li data-msg="held">All three nights had room, so the hold exists, with an expiry.</li>
   <li data-msg="charge">The payment is idempotent under the same key (hld-payments).</li>
   <li data-msg="201 Created" data-state="Nights 12 to 14: 52, 50, 52 of 52 taken; r-7f3a confirmed">The hold becomes a reservation. A retry with r-7f3a gets this same answer.</li>
@@ -305,17 +305,19 @@ export async function reserve(store: InventoryStore, keys: string[], how: Strate
 <p>Reading the count and writing it back in a second call let every guest in, because all of them read before anyone wrote: 926 room-nights beyond what exists, and counters showing 63 because the writes overwrote each other. This is the race of <x-ref to="lld-booking#double"></x-ref> again, and the fix is the same: check and change in one statement. But checking each night on its own is not enough. A guest whose third night was full kept the first two, so the counters said the hotel was full, 364 room-nights, while only 165 belonged to anyone. Giving the nights back on failure, a small saga (<x-ref to="distributed-transactions#sagas"></x-ref>), made the counts right in the end, yet sold only 303 room-nights, because nights held for a few milliseconds by guests who would later give them up turned others away. One transaction over all the nights sold 349 of the 364 possible.</p>
 <pre data-lang="sql" data-title="All nights, or none, in one statement">
 BEGIN;
+INSERT INTO reservations (id, hotel_id, room_type, checkin, nights, status, hold_ends)
+VALUES ($5, $1, $2, $3, $4, 'held', now() + interval '10 minutes')
+ON CONFLICT (id) DO NOTHING;                             -- the id is the primary key
+-- if no row was inserted, this is a retry: ROLLBACK and answer with the reservation that exists
 UPDATE room_inventory
    SET reserved = reserved + 1
  WHERE hotel_id = $1 AND room_type = $2
-   AND night >= $3 AND night < $3 + $4                   -- the nights of the stay
+   AND night >= $3::date AND night < $3::date + $4::int    -- the nights of the stay
    AND reserved + 1 <= floor(total * (1 + overbooking));
--- if fewer than $4 rows changed, a night was full: ROLLBACK
-INSERT INTO reservations (id, hotel_id, room_type, checkin, nights, status, hold_ends)
-VALUES ($5, $1, $2, $3, $4, 'held', now() + interval '10 minutes');   -- the id is the primary key
+-- if fewer than $4 rows changed, a night was full: ROLLBACK, which removes the reservation too
 COMMIT;
 </pre>
-<p>The insert of the reservation, keyed by the id the client made, is what makes the request idempotent: a retry hits the primary key, rolls back, and reads the reservation that exists. The inventory rows of one hotel are all on one database, so this is an ordinary local transaction; partitioning by hotel keeps it that way at any scale (<x-ref to="partitioning#shard-key"></x-ref>). A design that put each night, or each room type, in a different service would need a distributed transaction for every booking, which is the strongest argument for keeping them together.</p>
+<p>The insert of the reservation, keyed by the id the client made, is what makes the request idempotent: a retry finds its id taken, rolls back, and reads the reservation that exists. The insert must come first. With the update first, a retry of a booking that took the last room would find the night full, by its own reservation, and tell a guest who has a room that there is none. The inventory rows of one hotel are all on one database, so this is an ordinary local transaction; partitioning by hotel keeps it that way at any scale (<x-ref to="partitioning#shard-key"></x-ref>). A design that put each night, or each room type, in a different service would need a distributed transaction for every booking, which is the strongest argument for keeping them together.</p>
 
 <h2 id="overbooking">Step 6b: Selling rooms that do not exist</h2>
 <p>Some guests cancel at the last moment and some never arrive. A hotel that sells exactly its rooms will have some empty every night. <dfn>Overbooking</dfn> is accepting more reservations than there are rooms, in the expectation that enough of them will not arrive, and paying for the nights when too many do, usually by finding the guest a room in another hotel. In the design it is one number in the limit of the conditional update.</p>
@@ -598,7 +600,7 @@ COMMIT;
 <section class="quiz">
 <h2 id="check">Check yourself</h2>
 <details><summary>Why does reserving each night with its own conditional update still go wrong?</summary><p>No night is oversold, but a guest whose third night is full keeps the first two. Those nights are counted as taken and belong to nobody; in the test the hotel looked full while only 165 of 364 room-nights were booked.</p></details>
-<details><summary>What makes the reservation request safe to retry?</summary><p>The client makes the reservation id before the first attempt, and the reservation is inserted with that id as its primary key in the same transaction as the inventory update. A retry fails on the key, rolls back, and returns the reservation that exists.</p></details>
+<details><summary>What makes the reservation request safe to retry?</summary><p>The client makes the reservation id before the first attempt, and the reservation is inserted with that id as its primary key, before the inventory update and in the same transaction. A retry finds the id taken, rolls back before it looks at the rooms, and returns the reservation that exists.</p></details>
 <details><summary>A hotel of 100 rooms sees 92% of reservations arrive. Why does overbooking by 10% turn guests away on most nights, though 110 × 0.92 is about 101?</summary><p>101 is the average; the number who arrive varies around it, and any night with more than 100 arrivals turns someone away. With a binomial spread of about three either side, that happens on 62% of nights.</p></details>
 <details><summary>Why does splitting one inventory row into 16 raise throughput?</summary><p>Each transaction holds its row’s lock until it commits, so transactions on one row run one at a time. Spread over 16 rows, up to 16 run side by side; in the test throughput went from 1,050 to 5,428 a second.</p></details>
 <details><summary>Without a waiting room, why did the service sell almost nothing although it worked at full speed?</summary><p>Its internal line grew longer than any buyer would wait, so it processed requests whose buyers had already given up, and held tickets for them. The retries joined the end of the line and met the same fate.</p></details>

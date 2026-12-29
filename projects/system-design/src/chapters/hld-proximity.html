@@ -150,13 +150,13 @@ server → { "type": "gone", "id": "chi" }          ← moved out of range, or s
 </figure>
 
 <p><b>Nearby places.</b> A search goes to a stateless location service, which works out which cells of the spatial index can contain places within the radius, reads the place ids in those cells, computes the true distance of each, keeps those inside the circle, and sorts them. Details for the page of results come from a cache in front of the places database. Because places change rarely, the index can be rebuilt every night, or kept current from the database’s change stream (<x-ref to="change-data-capture"></x-ref>), and every search server holds a full copy. The read rate decides only how many copies there are.</p>
-<p><b>Nearby friends.</b> Each phone holds a WebSocket to one of many socket servers. A location update is written to the location cache and published on the user’s own channel in a publish and subscribe cluster (<x-ref to="message-queues#models"></x-ref>). A socket server subscribes to the channels of the online friends of each user it holds, and filters by distance before sending anything down.</p>
+<p><b>Nearby friends.</b> Each phone holds a WebSocket to one of many socket servers. A location update is written to the location cache and published on the user’s own channel in a publish and subscribe cluster (<x-ref to="message-queues#models"></x-ref>). A socket server subscribes to the channel of every friend who shares with a user it holds, online or not, and filters by distance before sending anything down.</p>
 
 <figure class="fig wide" id="fig-friends">
 <div class="frame">
 <svg class="dg" viewBox="0 0 720 276" role="img" aria-labelledby="f895t f895d">
 <title id="f895t">Ben comes online, then Ana moves</title>
-<desc id="f895d">A sequence between Ana’s phone, socket server A, the location cache, the publish and subscribe cluster, socket server B and Ben’s phone. Ben opens a WebSocket to server B, which reads his online friends’ last locations from the cache and subscribes to their channels. Ana’s phone sends a location to server A, which stores it in the cache with a ten-minute expiry and publishes it on Ana’s channel. The cluster delivers it to server B, which computes the distance to Ben, 1.8 km, within the 8 km limit, and sends it to Ben.</desc>
+<desc id="f895d">A sequence between Ana’s phone, socket server A, the location cache, the publish and subscribe cluster, socket server B and Ben’s phone. Ben opens a WebSocket to server B, which reads his friends’ last locations from the cache and subscribes to the channels of all friends who share with him. Ana’s phone sends a location to server A, which stores it in the cache with a ten-minute expiry and publishes it on Ana’s channel. The cluster delivers it to server B, which computes the distance to Ben, 1.8 km, within the 8 km limit, and sends it to Ben.</desc>
 <text class="tb mid" x="40" y="20">Ana</text>
 <line class="axis" x1="40" y1="28" x2="40" y2="264"/>
 <text class="tb mid" x="170" y="20">Server A</text>
@@ -205,8 +205,8 @@ server → { "type": "gone", "id": "chi" }          ← moved out of range, or s
 </div>
 <ol class="steps">
   <li data-msg="connect" data-state="Server B subscribed to: nothing">Ben opens the app. His phone connects to whichever socket server the load balancer picks.</li>
-  <li data-msg="GET ×50">The server reads the cached locations of Ben’s friends who share with him. Missing keys are friends who are offline.</li>
-  <li data-msg="SUBSCRIBE" data-state="Server B subscribed to: ana, chi and others">It subscribes to the channel of each friend who is online, on Ben’s behalf.</li>
+  <li data-msg="GET ×50">The server reads the cached locations of Ben’s friends who share with him. Missing keys are friends who are offline now.</li>
+  <li data-msg="SUBSCRIBE" data-state="Server B subscribed to: ana, chi and others">It subscribes to the channel of each of those 50 friends, on Ben’s behalf, also the ones who are offline. A friend who opens the app a minute later publishes on a channel that Ben’s server already hears.</li>
   <li data-msg="40.012, 10.021">Thirty seconds after her last update, Ana’s phone sends her position.</li>
   <li data-msg="SET ana">The latest location is stored with an expiry, so a phone that goes quiet stops appearing.</li>
   <li data-msg="PUBLISH">It publishes the update on Ana’s channel, without knowing who listens.</li>
@@ -552,7 +552,8 @@ private insert(n: QNode, p: Place, depth: number): void {
 </div>
 
 <h2 id="live">Step 6c: Moving friends at scale</h2>
-<p>Searching would be the wrong tool for friends. With 333,000 updates a second, running a radius search for each would mean hundreds of thousands of searches a second over an index that changes with every one of them. Instead, each update goes only to the people allowed to see it, through a channel named after the user. A socket server that holds Ben subscribes to Ana’s channel while both are online; an update on that channel reaches Ben’s server, which knows Ben’s position and drops it if Ana is more than 8 km away.</p>
+<p>Searching would be the wrong tool for friends. With 333,000 updates a second, running a radius search for each would mean hundreds of thousands of searches a second over an index that changes with every one of them. Instead, each update goes only to the people allowed to see it, through a channel named after the user. A socket server that holds Ben subscribes to Ana’s channel for as long as Ben is connected, whether Ana is online or not; an update on that channel reaches Ben’s server, which knows Ben’s position and drops it if Ana is more than 8 km away.</p>
+<p>Subscribing only to the friends who are online at that moment would look cheaper and would lose updates: of two friends, the one who connects first would never hear the other. A quiet channel costs an entry in a table and no traffic.</p>
 <p>Three details make this hold up. The channels are spread over the publish and subscribe servers by a hash of the channel name (<x-ref to="partitioning#consistent-hashing"></x-ref>), so adding servers moves only a share of the channels. Delivery can be fire-and-forget, with no queue or acknowledgment, because a lost position is replaced by the next one 30 seconds later, and a fresh connection reads the latest positions from the location cache rather than replaying anything. And sharing is checked twice: when a server subscribes to a channel, and again on every delivery, against a cached copy of the setting that is cleared when it changes. A check at subscribe time alone would leave existing subscriptions delivering a position after its owner stopped sharing. So stopping sharing, with everyone or with one friend, also publishes a revocation that makes the subscribed servers drop the subscription, and the delivery check covers the moment before it arrives.</p>
 <p>A variant shows people nearby who are not friends. Then there is no friend list to subscribe to, and channels are named after geohash cells instead: each phone publishes in its cell and its server subscribes to the cell and its eight neighbors. The measurements above apply directly, with deliveries in place of places examined: nine cells of the size forced by an 8 km radius would deliver many times more updates than anyone sees, so smaller cells and more subscriptions are the better trade.</p>
 <div class="note production"><p><span class="label">In production.</span> Precise location is among the most sensitive data a service holds. Keep the current position only as long as it is useful, with the cache’s expiry; keep history only if the user asked for it, for a stated time; send distances rather than coordinates by default; and make both people opt in before either sees the other.</p></div>
@@ -627,7 +628,7 @@ private insert(n: QNode, p: Place, depth: number): void {
   <li>Search the cell and its eight neighbors, with cells at least as large as the radius. Each character is a factor of 32, so nine cells checked up to nineteen times more places than they found in the test.</li>
   <li>Smaller cells with more lookups, or a quadtree that adapts to density, cut the places checked by two to twelve times.</li>
   <li>The places index is small enough to hold in memory on every server; replicate it.</li>
-  <li>For friends, publish each update on the user’s channel, subscribe on behalf of online friends, filter by distance at the subscriber, and let a lost update be replaced by the next.</li>
+  <li>For friends, publish each update on the user’s channel, subscribe to every sharing friend’s channel, online or not, filter by distance at the subscriber, and let a lost update be replaced by the next.</li>
   <li>Keep current positions with an expiry, and treat location as sensitive data from the first design.</li>
 </ul>
 </section>
