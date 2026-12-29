@@ -126,6 +126,42 @@ describe("Lab 33: Forget-This-User cascading deletion & privacy governance", () 
     pipeline.close();
   });
 
+  it("Checkpoint 3: keeps a user whose id contains the deleted one", () => {
+    // "usr_1" is inside "usr_10": match the owner of a record, not a part of its key.
+    const pipeline = new labMod.ForgetThisUserPipeline();
+    for (const userId of ["usr_1", "usr_10"])
+      pipeline.seedUser(
+        userId,
+        `name of ${userId}`,
+        [`message of ${userId}`],
+        [`chunk-${userId}`],
+        [`session:${userId}:tok`],
+      );
+    const rows = (store: string): unknown[] =>
+      JSON.parse(
+        readFileSync(
+          join(pipeline.dataDir, store.toLowerCase(), "records.json"),
+          "utf8",
+        ),
+      );
+
+    const before = new Map(
+      labMod.STORE_NAMES.map((store) => [store as string, rows(store).length]),
+    );
+    const audit = pipeline.forgetUser("usr_1");
+    expect(audit.verified).toBe(true);
+    for (const receipt of audit.receipts) {
+      // Both users were seeded alike, so half of each store goes and half stays.
+      const half = (before.get(receipt.store) ?? 0) / 2;
+      expect(receipt.purgedCount, receipt.store).toBe(half);
+      expect(rows(receipt.store), receipt.store).toHaveLength(half);
+      const kept = JSON.stringify(rows(receipt.store));
+      expect(kept, receipt.store).toContain("usr_10");
+      expect(kept, receipt.store).not.toMatch(/usr_1\b/);
+    }
+    pipeline.close();
+  });
+
   it("Mutation: a store that fails to write is reported, never a fake pass", () => {
     const pipeline = new labMod.ForgetThisUserPipeline(undefined, ["CACHE"]);
     pipeline.seedUser(

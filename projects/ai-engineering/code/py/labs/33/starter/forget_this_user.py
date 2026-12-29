@@ -74,7 +74,7 @@ class ForgetThisUserPipeline:
         chunk_ids: list[str],
         session_keys: list[str],
     ) -> None:
-        # TODO: seed records into every real store.
+        # TODO: seed records into every real store, each with the user who owns it.
         pass
 
     def redact(self, text: str) -> PiiScanResult:
@@ -94,5 +94,6 @@ class ForgetThisUserPipeline:
 
     def forget_user(self, user_id: str) -> DeletionAuditResult:
         # TODO: append a tombstone to each store before deleting, re-read to
-        # verify, and return a signed receipt per store.
+        # verify, and return a receipt per store. Match the whole owner id:
+        # "usr_1" is also a part of "usr_10".
         return DeletionAuditResult(receipts=[], verified=False, cascade_id="")

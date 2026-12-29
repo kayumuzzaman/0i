@@ -150,7 +150,7 @@ class ForgetThisUserPipeline:
                 {"key": f"{user_id}:msg:{i}", "value": m}
                 for i, m in enumerate(messages)
             ],
-            "VECTOR_INDEX": [{"key": c, "value": user_id} for c in chunk_ids],
+            "VECTOR_INDEX": [{"key": c, "value": "embedding"} for c in chunk_ids],
             "TRACES": [
                 {"key": f"{user_id}:trace:1", "value": "query trace"},
                 {"key": f"{user_id}:trace:2", "value": "tool trace"},
@@ -162,7 +162,8 @@ class ForgetThisUserPipeline:
         }
         for store_name, store_rows in rows.items():
             store = self._stores[store_name]
-            store.write_records([*store.read_records(), *store_rows])
+            owned = [{"owner": user_id, **row} for row in store_rows]
+            store.write_records([*store.read_records(), *owned])
 
     # Checkpoint 1: PII masking.
     def redact(self, text: str) -> PiiScanResult:
@@ -222,12 +223,9 @@ class ForgetThisUserPipeline:
             try:
                 before = store.read_records()
 
-                def matches(
-                    row: dict[str, str], store_name: str = store_name
-                ) -> bool:
-                    if store_name == "VECTOR_INDEX":
-                        return row["value"] == user_id
-                    return user_id in row["key"]
+                # The whole owner id: "usr_1" is also a part of "usr_10".
+                def matches(row: dict[str, str]) -> bool:
+                    return row["owner"] == user_id
 
                 purged_count = sum(1 for row in before if matches(row))
 
