@@ -224,7 +224,7 @@ class Runs {
 hint: Keep one record per run: the current lease number, who holds it, when it ends, and whether the run is done.
 hint: A claim may replace an expired lease, never a live one or a finished run, and always with the next number.
 hint: `renew` and `finish` must check that the lease they are given is still the current one and has not ended.
-why: A lease is what lets a second machine take over a run whose worker died, and the rising number is what stops the first worker, back from a long pause, from acting on a run that is no longer its own. Together they give starts that are at least once and never two at the same time.
+why: A lease is what lets a second machine take over a run whose worker died, and the rising number is what stops the first worker, back from a long pause, from acting on a run that is no longer its own. Together they give starts that are at least once, of which only one can record a result. The customer's endpoint can still get two calls at the same moment, from the old worker and the new one, which is why every call carries the run id.
 
 ## code | trending | Count trending tags by account
 see: trending

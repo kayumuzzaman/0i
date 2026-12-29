@@ -25,6 +25,7 @@ export interface Reply {
 export class ClickBuffer {
   dropped = 0;
   private pending: Click[] = [];
+  private sending = false;
   private readonly send: (batch: Click[]) => Promise<void>;
   private readonly maxPending: number;
 
@@ -35,24 +36,32 @@ export class ClickBuffer {
 
   add(click: Click): void {
     this.pending.push(click);
-    if (this.pending.length > this.maxPending) {
-      this.pending.shift();
-      this.dropped++;
-    }
+    this.trim();
   }
 
-  // Called on a timer, about once a second.
+  // Called on a timer, about once a second. One send at a time, so a slow log cannot pile up batches.
   async flush(): Promise<number> {
+    if (this.sending || this.pending.length === 0) return 0;
     const batch = this.pending;
     this.pending = [];
-    if (batch.length === 0) return 0;
+    this.sending = true;
     try {
       await this.send(batch);
       return batch.length;
     } catch {
       this.pending = batch.concat(this.pending); // try again at the next flush
+      this.trim(); // clicks arrived during the send, so the two together may be over the bound
       return 0;
+    } finally {
+      this.sending = false;
     }
+  }
+
+  private trim(): void {
+    const extra = this.pending.length - this.maxPending;
+    if (extra <= 0) return;
+    this.pending.splice(0, extra); // the oldest go first
+    this.dropped += extra;
   }
 
   get waiting(): number {

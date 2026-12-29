@@ -81,6 +81,10 @@ export const slidingCounter = (limit: number, windowMs: number): Algorithm<{ sta
     // Both counts have faded to nothing at the end of the next window, or of this one if nothing counts in it.
     const reset = (counted: number) => (counted > 0 ? start + 2 * windowMs - now : previous > 0 ? start + windowMs - now : 0);
     if (estimate + cost <= limit) return { decision: { allowed: true, remaining: Math.floor(limit - estimate - cost), retryAfterMs: 0, resetMs: reset(current + cost) }, next: { start, current: current + cost, previous } };
-    return { decision: { allowed: false, remaining: Math.max(0, Math.floor(limit - estimate)), retryAfterMs: Math.max(1, Math.ceil(start + windowMs - now)), resetMs: reset(current) }, next: { start, current, previous } };
+    // The estimate falls as last window's count fades. If that makes enough room, the wait ends in this window.
+    // Otherwise this window's own count must fade in the next one, by the part that stands in the way.
+    const room = limit - cost - current;
+    const fitsAt = room >= 0 ? start + windowMs * (1 - room / previous) : start + windowMs * (2 - (limit - cost) / current);
+    return { decision: { allowed: false, remaining: Math.max(0, Math.floor(limit - estimate)), retryAfterMs: Math.max(1, Math.ceil(fitsAt - now)), resetMs: reset(current) }, next: { start, current, previous } };
   },
 });

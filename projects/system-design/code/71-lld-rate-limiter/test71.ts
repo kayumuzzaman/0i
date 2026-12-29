@@ -27,6 +27,14 @@ const allowed = (ds: readonly Decision[]) => ds.map((d) => (d.allowed ? 1 : 0)).
   assert.equal(allowed(run(slidingCounter(3, 1000), edge)), "111000");
   assert.equal(run(fixedWindow(3, 1000), [0, 1, 2, 3])[3]?.retryAfterMs, 997);  // until the window ends
   assert.equal(run(slidingLog(3, 1000), [0, 1, 2, 3])[3]?.retryAfterMs, 997);   // until the request at 0 leaves
+  // The sliding counter: the promised moment is the first one that works, in this window or in the next.
+  for (const [limit, at] of [[3, [0, 1, 2, 3]], [10, [...Array(10).fill(500), 1050]], [10, [...Array(10).fill(500), ...Array(9).fill(1900), 1901]], [7, [...Array(7).fill(3), 990]]] as [number, number[]][]) {
+    const counter = slidingCounter(limit, 1000), last = at.at(-1)!;
+    const refused = run(counter, at).at(-1)!;
+    assert.equal(refused.allowed, false);
+    assert.equal(run(counter, [...at, last + refused.retryAfterMs]).at(-1)!.allowed, true, `limit ${limit}: come back after ${refused.retryAfterMs} ms`);
+    assert.equal(run(counter, [...at, last + refused.retryAfterMs - 1]).at(-1)!.allowed, false, `limit ${limit}: not a millisecond sooner`);
+  }
   assert.equal(allowed(run(slidingLog(3, 1000), [0, 1, 2, 999, 1000])), "11101");
 
   // the worked example from the resilience chapter: limit 50, previous minute 42, this minute 18, 15 seconds in
