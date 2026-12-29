@@ -48,13 +48,11 @@ describe("Capstone v4 = v3 + real sandbox and recorded ambient seams", () => {
     expect(denied.success).toBe(false);
     expect(denied.exitCode).toBe(v4.DENIED_EXIT_CODE);
     expect(denied.stdout).toBe("");
-    sandbox.close();
   });
 
   it("reports the enforcement level to the caller and only to that user's events", async () => {
     const prepared = await prepare(v4 as never, { prompt: "x", tokens: ["y"] });
-    const { app, token, service } = prepared;
-    const level = v4.sandboxOf(service).sandbox.enforcement;
+    const { app, token } = prepared;
     const run = await app.request("/sandbox/run", {
       method: "POST",
       headers: { ...authHeader(token), "Content-Type": "application/json" },
@@ -62,7 +60,7 @@ describe("Capstone v4 = v3 + real sandbox and recorded ambient seams", () => {
     });
     expect(await run.json()).toMatchObject({
       success: true,
-      enforcement: level,
+      enforcement: process.platform === "darwin" ? "seatbelt" : "process-only",
     });
     const events = async (credential: string) => {
       const res = await app.request("/events", {
@@ -74,7 +72,34 @@ describe("Capstone v4 = v3 + real sandbox and recorded ambient seams", () => {
     expect(await events(token)).toEqual(["sandbox"]);
     const other = sessionFor(prepared, { tenantId: "team_other" });
     expect(await events(other)).toEqual([]);
-    v4.sandboxOf(service).close();
+  });
+
+  it("starts each run in an empty directory that is gone afterwards", async () => {
+    const prepared = await prepare(v4 as never, { prompt: "x", tokens: ["y"] });
+    const run = async (credential: string, code: string) => {
+      const res = await prepared.app.request("/sandbox/run", {
+        method: "POST",
+        headers: {
+          ...authHeader(credential),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ argv: ["node", "-e", code] }),
+      });
+      const body = (await res.json()) as { success: boolean; stdout: string };
+      expect(body).toMatchObject({ success: true });
+      return body.stdout.trim();
+    };
+
+    const workdir = await run(
+      prepared.token,
+      "fs.writeFileSync('notes.txt', 'team_sre only'); console.log(process.cwd())",
+    );
+    expect(existsSync(workdir)).toBe(false);
+    // Nobody finds the file: not another tenant, and not the next run of the same user.
+    const listing = "console.log(JSON.stringify(fs.readdirSync('.')))";
+    const other = sessionFor(prepared, { tenantId: "team_other" });
+    expect(await run(other, listing)).toBe("[]");
+    expect(await run(prepared.token, listing)).toBe("[]");
   });
 
   it("enforces a wall-clock deadline on a runaway process", async () => {
@@ -82,8 +107,6 @@ describe("Capstone v4 = v3 + real sandbox and recorded ambient seams", () => {
       prompt: "x",
       tokens: ["y"],
     });
-    const old = v4.sandboxOf(service) as V4Module.LoreSandboxExecutor;
-    old.close();
     const sandbox = new v4.LoreSandboxExecutor({ timeoutMs: 200 });
     service.state.sandbox = sandbox;
     const result = await sandbox.execute({
@@ -91,7 +114,6 @@ describe("Capstone v4 = v3 + real sandbox and recorded ambient seams", () => {
     });
     expect(result.exitCode).toBe(v4.TIMEOUT_EXIT_CODE);
     expect(result.executionTimeMs).toBeLessThan(5_000);
-    sandbox.close();
   });
 
   it.skipIf(process.platform !== "darwin")(
@@ -112,7 +134,6 @@ describe("Capstone v4 = v3 + real sandbox and recorded ambient seams", () => {
         argv: ["node", "-e", "require('https').get('https://example.com')"],
       });
       expect(egress.exitCode).not.toBe(0);
-      sandbox.close();
     },
   );
 

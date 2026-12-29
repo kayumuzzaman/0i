@@ -48,17 +48,15 @@ def test_allowlisted_process_runs_and_denied_binary_does_not() -> None:
     assert denied.success is False
     assert denied.exit_code == v4.DENIED_EXIT_CODE
     assert denied.stdout == ""
-    sandbox.close()
 
 
 def test_enforcement_level_is_reported_to_the_caller_only() -> None:
     prepared = prepare(v4, prompt="x", tokens=["y"])
-    sandbox = v4.sandbox_of(prepared.service)
     run = prepared.client.post(
         "/sandbox/run", headers=auth(prepared.token), json={"argv": ["true"]}
     ).json()
     assert run["success"] is True
-    assert run["enforcement"] == sandbox.sandbox.enforcement
+    assert run["enforcement"] == ("seatbelt" if sys.platform == "darwin" else "process-only")
 
     def events(credential: str) -> list[str]:
         res = prepared.client.get("/events", headers=auth(credential))
@@ -66,19 +64,38 @@ def test_enforcement_level_is_reported_to_the_caller_only() -> None:
 
     assert events(prepared.token) == ["sandbox"]
     assert events(session_for(prepared, tenant_id="team_other")) == []
-    sandbox.close()
+
+
+def test_a_run_starts_in_an_empty_directory_that_is_gone_afterwards() -> None:
+    prepared = prepare(v4, prompt="x", tokens=["y"])
+
+    def run(credential: str, code: str) -> str:
+        res = prepared.client.post(
+            "/sandbox/run",
+            headers=auth(credential),
+            json={"argv": ["python3", "-c", code]},
+        )
+        assert res.json()["success"] is True, res.json()
+        return res.json()["stdout"].strip()
+
+    workdir = run(
+        prepared.token,
+        "import os; open('notes.txt', 'w').write('team_sre only'); print(os.getcwd())",
+    )
+    assert not Path(workdir).exists()
+    # Nobody finds the file: not another tenant, and not the next run of the same user.
+    listing = "import os; print(os.listdir('.'))"
+    assert run(session_for(prepared, tenant_id="team_other"), listing) == "[]"
+    assert run(prepared.token, listing) == "[]"
 
 
 def test_timeout_kills_a_runaway_process() -> None:
     prepared = prepare(v4, prompt="x", tokens=["y"])
-    old = v4.sandbox_of(prepared.service)
-    old.close()
     sandbox = v4.LoreSandboxExecutor(timeout_ms=200)
     prepared.service.state["sandbox"] = sandbox
     result = sandbox.execute(["python3", "-c", "while True: pass"])
     assert result.exit_code == TIMEOUT_EXIT_CODE
     assert result.execution_time_ms < 5000
-    sandbox.close()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS-only")
@@ -97,7 +114,6 @@ def test_writes_outside_workdir_and_egress_fail() -> None:
         ]
     )
     assert egress.exit_code != 0
-    sandbox.close()
 
 
 def test_media_uses_recorded_fixture() -> None:

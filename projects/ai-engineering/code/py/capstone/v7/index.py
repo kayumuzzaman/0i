@@ -38,6 +38,7 @@ ProviderResponse = _P.ProviderResponse
 RecordedProvider = _P.RecordedProvider
 ProviderFixtureMissingError = _P.ProviderFixtureMissingError
 AccessDeniedError = _P.AccessDeniedError
+HeldBackError = _P.HeldBackError
 JSONResponseError = _P.JSONResponseError
 ChatContextInput = _P.ChatContextInput
 ChatContext = _P.ChatContext
@@ -372,7 +373,9 @@ def create_service(**options: Any) -> LoreService:
         try:
             response = complete(replace(request, model=model), caller)
         except Exception as error:
-            ops.settle_usage(tenant_id, -estimate)
+            # A held-back reply says what it cost; a failed call cost nothing.
+            used: dict[str, int] = getattr(error, "usage", {})
+            ops.settle_usage(tenant_id, sum(used.values()) - estimate)
             # A refused text says nothing about the canary model.
             if on_canary and not isinstance(error, AccessDeniedError):
                 ops.record_canary_result(False)

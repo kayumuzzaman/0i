@@ -226,15 +226,29 @@ export class AccessDeniedError extends Error {
   }
 }
 
+/** A guard held back what the model wrote (v6). Its tokens were spent all the same. */
+export class HeldBackError extends Error {
+  override name = "HeldBackError";
+  constructor(
+    message: string,
+    readonly usage: ProviderResponse["usage"],
+  ) {
+    super(message);
+  }
+}
+
 export interface ChatContextInput {
   prompt: string;
   tenantId: string;
   session: LoreSession;
+  model?: string;
 }
 
 export interface ChatContext {
   context?: string;
   citations: Array<{ marker: string; docId: string; title: string }>;
+  /** True when a part of the context is for this user only: such an answer is not cached. */
+  personal?: boolean;
 }
 
 export interface PreparedAnswer {
@@ -406,6 +420,9 @@ export function createApp({ service, extend }: AppOptions): Hono<Env> {
     if (error instanceof AccessDeniedError) {
       return c.json({ error: error.message }, error.status);
     }
+    if (error instanceof HeldBackError) {
+      return c.json({ error: error.message }, 502);
+    }
     console.error(error);
     return c.json({ error: "internal error" }, 500);
   });
@@ -471,10 +488,12 @@ export function createApp({ service, extend }: AppOptions): Hono<Env> {
     } catch (error) {
       return deny(c, error);
     }
+    const model = body.model ?? "lore-local";
     const hookInput: ChatContextInput = {
       prompt: body.prompt,
       tenantId,
       session,
+      model,
     };
     /** Store an event under this user and return it as an SSE frame. */
     const emit = (event: string, payload: Record<string, unknown>): string =>
@@ -498,7 +517,10 @@ export function createApp({ service, extend }: AppOptions): Hono<Env> {
         sse.write(emit("finish", { reason: "held_back" }));
       });
     }
-    const cached = await service.cachedAnswer(hookInput);
+    // An answer with this user's own context is theirs alone: neither read nor stored.
+    const cached = context.personal
+      ? null
+      : await service.cachedAnswer(hookInput);
     if (cached !== null) {
       return stream(c, async (sse) => {
         sse.write(
@@ -516,7 +538,7 @@ export function createApp({ service, extend }: AppOptions): Hono<Env> {
       });
     }
     const request = service.buildChatRequest({
-      model: body.model ?? "lore-local",
+      model,
       prompt: safePrompt,
       tenantId,
       context: context.context,
@@ -544,7 +566,8 @@ export function createApp({ service, extend }: AppOptions): Hono<Env> {
       if (prepared.violation) {
         sse.write(emit("held_back", { reason: prepared.violation }));
       } else {
-        await service.rememberAnswer(hookInput, prepared.tokens);
+        if (!context.personal)
+          await service.rememberAnswer(hookInput, prepared.tokens);
         for (const token of prepared.tokens)
           sse.write(emit("token", { token }));
         sse.write(
