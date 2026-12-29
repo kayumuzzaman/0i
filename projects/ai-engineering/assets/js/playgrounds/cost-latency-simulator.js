@@ -18,7 +18,7 @@
         Explore the financial and performance trade-offs of prompt caching, model routing tiers, and circuit breaker trip thresholds under simulated traffic.
       </p>
 
-      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 1rem; margin-bottom: 1.25rem;">
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 1rem; margin-bottom: 1.25rem;">
         <div>
           <label for="cache-rate-slider" style="display: block; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.25rem;">
             Cache Hit Rate: <span id="cache-rate-label">40%</span>

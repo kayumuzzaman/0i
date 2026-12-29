@@ -489,6 +489,27 @@
         el.setAttribute("tabindex", "0");
       }
     });
+    // On a phone a figure keeps its readable width and scrolls inside its own
+    // frame (book.css), so it must then be reachable with the keyboard. On a
+    // wide screen it does not scroll and gets no extra tab stop.
+    function figureStops() {
+      each(".chapter-figure", function (fig) {
+        var scrolls = fig.scrollWidth > fig.clientWidth + 1;
+        if (scrolls && !fig.hasAttribute("tabindex")) {
+          fig.setAttribute("tabindex", "0");
+          fig.setAttribute("data-scroll-stop", "");
+        } else if (!scrolls && fig.hasAttribute("data-scroll-stop")) {
+          fig.removeAttribute("tabindex");
+          fig.removeAttribute("data-scroll-stop");
+        }
+      });
+    }
+    figureStops();
+    var timer = null;
+    window.addEventListener("resize", function () {
+      clearTimeout(timer);
+      timer = setTimeout(figureStops, 150);
+    });
   }
 
   /* NAV3: the ☰ drawer is owned entirely by B-BAR's shared/zi.js (ZI.drawer).

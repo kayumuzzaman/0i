@@ -62,7 +62,7 @@
     }).join("");
 
     root.innerHTML =
-      '<div class="playground-box" style="border: 1px solid var(--line); border-radius: 8px; padding: 1rem; background: var(--paper-2); color: var(--ink); max-width: 100%; box-sizing: border-box; overflow-x: hidden;">' +
+      '<div class="playground-box" style="color: var(--ink); max-width: 100%; box-sizing: border-box; overflow-x: hidden;">' +
       '  <h3 style="margin-top: 0; font-size: 1.05rem; color: var(--ink);">Agent Reliability Simulator: pass@k vs pass^k</h3>' +
       '  <p style="font-size: 0.85rem; color: var(--ink-soft); margin-bottom: 1rem;">' +
       "    Adjust turn fidelity and trial count to observe how single-step errors compound across multi-turn agent runs." +
