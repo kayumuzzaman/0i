@@ -46,7 +46,10 @@ def token_endpoint(headers: Any, body: str) -> tuple[int, Json]:
     form = dict(urllib.parse.parse_qsl(body))
     # Client authentication: HTTP Basic (client_secret_basic).
     basic = re.match(r"^Basic (.+)$", headers.get("authorization") or "")
-    client_id, _, secret = base64.b64decode(basic.group(1)).decode().partition(":") if basic else ("", "", "")
+    try:
+        client_id, _, secret = base64.b64decode(basic.group(1) if basic else "").decode().partition(":")
+    except ValueError:  # not base64, or not text
+        client_id, secret = "", ""
     client = CLIENTS.get(client_id)
     if client is None or client["secret"] != secret:
         return 401, {"error": "invalid_client"}
@@ -56,7 +59,8 @@ def token_endpoint(headers: Any, body: str) -> tuple[int, Json]:
     if resource not in KNOWN_RESOURCES:
         return 400, {"error": "invalid_target"}  # RFC 8707
     asked = [s for s in form.get("scope", "").split(" ") if s]
-    if any(s not in client["scopes"] for s in asked):
+    # No scope is refused as well: a token that may do nothing should not exist.
+    if not asked or any(s not in client["scopes"] for s in asked):
         return 400, {"error": "invalid_scope"}
     token = secrets.token_hex(16)
     TOKENS[token] = {"aud": resource, "scope": asked, "exp": time.time() + 600}
@@ -105,7 +109,9 @@ def mcp_endpoint(method: str, headers: Any, body: str, base: str) -> tuple[int, 
         return 400, None, {"jsonrpc": "2.0", "id": msg.get("id"),
                            "error": {"code": -32020, "message": f"Header mismatch: {mismatch}"}}
 
-    needed = REQUIRED_SCOPE.get(params.get("name", "")) if msg.get("method") == "tools/call" else None
+    # Every method needs the scope that the 401 names; a tool can ask for another one.
+    # An unknown tool needs none: `handle` says that it does not exist.
+    needed = REQUIRED_SCOPE.get(params.get("name", "")) if msg.get("method") == "tools/call" else "incidents:read"
     if needed and needed not in grant["scope"]:
         challenge = f'Bearer error="insufficient_scope", scope="{needed}", resource_metadata="{metadata_url}"'
         return 403, {"www-authenticate": challenge}, {}
@@ -217,8 +223,8 @@ def post(url: str, method: str, params: Json, token: str | None = None, extra: J
     return {"status": status, "auth": res_headers.get("www-authenticate"), "json": json.loads(text) if text else None}
 
 
-def get_token(as_meta: Json, scope: str, resource: str) -> Json:
-    basic = base64.b64encode(b"kestrel-agent:book-only-secret").decode()
+def get_token(as_meta: Json, scope: str, resource: str, credentials: str = "kestrel-agent:book-only-secret") -> Json:
+    basic = base64.b64encode(credentials.encode()).decode()
     form = urllib.parse.urlencode({"grant_type": "client_credentials", "scope": scope, "resource": resource})
     status, _, text = fetch(as_meta["token_endpoint"], "POST", {
         "content-type": "application/x-www-form-urlencoded", "authorization": f"Basic {basic}"}, form)
@@ -278,6 +284,11 @@ def main() -> None:
     status, _, text = fetch(as_meta["token_endpoint"], "POST", {"content-type": "application/json"},
                             dumps({"grantType": "client_credentials", "clientId": "kestrel-agent"}))
     print(f"JSON token request: status {status}; {hide(json.loads(text))}")
+    no_scope = get_token(as_meta, "", prm["resource"])
+    print(f"token request without a scope: status {no_scope['status']}; {hide(no_scope['json'])}")
+    # "__proto__" is on every plain JavaScript object, so an object is no client list there.
+    nobody = get_token(as_meta, "incidents:read", prm["resource"], "__proto__")
+    print(f"unknown client, no secret: status {nobody['status']}; {hide(nobody['json'])}")
     mismatch = post(mcp, "tools/call", {"name": "get_incident", "arguments": {"id": "KES-INCIDENT-001"}}, token,
                     {"mcp-name": "list_incidents"})
     print(f"header and body disagree: status {mismatch['status']}; {hide(mismatch['json']['error'])}")

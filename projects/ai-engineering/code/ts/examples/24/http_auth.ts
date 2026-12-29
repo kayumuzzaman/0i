@@ -27,9 +27,10 @@ import { handle, PROTOCOL_VERSION, REQUIRED_SCOPE } from "./kestrel_server.ts";
 type Json = Record<string, any>;
 
 // #region authorization-server
-const CLIENTS: Record<string, { secret: string; scopes: string[] }> = {
-  "kestrel-agent": { secret: "book-only-secret", scopes: ["incidents:read"] },
-};
+// A Map, not an object: CLIENTS["__proto__"] would find something in an object.
+const CLIENTS = new Map([
+  ["kestrel-agent", { secret: "book-only-secret", scopes: ["incidents:read"] }],
+]);
 const KNOWN_RESOURCES = new Set<string>(); // filled in once the port is known
 const TOKENS = new Map<string, { aud: string; scope: string[]; exp: number }>();
 
@@ -51,18 +52,19 @@ function tokenEndpoint(req: IncomingMessage, body: string): [number, Json] {
   const form = new URLSearchParams(body);
   // Client authentication: HTTP Basic (client_secret_basic).
   const basic = /^Basic (.+)$/.exec(req.headers.authorization ?? "");
-  const [id, secret] = basic
-    ? Buffer.from(basic[1], "base64").toString().split(":")
-    : ["", ""];
-  const client = CLIENTS[id];
-  if (!client || client.secret !== secret)
+  const [id, ...rest] = Buffer.from(basic?.[1] ?? "", "base64")
+    .toString()
+    .split(":");
+  const client = CLIENTS.get(id);
+  if (!client || rest.length === 0 || client.secret !== rest.join(":"))
     return [401, { error: "invalid_client" }];
   if (form.get("grant_type") !== "client_credentials")
     return [400, { error: "unsupported_grant_type" }];
   const resource = form.get("resource") ?? "";
   if (!KNOWN_RESOURCES.has(resource)) return [400, { error: "invalid_target" }]; // RFC 8707
   const asked = (form.get("scope") ?? "").split(" ").filter(Boolean);
-  if (asked.some((s) => !client.scopes.includes(s)))
+  // No scope is refused as well: a token that may do nothing should not exist.
+  if (asked.length === 0 || asked.some((s) => !client.scopes.includes(s)))
     return [400, { error: "invalid_scope" }];
   const token = randomBytes(16).toString("hex");
   TOKENS.set(token, { aud: resource, scope: asked, exp: Date.now() + 600_000 });
@@ -161,8 +163,12 @@ function mcpEndpoint(
     ];
   }
 
-  const needed =
-    msg.method === "tools/call" ? REQUIRED_SCOPE[msg.params?.name] : undefined;
+  // Every method needs the scope that the 401 names; a tool can ask for another one.
+  let needed: string | undefined = "incidents:read";
+  if (msg.method === "tools/call")
+    needed = Object.hasOwn(REQUIRED_SCOPE, msg.params?.name)
+      ? REQUIRED_SCOPE[msg.params?.name]
+      : undefined; // an unknown tool: `handle` says so
   if (needed && !grant.scope.includes(needed)) {
     return [
       403,
@@ -303,10 +309,13 @@ async function post(
   };
 }
 
-async function getToken(asMeta: Json, scope: string, resource: string) {
-  const basic = Buffer.from("kestrel-agent:book-only-secret").toString(
-    "base64",
-  );
+async function getToken(
+  asMeta: Json,
+  scope: string,
+  resource: string,
+  credentials = "kestrel-agent:book-only-secret",
+) {
+  const basic = Buffer.from(credentials).toString("base64");
   const form = new URLSearchParams({
     grant_type: "client_credentials",
     scope,
@@ -422,6 +431,20 @@ async function main(): Promise<void> {
   });
   console.log(
     `JSON token request: status ${json.status}; ${hide(await json.json())}`,
+  );
+  const noScope = await getToken(asMeta, "", prm.resource);
+  console.log(
+    `token request without a scope: status ${noScope.status}; ${hide(noScope.json)}`,
+  );
+  // "__proto__" is on every plain JavaScript object, so an object is no client list.
+  const nobody = await getToken(
+    asMeta,
+    "incidents:read",
+    prm.resource,
+    "__proto__",
+  );
+  console.log(
+    `unknown client, no secret: status ${nobody.status}; ${hide(nobody.json)}`,
   );
   const mismatch = await post(
     mcp,
