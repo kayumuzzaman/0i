@@ -122,6 +122,7 @@ export async function resetPassword(ctx: Ctx, token: unknown, newPassword: strin
   if (!row) return { ok: false, problem: 'This link has expired or has already been used. Ask for a new one.' };
   await setPassword(ctx, row.user_id, newPassword);
   ctx.db.prepare('UPDATE users SET email_verified = 1 WHERE id = ? AND email = ?').run(row.user_id, row.sent_to); // the inbox was proved
+  ctx.db.prepare('UPDATE email_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL').run(ctx.clock.now(), row.user_id); // ✓ every other link dies: an address change an attacker asked for, a sign-in link
   revokeAllForUser(ctx, row.user_id, 'password-reset');                    // ✓ a reset ends every session (ADR-002)
   sendEmail(ctx, { to: row.sent_to, subject: 'Your WorkSphere password was changed',
     text: 'Your password was just reset and every signed-in device was signed out. If this was not you, reset it again and contact support.' });

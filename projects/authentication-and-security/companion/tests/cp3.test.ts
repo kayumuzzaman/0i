@@ -140,3 +140,21 @@ test('email change: confirmation goes to the new address, a notice to the old on
   assert.equal(S.findSession(ctx, live.id), null, 'sessions end when the sign-in address changes');
   cleanup();
 });
+
+test('a reset cancels every other link of the account, also a pending change of address', async () => {
+  const { ctx, userId, cleanup } = await withDana();
+  ctx.db.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(userId);
+  // An attacker inside Dana's session asks to move the account to their own inbox. Dana sees the notice and resets.
+  assert.equal(E.requestEmailChange(ctx, userId, 'mallory@evil.example'), null);
+  const change = tokenOf(O.linkIn(O.readOutbox(ctx.outboxPath).find((m) => m.to === 'mallory@evil.example') as never, ctx.origin));
+  E.requestMagicLink(ctx, 'dana@studio-north.example');
+  const magic = tokenOf(O.linkIn(O.readOutbox(ctx.outboxPath).at(-1) as never, ctx.origin));
+  E.requestPasswordReset(ctx, 'dana@studio-north.example');
+  const reset = tokenOf(O.linkIn(O.readOutbox(ctx.outboxPath).at(-1) as never, ctx.origin));
+  assert.equal((await E.resetPassword(ctx, reset, NEW_PASS)).ok, true);
+
+  assert.equal(E.confirmEmailChange(ctx, change), false, 'the link in the attacker’s inbox must be dead');
+  assert.equal(acc.findUserByEmail(ctx, 'dana@studio-north.example')?.id, userId, 'the account keeps its address');
+  assert.equal(E.signInWithMagicLink(ctx, magic), null, 'a sign-in link sent before the reset dies too');
+  cleanup();
+});

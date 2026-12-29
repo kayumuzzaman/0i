@@ -8,6 +8,7 @@ import type { Ctx } from '../context.ts';
 import { sendEmail } from '../outbox.ts';
 import { findUser } from '../accounts.ts';
 import type { Session } from '../sessions.ts';
+import { mayChangeSignInMethods } from '../workspaces.ts';
 import { randomToken, sameText, sha256hex } from '../util.ts';
 import { decodeCbor, decodeCborAll, type Cbor } from './cbor.ts';
 
@@ -109,7 +110,13 @@ export function verifyAuthenticationResponse(r: AuthenticationResponseJSON, expe
 // ---------------------------------------------------------------- ceremonies with the database
 
 export const CHALLENGE_TTL_MS = 5 * 60_000;
-export const RECENT_AUTH_MS = 5 * 60_000;   // adding an authenticator needs a sign-in in the last five minutes
+export const RECENT_AUTH_MS = 5 * 60_000;   // adding or removing an authenticator needs a sign-in in the last five minutes
+
+/** A passkey is a way to sign in to every workspace, so the rule for sign-in methods (checkpoint 4) applies to it. */
+function requireOwnRecentSignIn(ctx: Ctx, session: Session): void {
+  if (!mayChangeSignInMethods(session)) throw new WebAuthnError('sign in to WorkSphere itself first');   // ✓ a customer's identity provider cannot leave a key behind
+  if (ctx.clock.now() - session.authTime > RECENT_AUTH_MS) throw new WebAuthnError('sign in again before changing passkeys');
+}
 
 function takeChallenge(ctx: Ctx, key: string, purpose: string): { challenge: string; user_id: string | null } | null {
   const row = ctx.db.prepare('DELETE FROM webauthn_challenges WHERE key = ? AND purpose = ? RETURNING challenge, user_id, expires_at')
@@ -125,9 +132,10 @@ function putChallenge(ctx: Ctx, key: string, purpose: string, userId: string | n
 }
 
 export function registrationOptions(ctx: Ctx, session: Session) {
-  if (ctx.clock.now() - session.authTime > RECENT_AUTH_MS) throw new WebAuthnError('sign in again before adding a passkey');
+  requireOwnRecentSignIn(ctx, session);
   const user = findUser(ctx, session.userId);
   if (!user) throw new WebAuthnError('no user');
+  if (!user.email_verified) throw new WebAuthnError('confirm your email address before adding a passkey');  // ✓ or a stranger signs up with your address and keeps a key to it
   let handle = user.webauthn_handle;
   if (!handle) {
     handle = randomToken(32);                                              // ✓ random, not the email or the user ID
@@ -155,8 +163,21 @@ export function finishRegistration(ctx: Ctx, session: Session, response: Registr
   ctx.db.prepare('INSERT INTO webauthn_credentials (id, user_id, public_key_jwk, counter, backup_eligible, backed_up, created_at) VALUES (?,?,?,?,?,?,?)')
     .run(v.credentialId, session.userId, JSON.stringify(v.publicKeyJwk), v.counter, v.backupEligible ? 1 : 0, v.backedUp ? 1 : 0, ctx.clock.now());
   const user = findUser(ctx, session.userId);
-  if (user) sendEmail(ctx, { to: user.email, subject: 'A passkey was added to your WorkSphere account', text: 'If this was not you, remove it in settings and reset your password.' });
+  if (user) sendEmail(ctx, { to: user.email, subject: 'A passkey was added to your WorkSphere account', text: `If this was not you, remove it at ${ctx.origin}/passkeys and reset your password. A reset alone does not remove a passkey.` });
   return v;
+}
+
+export function listPasskeys(ctx: Ctx, userId: string): { id: string; createdAt: number }[] {
+  return ctx.db.prepare('SELECT id, created_at AS createdAt FROM webauthn_credentials WHERE user_id = ? ORDER BY created_at').all(userId) as { id: string; createdAt: number }[];
+}
+
+/** Removes one of the user's own passkeys and tells them. False when it is not theirs. */
+export function removePasskey(ctx: Ctx, session: Session, credentialId: string): boolean {
+  requireOwnRecentSignIn(ctx, session);
+  const { changes } = ctx.db.prepare('DELETE FROM webauthn_credentials WHERE id = ? AND user_id = ?').run(credentialId, session.userId);
+  const user = findUser(ctx, session.userId);
+  if (changes && user) sendEmail(ctx, { to: user.email, subject: 'A passkey was removed from your WorkSphere account', text: 'It no longer signs in. If this was not you, reset your password.' });
+  return Number(changes) > 0;
 }
 
 export function authenticationOptions(ctx: Ctx): { txnId: string; options: { challenge: string; rpId: string; userVerification: string; timeout: number } } {

@@ -16,7 +16,8 @@
 //     closed, and checking the empty starter fails;
 //   - the Behind the Login companion's passkey page (its own server, not the static site):
 //     it explains itself where the browser has no passkey support or no passkey is used,
-//     and with a virtual authenticator a passkey is added and then used to sign in.
+//     and with a virtual authenticator a passkey is added and then used to sign in, on an
+//     account whose address was confirmed with the link from the outbox.
 // Screenshots go to page-check/: the whole of each new page and the first screen of the others, as
 // JPEG, plus PNGs of the parts it pressed.
 //
@@ -332,7 +333,7 @@ function startCompanion() {
   child.stderr.on('data', (d) => { log += d; });
   return new Promise((resolve, reject) => {
     const t = setTimeout(() => reject(new Error(`companion did not start: ${log}`)), 30000);
-    child.stdout.on('data', () => { if (/WorkSphere on/.test(log)) { clearTimeout(t); resolve({ child, log: () => log }); } });
+    child.stdout.on('data', () => { if (/WorkSphere on/.test(log)) { clearTimeout(t); resolve({ child, dir, log: () => log }); } });
     child.once('exit', (code) => { clearTimeout(t); reject(new Error(`companion exited ${code}: ${log}`)); });
   });
 }
@@ -389,6 +390,10 @@ async function checkPasskeys(browser) {
         await tab.goto(`${base}/signup`, { waitUntil: 'load' });
         await tab.fill('input[name="email"]', 'page-check@example.com');
         await tab.fill('input[name="password"]', 'correct horse battery staple 2026');
+        await Promise.all([tab.waitForNavigation(), tab.click('form button')]);
+        // Only an account with a confirmed address may add a passkey: open the link from the outbox.
+        const outbox = fs.readFileSync(path.join(companion.dir, 'outbox.jsonl'), 'utf8');
+        await tab.goto(/http:\/\/localhost:3000\/verify\?token=[\w-]+/.exec(outbox)[0], { waitUntil: 'load' });
         await Promise.all([tab.waitForNavigation(), tab.click('form button')]);
         await tab.goto(`${base}/login`, { waitUntil: 'load' });
         await tab.fill('input[name="email"]', 'page-check@example.com');
