@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import sys
 
+import torch
 from config import TRAIN
 from datasets import load_dataset
 from peft import LoraConfig
@@ -60,6 +61,9 @@ def main(data_dir: str) -> None:
         logging_steps=10,
         seed=TRAIN.seed,
         report_to="none",
+        # TRL turns bf16 on by default, and transformers refuses bf16 without a GPU that has it:
+        # on a CPU (or an older GPU) train in fp32 instead.
+        bf16=torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
     )
     trainer = SFTTrainer(
         model=TRAIN.model_id,
