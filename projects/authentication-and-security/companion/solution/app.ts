@@ -195,7 +195,7 @@ async function route(ctx: Ctx, req: IncomingMessage, res: ServerResponse): Promi
   }
   if (method === 'POST' && path === '/settings/email') {
     const s = requireSession(); if (!s || !requireFormToken(s)) return;
-    if (!mayChangeSignInMethods(s) || ctx.clock.now() - s.authTime > RECENT_FOR_SETTINGS_MS) {
+    if (!mayChangeSignInMethods(s) || ctx.clock.now() - (s.localAuthTime ?? 0) > RECENT_FOR_SETTINGS_MS) {
       return html(401, 'Sign in again', `<p>Changing your address needs a WorkSphere sign-in in the last 15 minutes.</p><p><a href="/login?returnTo=/settings">Sign in</a></p>`);
     }
     const problem = requestEmailChange(ctx, s.userId, form.email ?? '');

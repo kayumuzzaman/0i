@@ -15,7 +15,7 @@ export interface IdpUser { sub: string; email: string; name: string; amr?: strin
 
 /** Ways to make the IdP misbehave, so tests can prove the client refuses each one. */
 export type Tamper = 'none' | 'wrong-nonce' | 'wrong-aud' | 'extra-aud' | 'wrong-iss' | 'expired' | 'old-iat'
-  | 'alg-none' | 'alg-hs256' | 'wrong-key' | 'unknown-kid' | 'no-nonce' | 'wrong-iss-param';
+  | 'alg-none' | 'alg-hs256' | 'wrong-key' | 'unknown-kid' | 'no-nonce' | 'wrong-iss-param' | 'no-iss-param';
 
 interface Code { clientId: string; redirectUri: string; challenge: string; nonce?: string; sub: string; scope: string; expiresAt: number; used: boolean; authTime: number }
 
@@ -89,7 +89,7 @@ export async function startTestIdp(opts: { clients: IdpClient[]; users: IdpUser[
           sub: user.sub, scope: p.scope, expiresAt: now() + 60_000, used: false, authTime: Math.floor(now() / 1000) });
         back.searchParams.set('code', code);
         if (p.state) back.searchParams.set('state', p.state);
-        back.searchParams.set('iss', idp.tamper === 'wrong-iss-param' ? 'https://evil.example' : idp.issuer); // RFC 9207
+        if (idp.tamper !== 'no-iss-param') back.searchParams.set('iss', idp.tamper === 'wrong-iss-param' ? 'https://evil.example' : idp.issuer); // RFC 9207
         return redirect(res, 302, back.href);
       }
       if (req.method === 'POST' && path === '/token') {
@@ -104,10 +104,10 @@ export async function startTestIdp(opts: { clients: IdpClient[]; users: IdpUser[
         const entry = codes.get(p.code ?? '');
         if (!entry || entry.clientId !== c.clientId || entry.expiresAt <= now()) return bad('invalid_grant');
         if (entry.used) { codes.delete(p.code); return bad('invalid_grant'); }            // a second use: refuse
-        entry.used = true;
         if (entry.redirectUri !== p.redirect_uri) return bad('invalid_grant');
         const computed = createHash('sha256').update(p.code_verifier ?? '').digest('base64url');
         if (computed !== entry.challenge) return bad('invalid_grant');                     // ✓ PKCE
+        entry.used = true;                                                                 // ✓ only after every check: a bad guess must not use it up
         return sendJson(res, 200, { access_token: randomToken(32), token_type: 'Bearer', expires_in: 300, id_token: idToken(entry, c), scope: entry.scope });
       }
       send(res, 404, 'not found', { 'Content-Type': 'text/plain' });

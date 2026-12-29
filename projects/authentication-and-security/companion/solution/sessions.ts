@@ -15,22 +15,26 @@ export type Via = 'password' | 'passkey' | 'email-link' | `conn_${string}`;
 export interface Session {
   idHash: string; userId: string; createdAt: number; lastSeenAt: number;
   idleExpiresAt: number; absoluteExpiresAt: number; authTime: number;
+  localAuthTime: number | null;    // the last sign-in to WorkSphere itself: a customer's sign-in does not move it
   amr: string[]; via: Via[]; csrfSecret: string;
 }
 
 interface Row {
   id_hash: string; user_id: string; created_at: number; last_seen_at: number; idle_expires_at: number;
-  absolute_expires_at: number; auth_time: number; amr: string; via: string; csrf_secret: string;
+  absolute_expires_at: number; auth_time: number; local_auth_time: number | null; amr: string; via: string; csrf_secret: string;
   revoked_at: number | null; user_status: string;
 }
 
 const toSession = (r: Row): Session => ({
   idHash: r.id_hash, userId: r.user_id, createdAt: r.created_at, lastSeenAt: r.last_seen_at,
   idleExpiresAt: r.idle_expires_at, absoluteExpiresAt: r.absolute_expires_at, authTime: r.auth_time,
+  localAuthTime: r.local_auth_time,
   amr: json<string[]>(r.amr), via: json<Via[]>(r.via), csrfSecret: r.csrf_secret,
 });
 
-export interface NewSession { amr: string[]; via: Via[]; authTime?: number; userAgent?: string; absoluteExpiresAt?: number }
+const isLocal = (v: Via | undefined): boolean => v !== undefined && !v.startsWith('conn_');
+
+export interface NewSession { amr: string[]; via: Via[]; authTime?: number; localAuthTime?: number | null; userAgent?: string; absoluteExpiresAt?: number }
 
 /** Returns the raw identifier for the cookie. Only its SHA-256 is stored. */
 export function createSession(ctx: Ctx, userId: string, opts: NewSession): { id: string; session: Session } {
@@ -40,11 +44,13 @@ export function createSession(ctx: Ctx, userId: string, opts: NewSession): { id:
   const s: Session = {
     idHash: sha256hex(id), userId, createdAt: now, lastSeenAt: now,
     idleExpiresAt: Math.min(now + POLICY.idleMs, absolute), absoluteExpiresAt: absolute,
-    authTime: opts.authTime ?? now, amr: opts.amr, via: opts.via, csrfSecret: randomToken(32),
+    authTime: opts.authTime ?? now,
+    localAuthTime: opts.localAuthTime !== undefined ? opts.localAuthTime : opts.via.some(isLocal) ? (opts.authTime ?? now) : null,
+    amr: opts.amr, via: opts.via, csrfSecret: randomToken(32),
   };
   ctx.db.prepare(`INSERT INTO sessions (id_hash, user_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at,
-                  auth_time, amr, via, csrf_secret, user_agent) VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(s.idHash, userId, now, now, s.idleExpiresAt, s.absoluteExpiresAt, s.authTime,
+                  auth_time, local_auth_time, amr, via, csrf_secret, user_agent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(s.idHash, userId, now, now, s.idleExpiresAt, s.absoluteExpiresAt, s.authTime, s.localAuthTime,
       JSON.stringify(s.amr), JSON.stringify(s.via), s.csrfSecret, (opts.userAgent ?? '').slice(0, 200));
   return { id, session: s };
 }
@@ -83,8 +89,10 @@ export function revokeAllForUser(ctx: Ctx, userId: string, reason: string, excep
 export function rotateSession(ctx: Ctx, old: Session, change: { addVia?: Via; amr?: string[]; authTime?: number }): { id: string; session: Session } {
   revokeSession(ctx, old.idHash, 'rotated');
   const via = change.addVia && !old.via.includes(change.addVia) ? [...old.via, change.addVia] : old.via;
+  const authTime = change.authTime ?? old.authTime;
   return createSession(ctx, old.userId, {
-    amr: change.amr ?? old.amr, via, authTime: change.authTime ?? old.authTime, absoluteExpiresAt: old.absoluteExpiresAt,
+    amr: change.amr ?? old.amr, via, authTime, absoluteExpiresAt: old.absoluteExpiresAt,
+    localAuthTime: isLocal(change.addVia) ? authTime : old.localAuthTime,  // ✓ a sign-in through a connection leaves it alone
   });
 }
 

@@ -23,7 +23,10 @@ export class LoginFailed extends Error {}
 
 // ---------------------------------------------------------------- discovery and keys
 
-interface Metadata { issuer: string; authorization_endpoint: string; token_endpoint: string; jwks_uri: string }
+interface Metadata {
+  issuer: string; authorization_endpoint: string; token_endpoint: string; jwks_uri: string;
+  authorization_response_iss_parameter_supported?: boolean;
+}
 const metadataCache = new Map<string, Metadata>();
 const jwksCache = new Map<string, Jwk[]>();
 
@@ -109,7 +112,8 @@ export interface CallbackResult { claims: Claims; returnTo: string }
 
 export async function handleCallback(ctx: Ctx, conn: Connection, txnId: string | undefined, query: URLSearchParams): Promise<CallbackResult> {
   // takeTxn (single use) and check it belongs to this connection; state must match (sameText);
-  // an iss parameter, if present, must equal conn.issuer (RFC 9207); stop on an error parameter; then POST the
+  // an iss parameter must equal conn.issuer, and may be missing only when the provider's metadata does not
+  // advertise it (RFC 9207); stop on an error parameter; then POST the
   // code to the token endpoint with client_secret_basic, redirect_uri and code_verifier, and verifyIdToken
   // with the transaction's nonce. Return { claims, returnTo }.
   throw new Error('TODO checkpoint 5: handleCallback');

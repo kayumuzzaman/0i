@@ -136,7 +136,13 @@ test('only a WorkSphere sign-in, with a confirmed address, may add or remove a p
 
   assert.throws(() => WA.removePasskey(ctx, acme, credentialId), /WorkSphere/);
   assert.equal(WA.removePasskey(ctx, unconfirmed, credentialId), false, 'another user’s passkey');
-  clock.tick(6 * 60_000);
+  // A sign-in through Acme joins the session, but it is no recent sign-in to WorkSphere itself.
+  const old = S.createSession(ctx, 'u_42', { amr: ['pwd'], via: ['password'] }).session;
+  clock.tick(3 * 60_000);
+  const joined = S.rotateSession(ctx, old, { addVia: 'conn_acme', authTime: clock.now() }).session;
+  clock.tick(3 * 60_000);
+  assert.throws(() => WA.removePasskey(ctx, joined, credentialId), /sign in again/, 'the password is six minutes old');
+  assert.equal(S.rotateSession(ctx, joined, { addVia: 'password', authTime: clock.now() }).session.localAuthTime, clock.now());
   assert.throws(() => WA.removePasskey(ctx, own, credentialId), /sign in again/);
   const { session: fresh } = S.createSession(ctx, 'u_42', { amr: ['pwd'], via: ['password'] });
   assert.equal(WA.removePasskey(ctx, fresh, credentialId), true);
