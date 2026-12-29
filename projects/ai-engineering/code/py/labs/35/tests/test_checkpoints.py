@@ -177,7 +177,7 @@ def test_mutation_missing_provider_fails_closed() -> None:
     assert "Success" not in res.response
 
 
-def test_checkpoint_1_zdr_tenant_never_reaches_a_release_without_it() -> None:
+def zdr_manager() -> Any:
     mgr = lab.TenantPolicyManager()
     mgr.register_tenant(
         lab.TenantDataPolicy(
@@ -187,13 +187,42 @@ def test_checkpoint_1_zdr_tenant_never_reaches_a_release_without_it() -> None:
             zero_data_retention=True,
         )
     )
-    provider = lab.ScriptedReleaseProvider({"Hello": output("CANDIDATE hello")})
-    retaining = replace(CANDIDATE, zero_data_retention=False)
+    return mgr
+
+
+def test_checkpoint_1_zdr_tenant_never_reaches_a_release_without_it() -> None:
+    mgr = zdr_manager()
+    baseline = replace(BASELINE, zero_data_retention=False)
+    candidate = replace(CANDIDATE, zero_data_retention=False)
+    provider = lab.ScriptedReleaseProvider({"Hello": output("hello")})
     gateway = lab.DeploymentGateway(
-        BASELINE, retaining, mgr, config(100), {retaining.version: provider}
+        baseline,
+        candidate,
+        mgr,
+        config(100),
+        {baseline.version: provider, candidate.version: provider},
     )
     res = gateway.route(request("u1", "Hello"))
     assert res.status == "REJECTED_COMPLIANCE"
     assert "zero data retention" in res.response
     assert provider.calls == 0
     assert mgr.get_tenant("tenant-saas").tokens_consumed == 0
+
+
+def test_checkpoint_2_a_tenant_the_canary_may_not_serve_stays_on_the_baseline() -> None:
+    retaining = replace(CANDIDATE, zero_data_retention=False)
+    canary = lab.ScriptedReleaseProvider({"Hello": output("CANDIDATE hello")})
+    providers = {
+        BASELINE.version: lab.ScriptedReleaseProvider({"Hello": output("BASELINE hello")}),
+        retaining.version: canary,
+    }
+    # The policy decides which releases may serve the tenant, before the canary or a flag chooses.
+    for flags in ({}, {"force_candidate:u1": True}):
+        gateway = lab.DeploymentGateway(
+            BASELINE, retaining, zdr_manager(), config(100, flags), providers
+        )
+        res = gateway.route(request("u1", "Hello"))
+        assert res.status == "OK"
+        assert res.served_by_version == BASELINE.version
+        assert res.flag_applied is None
+    assert canary.calls == 0

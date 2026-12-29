@@ -40,8 +40,8 @@ class MultimodalDocumentExtractor:
         for d in detections:
             raw = d["rawValue"].strip()
             val: str | float = raw
-            if re.match(r"^\$?\d+(\.\d{1,2})?$", raw):
-                val = float(raw.replace("$", ""))
+            if re.match(r"^\$?(\d+|\d{1,3}(,\d{3})+)(\.\d{1,2})?$", raw):
+                val = float(re.sub(r"[$,]", "", raw))
 
             key = d["key"]
             fields[key] = val
@@ -67,8 +67,15 @@ class MultimodalDocumentExtractor:
         }
 
     def validate_totals(self, fields: dict[str, str | float]) -> bool:
-        subtotal = float(fields.get("subtotal", 0.0))
-        tax = float(fields.get("tax", 0.0))
-        total = float(fields.get("total", 0.0))
+        subtotal = fields.get("subtotal")
+        tax = fields.get("tax")
+        total = fields.get("total")
+        # A figure that is missing or was not read as an amount cannot be checked, so it fails.
+        if (
+            not isinstance(subtotal, (int, float))
+            or not isinstance(tax, (int, float))
+            or not isinstance(total, (int, float))
+        ):
+            return False
 
         return abs(subtotal + tax - total) < 0.01

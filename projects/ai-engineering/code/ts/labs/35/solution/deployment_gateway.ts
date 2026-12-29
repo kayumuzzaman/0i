@@ -277,11 +277,21 @@ export class DeploymentGateway {
       selected = this.candidate;
     }
 
-    const compliance = this.tenantManager.validateDataCompliance(
+    let compliance = this.tenantManager.validateDataCompliance(
       req.tenantId,
       req.targetRegion,
       selected.zeroDataRetention,
     );
+    if (!compliance.compliant && selected === this.candidate) {
+      // The policy bars the candidate for this tenant. The baseline may still serve it.
+      selected = this.baseline;
+      flagApplied = null;
+      compliance = this.tenantManager.validateDataCompliance(
+        req.tenantId,
+        req.targetRegion,
+        selected.zeroDataRetention,
+      );
+    }
     if (!compliance.compliant) {
       return {
         ...base,

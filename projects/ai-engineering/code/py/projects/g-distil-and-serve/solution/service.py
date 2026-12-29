@@ -443,6 +443,12 @@ class DistilAndServeService:
             req_copy["max_tokens"] = req_copy["maxTokens"]
         if "arrival_time" not in req_copy:
             req_copy["arrival_time"] = time.perf_counter() * 1000.0
+        prompt_tokens = encode_prompt(req_copy["prompt"], self.vocab_size)
+        total_tokens = len(prompt_tokens) + req_copy["max_tokens"]
+        pool = self.block_manager.total_blocks
+        # A request larger than the whole pool would wait for ever.
+        if total_tokens > pool * self.block_manager.block_size:
+            raise ValueError(f"{req_copy['id']} needs {total_tokens} tokens of the {pool} blocks")
         self.waiting_queue.append(req_copy)
 
     addRequest = add_request
@@ -492,27 +498,31 @@ class DistilAndServeService:
 
         still_running: list[ActiveRequest] = []
 
-        # 2. Decode iteration across all admitted requests
-        for req in self.running_queue:
+        # 2. Decode iteration across all admitted requests, the oldest first
+        pending = list(self.running_queue)
+        while pending:
+            req = pending.pop(0)
             total_tokens = len(req.prompt_tokens) + len(req.generated_tokens) + 1
             block_ok = self.block_manager.append_token(req.id, total_tokens)
+            while not block_ok:
+                # Evict the youngest request, so the oldest always moves on. When this one
+                # is the youngest, it goes back to the queue itself.
+                victim = pending.pop() if pending else req
+                self.block_manager.free_request(victim.id)
+                self.waiting_queue.insert(
+                    0,
+                    {
+                        "id": victim.id,
+                        "prompt": victim.prompt,
+                        "max_tokens": victim.max_tokens,
+                        "arrival_time": victim.arrival_time,
+                    },
+                )
+                if victim is req:
+                    break
+                block_ok = self.block_manager.append_token(req.id, total_tokens)
             if not block_ok:
-                if still_running:
-                    victim = still_running.pop()
-                    self.block_manager.free_request(victim.id)
-                    self.waiting_queue.insert(
-                        0,
-                        {
-                            "id": victim.id,
-                            "prompt": victim.prompt,
-                            "max_tokens": victim.max_tokens,
-                            "arrival_time": victim.arrival_time,
-                        },
-                    )
-                    block_ok = self.block_manager.append_token(req.id, total_tokens)
-                if not block_ok:
-                    still_running.append(req)
-                    continue
+                continue
 
             seq = req.prompt_tokens + req.generated_tokens
             next_token = self._predict_next_token(seq)
@@ -562,9 +572,9 @@ class DistilAndServeService:
         return len(self.running_queue) > 0 or len(self.waiting_queue) > 0
 
     def process_all(self) -> list[InferenceResult]:
-        safety_counter = 1000
-        while self.step() and safety_counter > 0:
-            safety_counter -= 1
+        # The oldest request moves on in every step, so the loop ends.
+        while self.step():
+            pass
         return self.completed_requests
 
     processAll = process_all

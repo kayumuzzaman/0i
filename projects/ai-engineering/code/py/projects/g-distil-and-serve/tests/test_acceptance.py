@@ -89,6 +89,25 @@ def test_continuous_batching_concurrency() -> None:
     assert service.block_manager.allocated_blocks_count == 0
 
 
+def test_continuous_batching_concurrency_with_a_tight_pool() -> None:
+    import pytest
+
+    # Two requests that each need the whole pool of 3 blocks before they end.
+    service = service_mod.DistilAndServeService(total_blocks=3, block_size=4)
+    service.add_request({"id": "older", "prompt": [1], "max_tokens": 11})
+    service.add_request({"id": "younger", "prompt": [2], "max_tokens": 11})
+    results = service.process_all()
+    # The younger request gives its blocks back, so the older one always moves on.
+    assert [r["id"] for r in results] == ["older", "younger"]
+    assert [r["tokens_generated"] for r in results] == [11, 11]
+    assert service.block_manager.allocated_blocks_count == 0
+
+    # A request that does not fit in the whole pool would wait for ever, so it is refused.
+    with pytest.raises(ValueError, match="3 blocks"):
+        service.add_request({"id": "too-big", "prompt": [1], "max_tokens": 12})
+    assert service.process_all() == results
+
+
 def test_tracks_ttft_and_throughput() -> None:
     service = service_mod.DistilAndServeService()
 

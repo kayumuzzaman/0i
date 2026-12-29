@@ -89,6 +89,17 @@ class BatchedInferenceScheduler:
 
     getRequestPhase = get_request_phase
 
+    def _complete_if_done(self, req: ActiveRequest, current_time: int) -> bool:
+        if req.tokens_generated < req.max_new_tokens:
+            return False
+        req.phase = "COMPLETED"
+        req.completion_timestamp = current_time
+
+        # Free physical blocks
+        self.free_blocks.extend(req.allocated_blocks)
+        req.allocated_blocks = []
+        return True
+
     def step(self, current_time: int) -> dict[str, list[str]]:
         if self.first_step_time == 0:
             self.first_step_time = current_time
@@ -105,8 +116,10 @@ class BatchedInferenceScheduler:
             if token_budget < 1:
                 break
 
-            current_total_tokens = req.prompt_tokens + req.tokens_generated
-            needed_blocks = math.ceil((current_total_tokens + 1) / self.block_size)
+            # The step reads the newest token, so the cache holds the prompt and every
+            # token generated so far.
+            cached_tokens = req.prompt_tokens + req.tokens_generated
+            needed_blocks = math.ceil(cached_tokens / self.block_size)
             if needed_blocks > len(req.allocated_blocks):
                 if not self.free_blocks:
                     continue
@@ -117,18 +130,8 @@ class BatchedInferenceScheduler:
             self.total_tokens_processed += 1
             scheduled_decodes.append(req.id)
 
-            if req.tokens_generated >= req.max_new_tokens:
-                req.phase = "COMPLETED"
-                req.completion_timestamp = current_time
+            if self._complete_if_done(req, current_time):
                 completed_this_step.append(req.id)
-
-                # Free physical blocks
-                self.free_blocks.extend(req.allocated_blocks)
-                req.allocated_blocks = []
-
-        # Move completed to completed list
-        self.completed.extend([r for r in self.queue if r.phase == "COMPLETED"])
-        self.queue = [r for r in self.queue if r.phase != "COMPLETED"]
 
         # 2. Schedule prefill requests
         waiting_requests = [r for r in self.queue if r.phase == "WAITING"]
@@ -143,9 +146,17 @@ class BatchedInferenceScheduler:
                 for _ in range(blocks_needed):
                     req.allocated_blocks.append(self.free_blocks.pop(0))
 
+                # The prefill gives the first of the new tokens.
                 req.phase = "DECODE"
+                req.tokens_generated = 1
                 req.first_token_timestamp = current_time
                 scheduled_prefills.append(req.id)
+                if self._complete_if_done(req, current_time):
+                    completed_this_step.append(req.id)
+
+        # Move completed to completed list
+        self.completed.extend([r for r in self.queue if r.phase == "COMPLETED"])
+        self.queue = [r for r in self.queue if r.phase != "COMPLETED"]
 
         res = {
             "scheduledPrefills": scheduled_prefills,
@@ -161,9 +172,9 @@ class BatchedInferenceScheduler:
         for r in self.completed:
             first_time = r.first_token_timestamp or r.arrival_timestamp
             ttft = first_time - r.arrival_timestamp
-            # The first token comes out of the prefill, and tokens_generated counts the
-            # decode steps after it. So there is one gap for each decode step.
-            gaps = r.tokens_generated
+            # The first token comes out of the prefill and each decode step gives one more,
+            # so N tokens have N - 1 gaps between them.
+            gaps = r.tokens_generated - 1
             tpot = 0.0
             if gaps > 0 and r.completion_timestamp and r.first_token_timestamp:
                 tpot = (r.completion_timestamp - r.first_token_timestamp) / gaps
@@ -185,7 +196,9 @@ class BatchedInferenceScheduler:
             }
 
         mean_ttft = sum(r["ttft"] for r in finished) / len(finished)
-        mean_tpot = sum(r["tpot"] for r in finished) / len(finished)
+        # A request with one token has no gap, so it has no TPOT to count.
+        tpots = [r["tpot"] for r in finished if r["tpot"] > 0]
+        mean_tpot = sum(tpots) / len(tpots) if tpots else 0.0
         elapsed_sec = max((self.last_step_time - self.first_step_time) / 1000.0, 0.001)
         throughput = self.total_tokens_processed / elapsed_sec
 

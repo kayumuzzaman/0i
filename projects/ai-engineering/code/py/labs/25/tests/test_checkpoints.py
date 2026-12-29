@@ -65,3 +65,19 @@ def test_checkpoint_3_preserves_provenance_and_validates_totals() -> None:
 
     assert extractor.validate_totals(doc["fields"]) is True
     assert extractor.validate_totals({"subtotal": 100, "tax": 8.5, "total": 200}) is False
+
+    # An amount can have a thousands separator.
+    large = extractor.extract(
+        [
+            {"key": "subtotal", "rawValue": "$1,200.00", "score": 0.95, "bbox": [0, 0, 1, 1]},
+            {"key": "tax", "rawValue": "$96.00", "score": 0.95, "bbox": [0, 0, 1, 1]},
+            {"key": "total", "rawValue": "$1,296.00", "score": 0.95, "bbox": [0, 0, 1, 1]},
+        ]
+    )
+    assert large["fields"]["total"] == 1296
+    assert extractor.validate_totals(large["fields"]) is True
+
+    # A figure that is missing or is not an amount is not a zero: the check fails.
+    assert extractor.validate_totals({}) is False
+    assert extractor.validate_totals({"subtotal": 100, "total": 100}) is False
+    assert extractor.validate_totals({"subtotal": 100, "tax": "n/a", "total": 100}) is False

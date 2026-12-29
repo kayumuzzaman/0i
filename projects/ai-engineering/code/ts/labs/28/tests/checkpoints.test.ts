@@ -12,19 +12,19 @@ describe("Lab 28: Batched Inference Scheduler", () => {
     scheduler.addRequest({
       id: "req_a",
       promptTokens: 32,
-      maxNewTokens: 2,
+      maxNewTokens: 3,
       arrivalTimestamp: 0,
     });
     scheduler.addRequest({
       id: "req_b",
       promptTokens: 16,
-      maxNewTokens: 1,
+      maxNewTokens: 2,
       arrivalTimestamp: 0,
     });
     scheduler.addRequest({
       id: "req_c",
       promptTokens: 48,
-      maxNewTokens: 2,
+      maxNewTokens: 3,
       arrivalTimestamp: 0,
     });
 
@@ -38,13 +38,13 @@ describe("Lab 28: Batched Inference Scheduler", () => {
 
     // Step 2: req_a (1 decode token) + req_b (1 decode token) = 2 tokens.
     // Remaining budget = 46. req_c needs 48, so it cannot prefill yet.
-    // req_b completes its 1 max token.
+    // req_b has its 2 tokens, one from the prefill and one from this step, so it completes.
     const res2 = scheduler.step(20);
     expect(res2.scheduledDecodes).toEqual(["req_a", "req_b"]);
     expect(res2.completed).toEqual(["req_b"]);
     expect(scheduler.getRequestPhase("req_b")).toBe("COMPLETED");
 
-    // Step 3: req_a generates 2nd decode token and completes.
+    // Step 3: req_a generates its 3rd token and completes.
     const res3 = scheduler.step(30);
     expect(res3.scheduledDecodes).toEqual(["req_a"]);
     expect(res3.completed).toEqual(["req_a"]);
@@ -64,13 +64,13 @@ describe("Lab 28: Batched Inference Scheduler", () => {
     scheduler.addRequest({
       id: "req_1",
       promptTokens: 32, // needs 2 blocks
-      maxNewTokens: 2,
+      maxNewTokens: 3,
       arrivalTimestamp: 0,
     });
     scheduler.addRequest({
       id: "req_2",
       promptTokens: 16, // needs 1 block
-      maxNewTokens: 1,
+      maxNewTokens: 2,
       arrivalTimestamp: 0,
     });
 
@@ -82,7 +82,7 @@ describe("Lab 28: Batched Inference Scheduler", () => {
 
     // Step 2: Decode step
     // req_1 goes from 32 tokens to 33 tokens -> needs a 3rd block (block 3 allocated)
-    // req_2 goes from 16 to 17 tokens -> needs a 2nd block (block 4 allocated), then completes (maxNewTokens = 1), so blocks [2, 4] are freed!
+    // req_2 goes from 16 to 17 tokens -> needs a 2nd block (block 4 allocated), then completes (maxNewTokens = 2), so blocks [2, 4] are freed!
     const res = scheduler.step(20);
     expect(res.completed).toEqual(["req_2"]);
 
@@ -92,7 +92,7 @@ describe("Lab 28: Batched Inference Scheduler", () => {
     // Free blocks should contain the released blocks [2, 4]
     expect(scheduler.getFreeBlockCount()).toBe(2);
 
-    // Step 3: req_1 decodes token 34 and completes
+    // Step 3: req_1 generates its 3rd token and completes
     scheduler.step(30);
     expect(scheduler.getRequestPhase("req_1")).toBe("COMPLETED");
 
@@ -106,13 +106,13 @@ describe("Lab 28: Batched Inference Scheduler", () => {
     scheduler.addRequest({
       id: "req_alpha",
       promptTokens: 16,
-      maxNewTokens: 3,
+      maxNewTokens: 4,
       arrivalTimestamp: 0,
     });
     scheduler.addRequest({
       id: "req_beta",
       promptTokens: 16,
-      maxNewTokens: 2,
+      maxNewTokens: 3,
       arrivalTimestamp: 10,
     });
 
@@ -147,6 +147,40 @@ describe("Lab 28: Batched Inference Scheduler", () => {
     expect(metrics.meanTtft).toBe(15);
     expect(metrics.meanTpot).toBe(10);
     expect(metrics.throughput).toBeGreaterThan(0);
+  });
+
+  it("Checkpoint 3: counts the prefill's token, so N new tokens are N tokens", () => {
+    const scheduler = new labMod.BatchedInferenceScheduler(16, 64, 128);
+    scheduler.addRequest({
+      id: "one",
+      promptTokens: 16,
+      maxNewTokens: 1,
+      arrivalTimestamp: 0,
+    });
+    scheduler.addRequest({
+      id: "two",
+      promptTokens: 16,
+      maxNewTokens: 2,
+      arrivalTimestamp: 0,
+    });
+
+    // The prefill gives each request its first token, and "one" needs no more.
+    const first = scheduler.step(20);
+    expect(first.scheduledPrefills).toEqual(["one", "two"]);
+    expect(first.completed).toEqual(["one"]);
+    expect(scheduler.getRequestPhase("one")).toBe("COMPLETED");
+    expect(scheduler.getFreeBlockCount()).toBe(63);
+
+    const second = scheduler.step(30);
+    expect(second.scheduledDecodes).toEqual(["two"]);
+    expect(second.completed).toEqual(["two"]);
+
+    // One token has no gap between tokens, so only "two" counts in the mean TPOT.
+    expect(scheduler.getCompletedRequests()).toEqual([
+      { id: "one", ttft: 20, tpot: 0 },
+      { id: "two", ttft: 20, tpot: 10 },
+    ]);
+    expect(scheduler.getEngineMetrics().meanTpot).toBe(10);
   });
 
   it("Checkpoint 4: serves requests over a real loopback HTTP seam with computed metrics", async () => {
