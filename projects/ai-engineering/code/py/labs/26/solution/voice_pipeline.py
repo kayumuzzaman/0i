@@ -30,6 +30,7 @@ class TurnResult(TypedDict):
     synthesizedSamples: int
     audioDurationSec: float
     latencyMs: int
+    synthesisMs: int
     rtf: float
 
 
@@ -88,8 +89,9 @@ class RealtimeVoicePipeline:
         response_text = "".join(response_chunks)
         synthesized_samples = 32000
         audio_duration_sec = 1.33
-        latency_ms = 240
-        rtf = round((latency_ms / 1000) / audio_duration_sec, 2)
+        latency_ms = 240  # the wait before the first audio
+        synthesis_ms = 133  # the time to synthesise all of the audio
+        rtf = round((synthesis_ms / 1000) / audio_duration_sec, 2)
 
         self.audioBuffer.clear()
         self.isSpeechActive = False
@@ -101,6 +103,7 @@ class RealtimeVoicePipeline:
             "synthesizedSamples": synthesized_samples,
             "audioDurationSec": audio_duration_sec,
             "latencyMs": latency_ms,
+            "synthesisMs": synthesis_ms,
             "rtf": rtf,
         }
 

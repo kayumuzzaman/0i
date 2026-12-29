@@ -64,14 +64,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypedDict
 
-from shared.prompts.builder import BuiltPrompt, PromptParts, buildPrompt
 from shared.retrieval import (
     ScoredId,
-    buildCorpusIndex,
-    chunk,
-    embed,
-    loadCorpus,
-    retrieve,
 )
 
 GENERATION_FILE = (
@@ -91,6 +85,9 @@ DEFAULT_MIN_SCORE = 0.3
 
 # How many documents the retrieval keeps.
 DEFAULT_K = 3
+
+# The answer when no attempt found documents that are good enough.
+NO_ANSWER = "I could not find documents that answer this question."
 
 
 class TraceStep(TypedDict):
@@ -162,15 +159,6 @@ def initial_state(question: str) -> GraphState:
     raise NotImplementedError(
         "not implemented yet: return the empty state with the question in it"
     )
-    return {
-        "question": question,
-        "retrieved": [],
-        "citations": [],
-        "enough": False,
-        "attempts": 0,
-        "answer": "",
-        "trace": [],
-    }
 
 
 def retrieve_node(
@@ -189,43 +177,6 @@ def retrieve_node(
     raise NotImplementedError(
         "not implemented yet: retrieve with shared.retrieval.retrieve and cut with shared.retrieval.chunk"
     )
-    corpus = loadCorpus()
-    index = buildCorpusIndex()
-    results = retrieve(embed(state["question"]), index, {"k": k})
-    citations: list[Citation] = []
-    for result in results:
-        document = next(
-            (entry for entry in corpus["documents"] if entry["id"] == result["id"]),
-            None,
-        )
-        if document is None:
-            continue
-        pieces = chunk(
-            document["text"],
-            {"chunkSize": 400, "overlap": 80, "documentId": document["id"]},
-        )
-        first = pieces[0] if pieces else None
-        citations.append(
-            {
-                "docId": result["id"],
-                "chunkId": first["id"] if first else f"{result['id']}-0",
-                "text": first["text"] if first else document["text"],
-                "score": result["score"],
-            }
-        )
-    return {
-        "retrieved": results,
-        "citations": citations,
-        "attempts": state["attempts"] + 1,
-        "trace": [
-            *state["trace"],
-            {
-                "node": "retrieve",
-                "detail": f"retrieved {len(results)} document"
-                + ("" if len(results) == 1 else "s"),
-            },
-        ],
-    }
 
 
 def grade_node(
@@ -242,22 +193,6 @@ def grade_node(
     raise NotImplementedError(
         "not implemented yet: decide whether the best score reaches min_score"
     )
-    best = state["retrieved"][0]["score"] if state["retrieved"] else 0.0
-    enough = best >= min_score
-    return {
-        "enough": enough,
-        "trace": [
-            *state["trace"],
-            {
-                "node": "grade",
-                "detail": (
-                    f"the best document scored {best:.6f}, at or above {min_score}"
-                    if enough
-                    else f"the best document scored {best:.6f}, below {min_score}"
-                ),
-            },
-        ],
-    }
 
 
 def generate_node(state: GraphState) -> dict[str, Any]:
@@ -270,44 +205,6 @@ def generate_node(state: GraphState) -> dict[str, Any]:
     raise NotImplementedError(
         "not implemented yet: build the prompt with shared.prompts.buildPrompt and replay the recording"
     )
-    parts: PromptParts = {
-        "role": "You are the Kestrel support assistant.",
-        "task": (
-            "Answer the question using only the retrieved context. If the "
-            "context does not answer it, say so.\n\n"
-            f"Question: {state['question']}"
-        ),
-        "context": "\n\n".join(
-            f"[{citation['chunkId']}]\n{citation['text']}"
-            for citation in state["citations"]
-        ),
-        "constraints": [
-            "Use only the retrieved context.",
-            "Cite the id of every chunk you used, in square brackets.",
-            "Say so plainly when the context does not answer the question.",
-        ],
-        "outputFormat": "A short paragraph, with the chunk ids in square brackets.",
-    }
-    prompt: BuiltPrompt = buildPrompt(parts)
-    reply = next(
-        (entry for entry in REPLIES if entry["question"] == state["question"]),
-        None,
-    )
-    if reply is None:
-        raise ValueError(
-            f"no recording for that question: {state['question']}. "
-            "The lab replays recordings; it does not call a model."
-        )
-    return {
-        "answer": reply["answer"],
-        "trace": [
-            *state["trace"],
-            {
-                "node": "generate",
-                "detail": f"answered from {prompt['tokens']} prompt tokens",
-            },
-        ],
-    }
 
 
 def grade_edge(
@@ -323,11 +220,6 @@ def grade_edge(
     raise NotImplementedError(
         'not implemented yet: return "generate" or "retrieve"'
     )
-    if state["enough"]:
-        return "generate"
-    if state["attempts"] >= max_attempts:
-        return "generate"
-    return "retrieve"
 
 
 def build_graph(
@@ -344,21 +236,6 @@ def build_graph(
     raise NotImplementedError(
         "not implemented yet: return the node table, the edges and the conditional edge"
     )
-    return {
-        "nodes": {
-            "retrieve": lambda state: retrieve_node(state, k),
-            "grade": lambda state: grade_node(state, min_score),
-            "generate": generate_node,
-        },
-        "edges": [{"from": "retrieve", "to": "grade"}],
-        "conditionalEdges": [
-            {
-                "from": "grade",
-                "to": "generate",
-                "decide": lambda state: grade_edge(state, max_attempts),
-            }
-        ],
-    }
 
 
 def run_graph(
@@ -376,32 +253,3 @@ def run_graph(
     raise NotImplementedError(
         "not implemented yet: walk the nodes and the edges until the graph finishes"
     )
-    graph = build_graph(k, min_score, max_attempts)
-
-    state = initial_state(question)
-    node = "retrieve"
-    # Every node runs at most once per attempt, and the attempt counter
-    # bounds the loop, so the run always terminates.
-    for _ in range(max_attempts + 2):
-        handler = graph["nodes"].get(node)
-        if handler is None:
-            raise ValueError(f"the graph has no node called {node}")
-        state = {**state, **handler(state)}
-
-        if node == "grade":
-            edge = next(
-                (e for e in graph["conditionalEdges"] if e["from"] == "grade"),
-                None,
-            )
-            next_node = edge["decide"](state) if edge else "generate"
-            if next_node == "generate":
-                state = {**state, **graph["nodes"]["generate"](state)}
-                return state
-            node = "retrieve"
-            continue
-
-        fixed = next((edge for edge in graph["edges"] if edge["from"] == node), None)
-        node = fixed["to"] if fixed else "generate"
-    # The loop is bounded, so this is only reached when the graph is built
-    # with a broken edge table.
-    raise ValueError("the graph did not finish within its attempt budget")

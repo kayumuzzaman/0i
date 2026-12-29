@@ -89,7 +89,8 @@ export interface FeedbackEvent {
   rating: number;
   resolved: boolean;
   escalated: boolean;
-  comment: string;
+  ticket: string; // what the user asked at first
+  comment: string; // what the user said about the answer
   timestampMs: number;
 }
 

@@ -84,6 +84,9 @@ DEFAULT_MIN_SCORE = 0.3
 # How many documents the retrieval keeps.
 DEFAULT_K = 3
 
+# The answer when no attempt found documents that are good enough.
+NO_ANSWER = "I could not find documents that answer this question."
+
 
 class TraceStep(TypedDict):
     """One step the graph took."""
@@ -249,7 +252,22 @@ def generate_node(state: GraphState) -> dict[str, Any]:
     It builds the prompt with the shared prompt builder and replays the
     recorded reply. The recorded reply is a recording, not a model call: the
     lab needs no key and no network.
+
+    When the attempts ran out and no document was good enough, it says so
+    instead: an honest failure, and no prompt.
     """
+    if not state["enough"]:
+        attempts = state["attempts"]
+        return {
+            "answer": NO_ANSWER,
+            "trace": [
+                *state["trace"],
+                {
+                    "node": "generate",
+                    "detail": f"gave up after {attempts} attempt" + ("" if attempts == 1 else "s"),
+                },
+            ],
+        }
     parts: PromptParts = {
         "role": "You are the Kestrel support assistant.",
         "task": (
@@ -360,9 +378,9 @@ def run_graph(
 
     state = initial_state(question)
     node = "retrieve"
-    # Every node runs at most once per attempt, and the attempt counter
+    # An attempt is two steps, retrieve and grade, and the attempt counter
     # bounds the loop, so the run always terminates.
-    for _ in range(max_attempts + 2):
+    for _ in range(2 * max(1, max_attempts)):
         handler = graph["nodes"].get(node)
         if handler is None:
             raise ValueError(f"the graph has no node called {node}")

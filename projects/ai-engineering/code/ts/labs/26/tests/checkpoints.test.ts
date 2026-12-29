@@ -42,7 +42,9 @@ describe("Lab 26: Realtime Voice Pipeline", () => {
     expect(turn.synthesizedSamples).toBe(32000);
     expect(turn.audioDurationSec).toBe(1.33);
     expect(turn.latencyMs).toBe(240);
-    expect(turn.rtf).toBe(0.18);
+    // The real-time factor is the synthesis time over the audio it made, not the turn latency.
+    expect(turn.synthesisMs).toBe(133);
+    expect(turn.rtf).toBe(0.1);
     // Audio buffer cleared after turn
     expect(pipeline.audioBuffer.length).toBe(0);
   });

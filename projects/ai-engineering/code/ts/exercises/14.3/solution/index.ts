@@ -118,6 +118,10 @@ export const DEFAULT_MIN_SCORE = 0.3;
 /** How many documents the retrieval keeps. */
 export const DEFAULT_K = 3;
 
+/** The answer when no attempt found documents that are good enough. */
+export const NO_ANSWER =
+  "I could not find documents that answer this question.";
+
 const GENERATION_FILE = new URL(
   "../../../../../assets/data/chapter14-generation.js",
   import.meta.url,
@@ -253,6 +257,20 @@ export function gradeNode(
  * lab needs no key and no network.
  */
 export function generateNode(state: GraphState): StateUpdate {
+  // The attempts ran out and no document was good enough: say so, with no prompt.
+  if (!state.enough) {
+    const attempts = state.attempts;
+    return {
+      answer: NO_ANSWER,
+      trace: [
+        ...state.trace,
+        {
+          node: "generate",
+          detail: `gave up after ${attempts} attempt${attempts === 1 ? "" : "s"}`,
+        },
+      ],
+    };
+  }
   const parts: PromptParts = {
     role: "You are the Kestrel support assistant.",
     task:
@@ -368,9 +386,9 @@ export function runGraph(
 
   let state = initialState(question);
   let node = "retrieve";
-  // Every node runs at most once per attempt, and the attempt counter bounds
+  // An attempt is two steps, retrieve and grade, and the attempt counter bounds
   // the loop, so the run always terminates.
-  for (let step = 0; step < maxAttempts + 2; step += 1) {
+  for (let step = 0; step < 2 * Math.max(1, maxAttempts); step += 1) {
     const handler = graph.nodes[node];
     if (!handler) throw new Error(`the graph has no node called ${node}`);
     const update = handler(state);

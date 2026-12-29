@@ -58,6 +58,7 @@ def test_checkpoint_2_feedback_becomes_labelled_eval_set_with_holdout() -> None:
                 rating=5 if good else 2,
                 resolved=good,
                 escalated=not good,
+                ticket=f"Where is order {i}?",
                 comment="That answered my question" if good else "The answer was wrong",
                 timestamp_ms=1000 + i,
             )
@@ -72,8 +73,8 @@ def test_checkpoint_2_feedback_becomes_labelled_eval_set_with_holdout() -> None:
     labelled = next((c for c in all_cases if c.source_event_id == "e0"), None)
     assert labelled is not None
     assert labelled.expected_resolved is True
-    assert labelled.input == "That answered my question"
-    assert "true" not in labelled.input
+    # The eval replays the question that the user asked. The comment came after the answer.
+    assert labelled.input == "Where is order 0?"
     bad = next((c for c in all_cases if c.source_event_id == "e1"), None)
     assert bad is not None and bad.expected_resolved is False
 
@@ -126,6 +127,7 @@ def test_mutation_ties_and_small_samples_never_declare_a_winner() -> None:
                 rating=9,
                 resolved=True,
                 escalated=False,
+                ticket="Where is my order?",
                 comment="x",
                 timestamp_ms=0,
             )

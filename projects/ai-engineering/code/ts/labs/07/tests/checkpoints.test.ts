@@ -72,9 +72,10 @@ describe("checkpoint 1: streaming chat with all providers, by hand", () => {
     expect(
       (await build.openai(recordedTransport("openai")).chat(ASK)).model,
     ).toBe("gpt-6.2-astra");
-    expect(
-      (await build.gemini(recordedTransport("gemini")).chat(ASK)).model,
-    ).toBe("gemini-4-hydrogen");
+    const gemini = await build.gemini(recordedTransport("gemini")).chat(ASK);
+    expect(gemini.model).toBe("gemini-4-hydrogen");
+    // Gemini reports 18 answer tokens and 31 thinking tokens apart, and bills both as output.
+    expect(gemini.usage.outputTokens).toBe(49);
   });
 
   it("each request uses its API's URL, auth header and system field", async () => {

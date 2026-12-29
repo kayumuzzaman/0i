@@ -63,6 +63,7 @@ describe("Lab 36: product handover, feedback eval sets and A/B testing", () => {
         rating: good ? 5 : 2,
         resolved: good,
         escalated: !good,
+        ticket: `Where is order ${i}?`,
         comment: good ? "That answered my question" : "The answer was wrong",
         timestampMs: 1000 + i,
       });
@@ -80,8 +81,8 @@ describe("Lab 36: product handover, feedback eval sets and A/B testing", () => {
     const all = [...evalSet.train, ...evalSet.heldOut];
     const labelled = all.find((c) => c.sourceEventId === "e0");
     expect(labelled?.expectedResolved).toBe(true);
-    expect(labelled?.input).toBe("That answered my question");
-    expect(labelled?.input).not.toContain("true"); // no gold in the input
+    // The eval replays the question that the user asked. The comment came after the answer.
+    expect(labelled?.input).toBe("Where is order 0?");
     const bad = all.find((c) => c.sourceEventId === "e1");
     expect(bad?.expectedResolved).toBe(false);
   });
@@ -133,6 +134,7 @@ describe("Lab 36: product handover, feedback eval sets and A/B testing", () => {
         rating: 9,
         resolved: true,
         escalated: false,
+        ticket: "Where is my order?",
         comment: "x",
         timestampMs: 0,
       }),
