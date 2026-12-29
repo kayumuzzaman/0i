@@ -80,6 +80,29 @@ export interface ReleaseProvider {
   generate(prompt: string): ProviderOutput;
 }
 
+/** Recorded release behaviour keyed by prompt, with scripted failures. Given. */
+export class ScriptedReleaseProvider implements ReleaseProvider {
+  public calls = 0;
+  private readonly failureCalls: Set<number>;
+
+  constructor(
+    private readonly responses: Record<string, ProviderOutput>,
+    failureCalls: readonly number[] = [],
+  ) {
+    this.failureCalls = new Set(failureCalls);
+  }
+
+  generate(prompt: string): ProviderOutput {
+    this.calls++;
+    if (this.failureCalls.has(this.calls)) {
+      throw new Error(`release provider outage on call ${this.calls}`);
+    }
+    const recorded = this.responses[prompt];
+    if (!recorded) throw new Error(`no recorded output for prompt: ${prompt}`);
+    return recorded;
+  }
+}
+
 export interface RollbackPolicy {
   minSamples: number;
   maxErrorRate: number;

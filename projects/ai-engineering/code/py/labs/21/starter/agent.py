@@ -8,7 +8,23 @@ a local idempotency guard plus downstream dedupe for exactly one draft.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
+
+from langgraph.checkpoint.memory import MemorySaver
+
+__all__ = [
+    "AgentCheckpoint",
+    "AmbientTriageAgent",
+    "DownstreamLedger",
+    "IssueItem",
+    "MemorySaver",
+    "TriageDraft",
+    "TriageEvidence",
+    "create_downstream_ledger",
+    "default_triage_recordings",
+    "recorded_triage_provider",
+    "text_from_responses_items",
+]
 
 Severity = Literal["low", "medium", "high", "critical"]
 DraftStatus = Literal["pending_approval", "approved", "rejected"]
@@ -50,7 +66,15 @@ class TriageEvidence:
     resumes: int
 
 
-def create_downstream_ledger() -> Any:
+class DownstreamLedger(Protocol):
+    def publish(self, key: str, draft: TriageDraft) -> dict[str, bool]: ...
+
+    def size(self) -> int: ...
+
+    def keys(self) -> list[str]: ...
+
+
+def create_downstream_ledger() -> DownstreamLedger:
     raise NotImplementedError("TODO: create_downstream_ledger - dedupe by idempotency key")
 
 
@@ -58,7 +82,30 @@ def text_from_responses_items(items: list[dict[str, Any]]) -> str:
     raise NotImplementedError("TODO: text_from_responses_items - read the recorded decision")
 
 
-default_triage_recordings: dict[str, list[dict[str, Any]]] = {}
+# The recorded model replies, given: the tests read them from this file, so leave them as they are.
+default_triage_recordings: dict[str, list[dict[str, Any]]] = {
+    "ISSUE-101": [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "Recorded decision: open a P1 incident channel for connection-pool exhaustion.",
+        }
+    ],
+    "ISSUE-102": [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "Recorded decision: file the footer-link typo in the docs backlog.",
+        }
+    ],
+    "ISSUE-103": [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "Recorded decision: page the auth on-call for sustained memory growth.",
+        }
+    ],
+}
 
 
 def recorded_triage_provider(script: dict[str, list[dict[str, Any]]]) -> Any:

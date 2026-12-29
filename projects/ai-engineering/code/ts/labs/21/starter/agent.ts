@@ -74,9 +74,35 @@ export function textFromResponsesItems(
   throw new Error("TODO: textFromResponsesItems - read the recorded decision");
 }
 
+/** The recorded model replies, given: the tests read them from this file, so leave them as they are. */
 export const defaultTriageRecordings: Readonly<
   Record<string, readonly ResponsesItem[]>
-> = {};
+> = {
+  "ISSUE-101": [
+    {
+      type: "message",
+      role: "assistant",
+      content:
+        "Recorded decision: open a P1 incident channel for connection-pool exhaustion.",
+    },
+  ],
+  "ISSUE-102": [
+    {
+      type: "message",
+      role: "assistant",
+      content:
+        "Recorded decision: file the footer-link typo in the docs backlog.",
+    },
+  ],
+  "ISSUE-103": [
+    {
+      type: "message",
+      role: "assistant",
+      content:
+        "Recorded decision: page the auth on-call for sustained memory growth.",
+    },
+  ],
+};
 
 export function recordedTriageProvider(
   _script: Readonly<Record<string, readonly ResponsesItem[]>>,

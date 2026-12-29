@@ -26,7 +26,21 @@ export interface EphemeralCredential {
   expiresAt: number;
 }
 
-export const INCIDENT_CSV = "id,minutes\n";
+/** The incident data, given: write it to the sandbox as incidents.csv. */
+export const INCIDENT_CSV = [
+  "id,minutes",
+  "1,5",
+  "2,10",
+  "3,15",
+  "4,20",
+  "5,25",
+  "6,30",
+  "7,35",
+  "8,40",
+  "9,45",
+  "10,50",
+  "",
+].join("\n");
 
 export function isReadOnlyScript(_script: string): boolean {
   // TODO: fail closed on SQL mutations, even lowercase or inside a string.

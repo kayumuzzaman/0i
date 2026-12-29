@@ -31,6 +31,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from shared.prompts import promptHash
+
+#: The shared content hash, given: a record's ``hash`` is ``promptHash(parts)``.
+__all__ = ["VersionedRegistry", "promptHash"]
+
 
 class VersionedRegistry:
     """A prompt registry that refuses to overwrite a version with other content."""

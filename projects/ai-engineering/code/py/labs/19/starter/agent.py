@@ -109,7 +109,27 @@ SCRIPTED_RESPONSES: dict[str, list[AgentMessage]] = {
             "content": "According to the docs, Kestrel uses a two-tier caching system with in-memory L1 and Redis L2.",
         },
     ],
-    "sensitiveApproval": [],
+    "sensitiveApproval": [
+        {
+            "role": "assistant",
+            "content": "I will draft a high-priority incident ticket for this outage.",
+            "toolCalls": [
+                {
+                    "id": "call-ticket-1",
+                    "name": "draft_ticket",
+                    "arguments": {
+                        "title": "Outage in Gateway Service",
+                        "description": "Gateway response error rate exceeded 5% over 10 minutes.",
+                        "priority": "high",
+                    },
+                }
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "Ticket KES-TICKET-8821 has been drafted for supervisor sign-off.",
+        },
+    ],
 }
 
 

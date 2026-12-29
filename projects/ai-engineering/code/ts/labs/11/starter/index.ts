@@ -10,14 +10,21 @@
  * 3. `compact` — summarises older turns and keeps the recent ones verbatim.
  *
  * YOUR TASK: implement the three. The signatures and the error types are
- * fixed by the docstrings below and by the checkpoint tests; the starter raises
- * `NotImplementedError` everywhere.
+ * fixed by the docstrings below and by the checkpoint tests; the starter throws
+ * an error everywhere.
  *
  * The token count is the shared one from `code/ts/shared/prompts/builder.ts`:
  * `estimateTokens(text) = ceil(utf8 bytes / 4)`. Use it; do not write a second
  * token counter. The Python twin lives in `code/py/labs/11/starter/index.py`
  * and the two agree name for name and value for value.
  */
+
+/** The role line every system section carries. Given: the tests read it. */
+export const SYSTEM_ROLE = "You are a careful assistant.";
+
+/** The task line when the policy does not give one. Given: the tests read it. */
+export const DEFAULT_SYSTEM_TASK =
+  "Answer using only the context below, and say when the context is not enough.";
 
 /** The kinds of memory a fact can have. */
 export type MemoryKind = "episodic" | "semantic" | "procedural";

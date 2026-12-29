@@ -145,6 +145,10 @@ export type PGVectorStoreOptions = {
  * store itself never opens a socket and the tests can run it against a
  * recording.
  *
+ * The base class gives `similaritySearch` and `similaritySearchWithScore`: they
+ * embed the text with the embeddings you pass to `super`, then call
+ * `similaritySearchVectorWithScore`, which is yours.
+ *
  * The Python twin uses `langchain_core.vectorstores.VectorStore`.
  */
 export class PGVectorStore extends VectorStore {

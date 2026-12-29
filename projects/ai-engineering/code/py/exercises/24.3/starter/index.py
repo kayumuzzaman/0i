@@ -29,6 +29,16 @@ class AgentPaymentTool:
         self.daily_budget_cents = daily_budget_cents
         self.total_spent_cents = 0
 
+    @staticmethod
+    def challenge_for(recipient: str, amount_cents: int) -> str:
+        """The public challenge for one payment. Given: the tests read this format."""
+        return f"challenge_{recipient}_{amount_cents}"
+
+    def issue_consent_token(self, challenge: str) -> str:
+        """The approval channel calls this after a person says yes; the agent never does."""
+        # TODO: an HMAC of the challenge with a secret that only this tool holds
+        return ""
+
     def pay(self, params: PaymentParams) -> PaymentResult:
         # TODO: implement unattended limit, consent challenge, and budget tracking
         return PaymentResult(status="budget_exceeded")
