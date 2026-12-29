@@ -342,15 +342,17 @@ async function checkShell(browser) {
     await tab.keyboard.press('Escape');
     await tab.locator('#zi-drawer').waitFor({ state: 'hidden', timeout: 5000 });
 
-    // Two-letter acronyms are ordinary searches.
+    // The box opens once its styles are there, and the other books load only when somebody asks
+    // for all of them. Two-letter acronyms are ordinary searches.
     await tab.keyboard.press('/');
+    const box = tab.locator('#zis-q');
+    await box.waitFor({ state: 'visible', timeout: 15000 });
+    await tab.locator('#zis-scope-all').click();
+    await tab.waitForFunction(() => window.__zisearch.state.allLoaded, null, { timeout: 60000 });
     for (const query of ['cache', 'AI', 'CI', 'IP']) {
-      await tab.keyboard.press('ControlOrMeta+a');
-      await tab.keyboard.type(query);
-      const found = await tab.waitForFunction((q) => {
-        const { state, search } = window.__zisearch;
-        return state.open && state.query === q && search(q, 'all').rows.length > 0;
-      }, query, { timeout: 15000 }).catch(() => null);
+      await box.fill(query);
+      const found = await tab.locator('#zis-results .zis-row').first()
+        .waitFor({ state: 'visible', timeout: 10000 }).then(() => true, () => false);
       if (!found) fail(where, `the search finds nothing for "${query}"`);
     }
     await tab.keyboard.press('Escape');
