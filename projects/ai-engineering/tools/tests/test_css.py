@@ -37,6 +37,10 @@ def test_review2_home_matches_the_book_kit_values():
     assert "grid-template-columns: 5.5rem minmax(0, 1fr) auto;" not in css
     assert "border-top: 3px solid var(--book-ink);" not in css
     assert "background: var(--paper-2);\n  overflow: hidden;" not in css
+    # The home chapter rows are one framed list on the card colour, as in the kit.
+    chapters_rule = css.split("\n.chapters {\n", 1)[1].split("}", 1)[0]
+    assert "background: var(--card);" in chapters_rule
+    assert "var(--paper-2)" not in chapters_rule
 
 
 def test_review3_home_uses_book_kit_rules():

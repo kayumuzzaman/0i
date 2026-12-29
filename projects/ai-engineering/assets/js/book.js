@@ -483,11 +483,107 @@
     }
   }
 
+  /* A table cell never breaks inside a word (book.css), so a long identifier
+   * in a code chip, such as test_the_prompt_is_the_subject_and_body_and_the_answer_is_the_gold_labels
+   * or gen_ai.client.inference.duration, would set its column's least width
+   * and push a table past the reading column. Give such a token a break chance
+   * after each _ . / : = & ? ( or , that has two or more characters on each
+   * side, so it can wrap only between its parts. The text is unchanged (a
+   * <wbr> has none), so copying and screen readers read the same token. The
+   * capstone's test commands (td.cmds) stay on one line by design. */
+  var BREAK_AFTER = /[_.\/:=&?(,-]/;
+  function tokenParts(token) {
+    if (token.length < 16) return [token];
+    var parts = [];
+    var current = "";
+    for (var i = 0; i < token.length; i++) {
+      current += token.charAt(i);
+      var next = token.charAt(i + 1);
+      if (BREAK_AFTER.test(token.charAt(i)) && next && !BREAK_AFTER.test(next) &&
+          current.length >= 2 && token.length - i - 1 >= 2) {
+        parts.push(current);
+        current = "";
+      }
+    }
+    parts.push(current);
+    return parts;
+  }
+  function breakTableCode(root) {
+    root.querySelectorAll(".table-scroll td code, .table-scroll th code").forEach(function (code) {
+      if (code.closest(".cmds") || code.querySelector("wbr")) return;
+      var walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+      var nodes = [];
+      for (var node = walker.nextNode(); node; node = walker.nextNode()) nodes.push(node);
+      nodes.forEach(function (text) {
+        var pieces = text.nodeValue.split(/(\s+)/);
+        if (!pieces.some(function (piece) { return tokenParts(piece).length > 1; })) return;
+        var frag = document.createDocumentFragment();
+        pieces.forEach(function (piece) {
+          tokenParts(piece).forEach(function (part, i) {
+            if (i > 0) frag.appendChild(document.createElement("wbr"));
+            frag.appendChild(document.createTextNode(part));
+          });
+        });
+        text.parentNode.replaceChild(frag, text);
+      });
+    });
+  }
+  // Playgrounds fill some tables after this script has run (chapter 6's model list),
+  // so the break points are added again whenever a table's rows change. A chip that
+  // already has its <wbr>s, or has no long token, is left alone, so the observer's own
+  // change does not start another round.
+  function wireTableCodeBreaks() {
+    breakTableCode(document);
+    if (!("MutationObserver" in window)) return;
+    each(".table-scroll", function (wrap) {
+      new MutationObserver(function () { breakTableCode(wrap); })
+        .observe(wrap, { childList: true, subtree: true });
+    });
+  }
+
   function wireScrollableRegions() {
     each("pre, .table-scroll", function (el) {
       if (!el.hasAttribute("tabindex")) {
         el.setAttribute("tabindex", "0");
       }
+    });
+    // On a phone a figure keeps its readable width and scrolls inside its own
+    // frame (book.css), so it must then be reachable with the keyboard. On a
+    // wide screen it does not scroll and gets no extra tab stop.
+    function figureStops() {
+      each(".chapter-figure", function (fig) {
+        var scrolls = fig.scrollWidth > fig.clientWidth + 1;
+        if (scrolls && !fig.hasAttribute("tabindex")) {
+          fig.setAttribute("tabindex", "0");
+          fig.setAttribute("data-scroll-stop", "");
+        } else if (!scrolls && fig.hasAttribute("data-scroll-stop")) {
+          fig.removeAttribute("tabindex");
+          fig.removeAttribute("data-scroll-stop");
+        }
+      });
+    }
+    // The first measurement can come before the final layout (WebKit often lays out
+    // the figures' SVGs late), so measure again on load, once the fonts are in, and
+    // whenever a figure or its drawing changes size.
+    figureStops();
+    window.addEventListener("load", figureStops);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(figureStops);
+    if ("ResizeObserver" in window) {
+      var pending = false;
+      var observer = new ResizeObserver(function () {
+        if (pending) return;
+        pending = true;
+        requestAnimationFrame(function () { pending = false; figureStops(); });
+      });
+      each(".chapter-figure", function (fig) {
+        observer.observe(fig);
+        if (fig.firstElementChild) observer.observe(fig.firstElementChild);
+      });
+    }
+    var timer = null;
+    window.addEventListener("resize", function () {
+      clearTimeout(timer);
+      timer = setTimeout(figureStops, 150);
     });
   }
 
@@ -612,6 +708,7 @@
     });
     wireFork();
     wireFiles();
+    wireTableCodeBreaks();
     wireScrollableRegions();
     wireListen();
     recordLast();

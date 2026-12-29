@@ -84,9 +84,9 @@
     }).join("");
 
     viewport.innerHTML = `
-      <div class="doc-preview-container">
+      <div class="doc-preview-container" style="max-width: min(100%, ${Math.round(416 * Math.min(1, doc.width / doc.height))}px);">
         <div class="doc-header">${doc.title} (${doc.dimensions})</div>
-        <div class="doc-body">
+        <div class="doc-body" style="aspect-ratio: ${doc.width} / ${doc.height};">
           ${bboxesHtml}
           <div class="doc-text-simulation">
             <strong>${doc.fields[0].value}</strong><br>
