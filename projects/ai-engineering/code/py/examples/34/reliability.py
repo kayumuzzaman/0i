@@ -148,9 +148,12 @@ def serve(
     """Primary behind a breaker, a second provider as fallback. Returns who served the request."""
     if breaker.allow(now):
         o = primary.call()
-        if o.status < 400:
+        if not retryable(o.status):
+            # Success, or a mistake in the request itself: either way the provider answered.
             breaker.success()
-            return f"{primary.name} ({o.latency_ms}ms)"
+            if o.status < 400:
+                return f"{primary.name} ({o.latency_ms}ms)"
+            return f"{primary.name} refused the request with {o.status}: the caller must fix it"
         # The failure is known only when the call ends.
         breaker.failure(now + o.latency_ms)
         f = fallback.call()

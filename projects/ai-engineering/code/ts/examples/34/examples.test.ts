@@ -11,6 +11,7 @@ import {
   EmailService,
   retryable,
   ScriptedProvider,
+  serve,
 } from "./reliability.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -45,6 +46,13 @@ describe("Chapter 34 examples", () => {
       ).toBe(recorded(txt, "ts"));
       expect(recorded(txt, "ts")).toBe(recorded(txt, "py"));
     }
+  });
+
+  it("does not mix up the groups a,b with one group called a,b", () => {
+    const q = { text: "x", tenant: "t", model: "m", promptVersion: "p" };
+    expect(answerCacheKey({ ...q, groups: ["a", "b"] })).not.toBe(
+      answerCacheKey({ ...q, groups: ["a,b"] }),
+    );
   });
 
   it("prices a request from the price list", () => {
@@ -110,5 +118,23 @@ describe("Chapter 34 examples", () => {
     const mail = new EmailService();
     expect(mail.send("x", "k")).toBe(mail.send("x", "k"));
     expect(mail.sent).toBe(1);
+  });
+
+  it("gives a bad request back to the caller and leaves the breaker closed", () => {
+    const breaker = new CircuitBreaker(3, 1000);
+    const bad = { status: 400, latencyMs: 50 };
+    const primary = new ScriptedProvider("a", [
+      ...[bad, bad, bad, bad, bad],
+      { status: 200, latencyMs: 700 },
+    ]);
+    const fallback = new ScriptedProvider("b", [
+      { status: 200, latencyMs: 450 },
+    ]);
+    for (let t = 0; t < 5; t++) {
+      expect(serve(t, breaker, primary, fallback)).toContain("400");
+    }
+    expect(breaker.state).toBe("CLOSED");
+    expect(fallback.calls).toBe(0);
+    expect(serve(6, breaker, primary, fallback)).toBe("a (700ms)");
   });
 });

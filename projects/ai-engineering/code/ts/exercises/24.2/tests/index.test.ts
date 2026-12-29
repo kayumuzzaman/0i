@@ -58,4 +58,20 @@ describe("Exercise 24.2: Tool Rug-Pull Detector", () => {
     expect(check.ok).toBe(false);
     expect(check.reason).toContain("RugPullDetected");
   });
+
+  it("does not call the same definition with its keys in another order a change", () => {
+    const detector = new ex.ToolRugPullDetector();
+    detector.registerTool(baseTool);
+
+    const reordered: Exercise.McpToolDefinition = {
+      inputSchema: {
+        required: ["incident_id"],
+        properties: { incident_id: { type: "string" } },
+        type: "object",
+      },
+      description: baseTool.description,
+      name: baseTool.name,
+    };
+    expect(detector.verifyTool(reordered)).toEqual({ ok: true });
+  });
 });

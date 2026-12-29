@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import date
 from typing import TypedDict
 
 #: An ISO date, as ``YYYY-MM-DD``.
@@ -39,49 +40,23 @@ class RecallResult(TypedDict):
     agedOut: list[AgedOut]
 
 
-def _parse_date(value: object) -> tuple[int, int, int]:
-    """An ISO date as the year, the month and the day."""
+def _parse_date(value: object) -> date:
+    """An ISO date. A day that does not exist, such as 31 February, is not one."""
     match = ISO_DATE.match(value) if isinstance(value, str) else None
     if match is None:
         raise ValueError(f"not an ISO date: {value}")
-    year, month, day = (int(part) for part in match.groups())
-    if month < 1 or month > 12 or day < 1 or day > 31:
-        raise ValueError(f"not an ISO date: {value}")
-    return year, month, day
-
-
-def _is_leap(year: int) -> bool:
-    """Whether a year is a leap year in the Gregorian calendar."""
-    if year % 4 != 0:
-        return False
-    if year % 100 != 0:
-        return True
-    return year % 400 == 0
+    try:
+        return date(*(int(part) for part in match.groups()))
+    except ValueError:
+        raise ValueError(f"not an ISO date: {value}") from None
 
 
 def days_between(earlier: str, later: str) -> int:
     """The number of days between two ISO dates, ``later`` minus ``earlier``.
 
-    The arithmetic is the one everybody writes by hand: count the days from the
-    start of the year, take the difference, and add one year for every leap
-    year in between.
+    Negative when ``later`` comes first.
     """
-    from_year, from_month, from_day = _parse_date(earlier)
-    to_year, to_month, to_day = _parse_date(later)
-
-    def day_of_year(year: int, month: int, day: int) -> int:
-        lengths = [31, 29 if _is_leap(year) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        total = day - 1
-        for index in range(month - 1):
-            total += lengths[index]
-        return total
-
-    total = day_of_year(to_year, to_month, to_day) - day_of_year(
-        from_year, from_month, from_day
-    )
-    for year in range(from_year, to_year):
-        total += 366 if _is_leap(year) else 365
-    return total
+    return (_parse_date(later) - _parse_date(earlier)).days
 
 
 def _words(text: object) -> list[str]:

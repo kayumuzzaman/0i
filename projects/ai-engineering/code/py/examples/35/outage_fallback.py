@@ -68,7 +68,8 @@ class Breaker:
         if self.state == "OPEN" and now - self.opened_at >= self.cooldown:
             self.state = "HALF-OPEN"
             self.log.append(f"t={now:5.1f}s HALF-OPEN: one probe goes through")
-        return self.state != "OPEN"
+            return True
+        return self.state == "CLOSED"  # HALF-OPEN: wait for the result of the probe
 
     def success(self, now: float) -> None:
         if self.state == "HALF-OPEN":

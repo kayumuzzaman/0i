@@ -12,7 +12,11 @@ export interface PaymentParams {
 }
 
 export interface PaymentResult {
-  status: "completed" | "consent_required" | "budget_exceeded";
+  status:
+    | "completed"
+    | "consent_required"
+    | "budget_exceeded"
+    | "invalid_amount";
   transactionId?: string;
   challenge?: string;
   error?: string;
@@ -25,8 +29,12 @@ export class AgentPaymentTool {
   ) {}
 
   /** The public challenge for one payment. Given: the tests read this format. */
-  static challengeFor(recipient: string, amountCents: number): string {
-    return `challenge_${recipient}_${amountCents}`;
+  static challengeFor(
+    recipient: string,
+    amountCents: number,
+    nonce: string,
+  ): string {
+    return `challenge_${recipient}_${amountCents}_${nonce}`;
   }
 
   /** The approval channel calls this after a person says yes; the agent never does. */

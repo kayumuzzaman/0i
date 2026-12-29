@@ -25,7 +25,7 @@ describe("Exercise 24.3: Agent Commerce Payment Tool", () => {
     });
 
     expect(res.status).toBe("consent_required");
-    expect(res.challenge).toBe("challenge_cloud_gpu_host_1500");
+    expect(res.challenge).toMatch(/^challenge_cloud_gpu_host_1500_/);
     expect(paymentTool.totalSpentCents).toBe(0);
 
     // The trusted approval channel issues the token out of band.
@@ -42,7 +42,11 @@ describe("Exercise 24.3: Agent Commerce Payment Tool", () => {
 
   it("rejects forged and replayed consent tokens", async () => {
     const paymentTool = new ex.AgentPaymentTool(500, 5000, "test-secret");
-    const challenge = ex.AgentPaymentTool.challengeFor("cloud_gpu_host", 1500);
+    const asked = await paymentTool.pay({
+      amountCents: 1500,
+      recipient: "cloud_gpu_host",
+    });
+    const challenge = asked.challenge ?? "";
 
     const forged = await paymentTool.pay({
       amountCents: 1500,
@@ -79,5 +83,32 @@ describe("Exercise 24.3: Agent Commerce Payment Tool", () => {
     });
     expect(overBudget.status).toBe("budget_exceeded");
     expect(overBudget.error).toContain("DailyBudgetExceeded");
+  });
+
+  it("asks again for a second payment of the same amount, and takes the new consent", async () => {
+    const paymentTool = new ex.AgentPaymentTool(500, 5000, "test-secret");
+    const payment = { amountCents: 600, recipient: "acme" };
+    const tokens: string[] = [];
+    for (let n = 1; n <= 2; n += 1) {
+      const asked = await paymentTool.pay(payment);
+      expect(asked.status).toBe("consent_required");
+      tokens.push(paymentTool.issueConsentToken(asked.challenge ?? ""));
+      const paid = await paymentTool.pay({
+        ...payment,
+        consentToken: tokens[n - 1],
+      });
+      expect(paid.status).toBe("completed");
+      expect(paymentTool.totalSpentCents).toBe(600 * n);
+    }
+    expect(tokens[0]).not.toBe(tokens[1]);
+  });
+
+  it("refuses an amount that is not a positive whole number of cents", async () => {
+    const paymentTool = new ex.AgentPaymentTool(500, 5000);
+    for (const amountCents of [-100_000, 0, 1.5, Number.NaN]) {
+      const res = await paymentTool.pay({ amountCents, recipient: "acme" });
+      expect(res.status).toBe("invalid_amount");
+    }
+    expect(paymentTool.totalSpentCents).toBe(0);
   });
 });

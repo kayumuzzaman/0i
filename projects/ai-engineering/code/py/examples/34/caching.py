@@ -32,7 +32,8 @@ def answer_cache_key(
 ) -> str:
     """Everything that changes the right answer goes into the key; nothing else does."""
     normalised = re.sub(r"\s+", " ", text.strip().lower())
-    parts = [normalised, tenant, ",".join(sorted(groups)), model, prompt_version]
+    # The list itself: joined, ["a", "b"] and ["a,b"] would be one key.
+    parts = [normalised, tenant, sorted(groups), model, prompt_version]
     return hashlib.sha256(
         json.dumps(parts, separators=(",", ":")).encode()
     ).hexdigest()[:16]

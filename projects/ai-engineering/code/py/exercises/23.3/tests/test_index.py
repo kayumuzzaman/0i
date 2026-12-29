@@ -24,3 +24,15 @@ def test_rejects_unauthorized_domains_and_invalid_urls() -> None:
 
 def test_rejects_plain_http_even_on_an_allowed_domain() -> None:
     assert ex.is_allowed_url("http://kestrel.internal/login", ["kestrel.internal"]) is False
+
+
+def test_rejects_a_host_that_a_browser_would_read_in_another_way() -> None:
+    # A browser reads "\\" as "/", so it opens the first of these at evil.example.
+    for url in (
+        "https://evil.example\\.kestrel.internal/x",
+        "https://evil.example\t.kestrel.internal/x",
+        "https://evil.example%2f.kestrel.internal/x",
+        "https://evil.example;.kestrel.internal/x",
+        "https:///kestrel.internal/x",
+    ):
+        assert ex.is_allowed_url(url, ["kestrel.internal"]) is False, url

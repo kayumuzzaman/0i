@@ -26,7 +26,8 @@ class DualIndexMigrator:
 
     def progress(self) -> dict[str, Any]:
         total_docs = len(self.primary_store)
-        shadow_migrated = len(self.shadow_store)
+        # Count the primary ids, not the shadow map: that may hold documents deleted since.
+        shadow_migrated = len(self.primary_store.keys() & self.shadow_store.keys())
         pct = (shadow_migrated / total_docs * 100) if total_docs > 0 else 100.0
         return {
             "totalDocs": total_docs,

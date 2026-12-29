@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-Status = Literal["completed", "consent_required", "budget_exceeded"]
+Status = Literal["completed", "consent_required", "budget_exceeded", "invalid_amount"]
 
 
 @dataclass
@@ -30,9 +30,9 @@ class AgentPaymentTool:
         self.total_spent_cents = 0
 
     @staticmethod
-    def challenge_for(recipient: str, amount_cents: int) -> str:
+    def challenge_for(recipient: str, amount_cents: int, nonce: str) -> str:
         """The public challenge for one payment. Given: the tests read this format."""
-        return f"challenge_{recipient}_{amount_cents}"
+        return f"challenge_{recipient}_{amount_cents}_{nonce}"
 
     def issue_consent_token(self, challenge: str) -> str:
         """The approval channel calls this after a person says yes; the agent never does."""

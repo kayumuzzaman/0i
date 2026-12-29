@@ -312,6 +312,7 @@ def main() -> int:
         return 0
     print(f"corrected pass rate at the point estimates: {pct(corrected_pass_rate(observed, tpr, tnr))}")
     print(f"corrected pass rate if TNR is at its lower bound: {pct(corrected_pass_rate(observed, tpr, tnr_low))}")
+    print(f"corrected pass rate if TPR is at its lower bound: {pct(corrected_pass_rate(observed, tpr_low, tnr))}")
     print("twelve labels cannot pin the judge down: label more before you trust the correction")
     return 0
 

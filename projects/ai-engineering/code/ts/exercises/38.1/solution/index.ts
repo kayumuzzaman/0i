@@ -30,7 +30,10 @@ export class DualIndexMigrator {
     percentage: number;
   } {
     const totalDocs = this.primaryStore.size;
-    const shadowMigrated = this.shadowStore.size;
+    // Count the primary ids, not the shadow map: that may hold documents deleted since.
+    const shadowMigrated = [...this.primaryStore.keys()].filter((docId) =>
+      this.shadowStore.has(docId),
+    ).length;
     const percentage = totalDocs > 0 ? (shadowMigrated / totalDocs) * 100 : 100;
     return { totalDocs, shadowMigrated, percentage };
   }

@@ -13,7 +13,7 @@ import secrets
 from dataclasses import dataclass
 from typing import Literal
 
-Status = Literal["completed", "consent_required", "budget_exceeded"]
+Status = Literal["completed", "consent_required", "budget_exceeded", "invalid_amount"]
 
 
 @dataclass
@@ -43,12 +43,14 @@ class AgentPaymentTool:
         self.total_spent_cents = 0
         # Held by the approval service, never exposed to the calling agent.
         self.consent_secret = consent_secret or secrets.token_hex(32)
-        self._consumed_consents: set[str] = set()
+        # The open challenge of a payment that waits for consent, by recipient and amount.
+        self._waiting: dict[tuple[str, int], str] = {}
         self._tx_counter = 1
 
     @staticmethod
-    def challenge_for(recipient: str, amount_cents: int) -> str:
-        return f"challenge_{recipient}_{amount_cents}"
+    def challenge_for(recipient: str, amount_cents: int, nonce: str) -> str:
+        """The nonce makes each challenge new: one consent pays once, and the next payment can still get its own."""
+        return f"challenge_{recipient}_{amount_cents}_{nonce}"
 
     def _consent_token(self, challenge: str) -> str:
         mac = hmac.new(self.consent_secret.encode(), challenge.encode(), hashlib.sha256)
@@ -59,24 +61,32 @@ class AgentPaymentTool:
         return self._consent_token(challenge)
 
     def pay(self, params: PaymentParams) -> PaymentResult:
+        # A negative amount would lower the total spent, and so raise the budget.
+        if type(params.amount_cents) is not int or params.amount_cents <= 0:
+            return PaymentResult(
+                status="invalid_amount",
+                error="InvalidAmount: The amount must be a positive whole number of cents.",
+            )
+
         if self.total_spent_cents + params.amount_cents > self.daily_budget_cents:
             return PaymentResult(
                 status="budget_exceeded",
                 error=f"DailyBudgetExceeded: Transaction of {params.amount_cents}c exceeds remaining budget.",
             )
 
-        challenge = self.challenge_for(params.recipient, params.amount_cents)
-
         if params.amount_cents > self.max_unattended_spend_cents:
+            payment = (params.recipient, params.amount_cents)
+            nonce = secrets.token_hex(8)
+            challenge = self._waiting.setdefault(payment, self.challenge_for(*payment, nonce))
             expected = self._consent_token(challenge)
             supplied = params.consent_token or ""
-            if not hmac.compare_digest(supplied, expected) or supplied in self._consumed_consents:
+            if not hmac.compare_digest(supplied.encode(), expected.encode()):
                 return PaymentResult(
                     status="consent_required",
                     challenge=challenge,
                     error="UserConsentRequired: Amount exceeds unattended spending ceiling.",
                 )
-            self._consumed_consents.add(supplied)
+            del self._waiting[payment]  # used: the next payment gets a new challenge
 
         self.total_spent_cents += params.amount_cents
         tx_id = f"tx_{self._tx_counter}_{params.recipient}"

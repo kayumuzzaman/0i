@@ -86,6 +86,15 @@ function main(): void {
       `${c.padEnd(16)} ${precision.toFixed(3).padStart(9)} ${(tp / actual).toFixed(3).padStart(7)}`,
     );
   }
+  // A perfect row on 60 tickets is a small sample: look at the larger split as well.
+  const train = loadSplit("train");
+  const security = train.filter((t) => t.labels.category === "security");
+  const found = security.filter((t) => ruleLabel(t) === "security").length;
+  const claimed = train.filter((t) => ruleLabel(t) === "security").length;
+  console.log(
+    `security on the ${train.length.toLocaleString("en-US")} train tickets: precision ${(found / claimed).toFixed(3)}, ` +
+      `recall ${(found / security.length).toFixed(3)} (${security.length - found} of ${security.length} missed)`,
+  );
 
   console.log("=== the decision: 10,000 tickets a month (EXAMPLE prices) ===");
   const tickets = 10_000;

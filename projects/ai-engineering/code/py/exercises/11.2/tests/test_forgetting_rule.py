@@ -62,6 +62,9 @@ def test_counts_the_days_across_a_month_boundary() -> None:
 
 def test_counts_the_days_across_a_year_boundary() -> None:
     assert days_between("2025-12-31", "2026-01-01") == 1
+    # A fact dated tomorrow is one day in the future, not a year old.
+    assert days_between("2027-01-01", "2026-12-31") == -1
+    assert days_between("2028-03-01", "2024-03-01") == -1461
     assert days_between("2026-01-01", "2026-12-31") == 364
     assert days_between("2026-01-01", "2027-01-01") == 365
 

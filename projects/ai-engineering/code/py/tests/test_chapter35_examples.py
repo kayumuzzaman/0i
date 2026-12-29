@@ -92,3 +92,13 @@ def test_the_breaker_stops_calling_a_dead_provider() -> None:
     assert breaker.state == "OPEN"
     # five failed attempts open it; one probe after the 30 s cooldown fails again
     assert dead.calls == 6
+
+
+def test_after_the_cooldown_the_breaker_lets_one_probe_through() -> None:
+    breaker = runpy.run_path(str(EXAMPLES / "outage_fallback.py"))["Breaker"](1, 30.0)
+    breaker.failure(0.0)
+    assert [breaker.allow(31.0) for _ in range(4)] == [True, False, False, False]
+    breaker.failure(32.0)
+    assert [breaker.allow(63.0) for _ in range(2)] == [True, False]
+    breaker.success(64.0)
+    assert [breaker.allow(65.0) for _ in range(2)] == [True, True]

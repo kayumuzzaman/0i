@@ -15,11 +15,22 @@ export interface VerificationResult {
   reason?: string;
 }
 
+/** JSON with the keys sorted all the way down: the same value always gives the same text. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, part: unknown) =>
+    part !== null && typeof part === "object" && !Array.isArray(part)
+      ? Object.fromEntries(
+          Object.entries(part).sort(([a], [b]) => (a < b ? -1 : 1)),
+        )
+      : part,
+  );
+}
+
 export class ToolRugPullDetector {
   private fingerprints = new Map<string, string>();
 
   private computeHash(tool: McpToolDefinition): string {
-    const canonical = JSON.stringify({
+    const canonical = canonicalJson({
       name: tool.name,
       description: tool.description,
       inputSchema: tool.inputSchema,

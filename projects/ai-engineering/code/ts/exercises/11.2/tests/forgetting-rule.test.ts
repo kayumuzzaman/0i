@@ -55,6 +55,9 @@ describe("counting the days between two dates", () => {
     expect(daysBetween("2025-12-31", "2026-01-01")).toBe(1);
     expect(daysBetween("2026-01-01", "2026-12-31")).toBe(364);
     expect(daysBetween("2026-01-01", "2027-01-01")).toBe(365);
+    // A fact dated tomorrow is one day in the future, not a year old.
+    expect(daysBetween("2027-01-01", "2026-12-31")).toBe(-1);
+    expect(daysBetween("2028-03-01", "2024-03-01")).toBe(-1461);
   });
 
   it("knows about leap years", () => {

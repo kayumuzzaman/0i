@@ -73,6 +73,15 @@ def main() -> None:
         actual = sum(g == c for g in gold)
         precision = tp / predicted if predicted else 0.0
         print(f"{c:<16} {precision:>9.3f} {tp / actual:>7.3f}")
+    # A perfect row on 60 tickets is a small sample: look at the larger split as well.
+    train = [(str(t["labels"]["category"]), rule_label(t)) for t in load_split("train")]  # type: ignore[index]
+    found = sum(g == p == "security" for g, p in train)
+    actual = sum(g == "security" for g, _ in train)
+    claimed = sum(p == "security" for _, p in train)
+    print(
+        f"security on the {len(train):,} train tickets: precision {found / claimed:.3f}, "
+        f"recall {found / actual:.3f} ({actual - found} of {actual} missed)"
+    )
 
     print("=== the decision: 10,000 tickets a month (EXAMPLE prices) ===")
     tickets = 10_000

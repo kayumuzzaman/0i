@@ -9,7 +9,7 @@ Three things a deployed LLM app needs from its configuration:
    lines pass through a redactor that masks the key's value and anything
    shaped like a provider key.
 3. The settings that change what the model does (model id, prompt
-   version, temperature, max tokens) are hashed into a release id, so a
+   version, max tokens, temperature) are hashed into a release id, so a
    log line, an eval run and a dashboard can all say which release they
    saw. The secret is not part of the hash.
 
@@ -35,7 +35,7 @@ class ServiceConfig:
     provider: str
     model_id: str
     prompt_version: str
-    temperature: float
+    temperature: float | None  # None: not sent, because many current models refuse it
     max_tokens: int
     timeout_ms: int
     api_key: str  # the secret: used, never printed
@@ -81,7 +81,8 @@ def load_config(env: dict[str, str]) -> tuple[ServiceConfig | None, list[str]]:
     prompt_version = env.get("PROMPT_VERSION", "")
     if not re.fullmatch(r"v\d+\.\d+\.\d+", prompt_version):
         problems.append(f"PROMPT_VERSION must look like v1.2.3, not {prompt_version!r}")
-    temperature = _number(env, "LLM_TEMPERATURE", problems)
+    # Optional: leave it out for a model that refuses the setting (Chapter 5).
+    temperature = _number(env, "LLM_TEMPERATURE", problems) if env.get("LLM_TEMPERATURE") else None
     if temperature is not None and not 0.0 <= temperature <= 1.0:
         problems.append(f"LLM_TEMPERATURE must be between 0 and 1, not {temperature}")
     max_tokens = _number(env, "LLM_MAX_TOKENS", problems)
@@ -95,7 +96,7 @@ def load_config(env: dict[str, str]) -> tuple[ServiceConfig | None, list[str]]:
         problems.append("LLM_API_KEY is missing (needed for a hosted provider)")
     if problems:
         return None, problems
-    assert temperature is not None and max_tokens is not None and timeout is not None
+    assert max_tokens is not None and timeout is not None
     return (
         ServiceConfig(
             provider=provider,
@@ -123,7 +124,6 @@ def main() -> None:
         "LLM_PROVIDER": "anthropic",
         "LLM_MODEL_ID": "claude-sonnet-5-5",
         "PROMPT_VERSION": "v3.2.0",
-        "LLM_TEMPERATURE": "0.2",
         "LLM_MAX_TOKENS": "1024",
         "LLM_TIMEOUT_MS": "30000",
         "LLM_API_KEY": "sk-ant-EXAMPLE0000fakekey",
@@ -150,7 +150,6 @@ def main() -> None:
         "LLM_PROVIDER": "anthropic",
         "LLM_MODEL_ID": "claude-sonnet-latest",
         "PROMPT_VERSION": "3.2",
-        "LLM_TEMPERATURE": "0.2",
         "LLM_MAX_TOKENS": "1024.5",
         "LLM_TIMEOUT_MS": "300",
     }

@@ -267,7 +267,8 @@ def refund_graph() -> CompiledGraph:
         return {"decision": str(answer), "log": [f"approve: operator said {answer}"]}
 
     def refund(s: Values, _c: NodeContext) -> Values:
-        if s["decision"] == "no":
+        # Only a clear yes pays: "No", "reject" and a missing answer do not.
+        if s["decision"] not in ("yes", "auto"):
             return {"log": ["refund: not issued"]}
         counts["refunds_issued"] += 1  # the side effect lives after the interrupt, in its own node
         return {"log": [f"refund: issued ${s['amount']}"]}

@@ -104,7 +104,8 @@ console.log(
 const kept = searchIndex(index, query, 40, (entry) => {
   // The filter runs before the ranking is built: a document the reader may
   // not read is never scored, never ranked and never returned.
-  if (entry.tenantId !== undefined && entry.tenantId !== TENANT) return false;
+  // A document with no tenant belongs to nobody, so it is not kept either.
+  if (entry.tenantId !== TENANT) return false;
   return (entry.accessGroups ?? []).some((group) => GROUPS.includes(group));
 });
 console.log(`  ${kept.length} of ${index.ids.length} documents`);
