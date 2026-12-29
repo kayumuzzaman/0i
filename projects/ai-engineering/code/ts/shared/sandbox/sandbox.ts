@@ -23,6 +23,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
@@ -30,7 +31,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, isAbsolute, join, resolve, sep } from "node:path";
+import {
+  basename,
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  resolve,
+  sep,
+} from "node:path";
 
 /** A command as a shell-free argv, or a string tokenised without a shell. */
 export type SandboxCommand = string | { argv: string[] };
@@ -208,6 +217,28 @@ function writeSeatbeltProfile(
   return profilePath;
 }
 
+/**
+ * Where a path really leads once every link in it is followed, also when its last parts do
+ * not exist yet. `realpathSync` alone throws for those, and a link to a missing file is
+ * exactly what a write would follow.
+ */
+function realTarget(path: string, links = 0): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    // A part is missing, or a link leads nowhere: resolve the parent, then this name.
+  }
+  const here = join(realTarget(dirname(path), links), basename(path));
+  let target: string;
+  try {
+    target = readlinkSync(here);
+  } catch {
+    return here; // not a link: a file or folder that is still to be made
+  }
+  if (links >= 40) throw new Error(`Too many links: ${path}`);
+  return realTarget(resolve(dirname(here), target), links + 1);
+}
+
 export function createSandbox(options: SandboxOptions = {}): Sandbox {
   const timeoutMs = options.timeoutMs ?? 2000;
   const maxOutputBytes = options.maxOutputBytes ?? 64 * 1024;
@@ -244,7 +275,8 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
     if (!relativePath || isAbsolute(relativePath)) {
       throw new Error(`Path must be relative to the sandbox: ${relativePath}`);
     }
-    const full = resolve(workdir, relativePath);
+    // The sandboxed code can make links, so check where the path really leads.
+    const full = realTarget(resolve(workdir, relativePath));
     if (full !== workdir && !full.startsWith(`${workdir}${sep}`)) {
       throw new Error(`Path escapes the sandbox: ${relativePath}`);
     }

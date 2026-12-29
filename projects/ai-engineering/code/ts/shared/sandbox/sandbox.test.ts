@@ -1,4 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -164,5 +170,45 @@ describe("shared process sandbox (TS)", () => {
     const box = sandbox();
     expect(() => box.writeFile("../escape.txt", "no")).toThrow(/escapes/);
     expect(() => box.readFile("/etc/passwd")).toThrow(/relative/);
+  });
+
+  it("does not follow a link that the sandboxed code made out of the workdir", async () => {
+    const box = sandbox();
+    const outside = mkdtempSync(join(tmpdir(), "outside-"));
+    writeFileSync(join(outside, "secret.txt"), "host secret");
+    const made = await box.run({
+      argv: [
+        "node",
+        "-e",
+        `for (const [target, name] of ${JSON.stringify([
+          [join(outside, "secret.txt"), "file"],
+          [outside, "folder"],
+          [join(outside, "new.txt"), "dangling"],
+          ["loop", "loop"],
+        ])}) fs.symlinkSync(target, name)`,
+      ],
+    });
+    expect(made.exitCode).toBe(0);
+
+    expect(() => box.readFile("file")).toThrow(/escapes/);
+    expect(() => box.readFile("folder/secret.txt")).toThrow(/escapes/);
+    expect(() => box.writeFile("file", "changed")).toThrow(/escapes/);
+    expect(() => box.writeFile("folder/deep/new.txt", "x")).toThrow(/escapes/);
+    expect(() => box.writeFile("dangling", "x")).toThrow(/escapes/);
+    expect(() => box.deleteFile("folder/secret.txt")).toThrow(/escapes/);
+    expect(() => box.fileExists("file")).toThrow(/escapes/);
+    expect(() => box.readFile("loop")).toThrow();
+    expect(readdirSync(outside)).toEqual(["secret.txt"]);
+    expect(readFileSync(join(outside, "secret.txt"), "utf8")).toBe(
+      "host secret",
+    );
+    rmSync(outside, { recursive: true });
+
+    // A link that stays inside is an ordinary file.
+    box.writeFile("real/data.txt", "inside");
+    await box.run({
+      argv: ["node", "-e", "fs.symlinkSync('real', 'alias')"],
+    });
+    expect(box.readFile("alias/data.txt")).toBe("inside");
   });
 });
