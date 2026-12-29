@@ -133,7 +133,7 @@ export function handle(
     if (!who.scopes.includes(tool.scope)) {
       return {
         status: 403,
-        wwwAuthenticate: `Bearer error="insufficient_scope", scope="${tool.scope}"`,
+        wwwAuthenticate: `Bearer error="insufficient_scope", scope="${tool.scope}", resource_metadata="https://lore.example/.well-known/oauth-protected-resource/mcp"`,
       };
     }
     const args =

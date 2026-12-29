@@ -252,6 +252,9 @@ describe("Capstone v3 = v2 + MCP over Streamable HTTP", () => {
     expect(denied.status).toBe(403);
     expect(denied.challenge).toContain('error="insufficient_scope"');
     expect(denied.challenge).toContain('scope="tools:execute"');
+    expect(denied.challenge).toContain(
+      'resource_metadata="http://localhost/.well-known/oauth-protected-resource/mcp"',
+    );
     expect(denied.error).not.toHaveProperty("code");
     const anonymous = await send({ ...prepared, mcpToken: "bad-token" }, draft);
     expect(anonymous.status).toBe(401);
@@ -446,6 +449,15 @@ describe("Capstone v3 = v2 + MCP over Streamable HTTP", () => {
         }),
       ),
     ).toEqual([400, "invalid_scope"]);
+  });
+
+  it("answers GET and DELETE on the endpoint with 405, since 2026-07-28 has neither", async () => {
+    const prepared = await setup();
+    for (const method of ["GET", "DELETE"]) {
+      const res = await prepared.app.request("/mcp", { method });
+      expect(res.status, method).toBe(405);
+      expect(res.headers.get("Allow")).toBe("POST");
+    }
   });
 
   it("names its protected resource metadata in the 401, as RFC 9728 asks", async () => {

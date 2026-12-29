@@ -187,6 +187,10 @@ def test_scopes_are_enforced_at_http() -> None:
     assert denied.status_code == 403
     assert 'error="insufficient_scope"' in denied.headers["WWW-Authenticate"]
     assert 'scope="tools:execute"' in denied.headers["WWW-Authenticate"]
+    assert (
+        'resource_metadata="http://testserver/.well-known/oauth-protected-resource/mcp"'
+        in denied.headers["WWW-Authenticate"]
+    )
     assert "code" not in denied.json()["error"]
     anonymous = post(prepared.client, "bad", draft)
     assert anonymous.status_code == 401
@@ -353,6 +357,14 @@ def test_issues_tokens_the_way_rfc_6749_asks_and_refuses_the_rest() -> None:
     assert error(request_token(prepared.client, wrong)) == (401, "invalid_client")
     too_much = {**reader, "scope": "tools:execute"}
     assert error(request_token(prepared.client, too_much)) == (400, "invalid_scope")
+
+
+def test_get_and_delete_on_the_endpoint_get_405() -> None:
+    prepared, _token = setup()
+    for method in ("GET", "DELETE"):
+        res = prepared.client.request(method, "/mcp")
+        assert res.status_code == 405, method
+        assert "POST" in res.headers.get("allow", "")
 
 
 def test_names_its_protected_resource_metadata_in_the_401() -> None:

@@ -130,7 +130,10 @@ def handle(
         if tool is None:
             return fail(200, -32602, f"Unknown tool: {name}")
         if tool.scope not in who.scopes:
-            challenge = f'Bearer error="insufficient_scope", scope="{tool.scope}"'
+            challenge = (
+                f'Bearer error="insufficient_scope", scope="{tool.scope}", '
+                'resource_metadata="https://lore.example/.well-known/oauth-protected-resource/mcp"'
+            )
             return {"status": 403, "www_authenticate": challenge}
         try:
             text = _json(tool.run(_obj(params.get("arguments")), who))
