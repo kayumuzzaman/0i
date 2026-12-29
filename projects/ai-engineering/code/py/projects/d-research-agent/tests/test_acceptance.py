@@ -428,6 +428,8 @@ def test_offline_mode_runs_without_network_or_keys():
     assert "KES-DOC-008" in report["sourcesUsed"]
 
 
+# Live mode is the solution's own extra: a starter has no provider for it.
+@pytest.mark.skipif(not hasattr(provider_module, "LiveResearchProvider"), reason="only the solution has live mode")
 def test_live_mode_reads_whole_documents_and_may_quote_them() -> None:
     """A live model gets each document's full text, and a report may copy a sentence of it."""
     prompts: list[str] = []
