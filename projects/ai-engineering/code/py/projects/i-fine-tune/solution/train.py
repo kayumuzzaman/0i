@@ -8,7 +8,11 @@ or a CPU run whose length we did not measure. The book's own machine has none
 of these, so no loss curve, timing or score from this script appears in the
 book. It is written against the documented APIs of the pinned versions (TRL
 1.20.0's SFTTrainer and SFTConfig, PEFT 0.22.0's LoraConfig), checked on
-27 December 2026.
+27 December 2026. The repository's run-untested.yml check does run it, on a
+GitHub CPU runner with the pinned versions (torch from the CPU index), but only
+as a smoke run: 32 training records, 4 optimiser steps, to show that it starts,
+trains and saves an adapter. The full 88-step run was not done, and no number
+from the smoke run is shown.
 
 What it does:
 

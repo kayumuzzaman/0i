@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # Chapter 35: the image for the Python track's health server (health_server.py).
-# NOT RUN for this book: building it needs a Docker daemon and the base image
-# from a registry, and neither is available where the book's outputs were made.
+# Not run where the book's outputs were made (no Docker daemon there). The repository's
+# run-untested.yml check builds and runs it on GitHub's ubuntu-latest runner: the
+# HEALTHCHECK must report healthy, /readyz must answer, and docker stop must exit 0.
 #
 # Build and run it yourself, from code/py/examples/35:
 #   docker build -t kestrel-gateway-py:3.2.0 .

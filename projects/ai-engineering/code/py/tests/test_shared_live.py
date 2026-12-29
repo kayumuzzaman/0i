@@ -25,6 +25,8 @@ from shared.live import (
     chat_text,
     is_live,
     live_config,
+    live_max_tokens,
+    live_timeout,
     parse_json_reply,
     provider_from_env,
     responses_seam_from_env,
@@ -118,6 +120,27 @@ def test_live_one_switches_to_the_compatible_endpoint() -> None:
     assert provider.model == DEFAULT_MODEL == "llama3.2"
     config = live_config({"LIVE": "1", "LIVE_BASE_URL": "http://h:1/v1/", "LIVE_MODEL": "qwen3"})
     assert config == {"baseUrl": "http://h:1/v1", "model": "qwen3", "apiKey": "ollama"}
+
+
+def test_live_timeout_and_max_tokens_come_from_the_environment() -> None:
+    assert live_timeout({}) == 120.0
+    assert live_timeout({"LIVE_TIMEOUT": "600"}) == 600.0
+    assert live_max_tokens({}) is None
+    assert live_max_tokens({"LIVE_MAX_TOKENS": "256"}) == 256
+    with pytest.raises(LiveError, match="LIVE_TIMEOUT"):
+        live_timeout({"LIVE_TIMEOUT": "soon"})
+    with pytest.raises(LiveError, match="LIVE_MAX_TOKENS"):
+        live_max_tokens({"LIVE_MAX_TOKENS": "0"})
+    provider = provider_from_env(
+        Recorded(), env={"LIVE": "1", "LIVE_TIMEOUT": "600", "LIVE_MAX_TOKENS": "256"}
+    )
+    assert isinstance(provider, LiveProvider)
+    assert provider.timeout == 600.0
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "x"}]
+    assert provider.request_body(messages)[0]["max_tokens"] == 256
+    assert provider.request_body(messages, {"maxTokens": 64})[0]["max_tokens"] == 64
+    assert provider.request_body(messages, {"maxTokens": 4000})[0]["max_tokens"] == 256
+    assert "max_tokens" not in LiveProvider().request_body(messages)[0]
 
 
 def test_live_is_ignored_inside_a_test_run_unless_asked_for(monkeypatch: pytest.MonkeyPatch) -> None:

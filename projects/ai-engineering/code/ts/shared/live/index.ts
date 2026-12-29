@@ -9,6 +9,8 @@
  *   LIVE_BASE_URL   default http://localhost:11434/v1 (Ollama)
  *   LIVE_MODEL      default llama3.2
  *   LIVE_API_KEY    default "ollama" (Ollama ignores it; clients must send one)
+ *   LIVE_TIMEOUT    default 120: seconds to wait for one answer
+ *   LIVE_MAX_TOKENS default unset: a cap on the tokens of each answer
  *
  * The switch is `providerFromEnv()`. It returns Chapter 7's `Provider` contract either
  * way, so the code that calls it cannot tell which one it got:
@@ -84,6 +86,35 @@ export function isLive(env?: Environment): boolean {
   return !underTest(env) || source.LIVE_IN_TESTS === "1";
 }
 
+/** A positive number from the environment, `undefined` when unset or empty. */
+function positive(source: Environment, name: string): number | undefined {
+  const raw = source[name];
+  if (!raw) return undefined;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0)
+    throw new LiveError(
+      `${name} must be a positive number, not ${JSON.stringify(raw)}`,
+    );
+  return value;
+}
+
+/**
+ * Milliseconds to wait for one answer: `LIVE_TIMEOUT` (in seconds), else 120 s.
+ * A small model on a laptop CPU can take longer than that for a long prompt.
+ */
+export function liveTimeoutMs(env?: Environment): number {
+  const seconds = positive(env ?? process.env, "LIVE_TIMEOUT");
+  return seconds === undefined
+    ? DEFAULT_TIMEOUT_MS
+    : Math.round(seconds * 1000);
+}
+
+/** `LIVE_MAX_TOKENS`: a cap on each answer's tokens, or `undefined` for no cap. */
+export function liveMaxTokens(env?: Environment): number | undefined {
+  const value = positive(env ?? process.env, "LIVE_MAX_TOKENS");
+  return value === undefined ? undefined : Math.max(1, Math.trunc(value));
+}
+
 /** The endpoint, model and key a live run uses. */
 export function liveConfig(env?: Environment): LiveConfig {
   const source = env ?? process.env;
@@ -148,6 +179,8 @@ export class LiveProvider implements Provider {
     readonly model: string = DEFAULT_MODEL,
     readonly apiKey: string = DEFAULT_API_KEY,
     readonly timeoutMs: number = DEFAULT_TIMEOUT_MS,
+    /** `LIVE_MAX_TOKENS`: no answer is longer, whatever the caller asked for. */
+    readonly maxTokens?: number,
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
   }
@@ -161,6 +194,9 @@ export class LiveProvider implements Provider {
     const body: Json = { model: this.model, messages, stream: false };
     const dropped: string[] = [];
     if (options.maxTokens !== undefined) body.max_tokens = options.maxTokens;
+    const cap = this.maxTokens;
+    if (cap !== undefined)
+      body.max_tokens = Math.min(body.max_tokens ?? cap, cap);
     if (options.temperature !== undefined)
       body.temperature = options.temperature;
     if (options.topP !== undefined) body.top_p = options.topP;
@@ -361,7 +397,13 @@ export class LiveProvider implements Provider {
 export function liveProvider(env?: Environment): LiveProvider | null {
   if (!isLive(env)) return null;
   const config = liveConfig(env);
-  return new LiveProvider(config.baseUrl, config.model, config.apiKey);
+  return new LiveProvider(
+    config.baseUrl,
+    config.model,
+    config.apiKey,
+    liveTimeoutMs(env),
+    liveMaxTokens(env),
+  );
 }
 
 /**

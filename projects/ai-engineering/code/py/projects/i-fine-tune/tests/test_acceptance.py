@@ -7,7 +7,8 @@ split, the scoring, the arithmetic) runs and is checked against the book's
 Kestrel tickets.
 
 The one test marked ``local`` compares the stub template with the real Qwen2.5
-tokenizer. It needs ``transformers`` and the download, and is deselected by
+tokenizer. It needs ``transformers``, ``jinja2`` (which ``transformers`` renders
+the template with, but does not install) and the download, and is deselected by
 default; run it from ``code/py`` with ``-m local`` in an environment that has them.
 """
 
@@ -220,6 +221,7 @@ def test_every_training_requirement_is_pinned() -> None:
 @pytest.mark.local
 def test_the_stub_template_matches_the_real_qwen_tokenizer() -> None:
     transformers = pytest.importorskip("transformers")
+    pytest.importorskip("jinja2")  # apply_chat_template needs it, and transformers does not install it
     real = transformers.AutoTokenizer.from_pretrained(config.MODEL_ID)
     stub = template.StubQwenTokenizer()
     record = data.to_record(SPLITS["train"][0])

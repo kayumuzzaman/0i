@@ -11,7 +11,7 @@ on:
       - ".github/workflows/run-untested.yml"
       - "projects/ai-engineering/compose.yaml"
       - "projects/ai-engineering/Makefile"
-      - "projects/ai-engineering/tools/kestrel.py"
+      - "projects/ai-engineering/tools/**"
       - "projects/ai-engineering/code/**"
       - "projects/authentication-and-security/companion/**"
       - "projects/authentication-and-security/src/chapters/nextjs-login.html"
@@ -23,6 +23,8 @@ on:
       - "projects/system-design/code/**"
       - "projects/url-to-pixels/**"
       - "scripts/pixels-check.mjs"
+      - "scripts/build-site.mjs"
+      - "packages/book-kit/**"
   workflow_dispatch:
   schedule:
     - cron: "17 3 * * 1"   # Mondays 03:17 UTC: images, packages and models move on without a commit
@@ -34,9 +36,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# `shell: bash` runs each step as `bash --noprofile --norc -eo pipefail {0}`, so a failure anywhere
+# in a pipeline (`cmd | tee log`) fails the step. A job's own `defaults: run:` block replaces this one
+# whole, so every such block below names `shell: bash` again; without it the step gets `bash -e {0}`.
 defaults:
   run:
-    shell: bash   # bash -eo pipefail: a failure anywhere in a pipeline fails the step
+    shell: bash
 
 env:
   PGVECTOR_IMAGE: pgvector/pgvector:0.8.1-pg17-bookworm@sha256:3e8b3adfd27b5707128f60956f62a793c3c9326ea8cfaf0eab7adccb5d700b21
@@ -62,6 +67,7 @@ jobs:
         track: [ts, py]
     defaults:
       run:
+        shell: bash
         working-directory: projects/ai-engineering/code/${{ matrix.track }}/examples/35
     steps:
       - uses: actions/checkout@v7
@@ -239,6 +245,7 @@ jobs:
     timeout-minutes: 15
     defaults:
       run:
+        shell: bash
         working-directory: projects/ai-engineering/code
     steps:
       - uses: actions/checkout@v7
@@ -259,6 +266,7 @@ jobs:
       - name: Python trainer writes the committed model
         run: |
           (cd py && uv run python -m shared.reranker.train)
+          cp ts/shared/reranker/model.json "$RUNNER_TEMP/py-raw.json"   # the trainer's own bytes, before Biome
           git show HEAD:./ts/shared/reranker/model.json > "$RUNNER_TEMP/committed.json"
           python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2])); sys.exit(0 if a == b else "the retrained model differs from the committed one")' ts/shared/reranker/model.json "$RUNNER_TEMP/committed.json"
           (cd ts && pnpm exec biome format --write shared/reranker/model.json)
@@ -266,6 +274,7 @@ jobs:
       - name: TypeScript trainer writes the same model, byte for byte
         run: |
           (cd ts && pnpm exec tsx shared/reranker/train.ts)
+          cmp ts/shared/reranker/model.json "$RUNNER_TEMP/py-raw.json"   # both trainers write the same bytes
           python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2])); sys.exit(0 if a == b else "the retrained model differs from the committed one")' ts/shared/reranker/model.json "$RUNNER_TEMP/committed.json"
           (cd ts && pnpm exec biome format --write shared/reranker/model.json)
           git diff --exit-code -- ts/shared/reranker/model.json
@@ -303,8 +312,9 @@ jobs:
           [ "$code" = 200 ]
       - name: Send from both tracks
         run: |
-          (cd projects/ai-engineering/code/py && uv run --no-project python examples/31/otel_export.py --send http://localhost:4318/v1/traces) | tee "$RUNNER_TEMP/send-py.txt"
-          (cd projects/ai-engineering/code/ts && node examples/31/otel_export.ts --send http://localhost:4318/v1/traces) | tee "$RUNNER_TEMP/send-ts.txt"
+          # --out writes the very lines --send posts, so the collector's file can be checked against them.
+          (cd projects/ai-engineering/code/py && uv run --no-project python examples/31/otel_export.py --out "$RUNNER_TEMP/sent-py.jsonl" --send http://localhost:4318/v1/traces) | tee "$RUNNER_TEMP/send-py.txt"
+          (cd projects/ai-engineering/code/ts && node examples/31/otel_export.ts --out "$RUNNER_TEMP/sent-ts.jsonl" --send http://localhost:4318/v1/traces) | tee "$RUNNER_TEMP/send-ts.txt"
           if grep -h "sent one trace" "$RUNNER_TEMP"/send-*.txt | grep -v "HTTP 200"; then echo "::error::a send was refused"; exit 1; fi
           grep -q "sent one trace" "$RUNNER_TEMP/send-py.txt"
           grep -q "sent one trace" "$RUNNER_TEMP/send-ts.txt"
@@ -312,26 +322,34 @@ jobs:
         run: |
           docker stop otelcol   # flushes the file exporter
           docker logs otelcol | tail -20
-          python3 - "$RUNNER_TEMP/otel/collected-traces.jsonl" "$RUNNER_TEMP"/send-*.txt <<'PY'
+          python3 - "$RUNNER_TEMP/otel/collected-traces.jsonl" "$RUNNER_TEMP"/sent-py.jsonl "$RUNNER_TEMP"/sent-ts.jsonl <<'PY'
           import json, sys
-          lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-          spans = [s for d in lines for r in d.get("resourceSpans", []) for ss in r.get("scopeSpans", []) for s in ss.get("spans", [])]
-          traces = {s["traceId"] for s in spans}
-          sent = sum(open(f).read().count("sent one trace") for f in sys.argv[2:])
-          print(f"{len(lines)} export lines, {len(spans)} spans, {len(traces)} traces; {sent} traces were sent")
-          assert spans, "the collector wrote no spans"
-          assert len(traces) * 2 >= sent, "fewer traces were written than the two tracks sent"   # both tracks send the same trace ids
+          from collections import Counter
+          def spans(path):   # (traceId, spanId, name) of every span in an OTLP/JSON lines file
+              docs = [json.loads(l) for l in open(path) if l.strip()]
+              return Counter((s["traceId"], s["spanId"], s["name"]) for d in docs for r in d.get("resourceSpans", [])
+                             for ss in r.get("scopeSpans", []) for s in ss.get("spans", []))
+          got = spans(sys.argv[1])   # the warm-up POST of {} adds a line with no spans
+          want = sum((spans(f) for f in sys.argv[2:]), Counter())
+          print(f"sent {sum(want.values())} spans in {len({k[0] for k in want})} traces; the collector wrote {sum(got.values())}")
+          assert want, "nothing was sent"
+          assert got == want, f"missing: {want - got}; unexpected: {got - want}"
           PY
 
   ai-live:
     name: "AI live mode: a small local model on CPU (Ollama), both tracks"
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       LIVE: "1"
       LIVE_MODEL: qwen2.5:0.5b
       OLLAMA_MODEL: qwen2.5:0.5b
       BACKEND: ollama
+      # A CPU runner is slower than the 120 s shared/live waits by default (Lab 14's prompt timed
+      # out), and a 0.5B model can repeat itself until its context is full: wait longer and cap each
+      # answer. The prompts are the book's own.
+      LIVE_TIMEOUT: "600"
+      LIVE_MAX_TOKENS: "512"
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -344,54 +362,107 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "26"
-      - name: Install Ollama (pinned) and pull one small model
+      - name: Install Ollama (pinned), start its server with a log, pull one small model
         run: |
           curl -fsSL https://ollama.com/install.sh | OLLAMA_VERSION="$OLLAMA_VERSION" sh
-          # The installer starts a systemd service only when systemd is running; start the server
-          # ourselves when it did not, and fail loudly if it never answers.
-          if ! curl -fsS http://localhost:11434/api/version; then
-            nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
-          fi
+          OLLAMA_LOG="$RUNNER_TEMP/ollama.log"
+          echo "OLLAMA_LOG=$OLLAMA_LOG" >> "$GITHUB_ENV"
+          # Run our own server, whatever the installer started, so its request log is ours to read:
+          # every live path below must show up in it as at least one request.
+          sudo pkill -x ollama || true
+          for i in $(seq 1 20); do curl -fsS http://localhost:11434/api/version > /dev/null 2>&1 || break; sleep 1; done
+          OLLAMA_KEEP_ALIVE=1h nohup ollama serve > "$OLLAMA_LOG" 2>&1 &
           for i in $(seq 1 60); do curl -fsS http://localhost:11434/api/version && break; sleep 1; done
-          curl -fsS http://localhost:11434/api/version || { cat "$RUNNER_TEMP/ollama.log"; exit 1; }
+          curl -fsS http://localhost:11434/api/version || { cat "$OLLAMA_LOG"; exit 1; }
           ollama pull "$LIVE_SMALL_MODEL"
           # The book's defaults name llama3.2 (shared/live) and llama3.2:1b (labs 05, 07, 09). Point
           # both names at the one small model, so every default path runs without a second download.
           ollama cp "$LIVE_SMALL_MODEL" llama3.2
           ollama cp "$LIVE_SMALL_MODEL" llama3.2:1b
           ollama list
+      - name: Load the model once, and check that the server logs each request
+        run: |
+          curl -fsS http://localhost:11434/api/generate \
+            -d "{\"model\": \"$LIVE_SMALL_MODEL\", \"prompt\": \"Say ok.\", \"stream\": false, \"options\": {\"num_predict\": 8}}"
+          echo
+          grep -E 'POST +"/api/generate"' "$OLLAMA_LOG"
+      - name: The helper both tracks use
+        run: |
+          cat > "$RUNNER_TEMP/smoke.sh" <<'SH'
+          # smoke CMD...: one live path. It must exit 0, print something, and send at least one request
+          # to the model (a path that replayed its recording would send none). Each path that passes
+          # is recorded in $RAN; the step then checks that every listed path is there.
+          requests() { grep -cE 'POST +"/(v1/chat/completions|api/chat|api/generate)"' "$OLLAMA_LOG" || true; }
+          smoke() {
+            local before after
+            before=$(requests)
+            echo "::group::$*"
+            if ! timeout 900 "$@" > "$RUNNER_TEMP/out.txt" 2>&1; then
+              cat "$RUNNER_TEMP/out.txt"; echo "::endgroup::"; echo "::error::failed: $*"; exit 1
+            fi
+            cat "$RUNNER_TEMP/out.txt"
+            echo "::endgroup::"
+            [ -s "$RUNNER_TEMP/out.txt" ] || { echo "::error::printed nothing: $*"; exit 1; }
+            after=$(requests)
+            [ "$after" -gt "$before" ] || { echo "::error::never asked the model: $*"; exit 1; }
+            echo "$*: $((after - before)) model requests" | tee -a "$RAN"
+          }
+          tests_passed() {   # the opt-in local test really ran: something passed, nothing skipped
+            local plain; plain=$(sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/out.txt")   # without colours
+            grep -Eq "$1" <<<"$plain" || { echo "::error::no local test passed"; exit 1; }
+            if grep -Eq '[0-9]+ skipped' <<<"$plain"; then echo "::error::a local test was skipped"; exit 1; fi
+          }
+          all_ran() {   # all_ran N: N paths are in $RAN
+            local got; got=$(wc -l < "$RAN")
+            cat "$RAN"
+            [ "$got" -eq "$1" ] || { echo "::error::$got of $1 live paths ran"; exit 1; }
+          }
+          SH
       - run: uv sync --locked
         working-directory: projects/ai-engineering/code/py
       - run: pnpm install --frozen-lockfile
         working-directory: projects/ai-engineering/code/ts
-      - name: Python live paths run and return text
+      - name: Python live paths
         working-directory: projects/ai-engineering/code/py
+        env:
+          RAN: ${{ runner.temp }}/ran-py.txt
         run: |
-          smoke() { echo "::group::$*"; timeout 600 "$@" > "$RUNNER_TEMP/out.txt" 2>&1 || { cat "$RUNNER_TEMP/out.txt"; echo "::error::failed: $*"; exit 1; }; cat "$RUNNER_TEMP/out.txt"; [ -s "$RUNNER_TEMP/out.txt" ]; echo "::endgroup::"; }
+          . "$RUNNER_TEMP/smoke.sh"
           smoke uv run python labs/05/run.py --solution
           smoke uv run python labs/09/run.py --solution
           smoke uv run python labs/14/rag.py --solution
           smoke uv run python examples/18/loop.py
           smoke uv run python examples/29/judge.py
           smoke uv run python examples/39/lore_agent.py
-          printf 'Name one colour of the sky.\n/quit\n' | timeout 600 uv run python labs/07/chat.py compatible --solution | tee "$RUNNER_TEMP/chat-py.txt"
-          grep -Eq '\[(stop|length) ' "$RUNNER_TEMP/chat-py.txt"
-          LIVE_IN_TESTS=1 uv run pytest -m local -rs -q labs/05/tests/test_ollama_local.py 2>&1 | tee "$RUNNER_TEMP/local-py.txt"
-          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/local-py.txt"; then exit 1; fi
-      - name: TypeScript live paths run and return text
+          printf 'Name one colour of the sky.\n/quit\n' | smoke uv run python labs/07/chat.py compatible --solution
+          grep -Eq '\[(stop|length) ' "$RUNNER_TEMP/out.txt"
+          smoke uv run pytest -m local -rs -q labs/05/tests/test_ollama_local.py
+          tests_passed '(^|[^0-9])[1-9][0-9]* passed'
+          all_ran 8
+      - name: TypeScript live paths
         working-directory: projects/ai-engineering/code/ts
+        env:
+          RAN: ${{ runner.temp }}/ran-ts.txt
         run: |
-          smoke() { echo "::group::$*"; timeout 600 "$@" > "$RUNNER_TEMP/out.txt" 2>&1 || { cat "$RUNNER_TEMP/out.txt"; echo "::error::failed: $*"; exit 1; }; cat "$RUNNER_TEMP/out.txt"; [ -s "$RUNNER_TEMP/out.txt" ]; echo "::endgroup::"; }
+          . "$RUNNER_TEMP/smoke.sh"
           smoke pnpm exec tsx labs/05/run.ts --solution
           smoke pnpm exec tsx labs/09/run.ts --solution
           smoke pnpm exec tsx labs/14/rag.ts --solution
           smoke pnpm exec tsx examples/18/loop.ts
           smoke pnpm exec tsx examples/29/judge.ts
           smoke pnpm exec tsx examples/39/lore_agent.ts
-          printf 'Name one colour of the sky.\n/quit\n' | timeout 600 pnpm exec tsx labs/07/chat.ts compatible --solution | tee "$RUNNER_TEMP/chat-ts.txt"
-          grep -Eq '\[(stop|length) ' "$RUNNER_TEMP/chat-ts.txt"
-          LIVE_IN_TESTS=1 pnpm test:local 2>&1 | tee "$RUNNER_TEMP/local-ts.txt"
-          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/local-ts.txt"; then exit 1; fi
+          printf 'Name one colour of the sky.\n/quit\n' | smoke pnpm exec tsx labs/07/chat.ts compatible --solution
+          grep -Eq '\[(stop|length) ' "$RUNNER_TEMP/out.txt"
+          smoke pnpm test:local   # vitest runs with --passWithNoTests, so a passed test is required below
+          tests_passed 'Tests +[1-9][0-9]* passed'
+          all_ran 8
+      - name: Which live paths ran
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP"/ran-py.txt "$RUNNER_TEMP"/ran-ts.txt; do
+            if [ -f "$f" ]; then { echo "== $(basename "$f")"; cat "$f"; } | tee -a "$GITHUB_STEP_SUMMARY"; fi
+          done
+          echo "== the server's last lines"; tail -40 "$OLLAMA_LOG" || true
 
   ai-fine-tune:
     name: "AI Project I: a short CPU LoRA run, predict and merge; the real Qwen tokenizer test"
@@ -401,6 +472,7 @@ jobs:
       HF_HUB_DISABLE_TELEMETRY: "1"
     defaults:
       run:
+        shell: bash
         working-directory: projects/ai-engineering/code/py/projects/i-fine-tune/solution
     steps:
       - uses: actions/checkout@v7
@@ -434,7 +506,7 @@ jobs:
           python predict.py "$RUNNER_TEMP/data" "$RUNNER_TEMP/before.jsonl" --limit 4
           python predict.py "$RUNNER_TEMP/data" "$RUNNER_TEMP/after.jsonl" --adapter out/kestrel-triage-lora --limit 4
           cat "$RUNNER_TEMP/before.jsonl" "$RUNNER_TEMP/after.jsonl"
-          python3 -c 'import json,sys; rows=[json.loads(l) for f in sys.argv[1:] for l in open(f)]; assert len(rows) == 8 and all(r["id"] and isinstance(r["text"], str) for r in rows)' "$RUNNER_TEMP/before.jsonl" "$RUNNER_TEMP/after.jsonl"
+          python3 -c 'import json,sys; rows=[json.loads(l) for f in sys.argv[1:] for l in open(f)]; assert len(rows) == 8 and all(r["id"] and isinstance(r["text"], str) and r["text"].strip() for r in rows), rows' "$RUNNER_TEMP/before.jsonl" "$RUNNER_TEMP/after.jsonl"
       - name: merge.py
         run: |
           python merge.py out/kestrel-triage-lora "$RUNNER_TEMP/merged"
@@ -445,7 +517,9 @@ jobs:
         run: |
           unset VIRTUAL_ENV
           uv sync --locked
-          BOOK_TARGET="$PWD/projects/i-fine-tune/solution" uv run --with transformers==5.27.1 \
+          # transformers' apply_chat_template renders the template with Jinja2, which is not one of its
+          # own dependencies.
+          BOOK_TARGET="$PWD/projects/i-fine-tune/solution" uv run --with transformers==5.27.1 --with jinja2==3.1.6 \
             pytest -m local -rs -q projects/i-fine-tune/tests/test_acceptance.py 2>&1 | tee "$RUNNER_TEMP/tok.txt"
           if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/tok.txt"; then exit 1; fi
 
@@ -508,6 +582,7 @@ jobs:
     timeout-minutes: 10
     defaults:
       run:
+        shell: bash
         working-directory: projects/sql-and-nosql
     steps:
       - uses: actions/checkout@v7
@@ -525,6 +600,7 @@ jobs:
     timeout-minutes: 25
     defaults:
       run:
+        shell: bash
         working-directory: projects/sql-and-nosql
     env:
       DATABASE_URL: postgres://postgres:jhuri@localhost:5432/jhuri
@@ -580,7 +656,11 @@ jobs:
       - name: Redis 8 seed
         run: |
           docker exec jhuri-redis redis-server --version
-          docker exec -i jhuri-redis redis-cli < run/redis-seed.txt
+          docker exec -i jhuri-redis redis-cli < run/redis-seed.txt | tee "$RUNNER_TEMP/redis-seed.txt"
+          # redis-cli exits 0 when a command is refused; without a terminal it prints the error bare.
+          if grep -E '^(\(error\) )?(ERR|WRONGTYPE|NOSCRIPT|NOPERM|OOM|EXECABORT|BUSY)' "$RUNNER_TEMP/redis-seed.txt"; then
+            echo "::error::a seed command was refused"; exit 1
+          fi
           docker exec jhuri-redis redis-cli ZRANGE bestsellers:2026-10 0 2 REV WITHSCORES | tee "$RUNNER_TEMP/zrange.txt"
           [ "$(head -n 2 "$RUNNER_TEMP/zrange.txt" | paste -sd' ')" = "product:11 4" ]
       - name: Install the drivers (exact versions in run/package.json)
@@ -620,9 +700,31 @@ jobs:
           "$RUNNER_TEMP/tools/node_modules/.bin/tsx" run/ci/drive.ts dynamodb
       - name: sql-from-code.html db.ts and the Drizzle report
         run: |
-          timeout 60 "$RUNNER_TEMP/tools/node_modules/.bin/tsx" run/extracted/sql-from-code/db.ts | tee "$RUNNER_TEMP/db.txt"
-          grep -q "Sylhet\|name" "$RUNNER_TEMP/db.txt"
-          timeout 60 "$RUNNER_TEMP/tools/node_modules/.bin/tsx" run/extracted/sql-from-code/report.ts
+          TSX="$RUNNER_TEMP/tools/node_modules/.bin/tsx"
+          q() { docker exec jhuri-pg psql -U postgres -d jhuri -At -F "$(printf '\t')" -c "$1"; }
+          timeout 60 "$TSX" run/extracted/sql-from-code/db.ts | tee "$RUNNER_TEMP/db.txt"
+          q "SELECT id, name FROM customers WHERE city = 'Sylhet' ORDER BY id" > "$RUNNER_TEMP/sylhet.tsv"
+          [ -s "$RUNNER_TEMP/sylhet.tsv" ]
+          while IFS=$'\t' read -r id name; do
+            grep -q "id: $id, name: '$name'" "$RUNNER_TEMP/db.txt" || { echo "::error::db.ts did not print $id $name"; exit 1; }
+          done < "$RUNNER_TEMP/sylhet.tsv"
+          [ "$(grep -c "id: " "$RUNNER_TEMP/db.txt")" = "$(wc -l < "$RUNNER_TEMP/sylhet.tsv")" ]
+          # report.ts ends at its query and prints nothing: CI appends a check of the result to its copy
+          # (the page is unchanged) and exits, since the pool drizzle() opens is never closed.
+          cat >> run/extracted/sql-from-code/report.ts <<'TS'
+          console.log(JSON.stringify(perCity));
+          if (!perCity.length || !perCity.every((r) => typeof r.orders === "number")) process.exit(1);
+          process.exit(0);
+          TS
+          timeout 60 "$TSX" run/extracted/sql-from-code/report.ts | tee "$RUNNER_TEMP/report.json"
+          q "SELECT ship_city, count(*) FROM orders WHERE status <> 'cancelled' GROUP BY ship_city" > "$RUNNER_TEMP/report.tsv"
+          python3 - "$RUNNER_TEMP/report.json" "$RUNNER_TEMP/report.tsv" <<'PY'
+          import json, sys
+          got = {r["city"]: r["orders"] for r in json.load(open(sys.argv[1]))}
+          want = {c: int(n) for c, n in (l.rstrip("\n").split("\t") for l in open(sys.argv[2]) if l.strip())}
+          print(got)
+          assert got == want, (got, want)
+          PY
       - if: always()
         run: for c in jhuri-pg jhuri-mongo jhuri-redis jhuri-dynamo; do echo "== $c"; docker logs --tail 30 "$c" 2>&1; done
 
@@ -645,6 +747,7 @@ jobs:
         options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 3s --health-retries 30
     defaults:
       run:
+        shell: bash
         working-directory: projects/system-design/code
     steps:
       - uses: actions/checkout@v7
@@ -654,7 +757,10 @@ jobs:
       - run: npm ci
       - name: Every figures.ts (seeded; prints what the figures draw)
         run: |
-          for f in $(ls -d [0-9]*-*/figures.ts | sort -n); do
+          files=$(ls -d [0-9]*-*/figures.ts | sort -n)
+          echo "$(wc -l <<<"$files") figures.ts files"
+          [ "$(wc -l <<<"$files")" -ge 32 ]   # 32 on this commit; an empty glob would otherwise pass
+          for f in $files; do
             echo "== node $f"; s=$(date +%s)
             (cd "$(dirname "$f")" && node figures.ts > "$RUNNER_TEMP/out.txt")
             echo "   ok, $(wc -c < "$RUNNER_TEMP/out.txt") bytes, $(( $(date +%s) - s )) s"
@@ -683,7 +789,9 @@ jobs:
           PGUSER: postgres
           PGPASSWORD: postgres
         run: |
-          export PATH="/usr/lib/postgresql/16/bin:$PATH"   # pgbench and psql from the runner's PostgreSQL 16
+          # pgbench and psql are the PostgreSQL client tools on the runner image's PATH; the version is
+          # printed, because the image chooses it.
+          command -v pgbench psql
           pgbench --version
           json() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d)[:600])'; }
           (cd 92-hld-leaderboard && node postgres.ts localhost 5432 | json)

@@ -22,6 +22,8 @@ import {
   LiveProvider,
   LiveResponsesSeam,
   liveConfig,
+  liveMaxTokens,
+  liveTimeoutMs,
   parseJsonReply,
   providerFromEnv,
   responsesSeamFromEnv,
@@ -95,6 +97,36 @@ describe("the switch", () => {
         LIVE_MODEL: "qwen3",
       }),
     ).toEqual({ baseUrl: "http://h:1/v1", model: "qwen3", apiKey: "ollama" });
+  });
+
+  it("reads LIVE_TIMEOUT and LIVE_MAX_TOKENS from the environment", () => {
+    expect(liveTimeoutMs({})).toBe(120_000);
+    expect(liveTimeoutMs({ LIVE_TIMEOUT: "600" })).toBe(600_000);
+    expect(liveMaxTokens({})).toBeUndefined();
+    expect(liveMaxTokens({ LIVE_MAX_TOKENS: "256" })).toBe(256);
+    expect(() => liveTimeoutMs({ LIVE_TIMEOUT: "soon" })).toThrow(
+      /LIVE_TIMEOUT/,
+    );
+    expect(() => liveMaxTokens({ LIVE_MAX_TOKENS: "0" })).toThrow(
+      /LIVE_MAX_TOKENS/,
+    );
+    const provider = providerFromEnv(recorded, {
+      LIVE: "1",
+      LIVE_TIMEOUT: "600",
+      LIVE_MAX_TOKENS: "256",
+    }) as LiveProvider;
+    expect(provider.timeoutMs).toBe(600_000);
+    const messages = [{ role: "user", content: "x" }];
+    expect(provider.requestBody(messages).body.max_tokens).toBe(256);
+    expect(
+      provider.requestBody(messages, { maxTokens: 64 }).body.max_tokens,
+    ).toBe(64);
+    expect(
+      provider.requestBody(messages, { maxTokens: 4000 }).body.max_tokens,
+    ).toBe(256);
+    expect(new LiveProvider().requestBody(messages).body).not.toHaveProperty(
+      "max_tokens",
+    );
   });
 
   it("ignores LIVE=1 inside a test run unless LIVE_IN_TESTS=1", () => {
