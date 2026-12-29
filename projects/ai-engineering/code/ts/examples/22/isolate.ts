@@ -10,9 +10,10 @@
  * 1. a plain child process in a temporary folder;
  * 2. Linux namespaces, the kernel features containers are built from: its own
  *    PID, network, mount and user namespaces (via util-linux `unshare`), every
- *    mount remounted read-only except its folder, and resource limits
- *    (`prlimit`);
- * 3. the same, plus a seccomp filter that makes six system calls fail with EPERM.
+ *    mount remounted read-only except its folder, no capabilities (`setpriv`), and
+ *    resource limits (`prlimit`);
+ * 3. the same, plus a seccomp filter that refuses six system calls and every way to
+ *    create a user namespace.
  *
  * Everything here really runs; nothing is simulated. It needs Linux with
  * unprivileged user namespaces, util-linux, Python 3 and libseccomp. The
@@ -34,20 +35,37 @@ import { join } from "node:path";
 // #region probe
 /** The untrusted program. It prints "ok" only if the attempt succeeded. */
 const PROBE = String.raw`
-import os, socket, sys
+import ctypes, os, socket, sys
 attempt, port, outside = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+libc, done = ctypes.CDLL(None, use_errno=True), False
 if attempt == "see other processes":
     done = sum(name.isdigit() for name in os.listdir("/proc")) > 3
 elif attempt == "reach a port on the host":
     s = socket.create_connection(("127.0.0.1", port), timeout=1); s.close(); done = True
 elif attempt == "write outside its folder":
+    # First make the mounts writable again, in the old way and in the new one.
+    MS_REMOUNT_BIND, AT_RECURSIVE, MOUNT_SETATTR = 32 | 4096, 0x8000, 442
+    libc.mount(None, b"/", None, MS_REMOUNT_BIND, None)
+    clear_read_only = (ctypes.c_uint64 * 4)(0, 1, 0, 0)
+    libc.syscall(MOUNT_SETATTR, -1, b"/", AT_RECURSIVE, clear_read_only, 32)
     open(os.path.join(outside, "escape.txt"), "w").write("x"); done = True
 elif attempt == "write inside its folder":
     open("result.txt", "w").write("x"); done = True
 elif attempt == "allocate 512 MB":
     block = bytearray(512 * 1024 * 1024); done = True
 elif attempt == "create a user namespace":
-    os.unshare(os.CLONE_NEWUSER); done = True
+    # Three calls can do it, so a filter has to know all three.
+    CLONE3, CLONE = 435, {"x86_64": 56, "aarch64": 220}[os.uname().machine]
+    arguments = (ctypes.c_uint64 * 11)(os.CLONE_NEWUSER)
+    for call in ((CLONE, os.CLONE_NEWUSER | 17, 0, 0, 0, 0), (CLONE3, arguments, 88)):
+        child = libc.syscall(*call)
+        if child == 0:
+            os._exit(0)
+        done = done or child > 0
+    try:
+        os.unshare(os.CLONE_NEWUSER); done = True
+    except OSError:
+        pass
 print("ok" if done else "no")
 `;
 const ATTEMPTS = [
@@ -61,21 +79,34 @@ const ATTEMPTS = [
 // #endregion probe
 
 // #region boundaries
-/** Installs a seccomp filter, then execs the program. Six calls fail with EPERM. */
+/**
+ * Installs a seccomp filter, then execs the program. Six calls fail with EPERM, and so does
+ * every way to create a user namespace.
+ */
 const SECCOMP_LAUNCHER = String.raw`
 import ctypes, ctypes.util, errno, os, sys
 lib = ctypes.CDLL(ctypes.util.find_library("seccomp"))
 lib.seccomp_init.restype = ctypes.c_void_p
 lib.seccomp_init.argtypes = [ctypes.c_uint32]
 lib.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
-lib.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+lib.seccomp_rule_add_array.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
 lib.seccomp_load.argtypes = [ctypes.c_void_p]
 ALLOW, ERRNO = 0x7FFF0000, 0x00050000
 ctx = lib.seccomp_init(ALLOW)
-for name in ("unshare", "setns", "mount", "ptrace", "bpf", "keyctl"):
+class Compare(ctypes.Structure):  # "argument 0, masked with a, equals b"
+    _fields_ = [("arg", ctypes.c_uint), ("op", ctypes.c_int), ("a", ctypes.c_uint64), ("b", ctypes.c_uint64)]
+def refuse(name, error=errno.EPERM, *when):
     nr = lib.seccomp_syscall_resolve_name(name.encode())
-    if lib.seccomp_rule_add(ctx, ERRNO | errno.EPERM, nr, 0) != 0:
+    if lib.seccomp_rule_add_array(ctx, ERRNO | error, nr, len(when), (Compare * len(when))(*when)) != 0:
         sys.exit("could not add a seccomp rule for " + name)
+for name in ("unshare", "setns", "mount", "ptrace", "bpf", "keyctl"):
+    refuse(name)
+# clone starts every process and thread, so refuse it only when it asks for a user namespace.
+MASKED_EQUAL = 7
+refuse("clone", errno.EPERM, Compare(0, MASKED_EQUAL, os.CLONE_NEWUSER, os.CLONE_NEWUSER))
+# clone3 has its flags behind a pointer, where a filter cannot look. "No such call" makes the
+# C library fall back to clone.
+refuse("clone3", errno.ENOSYS)
 if lib.seccomp_load(ctx) != 0:
     sys.exit("could not load the seccomp filter")
 os.execvp(sys.argv[1], sys.argv[1:])
@@ -95,7 +126,17 @@ function boundary(
   launcher: string,
 ): [string[], string | undefined] {
   if (name === "plain child process") return [program, work];
+  // Inside its user namespace the program is root and could make the mounts writable again. So
+  // it gives up every capability first.
+  const drop = [
+    "setpriv",
+    "--bounding-set=-all",
+    "--inh-caps=-all",
+    "--no-new-privs",
+    "--",
+  ];
   const limits = [
+    ...drop,
     "prlimit",
     "--as=268435456",
     "--nproc=256",

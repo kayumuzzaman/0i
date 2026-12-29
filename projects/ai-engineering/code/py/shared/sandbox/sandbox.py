@@ -260,12 +260,6 @@ class Sandbox:
         assert proc.stdout is not None
         assert proc.stderr is not None
 
-        try:
-            proc.stdin.write(input.encode("utf-8"))
-            proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-
         stdout = ""
         stderr = ""
         killed = False
@@ -281,6 +275,11 @@ class Sandbox:
         for stream, name in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, name)
+        # The input goes through the same loop: a program that does not read would block a
+        # plain write once the pipe is full, and no deadline would be checked.
+        pending = memoryview(input.encode("utf-8"))
+        os.set_blocking(proc.stdin.fileno(), False)
+        selector.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
 
         deadline = started + self._opts.timeout_ms / 1000.0
         try:
@@ -292,6 +291,17 @@ class Sandbox:
                     break
                 for key, _ in selector.select(min(remaining, 0.05)):
                     name = key.data
+                    if name == "stdin":
+                        try:
+                            pending = pending[os.write(key.fd, pending[:65536]) :]
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            pending = pending[:0]  # the program closed its input: that is fine
+                        if not pending:
+                            selector.unregister(key.fileobj)
+                            proc.stdin.close()
+                        continue
                     try:
                         chunk = os.read(key.fd, 65536)
                     except BlockingIOError:
@@ -317,6 +327,8 @@ class Sandbox:
                     break
         finally:
             selector.close()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                stream.close()
 
         try:
             code = proc.wait(timeout=1)
