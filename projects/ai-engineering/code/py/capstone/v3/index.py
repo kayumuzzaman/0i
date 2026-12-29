@@ -342,6 +342,8 @@ def create_service(**options: Any) -> LoreService:
     service = _P.create_service(**options)
     service.capabilities.extend(V3_CAPABILITIES)
     service.scopes.extend(["tools:read", "tools:execute", "mcp:register"])
+    # The names this service answers MCP requests under. Add your own when you deploy it.
+    service.state["public_hosts"] = {"localhost", "127.0.0.1", "::1"}
     oauth = McpOAuthService(lambda: service.now())
     mcp = LoreMcpServer(oauth)
 
@@ -409,7 +411,7 @@ def create_app(
         # /mcp. Served at the path-inserted URI for the resource and at the
         # root, which MCP clients try when the 401 names no metadata URL.
         def resource_metadata(request: Request) -> dict[str, Any]:
-            origin = _origin(request)
+            origin = _origin(request, svc)
             return {
                 "resource": f"{origin}/mcp",
                 "authorization_servers": [origin],
@@ -429,7 +431,7 @@ def create_app(
         # find the token endpoint from the issuer named above.
         @app.get("/.well-known/oauth-authorization-server")
         async def authorization_server_metadata(request: Request):
-            origin = _origin(request)
+            origin = _origin(request, svc)
             return {
                 "issuer": origin,
                 "token_endpoint": f"{origin}/oauth/token",
@@ -523,17 +525,18 @@ def create_app(
         async def mcp_route(request: Request):
             # DNS rebinding: a web page must not reach this endpoint through the browser.
             # A request from another origin is refused before anything else is read.
+            # In that attack the page's own name points here, so its Origin equals the Host:
+            # `_origin` therefore first refuses a Host that is not one of our names.
+            own = _origin(request, svc)
             origin = request.headers.get("Origin")
-            if origin is not None and origin != _origin(request):
+            if origin is not None and origin != own:
                 return JSONResponse({"error": "origin not allowed"}, 403)
             header = request.headers.get("Authorization", "")
             bearer = header[7:] if header.startswith("Bearer ") else ""
             record = oauth_of(svc).verify_token(bearer)
             if not record:
                 # RFC 9728 section 5.1: the challenge names the metadata URL.
-                metadata = (
-                    f"{_origin(request)}/.well-known/oauth-protected-resource/mcp"
-                )
+                metadata = f"{own}/.well-known/oauth-protected-resource/mcp"
                 return JSONResponse(
                     {"error": "invalid or expired token"},
                     401,
@@ -557,9 +560,7 @@ def create_app(
             challenge = reply.www_authenticate
             if challenge:
                 # A 403 names the metadata URL too, so a client can ask for the missing scope.
-                metadata = (
-                    f"{_origin(request)}/.well-known/oauth-protected-resource/mcp"
-                )
+                metadata = f"{own}/.well-known/oauth-protected-resource/mcp"
                 challenge = f'{challenge}, resource_metadata="{metadata}"'
             return JSONResponse(
                 reply.body or {"error": "insufficient scope"},
@@ -576,6 +577,8 @@ def create_app(
 _json = _P._json
 
 
-def _origin(request: Request) -> str:
-    """The scheme and host the request came to, for absolute metadata URLs."""
+def _origin(request: Request, service: LoreService) -> str:
+    """The scheme and host the request came to, when the host is one of this service's names."""
+    if request.url.hostname not in service.state["public_hosts"]:
+        raise AccessDeniedError(403, "host not allowed")
     return f"{request.url.scheme}://{request.url.netloc}"

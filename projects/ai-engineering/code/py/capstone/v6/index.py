@@ -108,7 +108,9 @@ INLINE_LINK = re.compile(
 # A link target. Without one of these four signs it is code, such as `list[0](x)`.
 TARGET = r"\s*<?[^\s)]*[:/\\&]"
 OTHER_LINK = re.compile(
-    rf"!\[|\]\({TARGET}|^ {{0,3}}\[(?!\^)[^\]]+\]:{TARGET}|<(?:img|a)\b",
+    rf"!\[|\]\({TARGET}|^ {{0,3}}\[(?!\^)[^\]]+\]:{TARGET}"
+    # HTML loads or links through an attribute (src, href, poster, style) or a style sheet.
+    r"|<[a-z][\w:-]*[\s/][^<>]*=|<(?:style|script)\b",
     re.IGNORECASE | re.MULTILINE,
 )
 

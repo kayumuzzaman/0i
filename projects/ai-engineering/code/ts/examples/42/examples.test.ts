@@ -53,6 +53,16 @@ describe("Chapter 42 example: Lore safe", () => {
     expect(unsafeLink("[x](https://runbooks.kestrel.example/a)")).toBe(false);
     expect(unsafeLink("![x](https://evil.example/p.png?d=secret)")).toBe(true);
     expect(unsafeLink("see [doc][1]")).toBe(true);
+    for (const sneaky of [
+      "[x](http://evil.example/p)",
+      "![x]( https://evil.example/p)",
+      '![x](https://evil.example/p "title")',
+      "![x]\n\n[x]: https://evil.example/p",
+      "<iframe src=https://evil.example/p>",
+      "<video poster=https://evil.example/p>",
+    ]) {
+      expect(unsafeLink(sneaky), sneaky).toBe(true);
+    }
   });
 
   it("keys the cache by tenant and sorted groups", () => {

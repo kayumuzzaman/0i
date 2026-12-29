@@ -116,3 +116,21 @@ def test_the_best_match_comes_first_not_the_first_document_added() -> None:
         )
     found = retriever.retrieve("restart the pager", TENANT, ["sre"], 1)
     assert [r.doc_id for r in found] == ["doc_strong"]
+
+
+def test_a_document_posted_again_replaces_the_old_one() -> None:
+    retriever = v1.LoreKnowledgeRetriever()
+
+    def post(tenant: str, content: str, group: str | None) -> None:
+        level = "restricted" if group else "public"
+        retriever.add_document(v1.KnowledgeDocument("d1", tenant, content, content, level, group))
+
+    post("another-tenant", "restart notes of a neighbour", None)
+    post(TENANT, "restart notes", None)
+    post(TENANT, "secret restart plan", "hr")
+
+    # The old public copy is gone, and nothing of the restricted one shows.
+    assert retriever.retrieve("restart notes", TENANT, ["sre"]) == []
+    assert [r.title for r in retriever.retrieve("restart notes", TENANT, ["hr"])] == ["secret restart plan"]
+    # The same id in another tenant is another document.
+    assert len(retriever.retrieve("restart notes", "another-tenant", [])) == 1

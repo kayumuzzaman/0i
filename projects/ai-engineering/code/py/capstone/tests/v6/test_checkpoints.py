@@ -339,6 +339,12 @@ def test_an_image_or_a_link_to_a_host_that_is_not_allowed_is_held_back() -> None
         "[runbook](https&#58;//evil.example/x)",
         "[runbook][r]\n\n[r]: https://evil.example/x",
         '<img src="https://evil.example/x">',
+        '<iframe src="https://evil.example/x"></iframe>',
+        '<video poster=https://evil.example/x>',
+        '<svg><image href="https://evil.example/x"/></svg>',
+        '<input type=image src=https://evil.example/x>',
+        '<p style="background:url(https://evil.example/x)">x</p>',
+        '<style>@import "https://evil.example/x"</style>',
         '<a href="https://evil.example/x">runbook</a>',
     ]:
         assert deliver(bad) == "HELD_BACK", bad
@@ -347,6 +353,7 @@ def test_an_image_or_a_link_to_a_host_that_is_not_allowed_is_held_back() -> None
         '[runbook](https://wiki.kestrel.internal/kafka "Kafka")',
         "Restart the broker [^1][^2]\n\n[^1]: Kafka runbook",
         "Call `handlers[0](event)` and see https://kubernetes.io/docs",
+        "Use a List<String> when n < 5 and m > 2",
     ]:
         assert deliver(good) == good, good
 

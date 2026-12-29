@@ -83,20 +83,22 @@ class GroundedAnswer:
 
 class LoreKnowledgeRetriever:
     def __init__(self) -> None:
-        self._docs: list[KnowledgeDocument] = []
+        # By tenant and id, so that posting a document again replaces it. A second copy would
+        # keep an old public version searchable after you restrict the document.
+        self._docs: dict[tuple[str, str], KnowledgeDocument] = {}
 
     def add_document(self, doc: KnowledgeDocument) -> None:
-        self._docs.append(doc)
+        self._docs[doc.tenant_id, doc.id] = doc
 
     def all(self) -> list[KnowledgeDocument]:
-        return list(self._docs)
+        return list(self._docs.values())
 
     def retrieve(
         self, query: str, tenant_id: str, user_groups: list[str], top_k: int = 3
     ) -> list[RetrievalResult]:
         q_words: list[str] = re.findall(r"\w+", query.lower())
         candidates: list[ScoredId] = []
-        for doc in self._docs:
+        for doc in self._docs.values():
             if doc.tenant_id != tenant_id:
                 continue
             if doc.confidentiality == "restricted" and not doc.required_group:
@@ -120,15 +122,12 @@ class LoreKnowledgeRetriever:
         allowed = apply_access_filter(
             candidates, [*user_groups, "tenant"], {"tenantId": tenant_id}
         )
-        by_id = {d.id: d for d in self._docs if d.tenant_id == tenant_id}
+        found = [self._docs[tenant_id, c["id"]] for c in allowed[:top_k]]
         return [
             RetrievalResult(
-                doc_id=c["id"],
-                title=by_id[c["id"]].title,
-                snippet=by_id[c["id"]].content[:150],
-                score=c["score"],
+                doc_id=doc.id, title=doc.title, snippet=doc.content[:150], score=c["score"]
             )
-            for c in allowed[:top_k]
+            for doc, c in zip(found, allowed)
         ]
 
     def synthesize_with_citations(

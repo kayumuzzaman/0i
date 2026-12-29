@@ -55,12 +55,16 @@ export const looksInjected = (text: string) =>
 // #region holdback
 const ALLOWED_HOSTS = new Set(["runbooks.kestrel.example"]);
 
-/** An inline image or link to a host that is not allowed can carry data out. */
+const PLAIN_LINK = /!?\[[^[\]]*\]\((https:\/\/[^\s()<>[\]\\]+)\)/g;
+
+/** An image or a link to a host that is not allowed can carry data out. */
 export function unsafeLink(answer: string): boolean {
-  for (const m of answer.matchAll(/!?\[[^\]]*\]\((https:\/\/[^\s)]+)\)/g)) {
-    if (!ALLOWED_HOSTS.has(new URL(m[1] ?? "").hostname)) return true;
-  }
-  return /<img|<a\s|\]\[/i.test(answer); // other ways to write a link count as unsafe
+  // Take the plain links to an allowed host away. Any other sign of a link or of HTML that is
+  // still there, however it is written, counts as unsafe.
+  const rest = answer.replace(PLAIN_LINK, (link, url: string) =>
+    URL.canParse(url) && ALLOWED_HOSTS.has(new URL(url).hostname) ? "" : link,
+  );
+  return /!\[|\]\s*[([:]|<[a-z/!]/i.test(rest);
 }
 // #endregion holdback
 

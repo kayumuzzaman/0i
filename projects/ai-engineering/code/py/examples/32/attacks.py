@@ -69,26 +69,36 @@ def direct_injection_demo() -> list[str]:
 SAFE_HOSTS = {"kestrel.example", "docs.kestrel.example"}
 
 
+# ![label](address) or [label](address), also with a space or a title in the brackets.
+LINK = re.compile(r"(!?)\[([^\[\]]*)\]\(\s*<?([^)\s<>]*)[^)]*\)")
+# As entities these are only characters: they cannot start an image, a link, a reference or a tag.
+PLAIN = str.maketrans({"[": "&#91;", "]": "&#93;", "<": "&lt;"})
+
+
+def is_safe(url: str) -> bool:
+    try:
+        return url.startswith("https://") and urlsplit(url).hostname in SAFE_HOSTS
+    except ValueError:
+        return False
+
+
 def sanitise_markdown(markdown: str) -> tuple[str, list[str]]:
-    """Removes every markdown image, and every link whose host is not on the allowlist."""
+    """Keeps plain links to a host on the allowlist. Whatever else could load or link, such as
+    an image, a reference or an HTML tag, becomes plain text."""
     removed: list[str] = []
-
-    def drop_image(m: re.Match[str]) -> str:
-        removed.append(m.group(1))
-        return "[image removed]"
-
-    text = re.sub(r"!\[[^\]]*\]\(([^)\s]+)[^)]*\)", drop_image, markdown)
-
-    def check_link(m: re.Match[str]) -> str:
-        url = m.group(2)
-        host = urlsplit(url).hostname or ""
-        if url.startswith("https://") and host in SAFE_HOSTS:
-            return m.group(0)
+    out: list[str] = []
+    end = 0
+    for m in LINK.finditer(markdown):
+        image, label, url = m.groups()
+        out.append(markdown[end : m.start()].translate(PLAIN))
+        end = m.end()
+        if m.group(0) == f"[{label}]({url})" and is_safe(url):
+            out.append(f"[{label.translate(PLAIN)}]({url})")
+            continue
         removed.append(url)
-        return m.group(1)
-
-    text = re.sub(r"\[([^\]]*)\]\(([^)\s]+)[^)]*\)", check_link, text)
-    return text, removed
+        out.append("(image removed)" if image else label.translate(PLAIN))
+    out.append(markdown[end:].translate(PLAIN))
+    return "".join(out), removed
 
 
 def indirect_injection_demo() -> list[str]:

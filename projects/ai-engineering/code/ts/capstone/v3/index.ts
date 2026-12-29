@@ -9,6 +9,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import {
+  AccessDeniedError,
   type AppOptions,
   agentOf,
   createApp as createV2App,
@@ -313,6 +314,8 @@ export function createService(options: ServiceOptions = {}): LoreService {
   const service = createV2Service(options);
   service.capabilities.push(...V3_CAPABILITIES);
   service.scopes.push("tools:read", "tools:execute", "mcp:register");
+  // The names this service answers MCP requests under. Add your own when you deploy it.
+  service.state.publicHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
   const oauth = new McpOAuthService(() => service.now());
   const mcp = new LoreMcpServer(oauth);
   mcp.registerTool({
@@ -355,6 +358,14 @@ export function createService(options: ServiceOptions = {}): LoreService {
   return service;
 }
 
+/** The scheme and host the request came to, when the host is one of this service's names. */
+function originOf(requestUrl: string, service: LoreService): string {
+  const url = new URL(requestUrl);
+  if (!(service.state.publicHosts as Set<string>).has(url.hostname))
+    throw new AccessDeniedError(403, "host not allowed");
+  return url.origin;
+}
+
 export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
   return createV2App({
     service: options.service,
@@ -369,15 +380,15 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
         bearer_methods_supported: ["header"],
       });
       app.get("/.well-known/oauth-protected-resource/mcp", (c) =>
-        c.json(resourceMetadata(new URL(c.req.url).origin)),
+        c.json(resourceMetadata(originOf(c.req.url, svc))),
       );
       app.get("/.well-known/oauth-protected-resource", (c) =>
-        c.json(resourceMetadata(new URL(c.req.url).origin)),
+        c.json(resourceMetadata(originOf(c.req.url, svc))),
       );
       // RFC 8414: the authorization server's own metadata, so a client can
       // find the token endpoint from the issuer named above.
       app.get("/.well-known/oauth-authorization-server", (c) => {
-        const origin = new URL(c.req.url).origin;
+        const origin = originOf(c.req.url, svc);
         return c.json({
           issuer: origin,
           token_endpoint: `${origin}/oauth/token`,
@@ -478,8 +489,11 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
       app.post("/mcp", async (c) => {
         // DNS rebinding: a web page must not reach this endpoint through the browser.
         // A request from another origin is refused before anything else is read.
+        // In that attack the page's own name points here, so its Origin equals the Host:
+        // `originOf` therefore first refuses a Host that is not one of our names.
+        const own = originOf(c.req.url, svc);
         const origin = c.req.header("Origin");
-        if (origin !== undefined && origin !== new URL(c.req.url).origin) {
+        if (origin !== undefined && origin !== own) {
           return c.json({ error: "origin not allowed" }, 403);
         }
         const header = c.req.header("Authorization") ?? "";
@@ -487,10 +501,9 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
         const record = oauthOf(svc).verifyToken(bearer);
         if (!record) {
           // RFC 9728 section 5.1: the challenge names the metadata URL.
-          const origin = new URL(c.req.url).origin;
           c.header(
             "WWW-Authenticate",
-            `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", error="invalid_token"`,
+            `Bearer resource_metadata="${own}/.well-known/oauth-protected-resource/mcp", error="invalid_token"`,
           );
           return c.json({ error: "invalid or expired token" }, 401);
         }
@@ -507,7 +520,7 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
         );
         if (reply.wwwAuthenticate) {
           // A 403 names the metadata URL too, so a client can ask for the missing scope.
-          const metadata = `${new URL(c.req.url).origin}/.well-known/oauth-protected-resource/mcp`;
+          const metadata = `${own}/.well-known/oauth-protected-resource/mcp`;
           c.header(
             "WWW-Authenticate",
             `${reply.wwwAuthenticate}, resource_metadata="${metadata}"`,

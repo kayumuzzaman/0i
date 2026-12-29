@@ -35,6 +35,15 @@ def test_holds_back_links_to_hosts_that_are_not_allowed() -> None:
     assert not unsafe("[x](https://runbooks.kestrel.example/a)")
     assert unsafe("![x](https://evil.example/p.png?d=secret)")
     assert unsafe("see [doc][1]")
+    for sneaky in (
+        "[x](http://evil.example/p)",
+        "![x]( https://evil.example/p)",
+        '![x](https://evil.example/p "title")',
+        "![x]\n\n[x]: https://evil.example/p",
+        "<iframe src=https://evil.example/p>",
+        "<video poster=https://evil.example/p>",
+    ):
+        assert unsafe(sneaky), sneaky
 
 
 def test_keys_the_cache_by_tenant_and_sorted_groups() -> None:

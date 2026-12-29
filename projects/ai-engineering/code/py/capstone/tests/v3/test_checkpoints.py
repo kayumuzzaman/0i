@@ -188,7 +188,7 @@ def test_scopes_are_enforced_at_http() -> None:
     assert 'error="insufficient_scope"' in denied.headers["WWW-Authenticate"]
     assert 'scope="tools:execute"' in denied.headers["WWW-Authenticate"]
     assert (
-        'resource_metadata="http://testserver/.well-known/oauth-protected-resource/mcp"'
+        'resource_metadata="http://localhost/.well-known/oauth-protected-resource/mcp"'
         in denied.headers["WWW-Authenticate"]
     )
     assert "code" not in denied.json()["error"]
@@ -292,7 +292,26 @@ def test_a_request_from_another_origin_is_refused() -> None:
         return res.status_code
 
     assert status("https://evil.example") == 403
-    assert status("http://testserver") == 200
+    assert status("http://localhost") == 200
+
+
+def test_a_rebound_host_name_is_refused() -> None:
+    # In a DNS rebinding attack the attacker's name points at your server, so the page's
+    # Origin and the request's Host are the same wrong name.
+    prepared, token = setup()
+    rebound = {"Host": "evil.example", "Origin": "http://evil.example"}
+    headers = {
+        **auth(token),
+        "MCP-Protocol-Version": v3.MCP_PROTOCOL_VERSION,
+        "Mcp-Method": "tools/list",
+    }
+    call = lambda: prepared.client.post("/mcp", headers={**headers, **rebound}, json=rpc("tools/list"))
+    assert call().status_code == 403
+    metadata = prepared.client.get("/.well-known/oauth-authorization-server", headers=rebound)
+    assert metadata.status_code == 403
+    # A name you set yourself is yours.
+    prepared.service.state["public_hosts"].add("evil.example")
+    assert call().status_code == 200
 
 
 def test_tool_failures_are_iserror_results() -> None:
