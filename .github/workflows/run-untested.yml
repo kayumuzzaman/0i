@@ -1,0 +1,705 @@
+name: Run the book code that the main checks do not run
+
+# Everything here runs on GitHub's standard hosted runners (free for a public repository) with
+# public images, packages and models only: no API key, GPU or paid service. Each job is separate,
+# so one failure does not hide the others. Outputs of real models and timings are not compared
+# with the book's recordings: those jobs check that the code runs and answers.
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/run-untested.yml"
+      - "projects/ai-engineering/compose.yaml"
+      - "projects/ai-engineering/Makefile"
+      - "projects/ai-engineering/tools/kestrel.py"
+      - "projects/ai-engineering/code/**"
+      - "projects/authentication-and-security/companion/**"
+      - "projects/authentication-and-security/src/chapters/nextjs-login.html"
+      - "projects/authentication-and-security/tools/nextjs-*"
+      - "projects/authentication-and-security/tools/nextjs-check/**"
+      - "projects/sql-and-nosql/src/**"
+      - "projects/sql-and-nosql/run/**"
+      - "projects/sql-and-nosql/tools/**"
+      - "projects/system-design/code/**"
+      - "projects/url-to-pixels/**"
+      - "scripts/pixels-check.mjs"
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"   # Mondays 03:17 UTC: images, packages and models move on without a commit
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash   # bash -eo pipefail: a failure anywhere in a pipeline fails the step
+
+env:
+  PGVECTOR_IMAGE: pgvector/pgvector:0.8.1-pg17-bookworm@sha256:3e8b3adfd27b5707128f60956f62a793c3c9326ea8cfaf0eab7adccb5d700b21
+  POSTGRES_IMAGE: postgres:18.7
+  MONGO_IMAGE: mongo:9.0.8
+  REDIS_IMAGE: redis:8.12.2
+  DYNAMODB_IMAGE: amazon/dynamodb-local:3.3.2
+  OTELCOL_IMAGE: otel/opentelemetry-collector-contrib:0.167.0
+  OLLAMA_VERSION: "0.40.26"
+  LIVE_SMALL_MODEL: qwen2.5:0.5b
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  # ------------------------------------------------------------------ AI Engineering
+
+  ai-ch35-images:
+    name: "AI Ch 35: build and run both Dockerfiles"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        track: [ts, py]
+    defaults:
+      run:
+        working-directory: projects/ai-engineering/code/${{ matrix.track }}/examples/35
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t kestrel-gateway-${{ matrix.track }}:3.2.0 .
+      - name: Run it, wait for the HEALTHCHECK, call /readyz
+        run: |
+          docker run -d --name gw -p 8080:8080 -e RELEASE_ID=bdfd0bd4628b kestrel-gateway-${{ matrix.track }}:3.2.0
+          for i in $(seq 1 30); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' gw)
+            echo "health: $status"
+            [ "$status" = healthy ] && break
+            [ "$status" = unhealthy ] && { docker logs gw; exit 1; }
+            sleep 2
+          done
+          [ "$status" = healthy ]
+          curl -fsS -i http://127.0.0.1:8080/healthz
+          body=$(curl -fsS http://127.0.0.1:8080/readyz)
+          echo "$body"
+          [ "$body" = '{"release": "bdfd0bd4628b", "status": "ready"}' ]
+      - name: docker stop drains and exits cleanly within the grace period
+        run: |
+          start=$(date +%s)
+          docker stop gw                       # SIGTERM, then SIGKILL after Docker's default 10 s
+          code=$(docker inspect --format '{{.State.ExitCode}}' gw)
+          echo "exit code $code after $(( $(date +%s) - start )) s"
+          docker logs gw
+          [ "$code" = 0 ]                      # 137 would mean SIGKILL: the drain outlived the grace period
+
+  ai-pgvector:
+    name: "AI: compose pgvector, make up seed, lab 13 pgvector checkpoint (both tracks)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      KESTREL_PG_CONTAINER: ai-engineering-postgres-1   # Compose names it after projects/ai-engineering
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.7"
+          python-version: "3.13"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.18.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - name: Fetch the pinned image once (the Makefile never pulls it)
+        run: docker pull "$PGVECTOR_IMAGE"
+      - working-directory: projects/ai-engineering
+        run: uv sync --locked --project tools
+      - name: make up seed
+        working-directory: projects/ai-engineering
+        run: make up seed
+      - name: Python lab 13 against the real pgvector (a skip fails)
+        working-directory: projects/ai-engineering/code/py
+        run: |
+          uv sync --locked
+          uv run lab 13 --solution 2>&1 | tee "$RUNNER_TEMP/py13.txt"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/py13.txt"; then echo "::error::the pgvector checkpoint was skipped"; exit 1; fi
+      - name: TypeScript lab 13 against the real pgvector (a skip fails)
+        working-directory: projects/ai-engineering/code/ts
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm -s lab 13 --solution 2>&1 | tee "$RUNNER_TEMP/ts13.txt"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/ts13.txt"; then echo "::error::the pgvector checkpoint was skipped"; exit 1; fi
+      - name: Ch 22 read-only role listing (section 22.5), on the same Postgres
+        run: |
+          C="$KESTREL_PG_CONTAINER"
+          docker exec "$C" psql -v ON_ERROR_STOP=1 -U ai_engineer -d ai_engineer -c "CREATE DATABASE kestrel;"
+          docker exec -i "$C" psql -v ON_ERROR_STOP=1 -U ai_engineer -d kestrel <<'SQL'
+          CREATE TABLE incidents (id int PRIMARY KEY, title text);
+          CREATE TABLE issues (id int PRIMARY KEY, title text);
+          CREATE TABLE tickets (id int PRIMARY KEY);
+          INSERT INTO incidents VALUES (1, 'checkout latency');
+          -- The chapter's listing, with a password in place of its '…'.
+          CREATE ROLE kestrel_analyst_0427 LOGIN PASSWORD 'ci-only' VALID UNTIL '2026-12-27 15:00:00+00';
+          GRANT CONNECT ON DATABASE kestrel TO kestrel_analyst_0427;
+          GRANT USAGE ON SCHEMA public TO kestrel_analyst_0427;
+          GRANT SELECT ON incidents, issues TO kestrel_analyst_0427;
+          ALTER ROLE kestrel_analyst_0427 SET default_transaction_read_only = on;
+          SQL
+          as_role() { docker exec "$C" psql -U kestrel_analyst_0427 -d kestrel -At "$@" 2>&1 || true; }
+          expect() { local want="$1" out; shift; out=$(as_role "$@"); echo "$out"; grep -q "$want" <<<"$out"; }
+          expect '^1$' -c "SELECT count(*) FROM incidents"
+          expect "read-only transaction" -c "INSERT INTO incidents VALUES (2, 'x')"
+          # default_transaction_read_only is only a default: switched off, the missing grant still refuses.
+          expect "permission denied" -c "SET default_transaction_read_only = off" -c "INSERT INTO incidents VALUES (2, 'x')"
+          expect "permission denied" -c "SELECT * FROM tickets"
+          # VALID UNTIL ends the password, not the role: the socket login above (no password) still worked,
+          # and a password login after the date fails.
+          out=$(docker exec -e PGPASSWORD=ci-only "$C" psql -h 127.0.0.1 -U kestrel_analyst_0427 -d kestrel -c "SELECT 1" 2>&1 || true)
+          echo "$out"
+          grep -q "password authentication failed" <<<"$out"
+      - if: always()
+        working-directory: projects/ai-engineering
+        run: docker compose --project-directory . -f compose.yaml logs postgres | tail -50
+
+  ai-isolate:
+    name: "AI Ch 22: namespace and seccomp isolate example (Linux)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      # Ubuntu 24.04 refuses unprivileged user namespaces through AppArmor, as section 22.2 says.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.7"
+          python-version: "3.13"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.18.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - name: Python isolate example equals its recording
+        working-directory: projects/ai-engineering/code/py
+        run: |
+          uv sync --locked
+          uv run python examples/22/isolate.py | tee "$RUNNER_TEMP/iso-py.txt"
+          diff -u examples/22/isolate.txt "$RUNNER_TEMP/iso-py.txt"
+          uv run pytest -rs -q tests/test_chapter22_examples.py -k isolate 2>&1 | tee "$RUNNER_TEMP/iso-pytest.txt"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/iso-pytest.txt"; then exit 1; fi
+      - name: TypeScript isolate example equals its recording
+        working-directory: projects/ai-engineering/code/ts
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec tsx examples/22/isolate.ts | tee "$RUNNER_TEMP/iso-ts.txt"
+          diff -u examples/22/isolate.txt "$RUNNER_TEMP/iso-ts.txt"
+          pnpm exec vitest run examples/22 2>&1 | tee "$RUNNER_TEMP/iso-vitest.txt"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/iso-vitest.txt"; then exit 1; fi
+
+  ai-seatbelt:
+    name: "AI Ch 22 and capstone v4: Seatbelt tests (macOS)"
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.7"
+          python-version: "3.13"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.18.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - name: Python (the Seatbelt tests must run, not skip)
+        working-directory: projects/ai-engineering/code/py
+        run: |
+          uv sync --locked
+          uv run pytest -rs -q tests/test_chapter22_examples.py
+          uv run pytest -rs -q tests/test_chapter22_examples.py -k "kernel or egress" 2>&1 | tee "$RUNNER_TEMP/sb-py.txt"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/sb-py.txt"; then exit 1; fi
+          uv run capstone 4 --solution 2>&1 | tee "$RUNNER_TEMP/cap4-py.txt"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/cap4-py.txt"; then exit 1; fi
+      - name: TypeScript (the Seatbelt tests must run, not skip)
+        working-directory: projects/ai-engineering/code/ts
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec vitest run examples/22   # the full recording, steps 5 and 6 included; the Linux-only isolate test skips here
+          pnpm exec vitest run shared/sandbox 2>&1 | tee "$RUNNER_TEMP/sb-ts.txt"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/sb-ts.txt"; then exit 1; fi
+          pnpm -s capstone 4 --solution 2>&1 | tee "$RUNNER_TEMP/cap4-ts.txt"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/cap4-ts.txt"; then exit 1; fi
+
+  ai-reranker:
+    name: "AI: retrain the reranker in both tracks; Python tests outside testpaths"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: projects/ai-engineering/code
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.7"
+          python-version: "3.13"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.18.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - run: uv sync --locked
+        working-directory: projects/ai-engineering/code/py
+      - run: pnpm install --frozen-lockfile
+        working-directory: projects/ai-engineering/code/ts
+      - name: Python trainer writes the committed model
+        run: |
+          (cd py && uv run python -m shared.reranker.train)
+          git show HEAD:./ts/shared/reranker/model.json > "$RUNNER_TEMP/committed.json"
+          python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2])); sys.exit(0 if a == b else "the retrained model differs from the committed one")' ts/shared/reranker/model.json "$RUNNER_TEMP/committed.json"
+          (cd ts && pnpm exec biome format --write shared/reranker/model.json)
+          git diff --exit-code -- ts/shared/reranker/model.json
+      - name: TypeScript trainer writes the same model, byte for byte
+        run: |
+          (cd ts && pnpm exec tsx shared/reranker/train.ts)
+          python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2])); sys.exit(0 if a == b else "the retrained model differs from the committed one")' ts/shared/reranker/model.json "$RUNNER_TEMP/committed.json"
+          (cd ts && pnpm exec biome format --write shared/reranker/model.json)
+          git diff --exit-code -- ts/shared/reranker/model.json
+      - name: shared/graph and shared/reranker tests (not in pyproject's testpaths)
+        working-directory: projects/ai-engineering/code/py
+        run: uv run pytest -rs -q shared/
+
+  ai-otel:
+    name: "AI Ch 31: export traces to a real OpenTelemetry Collector"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.7"
+          python-version: "3.13"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - name: Start otelcol-contrib with the chapter's configuration
+        run: |
+          mkdir -p "$RUNNER_TEMP/otel"
+          cp projects/ai-engineering/code/ts/examples/31/otel-collector.yaml "$RUNNER_TEMP/otel/"
+          # Host networking, so the configuration's localhost:4318 is this runner's port;
+          # run as the runner's user in the folder the file exporter writes to.
+          docker run -d --name otelcol --network host --user "$(id -u):$(id -g)" \
+            -v "$RUNNER_TEMP/otel:/work" -w /work "$OTELCOL_IMAGE" --config /work/otel-collector.yaml
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://localhost:4318/v1/traces || true)
+            [ "$code" = 200 ] && break
+            sleep 1
+          done
+          docker logs otelcol
+          [ "$code" = 200 ]
+      - name: Send from both tracks
+        run: |
+          (cd projects/ai-engineering/code/py && uv run --no-project python examples/31/otel_export.py --send http://localhost:4318/v1/traces) | tee "$RUNNER_TEMP/send-py.txt"
+          (cd projects/ai-engineering/code/ts && node examples/31/otel_export.ts --send http://localhost:4318/v1/traces) | tee "$RUNNER_TEMP/send-ts.txt"
+          if grep -h "sent one trace" "$RUNNER_TEMP"/send-*.txt | grep -v "HTTP 200"; then echo "::error::a send was refused"; exit 1; fi
+          grep -q "sent one trace" "$RUNNER_TEMP/send-py.txt"
+          grep -q "sent one trace" "$RUNNER_TEMP/send-ts.txt"
+      - name: The collector wrote every trace it was sent
+        run: |
+          docker stop otelcol   # flushes the file exporter
+          docker logs otelcol | tail -20
+          python3 - "$RUNNER_TEMP/otel/collected-traces.jsonl" "$RUNNER_TEMP"/send-*.txt <<'PY'
+          import json, sys
+          lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+          spans = [s for d in lines for r in d.get("resourceSpans", []) for ss in r.get("scopeSpans", []) for s in ss.get("spans", [])]
+          traces = {s["traceId"] for s in spans}
+          sent = sum(open(f).read().count("sent one trace") for f in sys.argv[2:])
+          print(f"{len(lines)} export lines, {len(spans)} spans, {len(traces)} traces; {sent} traces were sent")
+          assert spans, "the collector wrote no spans"
+          assert len(traces) * 2 >= sent, "fewer traces were written than the two tracks sent"   # both tracks send the same trace ids
+          PY
+
+  ai-live:
+    name: "AI live mode: a small local model on CPU (Ollama), both tracks"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LIVE: "1"
+      LIVE_MODEL: qwen2.5:0.5b
+      OLLAMA_MODEL: qwen2.5:0.5b
+      BACKEND: ollama
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.7"
+          python-version: "3.13"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.18.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - name: Install Ollama (pinned) and pull one small model
+        run: |
+          curl -fsSL https://ollama.com/install.sh | OLLAMA_VERSION="$OLLAMA_VERSION" sh
+          for i in $(seq 1 30); do curl -fsS http://localhost:11434/api/version && break; sleep 1; done
+          ollama pull "$LIVE_SMALL_MODEL"
+          # The book's defaults name llama3.2 (shared/live) and llama3.2:1b (labs 05, 07, 09). Point
+          # both names at the one small model, so every default path runs without a second download.
+          ollama cp "$LIVE_SMALL_MODEL" llama3.2
+          ollama cp "$LIVE_SMALL_MODEL" llama3.2:1b
+          ollama list
+      - run: uv sync --locked
+        working-directory: projects/ai-engineering/code/py
+      - run: pnpm install --frozen-lockfile
+        working-directory: projects/ai-engineering/code/ts
+      - name: Python live paths run and return text
+        working-directory: projects/ai-engineering/code/py
+        run: |
+          smoke() { echo "::group::$*"; timeout 600 "$@" > "$RUNNER_TEMP/out.txt" 2>&1 || { cat "$RUNNER_TEMP/out.txt"; echo "::error::failed: $*"; exit 1; }; cat "$RUNNER_TEMP/out.txt"; [ -s "$RUNNER_TEMP/out.txt" ]; echo "::endgroup::"; }
+          smoke uv run python labs/05/run.py --solution
+          smoke uv run python labs/09/run.py --solution
+          smoke uv run python labs/14/rag.py --solution
+          smoke uv run python examples/18/loop.py
+          smoke uv run python examples/29/judge.py
+          smoke uv run python examples/39/lore_agent.py
+          printf 'Name one colour of the sky.\n/quit\n' | timeout 600 uv run python labs/07/chat.py compatible --solution | tee "$RUNNER_TEMP/chat-py.txt"
+          grep -Eq '\[(stop|length) ' "$RUNNER_TEMP/chat-py.txt"
+          LIVE_IN_TESTS=1 uv run pytest -m local -rs -q labs/05/tests/test_ollama_local.py 2>&1 | tee "$RUNNER_TEMP/local-py.txt"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/local-py.txt"; then exit 1; fi
+      - name: TypeScript live paths run and return text
+        working-directory: projects/ai-engineering/code/ts
+        run: |
+          smoke() { echo "::group::$*"; timeout 600 "$@" > "$RUNNER_TEMP/out.txt" 2>&1 || { cat "$RUNNER_TEMP/out.txt"; echo "::error::failed: $*"; exit 1; }; cat "$RUNNER_TEMP/out.txt"; [ -s "$RUNNER_TEMP/out.txt" ]; echo "::endgroup::"; }
+          smoke pnpm exec tsx labs/05/run.ts --solution
+          smoke pnpm exec tsx labs/09/run.ts --solution
+          smoke pnpm exec tsx labs/14/rag.ts --solution
+          smoke pnpm exec tsx examples/18/loop.ts
+          smoke pnpm exec tsx examples/29/judge.ts
+          smoke pnpm exec tsx examples/39/lore_agent.ts
+          printf 'Name one colour of the sky.\n/quit\n' | timeout 600 pnpm exec tsx labs/07/chat.ts compatible --solution | tee "$RUNNER_TEMP/chat-ts.txt"
+          grep -Eq '\[(stop|length) ' "$RUNNER_TEMP/chat-ts.txt"
+          LIVE_IN_TESTS=1 pnpm test:local 2>&1 | tee "$RUNNER_TEMP/local-ts.txt"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/local-ts.txt"; then exit 1; fi
+
+  ai-fine-tune:
+    name: "AI Project I: a short CPU LoRA run, predict and merge; the real Qwen tokenizer test"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    defaults:
+      run:
+        working-directory: projects/ai-engineering/code/py/projects/i-fine-tune/solution
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.7"
+          python-version: "3.13"
+      - name: The pinned training environment, torch from the CPU index (no CUDA wheels)
+        run: |
+          uv venv "$RUNNER_TEMP/train"
+          echo "VIRTUAL_ENV=$RUNNER_TEMP/train" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/train/bin" >> "$GITHUB_PATH"
+          VIRTUAL_ENV="$RUNNER_TEMP/train" uv pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
+          VIRTUAL_ENV="$RUNNER_TEMP/train" uv pip install -r ../requirements.txt
+          VIRTUAL_ENV="$RUNNER_TEMP/train" uv pip list | grep -Ei '^(torch|transformers|peft|trl|datasets|accelerate|safetensors) '
+      - name: Data, then a subset small enough for a CPU (the book's defaults are unchanged)
+        run: |
+          python data.py "$RUNNER_TEMP/data"
+          wc -l "$RUNNER_TEMP"/data/*.jsonl
+          # 32 training records with the default effective batch of 16 is 2 steps an epoch, 4 in all.
+          head -n 32 "$RUNNER_TEMP/data/train.jsonl" > "$RUNNER_TEMP/data/t" && mv "$RUNNER_TEMP/data/t" "$RUNNER_TEMP/data/train.jsonl"
+          head -n 8 "$RUNNER_TEMP/data/validation.jsonl" > "$RUNNER_TEMP/data/v" && mv "$RUNNER_TEMP/data/v" "$RUNNER_TEMP/data/validation.jsonl"
+          python config.py
+      - name: train.py (TRL SFTTrainer + PEFT LoRA)
+        run: |
+          python train.py "$RUNNER_TEMP/data"
+          ls -la out/kestrel-triage-lora
+          test -f out/kestrel-triage-lora/adapter_config.json
+      - name: predict.py, base model and adapter, on 4 held-out tickets
+        run: |
+          python predict.py "$RUNNER_TEMP/data" "$RUNNER_TEMP/before.jsonl" --limit 4
+          python predict.py "$RUNNER_TEMP/data" "$RUNNER_TEMP/after.jsonl" --adapter out/kestrel-triage-lora --limit 4
+          cat "$RUNNER_TEMP/before.jsonl" "$RUNNER_TEMP/after.jsonl"
+          python3 -c 'import json,sys; rows=[json.loads(l) for f in sys.argv[1:] for l in open(f)]; assert len(rows) == 8 and all(r["id"] and isinstance(r["text"], str) for r in rows)' "$RUNNER_TEMP/before.jsonl" "$RUNNER_TEMP/after.jsonl"
+      - name: merge.py
+        run: |
+          python merge.py out/kestrel-triage-lora "$RUNNER_TEMP/merged"
+          ls -la "$RUNNER_TEMP/merged"
+          test -f "$RUNNER_TEMP/merged/config.json"
+      - name: The local-tagged tokenizer test (stub template equals the real Qwen2.5 template)
+        working-directory: projects/ai-engineering/code/py
+        run: |
+          unset VIRTUAL_ENV
+          uv sync --locked
+          BOOK_TARGET="$PWD/projects/i-fine-tune/solution" uv run --with transformers==5.27.1 \
+            pytest -m local -rs -q projects/i-fine-tune/tests/test_acceptance.py 2>&1 | tee "$RUNNER_TEMP/tok.txt"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/tok.txt"; then exit 1; fi
+
+  # ------------------------------------------------------------------ Behind the Login
+
+  btl-companion-types:
+    name: "Behind the Login: companion strict type check"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      # The versions of system-design/code/package-lock.json; the companion itself has no dependencies.
+      - run: npm install --prefix "$RUNNER_TEMP/tsc" --no-save typescript@6.0.3 @types/node@24.19.2
+      - name: tsc -p companion
+        working-directory: projects/authentication-and-security/companion
+        run: |
+          mkdir -p node_modules/@types
+          ln -s "$RUNNER_TEMP/tsc/node_modules/@types/node" node_modules/@types/node
+          "$RUNNER_TEMP/tsc/node_modules/.bin/tsc" -p .
+
+  btl-nextjs:
+    name: "Behind the Login: the Next.js chapter's code, built with Next.js 16"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        option: [authjs, better-auth, openid-client]
+    env:
+      # Build-time placeholders only: nothing here signs in or connects to anything.
+      AUTH_SECRET: ci-build-only-not-a-secret-0123456789abcdef
+      BETTER_AUTH_SECRET: ci-build-only-not-a-secret-0123456789abcdef
+      BETTER_AUTH_URL: https://reports.worksphere.example
+      DATABASE_URL: postgres://reports:reports@127.0.0.1:5432/reports
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Copy the page's code into the scratch app
+        run: node projects/authentication-and-security/tools/nextjs-extract.mjs ${{ matrix.option }} "$RUNNER_TEMP/app"
+      - name: Install the pinned packages
+        working-directory: ${{ runner.temp }}/app
+        run: npm install --no-audit --no-fund
+      - name: next build (type-checks and compiles)
+        working-directory: ${{ runner.temp }}/app
+        run: npx --no-install next build
+      - name: tsc --noEmit over every copied file, the unused ones too
+        working-directory: ${{ runner.temp }}/app
+        run: npx --no-install tsc --noEmit -p .
+
+  # ------------------------------------------------------------------ SQL and NoSQL
+
+  sql-saved-results:
+    name: "SQL and NoSQL: re-run every saved result and the seed generator"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: projects/sql-and-nosql
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - run: node tools/results.mjs --all
+      - run: python3 tools/make_seed.py
+      - name: Nothing changed
+        run: git diff --exit-code -- .
+
+  sql-servers:
+    name: "SQL and NoSQL: PostgreSQL 18, MongoDB 9, Redis 8, DynamoDB Local, and the Node.js code"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: projects/sql-and-nosql
+    env:
+      DATABASE_URL: postgres://postgres:jhuri@localhost:5432/jhuri
+      MONGODB_URI: mongodb://jhuri:jhuri@localhost:27017/?authSource=admin
+      REDIS_URL: redis://localhost:6379
+      DYNAMO_ENDPOINT: http://localhost:8000
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Start the four servers as the page does (pinned tags)
+        run: |
+          docker run --name jhuri-pg -e POSTGRES_PASSWORD=jhuri -p 5432:5432 -v jhuri-pg:/var/lib/postgresql -d "$POSTGRES_IMAGE"
+          # MongoDB as a one-member replica set, so the chapter's transaction can run; a replica set
+          # with a root user needs a key file.
+          openssl rand -base64 756 > "$RUNNER_TEMP/mongo.key"
+          chmod 400 "$RUNNER_TEMP/mongo.key"
+          sudo chown 999:999 "$RUNNER_TEMP/mongo.key"
+          docker run --name jhuri-mongo -d -p 27017:27017 -v jhuri-mongo:/data/db -v "$RUNNER_TEMP/mongo.key:/etc/mongo.key:ro" \
+            -e MONGO_INITDB_ROOT_USERNAME=jhuri -e MONGO_INITDB_ROOT_PASSWORD=jhuri \
+            "$MONGO_IMAGE" --replSet rs0 --keyFile /etc/mongo.key --bind_ip_all
+          docker run -d --name jhuri-redis -p 6379:6379 "$REDIS_IMAGE"
+          docker run -d --name jhuri-dynamo -p 8000:8000 "$DYNAMODB_IMAGE" -jar DynamoDBLocal.jar -sharedDb
+          for i in $(seq 1 60); do docker exec jhuri-pg pg_isready -h 127.0.0.1 -U postgres && break; sleep 1; done
+          # The image first runs a temporary server to create the user, then restarts with the options above:
+          # try until the real one answers and the replica set is initiated.
+          for i in $(seq 1 60); do
+            out=$(docker exec jhuri-mongo mongosh --quiet -u jhuri -p jhuri --authenticationDatabase admin --eval \
+              'try { rs.status().ok } catch (e) { rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "localhost:27017" }] }).ok }' 2>&1 || true)
+            [ "$out" = 1 ] && break
+            sleep 2
+          done
+          [ "$out" = 1 ]
+          for i in $(seq 1 60); do [ "$(docker exec jhuri-mongo mongosh --quiet -u jhuri -p jhuri --authenticationDatabase admin --eval 'db.hello().isWritablePrimary')" = true ] && break; sleep 1; done
+          [ "$(docker exec jhuri-mongo mongosh --quiet -u jhuri -p jhuri --authenticationDatabase admin --eval 'db.hello().isWritablePrimary')" = true ]
+      - name: PostgreSQL 18 loads shop.sql and big.sql
+        run: |
+          docker exec jhuri-pg psql -U postgres -At -c "SHOW server_version"
+          docker exec jhuri-pg createdb -U postgres jhuri
+          docker exec -i jhuri-pg psql -U postgres -d jhuri -v ON_ERROR_STOP=1 -q < src/data/shop.sql
+          docker exec -i jhuri-pg psql -U postgres -d jhuri -v ON_ERROR_STOP=1 -q < src/data/big.sql
+          out=$(docker exec jhuri-pg psql -U postgres -d jhuri -At -c "SELECT count(*) || ' ' || (SELECT count(*) FROM customers) FROM orders;")
+          echo "orders customers: $out"
+          [ "$out" = "30 12" ]
+      - name: MongoDB 9 seed
+        run: |
+          docker cp src/data/mongo-seed.js jhuri-mongo:/tmp/mongo-seed.js
+          docker exec jhuri-mongo mongosh --quiet "mongodb://jhuri:jhuri@localhost:27017/jhuri?authSource=admin" /tmp/mongo-seed.js
+          n=$(docker exec jhuri-mongo mongosh --quiet "mongodb://jhuri:jhuri@localhost:27017/jhuri?authSource=admin" --eval 'db.orders.countDocuments()')
+          echo "orders: $n"
+          [ "$n" = 30 ]
+      - name: Redis 8 seed
+        run: |
+          docker exec jhuri-redis redis-server --version
+          docker exec -i jhuri-redis redis-cli < run/redis-seed.txt
+          docker exec jhuri-redis redis-cli ZRANGE bestsellers:2026-10 0 2 REV WITHSCORES | tee "$RUNNER_TEMP/zrange.txt"
+          [ "$(head -n 2 "$RUNNER_TEMP/zrange.txt" | paste -sd' ')" = "product:11 4" ]
+      - name: Install the drivers (exact versions in run/package.json)
+        working-directory: projects/sql-and-nosql/run
+        run: npm install --no-audit --no-fund
+      - name: DynamoDB Local loader
+        run: |
+          node run/load-dynamodb.mjs --dry-run
+          node run/load-dynamodb.mjs
+          AWS_ACCESS_KEY_ID=jhuri AWS_SECRET_ACCESS_KEY=local AWS_DEFAULT_REGION=local \
+            aws dynamodb scan --table-name jhuri --select COUNT --endpoint-url http://localhost:8000 | tee "$RUNNER_TEMP/scan.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["Count"] == 40, d' "$RUNNER_TEMP/scan.json"
+      - name: Copy the code out of the pages
+        run: |
+          node tools/extract-code.mjs run/extracted
+          # The page uses placeholders for the MongoDB user; this server's user is jhuri/jhuri.
+          sed -i -e 's/<username>/jhuri/g' -e 's/<password>/jhuri/g' run/extracted/check.mjs
+          npm install --prefix "$RUNNER_TEMP/tools" --no-save --no-audit --no-fund tsx@4.23.15 typescript@6.0.3 @types/node@24.19.2
+          (cd run && npm install --no-save --no-audit --no-fund drizzle-orm@0.45.4 @types/pg@8.23.1)
+      - name: Type-check the chapters' TypeScript
+        run: |
+          "$RUNNER_TEMP/tools/node_modules/.bin/tsc" --noEmit --strict --skipLibCheck --target es2023 \
+            --module esnext --moduleResolution bundler --esModuleInterop --typeRoots "$RUNNER_TEMP/tools/node_modules/@types" --types node \
+            run/extracted/*.ts run/extracted/sql-from-code/*.ts
+      - name: run-yourself.html check.mjs, one question to each database
+        run: |
+          node run/extracted/check.mjs | tee "$RUNNER_TEMP/check.txt"
+          grep -q "PostgreSQL, delivered orders: 23" "$RUNNER_TEMP/check.txt"
+          grep -q "MongoDB, orders: 30" "$RUNNER_TEMP/check.txt"
+          grep -q "Redis, cart:1:" "$RUNNER_TEMP/check.txt"
+          grep "DynamoDB, shipped orders:" "$RUNNER_TEMP/check.txt" | grep -q 1026
+          grep "DynamoDB, shipped orders:" "$RUNNER_TEMP/check.txt" | grep -q 1027
+      - name: The "From your app" files of the MongoDB, Redis and DynamoDB chapters
+        run: |
+          "$RUNNER_TEMP/tools/node_modules/.bin/tsx" run/ci/drive.ts mongodb
+          "$RUNNER_TEMP/tools/node_modules/.bin/tsx" run/ci/drive.ts redis
+          "$RUNNER_TEMP/tools/node_modules/.bin/tsx" run/ci/drive.ts dynamodb
+      - name: sql-from-code.html db.ts and the Drizzle report
+        run: |
+          timeout 60 "$RUNNER_TEMP/tools/node_modules/.bin/tsx" run/extracted/sql-from-code/db.ts | tee "$RUNNER_TEMP/db.txt"
+          grep -q "Sylhet\|name" "$RUNNER_TEMP/db.txt"
+          timeout 60 "$RUNNER_TEMP/tools/node_modules/.bin/tsx" run/extracted/sql-from-code/report.ts
+      - if: always()
+        run: for c in jhuri-pg jhuri-mongo jhuri-redis jhuri-dynamo; do echo "== $c"; docker logs --tail 30 "$c" 2>&1; done
+
+  # ------------------------------------------------------------------ System Design
+
+  sd-untested:
+    name: "System Design: figures, benchmarks, memory measures and the real-server scripts"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18.7
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -h 127.0.0.1 -U postgres" --health-interval 2s --health-timeout 3s --health-retries 30
+      redis:
+        image: redis:8.12.2
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 3s --health-retries 30
+    defaults:
+      run:
+        working-directory: projects/system-design/code
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - run: npm ci
+      - name: Every figures.ts (seeded; prints what the figures draw)
+        run: |
+          for f in $(ls -d [0-9]*-*/figures.ts | sort -n); do
+            echo "== node $f"; s=$(date +%s)
+            (cd "$(dirname "$f")" && node figures.ts > "$RUNNER_TEMP/out.txt")
+            echo "   ok, $(wc -c < "$RUNNER_TEMP/out.txt") bytes, $(( $(date +%s) - s )) s"
+          done
+      - name: Benchmarks, traces and the other files no test imports
+        run: |
+          # run [node flags] dir/file.ts: from the file's own folder, as each file's header says
+          run() {
+            local f="${@: -1}" flags=("${@:1:$#-1}")
+            echo "== node ${flags[*]} $f"
+            (cd "$(dirname "$f")" && node "${flags[@]}" "$(basename "$f")" > "$RUNNER_TEMP/out.txt")
+            head -c 400 "$RUNNER_TEMP/out.txt"; echo
+          }
+          run --expose-gc 60-structural-patterns/mem.ts
+          run --expose-gc 71-lld-rate-limiter/memory.ts
+          run --expose-gc 96-hld-stock-exchange/memory.ts
+          for f in 67-lld-parking-lot/fees.ts 68-lld-elevator/trace.ts 70-lld-lru-cache/trace.ts 70-lld-lru-cache/bench.ts \
+                   70-lld-lru-cache/mapfront.ts 87-hld-search-autocomplete/bench.ts 95-hld-digital-wallet/measure.ts \
+                   96-hld-stock-exchange/bench.ts 98-hld-metrics-and-logging/logbench.ts \
+                   104-course-reaching-services/order-core.ts 107-course-data-across-services/order-core.ts \
+                   107-course-data-across-services/world.ts; do
+            run "$f"
+          done
+      - name: The real-server measurements (PostgreSQL 18 with pgbench, Redis 8)
+        env:
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: |
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"   # pgbench and psql from the runner's PostgreSQL 16
+          pgbench --version
+          json() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d)[:600])'; }
+          (cd 92-hld-leaderboard && node postgres.ts localhost 5432 | json)
+          (cd 92-hld-leaderboard && node redis.ts 6379 | json)
+          (cd 93-hld-ticket-booking && node hotrow.ts localhost 5432 | json)
+          (cd 95-hld-digital-wallet && node transfer.ts localhost 5432 | json)
+      - name: No committed file changed
+        run: git status --short && git diff --exit-code -- .
+
+  # ------------------------------------------------------------------ URL to Pixels
+
+  pixels:
+    name: "URL to Pixels: step through the 24 stages in Chromium"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.18.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - run: node scripts/build-site.mjs
+      - run: pnpm install --frozen-lockfile
+        working-directory: projects/ai-engineering/tools/site-tests
+      - run: pnpm exec playwright install --with-deps chromium
+        working-directory: projects/ai-engineering/tools/site-tests
+      - run: node scripts/pixels-check.mjs

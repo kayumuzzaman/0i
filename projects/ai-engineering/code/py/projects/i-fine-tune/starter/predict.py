@@ -77,6 +77,7 @@ def main() -> None:
     parser.add_argument("out")
     parser.add_argument("--adapter")
     parser.add_argument("--ollama")
+    parser.add_argument("--limit", type=int, help="only the first N held-out tickets: a quick smoke run, not a score")
     args = parser.parse_args()
     # The ids are in the order data.py wrote the test split; the record holds no id.
     from data import load_tickets, prepare
@@ -85,6 +86,8 @@ def main() -> None:
     rows = records(args.data_dir)
     if len(rows) != len(tickets):
         raise SystemExit("the data folder was written from a different ticket file")
+    if args.limit:
+        tickets, rows = tickets[: args.limit], rows[: args.limit]
     prompts = [r["prompt"] for r in rows]
     texts = with_ollama(prompts, args.ollama) if args.ollama else with_transformers(prompts, args.adapter)
     lines = [json.dumps({"id": t["id"], "text": text}) for t, text in zip(tickets, texts, strict=True)]

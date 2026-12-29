@@ -104,8 +104,10 @@ def serve() -> None:
 
     def on_sigterm(signum: int, frame: object) -> None:
         STATE.draining = True
-        # Give the load balancer time to see /readyz fail, then stop.
-        threading.Timer(10.0, server.shutdown).start()
+        # Give the load balancer time to see /readyz fail, then stop. Keep the drain shorter
+        # than the platform's grace period (docker stop waits 10 s, Kubernetes 30 s, before
+        # SIGKILL), so the requests still in flight can finish and the process exits cleanly.
+        threading.Timer(5.0, server.shutdown).start()
 
     signal.signal(signal.SIGTERM, on_sigterm)
     server.serve_forever()

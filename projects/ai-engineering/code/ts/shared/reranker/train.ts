@@ -7,6 +7,9 @@
  *
  * The Python twin lives in `code/py/shared/reranker/train.py`; the two produce
  * the same artifact, byte for byte. See that file for the model's description.
+ * The committed file is that JSON in Biome's layout: run
+ * `pnpm exec biome format --write shared/reranker/model.json` afterwards, and
+ * `git diff` shows only a change in the model itself.
  */
 import { writeFileSync } from "node:fs";
 import { retrievalMetrics } from "../metrics/index.ts";

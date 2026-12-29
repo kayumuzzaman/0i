@@ -97,8 +97,10 @@ function serve(): void {
   server.listen(Number(process.env.PORT ?? "8080"), "0.0.0.0");
   process.on("SIGTERM", () => {
     state.draining = true;
-    // Give the load balancer time to see /readyz fail, then stop.
-    setTimeout(() => server.close(), 10_000);
+    // Give the load balancer time to see /readyz fail, then stop. Keep the drain shorter
+    // than the platform's grace period (docker stop waits 10 s, Kubernetes 30 s, before
+    // SIGKILL), so the requests still in flight can finish and the process exits cleanly.
+    setTimeout(() => server.close(), 5_000);
   });
 }
 
