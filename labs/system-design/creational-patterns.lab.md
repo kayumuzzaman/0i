@@ -232,7 +232,14 @@ type Filter = { kind: string; amount: number };
 
 ```ts starter
 class Preset {
-  constructor(public name: string, public crop: { width: number; height: number }, public filters: Filter[]) {}
+  name: string;
+  crop: { width: number; height: number };
+  filters: Filter[];
+  constructor(name: string, crop: { width: number; height: number }, filters: Filter[]) {
+    this.name = name;
+    this.crop = crop;
+    this.filters = filters;
+  }
 
   clone(name: string): Preset {
     return new Preset(name, this.crop, this.filters);
@@ -267,7 +274,14 @@ test('turning up one filter leaves the original alone', () => {
 
 ```ts solution
 class Preset {
-  constructor(public name: string, public crop: { width: number; height: number }, public filters: Filter[]) {}
+  name: string;
+  crop: { width: number; height: number };
+  filters: Filter[];
+  constructor(name: string, crop: { width: number; height: number }, filters: Filter[]) {
+    this.name = name;
+    this.crop = crop;
+    this.filters = filters;
+  }
 
   clone(name: string): Preset {
     return new Preset(name, { ...this.crop }, this.filters.map((f) => ({ ...f })));
@@ -281,7 +295,14 @@ class Preset {
 
 ```ts wrong | Copies the array and shares the filters inside it
 class Preset {
-  constructor(public name: string, public crop: { width: number; height: number }, public filters: Filter[]) {}
+  name: string;
+  crop: { width: number; height: number };
+  filters: Filter[];
+  constructor(name: string, crop: { width: number; height: number }, filters: Filter[]) {
+    this.name = name;
+    this.crop = crop;
+    this.filters = filters;
+  }
   clone(name: string): Preset { return new Preset(name, { ...this.crop }, [...this.filters]); }
   describe(): string {
     return `${this.name}: ${this.crop.width}x${this.crop.height}, ${this.filters.map((f) => `${f.kind} ${f.amount}`).join(', ')}`;
@@ -291,7 +312,14 @@ class Preset {
 
 ```ts wrong | Uses structuredClone on the whole instance
 class Preset {
-  constructor(public name: string, public crop: { width: number; height: number }, public filters: Filter[]) {}
+  name: string;
+  crop: { width: number; height: number };
+  filters: Filter[];
+  constructor(name: string, crop: { width: number; height: number }, filters: Filter[]) {
+    this.name = name;
+    this.crop = crop;
+    this.filters = filters;
+  }
   clone(name: string): Preset { return Object.assign(structuredClone(this), { name }) as Preset; }
   describe(): string {
     return `${this.name}: ${this.crop.width}x${this.crop.height}, ${this.filters.map((f) => `${f.kind} ${f.amount}`).join(', ')}`;

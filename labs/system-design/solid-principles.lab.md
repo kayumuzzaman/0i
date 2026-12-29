@@ -37,7 +37,12 @@ test('a plan invented today is billed correctly', () => {
 });
 test('the bill asks the plan itself, whatever the plan is called', () => {
   class Blocks {
-    constructor(readonly name: string, private readonly perBlock: number) {}
+    readonly name: string;
+    private readonly perBlock: number;
+    constructor(name: string, perBlock: number) {
+      this.name = name;
+      this.perBlock = perBlock;
+    }
     price(gb: number) { return Math.ceil(gb / 1000) * this.perBlock; }
   }
   assert.equal(bill([{ plan: new Blocks('team', 500), gigabytes: 1500 }]), 1000, 'call price on the plan object: a plan may keep numbers of its own');
@@ -316,7 +321,14 @@ test('a user whose message could not be sent is not saved as reminded', () => {
 
 ```ts solution
 class TrialReminder {
-  constructor(private readonly users: Users, private readonly mailer: Mailer, private readonly now: () => number) {}
+  private readonly users: Users;
+  private readonly mailer: Mailer;
+  private readonly now: () => number;
+  constructor(users: Users, mailer: Mailer, now: () => number) {
+    this.users = users;
+    this.mailer = mailer;
+    this.now = now;
+  }
 
   run() {
     for (const user of this.users.all()) {
@@ -332,7 +344,14 @@ class TrialReminder {
 
 ```ts wrong | Injects the collaborators and keeps reading the real clock
 class TrialReminder {
-  constructor(private readonly users: Users, private readonly mailer: Mailer, private readonly now: () => number) {}
+  private readonly users: Users;
+  private readonly mailer: Mailer;
+  private readonly now: () => number;
+  constructor(users: Users, mailer: Mailer, now: () => number) {
+    this.users = users;
+    this.mailer = mailer;
+    this.now = now;
+  }
   run() {
     for (const user of this.users.all()) {
       const left = user.trialEnds - Date.now();
@@ -347,7 +366,14 @@ class TrialReminder {
 
 ```ts wrong | Forgets the trials that are already over
 class TrialReminder {
-  constructor(private readonly users: Users, private readonly mailer: Mailer, private readonly now: () => number) {}
+  private readonly users: Users;
+  private readonly mailer: Mailer;
+  private readonly now: () => number;
+  constructor(users: Users, mailer: Mailer, now: () => number) {
+    this.users = users;
+    this.mailer = mailer;
+    this.now = now;
+  }
   run() {
     for (const user of this.users.all()) {
       if (user.reminded || user.trialEnds - this.now() > 3 * DAY) continue;
@@ -361,7 +387,14 @@ class TrialReminder {
 
 ```ts wrong | Marks the user as reminded before the message is sent
 class TrialReminder {
-  constructor(private readonly users: Users, private readonly mailer: Mailer, private readonly now: () => number) {}
+  private readonly users: Users;
+  private readonly mailer: Mailer;
+  private readonly now: () => number;
+  constructor(users: Users, mailer: Mailer, now: () => number) {
+    this.users = users;
+    this.mailer = mailer;
+    this.now = now;
+  }
   run() {
     for (const user of this.users.all()) {
       const left = user.trialEnds - this.now();
@@ -375,7 +408,14 @@ class TrialReminder {
 
 ```ts wrong | Leaves out the trial that ends exactly 3 days ahead
 class TrialReminder {
-  constructor(private readonly users: Users, private readonly mailer: Mailer, private readonly now: () => number) {}
+  private readonly users: Users;
+  private readonly mailer: Mailer;
+  private readonly now: () => number;
+  constructor(users: Users, mailer: Mailer, now: () => number) {
+    this.users = users;
+    this.mailer = mailer;
+    this.now = now;
+  }
   run() {
     for (const user of this.users.all()) {
       const left = user.trialEnds - this.now();
@@ -387,7 +427,7 @@ class TrialReminder {
 }
 ```
 
-hint: `constructor(private readonly users: Users, ...)` stores what it is given. Nothing inside the class should say `new`.
+hint: Fields such as `private readonly users: Users`, set from the constructor's parameters, store what it is given. Nothing inside the class should say `new`.
 hint: The clock is a boundary too. Call `this.now()` where you would have called `Date.now()`.
 why: The rule now runs in microseconds with three short fakes, and "8 days later" is one assignment. The one place that names `SqlUsers` and `SmtpMailer` is the composition root, at startup.
 

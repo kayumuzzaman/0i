@@ -17,7 +17,10 @@ Write `Frontier` with a pause of `delay` seconds between requests to one host.
 ```ts starter
 class Frontier {
   private queue: { url: string; host: string }[] = [];
-  constructor(private delay: number) {}
+  private delay: number;
+  constructor(delay: number) {
+    this.delay = delay;
+  }
 
   add(url: string, host: string): void {
     this.queue.push({ url, host });
@@ -62,7 +65,10 @@ test('the pause is remembered for URLs added later', () => {
 class Frontier {
   private queues = new Map<string, string[]>();
   private readyAt = new Map<string, number>();
-  constructor(private delay: number) {}
+  private delay: number;
+  constructor(delay: number) {
+    this.delay = delay;
+  }
 
   add(url: string, host: string): void {
     const queue = this.queues.get(host) ?? [];
@@ -90,7 +96,10 @@ class Frontier {
 class Frontier {
   private queues = new Map<string, string[]>();
   private readyAt = new Map<string, number>();
-  constructor(private delay: number) {}
+  private delay: number;
+  constructor(delay: number) {
+    this.delay = delay;
+  }
   add(url: string, host: string): void { this.queues.set(host, [...(this.queues.get(host) ?? []), url]); }
   next(now: number): string | null {
     for (const [host, queue] of this.queues) {
@@ -106,7 +115,10 @@ class Frontier {
 class Frontier {
   private queue: { url: string; host: string }[] = [];
   private readyAt = new Map<string, number>();
-  constructor(private delay: number) {}
+  private delay: number;
+  constructor(delay: number) {
+    this.delay = delay;
+  }
   add(url: string, host: string): void { this.queue.push({ url, host }); }
   next(now: number): string | null {
     const head = this.queue[0];

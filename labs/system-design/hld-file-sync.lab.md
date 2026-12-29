@@ -113,7 +113,7 @@ see: conflicts
 Write `Namespace.commit(req)`:
 
 1. A request with a `key` seen before returns the first answer again.
-2. If any block in `req.blocks` is not stored, return `{ kind: 'need-blocks', missing }`.
+2. If any block in `req.blocks` is not in `stored`, the blocks this namespace's account has uploaded, return `{ kind: 'need-blocks', missing }`. A block that only another account uploaded counts as missing: a hash alone must not let anyone use someone else's content.
 3. If the file's current revision is not `req.parentRev` (`null` means "I am creating it"), return `{ kind: 'conflict', rev }` with the current revision.
 4. Otherwise give the change the next revision of the **namespace** (1, 2, 3, …) and return `{ kind: 'ok', rev }`.
 
@@ -153,7 +153,7 @@ test('a second edit of the same parent is a conflict, not an overwrite', () => {
   n.commit(req('laptop', 1));
   assert.deepEqual(n.commit(req('phone', 1)), { kind: 'conflict', rev: 2 });
 });
-test('a block nobody uploaded is asked for, and the same key then works', () => {
+test('a block this account has not uploaded is asked for, and the same key then works', () => {
   const n = make();
   assert.deepEqual(n.commit(req('k1', null, 'notes', ['a', 'z'])), { kind: 'need-blocks', missing: ['z'] });
   n.stored.add('z');

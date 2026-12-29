@@ -3,7 +3,7 @@ title: Decide where each request learns the truth
 minutes: 40
 goal: Price the two token formats, build the endpoint that says whether a token is still alive, and spend a small budget of lookups on the requests that need them.
 ---
-Dana's token was issued at 14:00 and lives for 15 minutes. Support disables Dana's account at 14:02. In this lab you decide, request by request, whether the API finds out at once, within a minute, or at 14:15.
+Dana's token was issued at 14:00 and lives for 15 minutes. Support disables Dana's account at 14:02. In this lab you decide, request by request, whether the API finds out at once, within a minute, or at 14:15. To keep the arithmetic in whole minutes, this lab counts no clock tolerance; with WorkSphere's 30 seconds, 14:15 becomes 14:15:30.
 
 ## number | price | Price both formats
 see: cost

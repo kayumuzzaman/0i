@@ -33,7 +33,7 @@
       ["object-src is 'none'", has(objects, "'none'"), "Set object-src 'none'. script-src does not cover plugin embeds."],
       ['base-uri is restricted', has(d['base-uri'], "'none'") || has(d['base-uri'], "'self'"), "Set base-uri 'none' (or 'self'). It does not fall back to default-src."],
       ['frame-ancestors is set', !!d['frame-ancestors'], "Set frame-ancestors 'none' or an exact list, as a response header (it is ignored in a meta tag)."],
-      ['Violations are reported', !!(d['report-to'] || d['report-uri']), 'Add report-to so blocked scripts reach monitoring. Roll out first with the Report-Only header.'],
+      ['Violations are reported', !!(d['report-to'] || d['report-uri']), 'Add report-to, with a Reporting-Endpoints header that names its URL, so blocked scripts reach monitoring. Roll out first with the Report-Only header.'],
       ['Trusted Types required', has(d['require-trusted-types-for'], "'script'"), "Optional here: require-trusted-types-for 'script' closes DOM sinks in browsers that support it (Baseline 2026)."]
     ];
     var style = !script ? 'None' : nonceOrHash(script) ? (has(script, "'strict-dynamic'") ? 'Strict: nonce or hash with strict-dynamic' : 'Nonce or hash based') :

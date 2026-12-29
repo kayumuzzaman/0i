@@ -79,31 +79,41 @@ const readRow = (db: DatabaseSync, order: string): MyOrdersRow | undefined => {
 const namesOf = (items: LineItem[]): string =>
   items.map((i) => PRODUCTS.find((p) => p.id === i.product)?.name ?? i.product).join(", ");
 
+// Each column only moves forward, so an event that is redelivered or arrives late cannot move a row back.
+const STATUS_RANK: Record<OrderStatus, number> = { pending: 0, confirmed: 1, shipped: 2, canceled: 3 };
+const PAYMENT_RANK: Record<OrderSummaryRow["payment"], number> = { none: 0, authorized: 1, captured: 2, refunded: 3 };
+const forward = <T extends string>(rank: Record<T, number>, now: T, next: T): T => (rank[next] > rank[now] ? next : now);
+
 // One projection step: fold an event into the one row kept for this order.
 export function project(db: DatabaseSync, e: ShopEvent): void {
-  const before = "order" in e ? readRow(db, e.order) : undefined;
-  const status: OrderStatus =
+  if (!("order" in e)) return; // PriceChanged has no order
+  const before = readRow(db, e.order);
+  const status = forward(STATUS_RANK, before?.status ?? "pending",
     e.type === "OrderCanceled" || e.type === "RefundIssued" ? "canceled"
       : e.type === "OrderShipped" ? "shipped"
         : e.type === "OrderConfirmed" ? "confirmed"
-          : (before?.status ?? "pending");
-  const payment: OrderSummaryRow["payment"] =
+          : "pending");
+  const payment = forward(PAYMENT_RANK, before?.payment ?? "none",
     e.type === "PaymentAuthorized" ? "authorized"
       : e.type === "PaymentCaptured" ? "captured"
         : e.type === "RefundIssued" ? "refunded"
-          : (before?.payment ?? "none");
+          : "none");
   const shipment: OrderSummaryRow["shipment"] = e.type === "OrderShipped" ? "shipped" : (before?.shipment ?? "none");
-  if (!("order" in e)) return; // PriceChanged has no order
 
   if (e.type === "OrderPlaced") {
-    // a redelivered OrderPlaced must not reset a row that later events have moved on
-    db.prepare(`INSERT INTO order_summary VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (order_id) DO NOTHING`)
+    // fills in a row that earlier events started; a redelivered OrderPlaced leaves a filled row alone
+    db.prepare(`INSERT INTO order_summary VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (order_id) DO UPDATE SET customer = excluded.customer, total_cents = excluded.total_cents,
+        item_count = excluded.item_count, names = excluded.names WHERE order_summary.customer = ''`)
       .run(e.order, e.customer, "pending", e.totalCents, e.items.length, namesOf(e.items), "none", "none", e.at);
     return;
   }
-  if (before === undefined) return;
-  db.prepare(`UPDATE order_summary SET status = ?, payment = ?, shipment = ?, updated_at = ? WHERE order_id = ?`)
-    .run(status, payment, shipment, e.at, e.order);
+  // Payment publishes apart from orders, so its event can arrive before OrderPlaced. It starts the row
+  // instead of being dropped, and OrderPlaced fills in the customer, the total and the names.
+  db.prepare(`INSERT INTO order_summary VALUES (?, '', ?, 0, 0, '', ?, ?, ?)
+    ON CONFLICT (order_id) DO UPDATE SET status = excluded.status, payment = excluded.payment,
+      shipment = excluded.shipment, updated_at = MAX(updated_at, excluded.updated_at)`)
+    .run(e.order, status, payment, shipment, e.at);
 }
 
 // One query for the whole screen, whatever the number of orders.
@@ -137,8 +147,8 @@ export function foldOrder(events: ShopEvent[]): OrderStatus {
   let status: OrderStatus = "pending";
   for (const e of events) {
     if (!("order" in e)) continue;
-    if (e.type === "OrderConfirmed") status = "confirmed";
-    else if (e.type === "OrderShipped") status = "shipped";
+    if (e.type === "OrderConfirmed") status = forward(STATUS_RANK, status, "confirmed");
+    else if (e.type === "OrderShipped") status = forward(STATUS_RANK, status, "shipped");
     else if (e.type === "OrderCanceled" || e.type === "RefundIssued") status = "canceled";
   }
   return status;

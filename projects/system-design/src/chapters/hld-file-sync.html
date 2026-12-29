@@ -64,7 +64,7 @@ metadata: 1 billion new versions a day, each a row of about 200 bytes plus 32 by
 </div>
 
 <h2 id="api">Step 3: The API</h2>
-<p>The client never uploads a file. It uploads blocks the server lacks, then commits a list of hashes as the new version. Each block is named by the SHA-256 hash of its bytes (<x-ref to="cryptography-in-practice"></x-ref>), and the ordered list of a file’s block hashes, its <dfn>blocklist</dfn>, is the file’s content as far as the metadata is concerned.</p>
+<p>The client never uploads a file. It uploads the blocks its account has not stored yet, then commits a list of hashes as the new version. Each block is named by the SHA-256 hash of its bytes (<x-ref to="cryptography-in-practice"></x-ref>), and the ordered list of a file’s block hashes, its <dfn>blocklist</dfn>, is the file’s content as far as the metadata is concerned.</p>
 <pre data-lang="http" data-title="Commit a new version of a file">
 POST /v1/namespaces/51/commit
 Idempotency-Key: 7d1e0c52-laptop-311
@@ -218,7 +218,7 @@ GET /v1/notify?cursors=51:8,77:1203&timeout=60
 <ol class="steps">
   <li data-msg="none" data-state="Server: rev 7; Phone: rev 7; Blocks stored: 67 of 68">The watcher sees report.pdf saved. The client splits it into content-defined chunks and computes the SHA-256 hash of each.</li>
   <li data-msg="commit">The laptop asks to commit the new list of hashes as the next version of the file it last saw, revision 7.</li>
-  <li data-msg="need 1">The metadata service will not commit a version that names a block nobody has stored. One hash is new.</li>
+  <li data-msg="need 1">The metadata service will not commit a version that names a block this account has not stored. One hash is new.</li>
   <li data-msg="PUT" data-state="Server: rev 7; Phone: rev 7; Blocks stored: 68 of 68">The laptop uploads only that chunk. The block service checks that its bytes hash to its name.</li>
   <li data-msg="commit" data-state="Server: rev 8; Phone: rev 7; Blocks stored: 68 of 68">The same commit now succeeds. The version and its journal entry are written in one transaction.</li>
   <li data-msg="changed">A change event leaves the journal. It carries no content, only the fact that something changed.</li>
@@ -493,7 +493,7 @@ export class ContentDefinedChunker implements Chunker {
 <p>Upload per edit grows in step with the chunk size, and metadata falls in step with it. Somewhere between 16 KiB and 1 MiB is the usual choice. Small chunks are never stored as separate objects: a block store packs many of them into large files, as <x-ref to="hld-object-storage"></x-ref> describes. Dropbox’s protocol, as described in 2014, uses fixed blocks of 4 MB, and the company later reported cutting the bytes it sends by compressing blocks before transfer.</p>
 
 <h2 id="dedup">Step 6b: Storing each block once</h2>
-<p>Naming a block by the hash of its bytes is <dfn>content addressing</dfn>: the name is derived from the content, so equal content has equal names. It gives <dfn>deduplication</dfn>, storing identical data once however many times it is uploaded, with no extra machinery: before uploading, the client asks which hashes the server lacks. In the chapter’s test, a second user saving the same 4 MiB file uploaded 0 bytes.</p>
+<p>Naming a block by the hash of its bytes is <dfn>content addressing</dfn>: the name is derived from the content, so equal content has equal names. It gives <dfn>deduplication</dfn>, storing identical data once however many times it is uploaded, with no extra machinery: before uploading, the client asks which hashes are missing. The server answers for the caller’s own account or organization, not for everything it stores, for the reason given at the end of this step. In the chapter’s test, a second user saving the same 4 MiB file uploaded all of it again, and the store grew by 0 bytes: the server kept one copy.</p>
 <p>Within one user, the large saving is version history. Every save creates a version, and versions share most of their blocks. The test saved a 16 MiB file twenty times, each save a small random insertion, deletion or overwrite:</p>
 <table>
 <thead><tr><th>Storing 20 versions of a 16 MiB file</th><th>Stored</th><th>Share of 320 MiB</th></tr></thead>
@@ -506,7 +506,7 @@ export class ContentDefinedChunker implements Chunker {
 </table>
 <p>Two consequences need care.</p>
 <p><b>Deleting is garbage collection.</b> A block may be listed by versions of many files and many users, so deleting a file cannot delete its blocks. Each version that lists a block holds a reference to it. When versions leave the history, their references are released, and a collector later deletes blocks with none left. It runs in the background and waits a grace period, often days, because a client may have uploaded a block a moment ago and be about to commit a version that lists it. Deleting from inside the commit path, or without that wait, is how such systems lose data.</p>
-<p><b>Deduplication across users leaks information.</b> If uploading a file takes no time, the file was already stored by someone. An attacker can test whether a particular document, or a form with a guessed salary filled in, exists anywhere in the service. Research on cloud storage has described this side channel since 2010. Services that care deduplicate only within a user or an organization, or always transfer the bytes and deduplicate silently on the server side, giving up the bandwidth saving to keep the storage one.</p>
+<p><b>Deduplication across users is a security decision.</b> Suppose the server answered “missing” by looking at every block it stores. Then knowing a hash would be enough to read a file: a commit that lists someone else’s hashes succeeds, and <code>GET /v1/blocks/…</code> returns their bytes. Researchers did exactly this to Dropbox in 2011, reaching other users’ files from the hashes of their chunks alone. The same answer also leaks: if uploading a file takes no time, someone already stored it, so an attacker can test whether a particular document, or a form with a guessed salary filled in, exists anywhere in the service. Research on cloud storage has described this side channel since 2010. So a block counts as missing unless the caller’s own account or organization already holds it, and a download is served only to an account that holds the block, by its own upload or through a folder shared with it. Between accounts the bytes are always transferred and deduplicated silently on the server side, giving up the bandwidth saving to keep the storage one. The chapter’s test checks that an account which never uploaded a file’s bytes can neither commit its hashes nor download them.</p>
 
 <div class="note decide" data-answer="a">
 <p><span class="label">Decide first.</span> Two devices edit the same file while offline, and both come back online. What should the server do with the second commit to arrive?</p>
@@ -524,8 +524,9 @@ export class ContentDefinedChunker implements Chunker {
 <p>The commit itself is a compare-and-set on the parent revision. This model has no renames, so it looks a file up by its path; the real service uses the file’s permanent id, for the reason given at the end of this step.</p>
 <pre data-lang="ts" data-title="Namespace.commit: refuse an edit that did not start from the current version">
 commit(req: CommitRequest): CommitResult {
-    // A version may only refer to blocks that are already stored.
-    const missing = this.blocks.missing(req.blocks);
+    // A version may only refer to blocks this account already holds. A block stored by someone
+    // else counts as missing: otherwise knowing a hash would be enough to read the content.
+    const missing = this.blocks.missing(req.blocks, this.account);
     if (missing.length > 0) return { kind: "need-blocks", missing };
     const cur = this.current.get(req.path) ?? null;
     if (this.policy === "revision") {
@@ -725,7 +726,7 @@ if (r.kind === "conflict") {
   <li>The average chunk size trades bytes uploaded per edit against hashes kept per GiB, in equal measure.</li>
   <li>Give each namespace a journal. Its positions are revisions, a device’s cursor is a position, and catching up is reading from there.</li>
   <li>Commit with the parent revision, and keep both edits on conflict. Last write wins lost edits in the simulation even with every device online.</li>
-  <li>Deleting is garbage collection with a grace period, and cross-user deduplication is a privacy decision as well as a cost one.</li>
+  <li>Deleting is garbage collection with a grace period, and cross-user deduplication is a security decision as well as a cost one: check missing blocks and downloads against the caller’s own account, or a hash becomes a key to someone else’s file.</li>
 </ul>
 </section>
 
@@ -737,7 +738,7 @@ if (r.kind === "conflict") {
 <details><summary>Two devices edit revision 7 of a file offline. Describe what the server and the second device do.</summary><p>The first to reconnect commits with parent 7 and creates revision 8. The second commits with parent 7, and the server refuses with a conflict naming revision 8. The second device saves its own edit under a new name as a conflicted copy, downloads revision 8 to the original name, and uploads the copy as a new file. Both edits survive.</p></details>
 <details><summary>In the simulation, last write wins lost 9 edits although no device was ever offline. How?</summary><p>The devices’ clocks differed by up to two minutes. When one device saved shortly after another, its timestamp could still be earlier, so the server kept the older save and discarded the newer one. With clocks that agreed exactly, it lost none.</p></details>
 <details><summary>Why do notifications carry only “this namespace changed” and not the change itself?</summary><p>So that a lost, delayed or duplicated notification cannot corrupt anything. The device fetches changes from the journal after its cursor, which gives every change exactly once and in order. The notification only decides when it asks.</p></details>
-<details><summary>What can an attacker learn from cross-user deduplication, and what are the options?</summary><p>Whether a given file is already stored anywhere in the service, by uploading it and seeing that nothing was transferred. The options are to deduplicate only within one user or organization, or to always transfer the bytes and deduplicate on the server, keeping the storage saving and losing the bandwidth one.</p></details>
+<details><summary>What can an attacker do with cross-user deduplication, and what are the options?</summary><p>If the missing-blocks check looks at the whole store, an attacker who knows a file’s block hashes can commit a version that lists them and then download the bytes: the hash works as a key to someone else’s file. Even without that, uploading a file and seeing that nothing was transferred shows that it is already stored somewhere in the service. Both go away when the check and every download look only at blocks the caller’s own account or organization already holds. Across accounts, the bytes are then always transferred and deduplicated on the server, keeping the storage saving and losing the bandwidth one.</p></details>
 </section>
 
 <section class="sources">
@@ -752,6 +753,7 @@ if (r.kind === "conflict") {
   <li>Athicha Muthitacharoen, Benjie Chen and David Mazières, <a href="https://pdos.csail.mit.edu/papers/lbfs:sosp01/lbfs.pdf">A Low-bandwidth Network File System</a>, SOSP 2001. Content-defined chunking with Rabin fingerprints.</li>
   <li>Wen Xia and others, <a href="https://www.usenix.org/conference/atc16/technical-sessions/presentation/xia">FastCDC: A Fast and Efficient Content-Defined Chunking Approach for Data Deduplication</a>, USENIX ATC 2016. A faster rolling hash for chunk boundaries.</li>
   <li>Andrew Tridgell and Paul Mackerras, <a href="https://rsync.samba.org/tech_report/">The rsync algorithm</a>, Australian National University technical report TR-CS-96-05, 1996. Matching fixed blocks at any offset with a rolling checksum, the other answer to shifted content.</li>
+  <li>Martin Mulazzani, Sebastian Schrittwieser, Manuel Leithner, Markus Huber and Edgar Weippl, <a href="https://www.usenix.org/conference/usenix-security-11/dark-clouds-horizon-using-cloud-storage-attack-vector-and-online-slack">Dark Clouds on the Horizon: Using Cloud Storage as Attack Vector and Online Slack Space</a>, USENIX Security 2011. Getting other users’ files from Dropbox by sending the hashes of their chunks.</li>
   <li>Frederik Armknecht, Colin Boyd, Gareth T. Davies, Kristian Gjøsteen and Mohsen Toorani, <a href="https://eprint.iacr.org/2016/977">Side channels in deduplication: trade-offs between leakage and efficiency</a>, AsiaCCS 2017. What cross-user deduplication reveals, and what it costs to hide it.</li>
 </ol>
 </section>

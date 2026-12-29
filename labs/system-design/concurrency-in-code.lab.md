@@ -38,7 +38,12 @@ Each user may store 100 MB. Write the class `Quota`. `add(user, bytes)` resolves
 ```ts starter
 class Quota {
   private totals = new Map<string, number>();
-  constructor(private readonly limit: number, private readonly save: (bytes: number) => Promise<void>) {}
+  private readonly limit: number;
+  private readonly save: (bytes: number) => Promise<void>;
+  constructor(limit: number, save: (bytes: number) => Promise<void>) {
+    this.limit = limit;
+    this.save = save;
+  }
 
   used(user: string): number {
     return this.totals.get(user) ?? 0;
@@ -93,7 +98,12 @@ test('one failed save does not wipe another upload', async () => {
 ```ts solution
 class Quota {
   private totals = new Map<string, number>();
-  constructor(private readonly limit: number, private readonly save: (bytes: number) => Promise<void>) {}
+  private readonly limit: number;
+  private readonly save: (bytes: number) => Promise<void>;
+  constructor(limit: number, save: (bytes: number) => Promise<void>) {
+    this.limit = limit;
+    this.save = save;
+  }
 
   used(user: string): number {
     return this.totals.get(user) ?? 0;
@@ -116,7 +126,12 @@ class Quota {
 ```ts wrong | Claims the space first and never gives it back
 class Quota {
   private totals = new Map<string, number>();
-  constructor(private readonly limit: number, private readonly save: (bytes: number) => Promise<void>) {}
+  private readonly limit: number;
+  private readonly save: (bytes: number) => Promise<void>;
+  constructor(limit: number, save: (bytes: number) => Promise<void>) {
+    this.limit = limit;
+    this.save = save;
+  }
   used(user: string): number { return this.totals.get(user) ?? 0; }
   async add(user: string, bytes: number): Promise<boolean> {
     if (this.used(user) + bytes > this.limit) return false;
@@ -130,7 +145,12 @@ class Quota {
 ```ts wrong | Checks again after saving, when the bytes are already stored
 class Quota {
   private totals = new Map<string, number>();
-  constructor(private readonly limit: number, private readonly save: (bytes: number) => Promise<void>) {}
+  private readonly limit: number;
+  private readonly save: (bytes: number) => Promise<void>;
+  constructor(limit: number, save: (bytes: number) => Promise<void>) {
+    this.limit = limit;
+    this.save = save;
+  }
   used(user: string): number { return this.totals.get(user) ?? 0; }
   async add(user: string, bytes: number): Promise<boolean> {
     if (this.used(user) + bytes > this.limit) return false;
@@ -145,7 +165,12 @@ class Quota {
 ```ts wrong | Puts the old total back after a failed save
 class Quota {
   private totals = new Map<string, number>();
-  constructor(private readonly limit: number, private readonly save: (bytes: number) => Promise<void>) {}
+  private readonly limit: number;
+  private readonly save: (bytes: number) => Promise<void>;
+  constructor(limit: number, save: (bytes: number) => Promise<void>) {
+    this.limit = limit;
+    this.save = save;
+  }
 
   used(user: string): number {
     return this.totals.get(user) ?? 0;

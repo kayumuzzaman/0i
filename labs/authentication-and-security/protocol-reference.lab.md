@@ -157,8 +157,8 @@ test('the nonce is retried once, and only when the server sent one', () => {
   assert.deepEqual(nextStep({ ...reply, dpopNonce: undefined }, fresh), { do: 'stop' });
 });
 test('step-up carries what the API asked for, and a refresh is not a step-up', () => {
-  const reply = { status: 401, wwwAuthenticate: c('error="insufficient_user_authentication", max_age="900", acr_values="urn:worksphere:acr:mfa"') };
-  assert.deepEqual(nextStep(reply, fresh), { do: 'step-up', acr: 'urn:worksphere:acr:mfa', maxAge: 900 });
+  const reply = { status: 401, wwwAuthenticate: c('error="insufficient_user_authentication", max_age="900", acr_values="phr"') };
+  assert.deepEqual(nextStep(reply, fresh), { do: 'step-up', acr: 'phr', maxAge: 900 });
   assert.deepEqual(nextStep(reply, { ...fresh, steppedUp: true }), { do: 'stop' }, 'no step-up loop');
 });
 test('max_age of zero is kept, and an absent value stays absent', () => {

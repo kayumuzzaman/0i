@@ -17,7 +17,10 @@ class Album {
   private photos: string[] = [];
   private coverId: string | null = null;
 
-  constructor(readonly limit = 1000) {}
+  readonly limit: number;
+  constructor(limit = 1000) {
+    this.limit = limit;
+  }
 
   add(id: string) {
     this.photos.push(id);
@@ -94,7 +97,10 @@ class Album {
   private readonly photos = new Set<string>();
   private coverId: string | null = null;
 
-  constructor(readonly limit = 1000) {}
+  readonly limit: number;
+  constructor(limit = 1000) {
+    this.limit = limit;
+  }
 
   add(id: string) {
     if (this.photos.has(id)) return;
@@ -127,7 +133,10 @@ class Album {
 class Album {
   private photos: string[] = [];
   private coverId: string | null = null;
-  constructor(readonly limit = 1000) {}
+  readonly limit: number;
+  constructor(limit = 1000) {
+    this.limit = limit;
+  }
   add(id: string) {
     if (this.photos.includes(id)) return;
     if (this.photos.length >= this.limit) throw new Error('full');
@@ -152,7 +161,10 @@ class Album {
 class Album {
   private readonly photos = new Set<string>();
   private coverId: string | null = null;
-  constructor(readonly limit = 1000) {}
+  readonly limit: number;
+  constructor(limit = 1000) {
+    this.limit = limit;
+  }
   add(id: string) {
     if (this.photos.has(id)) return;
     if (this.photos.size >= this.limit) throw new Error('full');
@@ -256,7 +268,10 @@ test('a batch reaches the wrapped store as one batch', () => {
 ```ts solution
 class Metered implements Store {
   bytes = 0;
-  constructor(private readonly inner: Store) {}
+  private readonly inner: Store;
+  constructor(inner: Store) {
+    this.inner = inner;
+  }
   save(file: File) {
     this.bytes += file.size;
     this.inner.save(file);
@@ -284,7 +299,10 @@ class Metered extends DiskStore {
 ```ts wrong | Wraps the store but turns a batch into single saves and counts both
 class Metered implements Store {
   bytes = 0;
-  constructor(private readonly inner: Store) {}
+  private readonly inner: Store;
+  constructor(inner: Store) {
+    this.inner = inner;
+  }
   save(file: File) { this.bytes += file.size; this.inner.save(file); }
   saveMany(files: File[]) {
     for (const f of files) { this.bytes += f.size; this.save(f); }
@@ -296,14 +314,17 @@ class Metered implements Store {
 ```ts wrong | Counts correctly but breaks every batch into single saves
 class Metered implements Store {
   bytes = 0;
-  constructor(private readonly inner: Store) {}
+  private readonly inner: Store;
+  constructor(inner: Store) {
+    this.inner = inner;
+  }
   save(file: File) { this.bytes += file.size; this.inner.save(file); }
   saveMany(files: File[]) { for (const f of files) this.save(f); }
   has(id: string) { return this.inner.has(id); }
 }
 ```
 
-hint: `constructor(private readonly inner: Store) {}` keeps a reference. No `extends` is needed.
+hint: A field `private readonly inner: Store`, set in the constructor, keeps a reference. No `extends` is needed.
 hint: In `saveMany`, call `this.inner.saveMany`. What it does inside cannot call back into your class.
 why: The wrapper sees only the public methods of what it holds, so nothing the store does internally can reach your counter. It also works for every store, including ones written next year.
 
@@ -318,7 +339,10 @@ Sending sometimes fails. Write two wrappers, each a `Notifier` that holds anothe
 interface Notifier { send(text: string): void }
 class Flaky implements Notifier {
   calls = 0;
-  constructor(private readonly failures: number) {}
+  private readonly failures: number;
+  constructor(failures: number) {
+    this.failures = failures;
+  }
   send(text: string) {
     this.calls += 1;
     if (this.calls <= this.failures) throw new Error(`attempt ${this.calls} failed for ${text}`);
@@ -328,14 +352,24 @@ class Flaky implements Notifier {
 
 ```ts starter
 class Retrying implements Notifier {
-  constructor(private readonly inner: Notifier, private readonly attempts: number) {}
+  private readonly inner: Notifier;
+  private readonly attempts: number;
+  constructor(inner: Notifier, attempts: number) {
+    this.inner = inner;
+    this.attempts = attempts;
+  }
   send(text: string) {
     this.inner.send(text);
   }
 }
 
 class Logging implements Notifier {
-  constructor(private readonly inner: Notifier, private readonly lines: string[]) {}
+  private readonly inner: Notifier;
+  private readonly lines: string[];
+  constructor(inner: Notifier, lines: string[]) {
+    this.inner = inner;
+    this.lines = lines;
+  }
   send(text: string) {
     this.inner.send(text);
   }
@@ -372,7 +406,12 @@ test('logging inside retrying records every attempt', () => {
 
 ```ts solution
 class Retrying implements Notifier {
-  constructor(private readonly inner: Notifier, private readonly attempts: number) {}
+  private readonly inner: Notifier;
+  private readonly attempts: number;
+  constructor(inner: Notifier, attempts: number) {
+    this.inner = inner;
+    this.attempts = attempts;
+  }
   send(text: string) {
     for (let i = 1; ; i += 1) {
       try {
@@ -385,7 +424,12 @@ class Retrying implements Notifier {
 }
 
 class Logging implements Notifier {
-  constructor(private readonly inner: Notifier, private readonly lines: string[]) {}
+  private readonly inner: Notifier;
+  private readonly lines: string[];
+  constructor(inner: Notifier, lines: string[]) {
+    this.inner = inner;
+    this.lines = lines;
+  }
   send(text: string) {
     try {
       this.inner.send(text);
@@ -400,7 +444,12 @@ class Logging implements Notifier {
 
 ```ts wrong | Retries even after a success
 class Retrying implements Notifier {
-  constructor(private readonly inner: Notifier, private readonly attempts: number) {}
+  private readonly inner: Notifier;
+  private readonly attempts: number;
+  constructor(inner: Notifier, attempts: number) {
+    this.inner = inner;
+    this.attempts = attempts;
+  }
   send(text: string) {
     let last: unknown;
     for (let i = 0; i < this.attempts; i += 1) {
@@ -410,7 +459,12 @@ class Retrying implements Notifier {
   }
 }
 class Logging implements Notifier {
-  constructor(private readonly inner: Notifier, private readonly lines: string[]) {}
+  private readonly inner: Notifier;
+  private readonly lines: string[];
+  constructor(inner: Notifier, lines: string[]) {
+    this.inner = inner;
+    this.lines = lines;
+  }
   send(text: string) {
     try { this.inner.send(text); } catch (error) { this.lines.push(`failed ${text}`); throw error; }
     this.lines.push(`ok ${text}`);
@@ -420,7 +474,12 @@ class Logging implements Notifier {
 
 ```ts wrong | Swallows the error once the attempts run out
 class Retrying implements Notifier {
-  constructor(private readonly inner: Notifier, private readonly attempts: number) {}
+  private readonly inner: Notifier;
+  private readonly attempts: number;
+  constructor(inner: Notifier, attempts: number) {
+    this.inner = inner;
+    this.attempts = attempts;
+  }
   send(text: string) {
     for (let i = 0; i < this.attempts; i += 1) {
       try { return this.inner.send(text); } catch {}
@@ -428,7 +487,12 @@ class Retrying implements Notifier {
   }
 }
 class Logging implements Notifier {
-  constructor(private readonly inner: Notifier, private readonly lines: string[]) {}
+  private readonly inner: Notifier;
+  private readonly lines: string[];
+  constructor(inner: Notifier, lines: string[]) {
+    this.inner = inner;
+    this.lines = lines;
+  }
   send(text: string) {
     try { this.inner.send(text); } catch (error) { this.lines.push(`failed ${text}`); throw error; }
     this.lines.push(`ok ${text}`);

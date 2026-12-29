@@ -372,6 +372,22 @@ import type { FanOutServices } from "./s27-cqrs.ts";
   assert.equal(afterShip.shipment, "shipped");
   assert.equal(afterShip.status, "shipped");
   console.log(`s27 payment and parcel columns: before OrderShipped ${beforeShip.payment}/${beforeShip.shipment}, after ${afterShip.payment}/${afterShip.shipment}`);
+
+  // out of order: a late OrderConfirmed does not undo shipped, and a PaymentCaptured that arrives
+  // before its OrderPlaced is kept, not dropped
+  project(db, confirmed("o-6", 10));
+  assert.equal(rowOf().status, "shipped");
+  assert.equal(foldOrder([...events, shippedEvent, confirmed("o-6", 10)].filter((e) => "order" in e && e.order === "o-6")), "shipped");
+  project(db, captured("o-7", 9000, 11));
+  assert.deepEqual(myOrdersReadModel(db, customerId("c02")), []); // no customer until OrderPlaced arrives
+  project(db, placed("o-7", "c02", [item], 9000, 12));
+  project(db, placed("o-7", "c02", [item], 9000, 12)); // redelivered
+  const early = myOrdersReadModel(db, customerId("c02"));
+  assert.equal(early.length, 1);
+  assert.equal(early[0]!.payment, "captured");
+  assert.equal(early[0]!.totalCents, 9000);
+  assert.equal(early[0]!.names, "Trail runner");
+  console.log(`s27 out of order: a late OrderConfirmed leaves o-6 ${rowOf().status}; PaymentCaptured before OrderPlaced leaves o-7 ${early[0]!.status}/${early[0]!.payment}`);
 }
 
 console.log("ok");

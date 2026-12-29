@@ -233,7 +233,14 @@ interface Command { run(): void; undo(): void }
 
 ```ts starter
 class Crop implements Command {
-  constructor(private picture: Picture, private width: number, private height: number) {}
+  private picture: Picture;
+  private width: number;
+  private height: number;
+  constructor(picture: Picture, width: number, height: number) {
+    this.picture = picture;
+    this.width = width;
+    this.height = height;
+  }
   run() {
     this.picture.width = this.width;
     this.picture.height = this.height;
@@ -326,7 +333,14 @@ test('two edits undone come back in the order they were made', () => {
 ```ts solution
 class Crop implements Command {
   private before: Picture = { width: 0, height: 0 };
-  constructor(private picture: Picture, private width: number, private height: number) {}
+  private picture: Picture;
+  private width: number;
+  private height: number;
+  constructor(picture: Picture, width: number, height: number) {
+    this.picture = picture;
+    this.width = width;
+    this.height = height;
+  }
   run() {
     this.before = { width: this.picture.width, height: this.picture.height };
     this.picture.width = this.width;
@@ -366,7 +380,14 @@ class History {
 ```ts wrong | Keeps the undone stack after a new command
 class Crop implements Command {
   private before: Picture = { width: 0, height: 0 };
-  constructor(private picture: Picture, private width: number, private height: number) {}
+  private picture: Picture;
+  private width: number;
+  private height: number;
+  constructor(picture: Picture, width: number, height: number) {
+    this.picture = picture;
+    this.width = width;
+    this.height = height;
+  }
   run() {
     this.before = { width: this.picture.width, height: this.picture.height };
     this.picture.width = this.width;
@@ -386,7 +407,13 @@ class History {
 ```ts wrong | Records the old size when the command is created
 class Crop implements Command {
   private before: Picture;
-  constructor(private picture: Picture, private width: number, private height: number) {
+  private picture: Picture;
+  private width: number;
+  private height: number;
+  constructor(picture: Picture, width: number, height: number) {
+    this.picture = picture;
+    this.width = width;
+    this.height = height;
     this.before = { width: picture.width, height: picture.height };
   }
   run() { this.picture.width = this.width; this.picture.height = this.height; }
@@ -404,7 +431,14 @@ class History {
 ```ts wrong | Redoes the edit that was undone first
 class Crop implements Command {
   private before: Picture = { width: 0, height: 0 };
-  constructor(private picture: Picture, private width: number, private height: number) {}
+  private picture: Picture;
+  private width: number;
+  private height: number;
+  constructor(picture: Picture, width: number, height: number) {
+    this.picture = picture;
+    this.width = width;
+    this.height = height;
+  }
   run() { this.before = { ...this.picture }; this.picture.width = this.width; this.picture.height = this.height; }
   undo() { this.picture.width = this.before.width; this.picture.height = this.before.height; }
 }

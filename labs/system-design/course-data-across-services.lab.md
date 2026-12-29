@@ -289,7 +289,7 @@ why: There is no rollback across four databases, only new actions that cancel ea
 ## code | projection | Fold events that may arrive twice
 see: step-27-cqrs
 
-Write `project(table, event)`, which keeps one row per order for "My orders". `placed` creates the row with status `pending`, `confirmed`, `shipped` and `canceled` set the status. The broker redelivers: an event seen before, or an older one arriving late, must not move a row backwards. The order of progress is `pending`, `confirmed`, `shipped`, and `canceled` is final.
+Write `project(table, event)`, which keeps one row per order for "My orders". `placed` creates the row with status `pending`, `confirmed`, `shipped` and `canceled` set the status. The broker redelivers: an event seen before, or an older one arriving late, must not move a row backwards. The order of progress is `pending`, `confirmed`, `shipped`, and `canceled` is final. Different services publish these events, so one can also arrive before `placed`: keep it, and let `placed` fill in the total when it comes.
 
 ```ts setup
 type Status = 'pending' | 'confirmed' | 'shipped' | 'canceled';
@@ -322,17 +322,20 @@ test('a late confirmed event does not undo shipped', () => {
 test('canceled is final', () => {
   assert.equal(fold('placed', 'canceled', 'confirmed', 'shipped')!.status, 'canceled');
 });
+test('an event that arrives before placed is kept', () => {
+  assert.deepEqual(fold('canceled', 'placed'), { status: 'canceled', totalCents: 9000 });
+  assert.deepEqual(fold('confirmed', 'placed', 'shipped'), { status: 'shipped', totalCents: 9000 });
+});
 ```
 
 ```ts solution
 function project(table: Table, event: Event): void {
-  const row = table.get(event.order);
-  if (event.type === 'placed') {
-    if (!row) table.set(event.order, { status: 'pending', totalCents: event.totalCents ?? 0 });
-    return;
-  }
   const rank = { pending: 0, confirmed: 1, shipped: 2, canceled: 3 };
-  if (row && rank[event.type] > rank[row.status]) row.status = event.type;
+  const status: Status = event.type === 'placed' ? 'pending' : event.type;
+  const row = table.get(event.order) ?? { status: 'pending', totalCents: 0 };
+  if (event.type === 'placed') row.totalCents = event.totalCents ?? 0;
+  if (rank[status] > rank[row.status]) row.status = status;
+  table.set(event.order, row);
 }
 ```
 
@@ -347,7 +350,20 @@ function project(table: Table, event: Event): void {
 }
 ```
 
+```ts wrong | Drops any event that arrives before placed, so a canceled order stays pending
+function project(table: Table, event: Event): void {
+  const row = table.get(event.order);
+  if (event.type === 'placed') {
+    if (!row) table.set(event.order, { status: 'pending', totalCents: event.totalCents ?? 0 });
+    return;
+  }
+  const rank = { pending: 0, confirmed: 1, shipped: 2, canceled: 3 };
+  if (row && rank[event.type] > rank[row.status]) row.status = event.type;
+}
+```
+
 hint: Give each status a number, and only ever move to a higher one.
+hint: When the row is missing, create it from whatever event came first.
 why: A projection is rebuilt and redelivered, so its handler has to give the same rows however many times it sees an event.
 
 ## number | fanout | Count what the read model saves

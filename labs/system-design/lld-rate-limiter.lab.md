@@ -39,7 +39,7 @@ test('the next one comes back after 143 ms and not after 142', () => {
   assert.equal(decide(emptyAt, T + 142, 7, 1000).allowed, false);
   assert.equal(decide(emptyAt, T + 143, 7, 1000).allowed, true);
 });
-test('over ten seconds of constant demand it allows the burst plus 70', () => {
+test('over ten seconds of constant demand it allows the burst plus 69', () => {
   let emptyAt = 0;
   let allowed = 0;
   for (let ms = 0; ms < 10000; ms += 1) {
@@ -199,7 +199,12 @@ test('a finished request frees a place in the service limit too', () => {
 class InProgress {
   private users = new Map<string, number>();
   private all = 0;
-  constructor(private perUser: number, private total: number) {}
+  private perUser: number;
+  private total: number;
+  constructor(perUser: number, total: number) {
+    this.perUser = perUser;
+    this.total = total;
+  }
 
   acquire(user: string): (() => void) | null {
     const mine = this.users.get(user) ?? 0;
@@ -223,7 +228,12 @@ class InProgress {
 class InProgress {
   private users = new Map<string, number>();
   private all = 0;
-  constructor(private perUser: number, private total: number) {}
+  private perUser: number;
+  private total: number;
+  constructor(perUser: number, total: number) {
+    this.perUser = perUser;
+    this.total = total;
+  }
   acquire(user: string): (() => void) | null {
     if (this.all >= this.total) return null;
     this.all += 1;

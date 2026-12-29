@@ -181,7 +181,7 @@ why: Choosing cells from the circle itself is the covering of the chapter: a few
 ## code | friends | Push a move to the right people
 see: live
 
-Write `deliver(update, friends, positions, now)`, run when a location update is published. Return the ids of the users who receive it, in alphabetical order. A friend receives it if **both** have sharing on, the friend has a position no older than 600 seconds, and they are at most 8,000 m apart. The chapter checks sharing when a server subscribes to a channel. Here one function stands in for the whole path, so it checks sharing too.
+Write `deliver(update, friends, positions, now)`, run when a location update is published. Return the ids of the users who receive it, in alphabetical order. A friend receives it if **both** have sharing on, the friend has a position no older than 600 seconds, and they are at most 8,000 m apart. The chapter checks sharing when a server subscribes to a channel and again on every delivery. Here one function stands in for the whole path, so it checks sharing too.
 
 There is no starter code: write it from the rules above. The checks call `deliver`, and look only at the results, so any structure that keeps the rules passes.
 
