@@ -241,13 +241,15 @@ def create_service(**options: Any) -> LoreService:
         started = time.perf_counter()
 
         def record(outcome: dict[str, Any]) -> None:
+            # OpenTelemetry's GenAI span name is "{operation} {model}". Lore's own
+            # fields go under lore.*, not into the gen_ai namespace.
             telemetry.record(
                 trace_id,
-                "gen_ai.chat",
+                f"chat {request.model}",
                 {
                     "gen_ai.operation.name": "chat",
                     "gen_ai.request.model": request.model,
-                    "gen_ai.request.purpose": request.purpose,
+                    "lore.request.purpose": request.purpose,
                     **outcome,
                 },
                 (time.perf_counter() - started) * 1000,
@@ -266,7 +268,7 @@ def create_service(**options: Any) -> LoreService:
                 "gen_ai.response.model": response.model,
                 "gen_ai.usage.input_tokens": response.usage["inputTokens"],
                 "gen_ai.usage.output_tokens": response.usage["outputTokens"],
-                "gen_ai.data_retention": "retained"
+                "lore.data_retention": "retained"
                 if response.retained
                 else "zero-retention",
             }

@@ -114,3 +114,36 @@ describe("Chapter 18: ReAct example", () => {
     expect(lines.join("\n")).toContain("Partition /other not found");
   });
 });
+
+describe("Chapter 18: the agent loop over the Provider contract", () => {
+  it("matches its recording and the Python track", async () => {
+    const { main } = await import("./loop.ts");
+    const ts = readFileSync(
+      new URL("./loop.txt", import.meta.url),
+      "utf-8",
+    ).trim();
+    const py = readFileSync(
+      new URL("../../../py/examples/18/loop.txt", import.meta.url),
+      "utf-8",
+    ).trim();
+    expect((await main()).join("\n")).toBe(ts);
+    expect(py).toBe(ts);
+  });
+
+  it("refuses a run that does not send the observation back", async () => {
+    const { RecordedProvider, SCENARIOS, runAgent } = await import("./loop.ts");
+    const s = SCENARIOS["open P1 issues"];
+    const inner = new RecordedProvider(s.turns);
+    const forgetful = {
+      ...inner,
+      chat: (messages: { role: string; content: string }[], options: unknown) =>
+        inner.chat(
+          messages.filter((m) => !m.content.startsWith("Observation")) as never,
+          options as never,
+        ),
+    };
+    await expect(
+      runAgent(forgetful as never, s.question, s.budget, () => {}),
+    ).rejects.toThrow(/unrecorded request/);
+  });
+});

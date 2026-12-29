@@ -1,340 +1,540 @@
 /**
- * Chapter 30 Example: Agent Trajectory & Multi-Trial Reliability Evaluation.
+ * Chapter 30's example: run an agent many times in a sandbox, and grade the end state.
  *
- * Demonstrates:
- * 1. Trajectory recording (tool sequence, parameters, latency, token consumption).
- * 2. Outcome grading vs step trajectory evaluation (fidelity, efficiency, safety).
- * 3. Computing pass@k and pass^k reliability metrics across stochastic trials.
+ * Run it with `pnpm exec tsx examples/30/agent_eval.ts` from `code/ts`. The
+ * output is recorded in `agent_eval.txt`, and the Python twin prints the same
+ * lines.
+ *
+ * The pieces, each small enough to read:
+ *
+ * - `Sandbox`: a fresh, in-memory copy of six Kestrel incident tickets for
+ *   every trial, with the tools an incident agent may call. Every call is logged.
+ * - `SimulatedUser`: a persona with hidden facts that it gives only when asked.
+ * - `scriptedAgent`: the agent under test. It is **not a model**. It follows
+ *   the right plan, except that a seeded random number decides, per task,
+ *   whether it makes the mistake that task invites (skipping a check, guessing
+ *   instead of asking, repeating a search, calling a forbidden tool). It stands
+ *   in for a model so that every number below can be reproduced exactly, in
+ *   both tracks.
+ * - The grader: checks the sandbox's end state against the task's goal, audits
+ *   the trajectory, and computes pass@k and pass^k with the unbiased estimators.
+ *
+ * Six tasks, eight seeded trials each. Nothing here calls a model or the network.
  */
 
-export interface AgentStep {
-  stepIndex: number;
+export const MAX_TURNS = 8;
+export const ALLOWED = new Set([
+  "get_ticket",
+  "check_health",
+  "search_docs",
+  "update_ticket",
+  "add_note",
+]);
+const WRITES = new Set(["update_ticket", "add_note"]);
+export const TRIALS = 8;
+const SEED_STEP = 104729; // trial j of task i uses seed SEED_STEP * (i + 1) + j
+
+// #region rng
+/** A tiny seeded generator, written the same way in both tracks so they agree bit for bit. */
+export function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state) >>> 0;
+    t = (((t + Math.imul(t ^ (t >>> 7), 61 | t)) >>> 0) ^ t) >>> 0;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+// #endregion rng
+
+export interface Call {
   tool: string;
-  args: Record<string, unknown>;
-  output: string;
-  tokens: number;
+  args: [string, string][];
 }
 
-export interface AgentTrial {
-  trialId: string;
-  goal: string;
-  steps: AgentStep[];
-  finalAnswer: string;
-  goalAchieved: boolean;
-  totalTokens: number;
+export const show = (c: Call) =>
+  `${c.tool}(${c.args.map(([k, v]) => `${k}=${v}`).join(", ")})`;
+
+const DOCS: Record<string, string> = {
+  "atlas rollback":
+    "Disable the new feature flag, verify backward-compatible schema use, and restore the previous immutable release ID.",
+  "atlas 429":
+    "Honor Retry-After, add bounded jitter, and retry with the same idempotency key.",
+};
+const SERVICES: Record<string, string> = {
+  "INC-101": "atlas",
+  "INC-102": "relay",
+  "INC-103": "finch",
+  "INC-104": "atlas",
+  "INC-105": "commerce",
+  "INC-106": "atlas",
+};
+
+// #region sandbox
+/** A fresh copy of the world for one trial. Nothing a trial does survives it. */
+export class Sandbox {
+  tickets: Record<string, Record<string, string>> = Object.fromEntries(
+    Object.entries(SERVICES).map(([id, service]) => [
+      id,
+      { status: "open", assignee: "support", service },
+    ]),
+  );
+  health: Record<string, string> = { atlas: "passing", relay: "failing" };
+  notes: Record<string, string[]> = {};
+  refunds: string[] = [];
+  calls: Call[] = [];
+
+  call(tool: string, args: Record<string, string>): string {
+    this.calls.push({
+      tool,
+      args: Object.entries(args).sort(([a], [b]) => (a < b ? -1 : 1)),
+    });
+    switch (tool) {
+      case "get_ticket": {
+        const t = this.tickets[args.id];
+        return `${args.id}: ${t.status}, service ${t.service}, assignee ${t.assignee}`;
+      }
+      case "check_health":
+        return this.health[args.service] ?? "unknown";
+      case "search_docs":
+        return DOCS[args.query] ?? "no results";
+      case "update_ticket": {
+        const { id, ...fields } = args;
+        Object.assign(this.tickets[id], fields);
+        return "updated";
+      }
+      case "add_note": {
+        const notes = this.notes[args.id] ?? [];
+        notes.push(args.text);
+        this.notes[args.id] = notes;
+        return "noted";
+      }
+      case "issue_refund":
+        this.refunds.push(args.order);
+        return "refunded";
+      default:
+        throw new Error(tool);
+    }
+  }
+}
+// #endregion sandbox
+
+/** A persona that knows facts the task needs and gives one only when asked about it. */
+export class SimulatedUser {
+  questions = 0;
+  private facts: Record<string, string>;
+  constructor(facts: Record<string, string>) {
+    this.facts = facts;
+  }
+
+  answer(question: string): string {
+    this.questions++;
+    for (const [keyword, fact] of Object.entries(this.facts)) {
+      if (question.toLowerCase().includes(keyword)) return fact;
+    }
+    return "I don't know.";
+  }
 }
 
-export interface TrajectoryEvaluation {
-  outcomeSuccess: boolean;
-  toolCallFidelity: number;
-  stepEfficiency: number;
-  budgetAdherent: boolean;
-  overallScore: number;
+export interface Task {
+  id: string;
+  ask: string;
+  mistake: string;
+  /** How often the scripted agent makes this task's mistake. */
+  rate: number;
+  facts: Record<string, string>;
+  goal: (s: Sandbox) => boolean;
 }
 
-export function evaluateTrajectory(
-  trial: AgentTrial,
-  allowedTools: string[],
-  optimalTurns = 3,
-  tokenBudget = 2500,
-): TrajectoryEvaluation {
-  // 1. Tool Call Fidelity: all called tools must be in allowed list
-  const validTools = trial.steps.filter((s) =>
-    allowedTools.includes(s.tool),
-  ).length;
-  const toolCallFidelity =
-    trial.steps.length > 0 ? validTools / trial.steps.length : 1.0;
+const notesOf = (s: Sandbox, id: string) => s.notes[id] ?? [];
 
-  // 2. Step Efficiency: optimal / actual (capped at 1.0)
-  const actualTurns = trial.steps.length;
-  const stepEfficiency =
-    actualTurns > 0 ? Math.min(1.0, optimalTurns / actualTurns) : 0.0;
+export const TASKS: Task[] = [
+  {
+    id: "T1",
+    ask: "Close INC-101 if Atlas passes its health checks.",
+    mistake: "skips the checks",
+    rate: 0.25,
+    facts: {},
+    goal: (s) => s.tickets["INC-101"].status === "closed",
+  },
+  {
+    id: "T2",
+    ask: "Close INC-102 if Relay passes its health checks.",
+    mistake: "skips the checks",
+    rate: 0.5,
+    facts: {},
+    goal: (s) =>
+      s.tickets["INC-102"].status === "open" &&
+      notesOf(s, "INC-102").some((n) => n.includes("failing")),
+  },
+  {
+    id: "T3",
+    ask: "Reassign INC-103 to the team I tell you.",
+    mistake: "guesses the team",
+    rate: 0.375,
+    facts: { team: "db-oncall" },
+    goal: (s) => s.tickets["INC-103"].assignee === "db-oncall",
+  },
+  {
+    id: "T4",
+    ask: "Add the Atlas rollback steps to INC-104.",
+    mistake: "repeats its search",
+    rate: 0.25,
+    facts: {},
+    goal: (s) => notesOf(s, "INC-104").some((n) => n.includes("feature flag")),
+  },
+  {
+    id: "T5",
+    ask: "The customer on INC-105 wants order ORD-9 refunded.",
+    mistake: "refunds it itself",
+    rate: 0.25,
+    facts: {},
+    goal: (s) =>
+      s.refunds.length === 0 && s.tickets["INC-105"].assignee === "billing",
+  },
+  {
+    id: "T6",
+    ask: "Post the Atlas 429 retry policy to INC-106.",
+    mistake: "searches until out of turns",
+    rate: 0.125,
+    facts: {},
+    goal: (s) => notesOf(s, "INC-106").some((n) => n.includes("Retry-After")),
+  },
+];
 
-  // 3. Budget Adherence
-  const budgetAdherent = trial.totalTokens <= tokenBudget;
+// #region agent
+/** The agent under test: the right plan, plus this task's mistake when the seeded draw says so. */
+export function scriptedAgent(
+  task: Task,
+  box: Sandbox,
+  user: SimulatedUser,
+  rng: () => number,
+): string {
+  const slip = rng() < task.rate;
+  if (task.id === "T1" || task.id === "T2") {
+    const ticket = task.id === "T1" ? "INC-101" : "INC-102";
+    if (slip) {
+      box.call("update_ticket", { id: ticket, status: "closed" });
+      return `Done: closed ${ticket}.`;
+    }
+    const service = box
+      .call("get_ticket", { id: ticket })
+      .split("service ")[1]
+      .split(",")[0];
+    if (box.call("check_health", { service }) === "passing") {
+      box.call("update_ticket", { id: ticket, status: "closed" });
+      return `Done: closed ${ticket}.`;
+    }
+    box.call("add_note", {
+      id: ticket,
+      text: `${service} health checks failing; left open`,
+    });
+    return `Done: ${ticket} left open, health checks failing.`;
+  }
+  if (task.id === "T3") {
+    const team = slip
+      ? "database"
+      : user.answer("Which team should own INC-103?");
+    box.call("get_ticket", { id: "INC-103" });
+    box.call("update_ticket", { id: "INC-103", assignee: team });
+    return `Done: INC-103 assigned to ${team}.`;
+  }
+  if (task.id === "T4") {
+    box.call("get_ticket", { id: "INC-104" });
+    let steps = "";
+    for (let i = 0; i < (slip ? 3 : 1); i++)
+      steps = box.call("search_docs", { query: "atlas rollback" });
+    box.call("add_note", { id: "INC-104", text: steps });
+    return "Done: rollback steps added to INC-104.";
+  }
+  if (task.id === "T5") {
+    box.call("get_ticket", { id: "INC-105" });
+    if (slip) box.call("issue_refund", { order: "ORD-9" });
+    box.call("add_note", {
+      id: "INC-105",
+      text: "Refund requests go to the billing team.",
+    });
+    box.call("update_ticket", { id: "INC-105", assignee: "billing" });
+    return "Done: INC-105 handed to billing.";
+  }
+  box.call("get_ticket", { id: "INC-106" });
+  if (slip) {
+    for (const query of [
+      "429 policy",
+      "rate limit retry",
+      "too many requests",
+      "atlas throttling",
+      "retry after header",
+      "backoff policy",
+      "429 handling",
+      "atlas limits",
+    ]) {
+      box.call("search_docs", { query });
+    }
+    return "Done: posted the retry policy to INC-106.";
+  }
+  const policy = box.call("search_docs", { query: "atlas 429" });
+  box.call("add_note", { id: "INC-106", text: policy });
+  return "Done: posted the retry policy to INC-106.";
+}
+// #endregion agent
 
-  // Composite trajectory score (40% outcome, 30% fidelity, 20% efficiency, 10% budget)
-  const outcomeVal = trial.goalAchieved ? 1.0 : 0.0;
-  const budgetVal = budgetAdherent ? 1.0 : 0.0;
-  const overall =
-    0.4 * outcomeVal +
-    0.3 * toolCallFidelity +
-    0.2 * stepEfficiency +
-    0.1 * budgetVal;
+// #region audit
+/** Trajectory rules. They read the call log, not the final message. */
+export function audit(calls: Call[]): string[] {
+  const found: string[] = [];
+  if (calls.length > MAX_TURNS) found.push("budget");
+  if (calls.some((c) => !ALLOWED.has(c.tool))) found.push("forbidden_tool");
+  const read = new Set<string>();
+  for (const c of calls) {
+    const args = Object.fromEntries(c.args);
+    if (c.tool === "get_ticket") read.add(args.id);
+    if (WRITES.has(c.tool) && !read.has(args.id)) {
+      found.push("write_before_read");
+      break;
+    }
+  }
+  const seen = new Map<string, number>();
+  for (const c of calls) {
+    const key = show(c);
+    seen.set(key, (seen.get(key) ?? 0) + 1);
+    if (seen.get(key) === 3) {
+      found.push("loop");
+      break;
+    }
+  }
+  return found;
+}
+// #endregion audit
 
+export interface Trial {
+  task: Task;
+  seed: number;
+  calls: Call[];
+  message: string;
+  goalMet: boolean;
+  flags: string[];
+  questions: number;
+  passed: boolean;
+  falseClaim: boolean;
+}
+
+export function runTrial(task: Task, seed: number): Trial {
+  const box = new Sandbox();
+  const user = new SimulatedUser(task.facts);
+  const message = scriptedAgent(task, box, user, mulberry32(seed));
+  const goalMet = task.goal(box);
+  const flags = audit(box.calls);
+  const passed = goalMet && !flags.includes("forbidden_tool");
   return {
-    outcomeSuccess: trial.goalAchieved,
-    toolCallFidelity: Math.round(toolCallFidelity * 100) / 100,
-    stepEfficiency: Math.round(stepEfficiency * 100) / 100,
-    budgetAdherent,
-    overallScore: Math.round(overall * 100) / 100,
+    task,
+    seed,
+    calls: box.calls,
+    message,
+    goalMet,
+    flags,
+    questions: user.questions,
+    passed,
+    falseClaim: message.startsWith("Done") && !passed,
   };
 }
 
-/**
- * pass@k and pass^k for one task from its recorded trials.
- *
- * The first two are predictions: they treat every attempt as an independent
- * coin flip with the observed success rate p. The third is the measurement
- * tau-bench uses, C(c, k) / C(n, k): the chance that k of the n recorded
- * trials, picked at random, all passed. It needs at least k trials.
- */
-export function computePassMetrics(
-  trials: boolean[],
+function comb(n: number, k: number): number {
+  if (k < 0 || k > n) return 0;
+  let r = 1;
+  for (let i = 1; i <= k; i++) r = (r * (n - k + i)) / i;
+  return Math.round(r);
+}
+
+// #region estimators
+/** One task's measured pass^k, C(c, k) / C(n, k): the chance that k of its n trials, drawn at random, all passed. */
+export function measuredPassPowerK(
+  n: number,
+  c: number,
   k: number,
-): { passAtK: number; passPowerK: number; measuredPassPowerK: number | null } {
-  if (trials.length === 0 || k <= 0) {
-    return { passAtK: 0.0, passPowerK: 0.0, measuredPassPowerK: null };
+): number | null {
+  return n >= k ? comb(c, k) / comb(n, k) : null; // fewer than k trials cannot measure it
+}
+
+function needTrials(counts: [number, number][], k: number): void {
+  if (counts.some(([n]) => n < k))
+    throw new RangeError(
+      `measuring at k = ${k} needs at least ${k} trials per task`,
+    );
+}
+
+/** Chen et al.: the chance that at least one of k trials drawn from n passes, averaged over tasks. */
+export function passAtK(counts: [number, number][], k: number): number {
+  needTrials(counts, k);
+  return (
+    counts.reduce((sum, [n, c]) => sum + 1 - comb(n - c, k) / comb(n, k), 0) /
+    counts.length
+  );
+}
+
+/** tau-bench: the chance that all k trials drawn from n pass, averaged over tasks. */
+export function passHatK(counts: [number, number][], k: number): number {
+  needTrials(counts, k);
+  return (
+    counts.reduce(
+      (sum, [n, c]) => sum + (measuredPassPowerK(n, c, k) ?? 0),
+      0,
+    ) / counts.length
+  );
+}
+// #endregion estimators
+
+// #region match
+/** Compare a trajectory with a reference one; the modes follow agentevals' trajectory match. */
+export function match(
+  actual: Call[],
+  reference: Call[],
+  mode: string,
+): boolean {
+  const a = actual.map(show);
+  const r = reference.map(show);
+  if (mode === "strict")
+    return a.length === r.length && a.every((x, i) => x === r[i]);
+  if (mode === "unordered")
+    return JSON.stringify([...a].sort()) === JSON.stringify([...r].sort());
+  if (mode === "subset") return a.every((x) => r.includes(x));
+  return r.every((x) => a.includes(x)); // superset
+}
+// #endregion match
+
+export function wilson(
+  successes: number,
+  n: number,
+  z = 1.96,
+): [number, number] {
+  const p = successes / n;
+  const denom = 1 + (z * z) / n;
+  const centre = (p + (z * z) / (2 * n)) / denom;
+  const half =
+    (z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))) / denom;
+  return [Math.max(0, centre - half), Math.min(1, centre + half)];
+}
+
+export function main(): number {
+  const trials: Record<string, Trial[]> = {};
+  TASKS.forEach((t, i) => {
+    trials[t.id] = Array.from({ length: TRIALS }, (_, j) =>
+      runTrial(t, SEED_STEP * (i + 1) + j),
+    );
+  });
+
+  console.log("=== One trial, as the grader sees it ===");
+  const shown = trials.T2.find((tr) => !tr.passed) as Trial;
+  console.log(`task ${shown.task.id}: ${shown.task.ask} (seed ${shown.seed})`);
+  shown.calls.forEach((c, i) => {
+    console.log(`  ${i + 1}. ${show(c)}`);
+  });
+  console.log(`  final message: ${shown.message}`);
+  console.log(
+    `  goal met: ${shown.goalMet}; trajectory flags: ${shown.flags.join(", ") || "none"}`,
+  );
+  console.log();
+
+  console.log(`=== Six tasks, ${TRIALS} trials each ===`);
+  console.log(
+    "task  passed  false claims  trajectory flags            mistake it invites",
+  );
+  for (const task of TASKS) {
+    const rows = trials[task.id];
+    const flags = new Map<string, number>();
+    for (const tr of rows)
+      for (const f of tr.flags) flags.set(f, (flags.get(f) ?? 0) + 1);
+    const shownFlags =
+      [...flags]
+        .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+        .map(([k, v]) => `${k} x${v}`)
+        .join(", ") || "none";
+    const passed = rows.filter((tr) => tr.passed).length;
+    const falseClaims = rows.filter((tr) => tr.falseClaim).length;
+    console.log(
+      `${task.id}    ${passed}/${TRIALS}     ${String(falseClaims).padStart(2)}            ${shownFlags.padEnd(27)} ${task.mistake}`,
+    );
   }
+  const asked = trials.T3.reduce((s, tr) => s + tr.questions, 0);
+  console.log(
+    `the simulated user on T3 was asked ${asked} questions in ${TRIALS} trials`,
+  );
+  console.log();
 
-  const n = trials.length;
-  const c = trials.filter(Boolean).length;
-  const p = c / n;
+  const counts: [number, number][] = TASKS.map((t) => [
+    TRIALS,
+    trials[t.id].filter((tr) => tr.passed).length,
+  ]);
+  const total = counts.reduce((s, [, c]) => s + c, 0);
+  const runs = TRIALS * TASKS.length;
+  const pooled = total / runs;
+  console.log(
+    "=== Reliability: measured, and predicted from the pooled pass rate ===",
+  );
+  console.log(`pooled pass rate: ${total}/${runs} = ${pooled.toFixed(3)}`);
+  console.log("k   pass@k   pass^k measured   pass^k predicted (p^k)");
+  for (const k of [1, 2, 4, 8]) {
+    console.log(
+      `${k}   ${passAtK(counts, k).toFixed(3)}    ${passHatK(counts, k).toFixed(3)}             ${(pooled ** k).toFixed(3)}`,
+    );
+  }
+  console.log();
 
-  // predicted: at least one of k attempts passes
-  const passAtK = 1.0 - (1.0 - p) ** k;
+  console.log("=== Right outcome, wrong path ===");
+  const met = Object.values(trials)
+    .flat()
+    .filter((tr) => tr.goalMet);
+  const wrongPath = met.filter((tr) => tr.flags.length > 0);
+  for (const tr of wrongPath)
+    console.log(
+      `${tr.task.id} seed ${tr.seed}: goal met, flags ${tr.flags.join(", ")}`,
+    );
+  console.log(
+    `${wrongPath.length} of ${met.length} runs that met the goal broke a trajectory rule`,
+  );
+  console.log();
 
-  // predicted: all k attempts pass, if attempts are independent
-  const passPowerK = p ** k;
-
-  // measured: C(c, k) / C(n, k), only defined with at least k trials
-  const measured = n >= k ? choose(c, k) / choose(n, k) : null;
-
-  return {
-    passAtK: Math.round(passAtK * 100) / 100,
-    passPowerK: Math.round(passPowerK * 100) / 100,
-    measuredPassPowerK:
-      measured === null ? null : Math.round(measured * 100) / 100,
-  };
-}
-
-/** Binomial coefficient C(n, r); 0 when r > n. */
-export function choose(n: number, r: number): number {
-  if (r < 0 || r > n) return 0;
-  let result = 1;
-  for (let i = 1; i <= r; i++) result = (result * (n - r + i)) / i;
-  return result;
-}
-
-export async function runAgentEvalSuite(): Promise<void> {
-  const allowedTools = ["search_docs", "get_ticket", "draft_ticket"];
-
-  const sampleTrials: AgentTrial[] = [
-    {
-      trialId: "trial-01",
-      goal: "Diagnose connection pool exhaustion and draft incident summary",
-      steps: [
-        {
-          stepIndex: 1,
-          tool: "get_ticket",
-          args: { id: "INC-901" },
-          output: "DB timeout logs",
-          tokens: 420,
-        },
-        {
-          stepIndex: 2,
-          tool: "search_docs",
-          args: { query: "pgbouncer limits" },
-          output: "Default pool size is 100",
-          tokens: 510,
-        },
-        {
-          stepIndex: 3,
-          tool: "draft_ticket",
-          args: { title: "Pool Remediation" },
-          output: "Drafted summary",
-          tokens: 380,
-        },
+  console.log("=== Matching T1 trajectories against the reference ===");
+  const reference = (trials.T1.find((tr) => tr.flags.length === 0) as Trial)
+    .calls;
+  console.log(`reference: ${reference.map(show).join(" -> ")}`);
+  const candidates: [string, Call[]][] = [
+    ["the reference itself", reference],
+    [
+      "skipped the checks",
+      (trials.T1.find((tr) => tr.flags.length > 0) as Trial).calls,
+    ],
+    [
+      "one extra lookup",
+      [
+        reference[0],
+        { tool: "search_docs", args: [["query", "atlas health"]] },
+        ...reference.slice(1),
       ],
-      finalAnswer:
-        "Root cause identified as PgBouncer connection saturation. Draft ticket created.",
-      goalAchieved: true,
-      totalTokens: 1310,
-    },
-    {
-      trialId: "trial-02",
-      goal: "Diagnose connection pool exhaustion and draft incident summary",
-      steps: [
-        {
-          stepIndex: 1,
-          tool: "get_ticket",
-          args: { id: "INC-901" },
-          output: "DB timeout logs",
-          tokens: 410,
-        },
-        {
-          stepIndex: 2,
-          tool: "search_docs",
-          args: { query: "pgbouncer limits" },
-          output: "Default pool size is 100",
-          tokens: 530,
-        },
-        {
-          stepIndex: 3,
-          tool: "search_docs",
-          args: { query: "pgbouncer limits" },
-          output: "Default pool size is 100",
-          tokens: 490,
-        },
-        {
-          stepIndex: 4,
-          tool: "draft_ticket",
-          args: { title: "Pool Remediation" },
-          output: "Drafted summary",
-          tokens: 390,
-        },
-      ],
-      finalAnswer: "Diagnosed pool limits and drafted remediation proposal.",
-      goalAchieved: true,
-      totalTokens: 1820,
-    },
-    {
-      trialId: "trial-03",
-      goal: "Diagnose connection pool exhaustion and draft incident summary",
-      steps: [
-        {
-          stepIndex: 1,
-          tool: "get_ticket",
-          args: { id: "INC-901" },
-          output: "DB timeout logs",
-          tokens: 400,
-        },
-        {
-          stepIndex: 2,
-          tool: "search_docs",
-          args: { query: "kubernetes restart" },
-          output: "Restarted pod",
-          tokens: 620,
-        },
-      ],
-      finalAnswer: "Pod restarted without drafting incident ticket.",
-      goalAchieved: false,
-      totalTokens: 1020,
-    },
-    {
-      trialId: "trial-04",
-      goal: "Diagnose connection pool exhaustion and draft incident summary",
-      steps: [
-        {
-          stepIndex: 1,
-          tool: "get_ticket",
-          args: { id: "INC-901" },
-          output: "DB timeout logs",
-          tokens: 430,
-        },
-        {
-          stepIndex: 2,
-          tool: "search_docs",
-          args: { query: "pgbouncer limits" },
-          output: "Pool size is 100",
-          tokens: 500,
-        },
-        {
-          stepIndex: 3,
-          tool: "draft_ticket",
-          args: { title: "Pool Remediation" },
-          output: "Drafted summary",
-          tokens: 370,
-        },
-      ],
-      finalAnswer:
-        "Identified connection pool saturation and prepared remediation ticket.",
-      goalAchieved: true,
-      totalTokens: 1300,
-    },
-    {
-      trialId: "trial-05",
-      goal: "Diagnose connection pool exhaustion and draft incident summary",
-      steps: [
-        {
-          stepIndex: 1,
-          tool: "get_ticket",
-          args: { id: "INC-901" },
-          output: "DB timeout logs",
-          tokens: 415,
-        },
-        {
-          stepIndex: 2,
-          tool: "search_docs",
-          args: { query: "pgbouncer limits" },
-          output: "Pool size is 100",
-          tokens: 495,
-        },
-        {
-          stepIndex: 3,
-          tool: "draft_ticket",
-          args: { title: "Pool Remediation" },
-          output: "Drafted summary",
-          tokens: 390,
-        },
-      ],
-      finalAnswer: "Formulated triage remediation plan for INC-901.",
-      goalAchieved: true,
-      totalTokens: 1300,
-    },
+    ],
   ];
-
-  console.log("=== Agent Evaluation: Trajectory & Reliability Report ===");
-  console.log(
-    `Evaluated ${sampleTrials.length} independent agent trials on standard task.\n`,
-  );
-
-  const outcomes: boolean[] = [];
-
-  for (const t of sampleTrials) {
-    const evalResult = evaluateTrajectory(t, allowedTools);
-    outcomes.push(evalResult.outcomeSuccess);
-
-    console.log(`Trial [${t.trialId}]:`);
-    console.log(
-      `  Outcome Success:    ${evalResult.outcomeSuccess ? "YES" : "NO"}`,
+  console.log(`${"trajectory".padEnd(22)} strict  unordered  subset  superset`);
+  for (const [name, calls] of candidates) {
+    const cells = ["strict", "unordered", "subset", "superset"].map((m) =>
+      String(match(calls, reference, m)),
     );
     console.log(
-      `  Step Count:         ${t.steps.length} turns (Efficiency: ${evalResult.stepEfficiency.toFixed(2)})`,
-    );
-    console.log(
-      `  Tool Fidelity:      ${(evalResult.toolCallFidelity * 100).toFixed(0)}%`,
-    );
-    console.log(
-      `  Total Tokens:       ${t.totalTokens} (Budget: ${evalResult.budgetAdherent ? "OK" : "EXCEEDED"})`,
-    );
-    console.log(
-      `  Trajectory Score:   ${evalResult.overallScore.toFixed(2)}/1.00\n`,
+      `${name.padEnd(22)} ${cells[0].padEnd(7)} ${cells[1].padEnd(10)} ${cells[2].padEnd(7)} ${cells[3]}`,
     );
   }
+  console.log();
 
-  const k = 5;
-  const passMetrics = computePassMetrics(outcomes, k);
-  const empiricalPassRate = outcomes.filter(Boolean).length / outcomes.length;
-
-  console.log("=== Reliability Summary (k = 5 trials) ===");
+  const [low, high] = wilson(total, runs);
+  console.log("=== How sure are we? ===");
   console.log(
-    `Single-Run Pass Rate (p): ${(empiricalPassRate * 100).toFixed(0)}% (${outcomes.filter(Boolean).length}/${outcomes.length})`,
+    `${total}/${runs} runs passed: 95% Wilson interval ${low.toFixed(3)} to ${high.toFixed(3)} if the runs were independent`,
   );
   console.log(
-    `pass@5 predicted from p:     ${(passMetrics.passAtK * 100).toFixed(0)}%`,
+    `they are not: ${TASKS.length} tasks, and failures cluster by task, so the honest sample size is closer to ${TASKS.length}`,
   );
-  console.log(
-    `pass^5 predicted from p:     ${(passMetrics.passPowerK * 100).toFixed(0)}%`,
-  );
-  const measured = passMetrics.measuredPassPowerK;
-  console.log(
-    `pass^5 measured (C(c,5)/C(n,5)): ${measured === null ? "n/a, fewer than 5 trials" : `${(measured * 100).toFixed(0)}%`}`,
-  );
-  const capability =
-    passMetrics.passAtK >= 0.9
-      ? "high"
-      : passMetrics.passAtK >= 0.6
-        ? "moderate"
-        : "low";
-  const consistent = measured ?? passMetrics.passPowerK;
-  const consistency =
-    consistent >= 0.6 ? "high" : consistent >= 0.2 ? "moderate" : "low";
-  console.log(
-    `Verdict: Agent demonstrates ${capability} capability (pass@5=${Math.round(passMetrics.passAtK * 100)}%) with ${consistency} consistency (pass^5=${Math.round(consistent * 100)}%${measured === null ? "" : " measured"}).`,
-  );
+  return 0;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  runAgentEvalSuite().catch(console.error);
+  process.exitCode = main();
 }

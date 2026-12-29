@@ -6,6 +6,8 @@
  * `prompt.ts` and `metrics.ts`, which the starter leaves for you to fill in and
  * the solution fills in from the shared layer.
  */
+
+import { liveProvider } from "../../../shared/live/index.ts";
 import {
   accuracy,
   confusionMatrix,
@@ -17,9 +19,11 @@ import {
 import { buildPrompt, type PromptParts, PromptRegistry } from "./prompt.ts";
 import {
   CLASSES,
+  type Classification,
   classify,
   POSITIVE_CLASS,
   PROVENANCE,
+  parseStructuredOutput,
   TICKETS,
 } from "./triage.ts";
 
@@ -53,10 +57,46 @@ export const TRIAGE_PROMPT: PromptParts = {
     '{"label": "bug" | "question" | "feature-request", "confidence": 0.0, "reason": "one sentence"}',
 };
 
+/** The JSON schema a live model is asked to answer with. */
+export const CLASSIFICATION_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  required: ["label", "confidence", "reason"],
+  properties: {
+    label: { type: "string", enum: ["bug", "question", "feature-request"] },
+    confidence: { type: "number" },
+    reason: { type: "string" },
+  },
+};
+
+/**
+ * Offline: the recorded reply. With `LIVE=1`: the triage prompt, sent to a local
+ * model, and its reply parsed by the same strict parser. A reply the parser
+ * refuses stops the run with the parser's message: that is the model
+ * misbehaving, and the message says how.
+ */
+export function classifyTicket(text: string): Classification {
+  const live = liveProvider();
+  if (!live) return classify(text);
+  const built = buildPrompt(TRIAGE_PROMPT);
+  const reply = live.chatSync(
+    [
+      { role: "system", content: built.text },
+      { role: "user", content: text },
+    ],
+    {
+      structuredOutput: {
+        name: "classification",
+        schema: CLASSIFICATION_SCHEMA,
+      },
+    },
+  );
+  return parseStructuredOutput(reply.text);
+}
+
 /** The pairs the classifier produced, one per recorded ticket. */
 export function scorePairs(): PredictionPair[] {
   return TICKETS.map((ticket) => ({
-    predicted: classify(ticket.text).label,
+    predicted: classifyTicket(ticket.text).label,
     actual: ticket.label,
   }));
 }

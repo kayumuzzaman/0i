@@ -112,7 +112,6 @@ for (const colorScheme of ["light", "dark"] as const) {
 // Playgrounds that colour their results after a click were invisible to the
 // initial-state axe sweep (S-I3). Re-scan after driving every button.
 for (const [path, playground, output] of [
-  ["chapters/33-privacy-governance-and-compliance.html", "#privacy-audit-explorer", "#privacy-audit-display"],
   ["chapters/42-lore-safe.html", "#lore-safety-guardrails", "#safety-results-panel"],
   ["chapters/43-lore-operating-it.html", "#lore-operations-canary", "#canary-status-panel"],
 ] as const) {

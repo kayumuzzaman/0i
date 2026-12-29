@@ -135,3 +135,37 @@ describe("Chapter 36 Example: Building AI Products & Human Handover", () => {
     );
   });
 });
+
+for (const name of ["baseline_first", "threshold_choice", "value_test"]) {
+  it(`${name} matches its recording and the Python track`, () => {
+    const expected = readFileSync(
+      new URL(`${name}.txt`, import.meta.url),
+      "utf8",
+    );
+    expect(run([`examples/36/${name}.ts`])).toBe(expected);
+    expect(expected).toBe(
+      readFileSync(
+        new URL(`../../../py/examples/36/${name}.txt`, import.meta.url),
+        "utf8",
+      ),
+    );
+  });
+}
+
+it("measures the keyword baseline on the held-out split and finds the break-even accuracy", () => {
+  const out = run(["examples/36/baseline_first.ts"]);
+  expect(out).toContain("keyword baseline: 228/300 correct, accuracy 0.760");
+  expect(out).toContain("break-even accuracy against people: 0.8504");
+});
+
+it("chooses the review threshold from labelled drafts", () => {
+  const out = run(["examples/36/threshold_choice.ts"]);
+  expect(out).toContain("lowest threshold with sent precision >= 0.95: 0.85");
+  expect(out).toContain("95% Wilson lower bound 0.869");
+});
+
+it("reads the guardrail next to the primary metric", () => {
+  const out = run(["examples/36/value_test.ts"]);
+  expect(out).toContain("z = 3.70, p = 0.0002");
+  expect(out).toContain("detect 0.650 -> 0.700: 1,374 tickets per arm");
+});

@@ -1,6 +1,7 @@
 /**
  * Lab 29 Solution: Trace Error Analysis & CI Evaluation Pipeline.
  */
+import { liveProvider } from "../../../shared/live/index.ts";
 
 export interface RecordedTrace {
   traceId: string;
@@ -220,6 +221,24 @@ const goldenTokens = (text: string): string[] =>
     .replace(/[^a-z0-9\s]/g, " ")
     .split(/\s+/)
     .filter((w) => w.length > 3);
+
+/**
+ * Offline: `recorded`, unchanged. With `LIVE=1`: each golden input goes to a local
+ * model (`shared/live`), so `runGoldenSet` scores a real model's answers against the
+ * held-out facts. The gold answers still never reach it.
+ */
+export function candidateFromEnv(
+  recorded: (input: string) => string,
+  system?: string,
+): (input: string) => string {
+  const live = liveProvider();
+  if (!live) return recorded;
+  return (input) =>
+    live.chatSync([
+      ...(system ? [{ role: "system" as const, content: system }] : []),
+      { role: "user", content: input },
+    ]).text;
+}
 
 /**
  * A real golden-set harness: it executes the candidate on each input, then scores

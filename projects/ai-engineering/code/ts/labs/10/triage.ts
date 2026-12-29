@@ -4,10 +4,12 @@
  *
  *   pnpm exec tsx labs/10/triage.ts               # your starter, offline
  *   pnpm exec tsx labs/10/triage.ts --solution    # the reference code, offline
+ *   LIVE=1 pnpm exec tsx labs/10/triage.ts --solution   # a local model classifies
  *
- * Everything runs offline from the recorded replies in
- * `assets/data/chapter10-tickets.js`. There is no network call, no API key and
- * no provider.
+ * By default everything runs offline from the recorded replies in
+ * `assets/data/chapter10-tickets.js`: no network call, no API key and no provider.
+ * With `LIVE=1` each ticket goes to a local model with the lab's prompt instead
+ * (`shared/live`; see Run the code), and the score is that model's.
  */
 const args = process.argv.slice(2);
 const useSolution = args.includes("--solution");

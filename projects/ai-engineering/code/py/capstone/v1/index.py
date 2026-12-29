@@ -114,6 +114,8 @@ class LoreKnowledgeRetriever:
                     else ["tenant"],
                 )
             )
+        # Best first; a stable sort keeps the order the documents were added on a tie.
+        candidates.sort(key=lambda c: -c["score"])
         allowed = apply_access_filter(
             candidates, [*user_groups, "tenant"], {"tenantId": tenant_id}
         )

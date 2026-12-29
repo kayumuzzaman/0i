@@ -3,10 +3,13 @@
  *
  *   pnpm exec tsx labs/14/rag.ts               # your starter, offline
  *   pnpm exec tsx labs/14/rag.ts --solution    # the reference code, offline
+ *   LIVE=1 pnpm exec tsx labs/14/rag.ts --solution   # the answer from a local model
  *
- * Everything runs offline from the recorded replies in
- * `assets/data/chapter14-generation.js`. There is no network call, no API key
- * and no provider.
+ * By default everything runs offline from the recorded replies in
+ * `assets/data/chapter14-generation.js`: no network call, no API key and no
+ * provider. With `LIVE=1` the reference service sends the same prompt to a local
+ * model instead (`shared/live`; see Run the code). Retrieval, citations and
+ * metrics are the same either way.
  */
 const args = process.argv.slice(2);
 const useSolution = args.includes("--solution");

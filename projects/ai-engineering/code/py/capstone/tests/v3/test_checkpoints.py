@@ -83,6 +83,12 @@ def post(
     headers = {**auth(token), "Content-Type": "application/json"}
     if header_version is not None:
         headers["MCP-Protocol-Version"] = header_version
+    # The Mcp-Method and Mcp-Name headers a client mirrors from the body.
+    if isinstance(body.get("method"), str):
+        headers["Mcp-Method"] = body["method"]
+    name = (body.get("params") or {}).get("name")
+    if isinstance(name, str):
+        headers["Mcp-Name"] = name
     return client.post("/mcp", headers=headers, json=body)
 
 
@@ -227,6 +233,62 @@ def test_requires_both_meta_fields_and_a_header_that_says_the_same() -> None:
     assert outcome(rpc("tools/list", {}, old)) == mismatch
     assert outcome(rpc("tools/list"), "2025-11-25") == mismatch
     assert outcome(rpc("tools/list"), None) == mismatch
+
+
+def test_a_header_that_differs_from_the_body_is_refused() -> None:
+    import base64
+
+    prepared, token = setup()
+    call = rpc("tools/call", {"name": "search_docs", "arguments": {"query": "x"}})
+
+    def outcome(
+        extra: dict[str, str], body: dict[str, Any] | None = None
+    ) -> tuple[int, int]:
+        headers = {
+            **auth(token),
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": v3.MCP_PROTOCOL_VERSION,
+            **extra,
+        }
+        res = prepared.client.post("/mcp", headers=headers, json=body or call)
+        return res.status_code, (res.json().get("error") or {}).get("code", 0)
+
+    assert outcome({"Mcp-Name": "search_docs"}) == (400, -32020)
+    assert outcome({"Mcp-Method": "tools/list", "Mcp-Name": "search_docs"}) == (
+        400,
+        -32020,
+    )
+    assert outcome({"Mcp-Method": "tools/call", "Mcp-Name": "draft_ticket"}) == (
+        400,
+        -32020,
+    )
+    # A name sent in the base64 form is decoded before the comparison.
+    encoded = "=?base64?" + base64.b64encode(b"search_docs").decode() + "?="
+    assert outcome({"Mcp-Method": "tools/call", "Mcp-Name": encoded}) == (200, 0)
+    # An inconsistent request is refused as inconsistent, even in a version v3
+    # does not speak: -32020 comes before -32022.
+    old: dict[str, Any] = {VERSION_KEY: "2025-11-25", CAPABILITIES_KEY: {}}
+    old_list = rpc("tools/list", {}, old)
+    stale = {"MCP-Protocol-Version": "2025-11-25", "Mcp-Method": "tools/call"}
+    assert outcome(stale, old_list) == (400, -32020)
+
+
+def test_a_request_from_another_origin_is_refused() -> None:
+    prepared, token = setup()
+    headers = {
+        **auth(token),
+        "MCP-Protocol-Version": v3.MCP_PROTOCOL_VERSION,
+        "Mcp-Method": "tools/list",
+    }
+
+    def status(origin: str) -> int:
+        res = prepared.client.post(
+            "/mcp", headers={**headers, "Origin": origin}, json=rpc("tools/list")
+        )
+        return res.status_code
+
+    assert status("https://evil.example") == 403
+    assert status("http://testserver") == 200
 
 
 def test_tool_failures_are_iserror_results() -> None:

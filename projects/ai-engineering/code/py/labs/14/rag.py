@@ -2,10 +2,13 @@
 
     uv run python labs/14/rag.py               # your starter, offline
     uv run python labs/14/rag.py --solution    # the reference code, offline
+    LIVE=1 uv run python labs/14/rag.py --solution   # the answer from a local model
 
-Everything runs offline from the recorded replies in
-``assets/data/chapter14-generation.js``. There is no network call, no API key
-and no provider.
+By default everything runs offline from the recorded replies in
+``assets/data/chapter14-generation.js``: no network call, no API key and no
+provider. With ``LIVE=1`` the reference service sends the same prompt to a
+local model instead (``shared.live``; see Run the code). Retrieval, citations
+and metrics are the same either way.
 """
 
 from __future__ import annotations

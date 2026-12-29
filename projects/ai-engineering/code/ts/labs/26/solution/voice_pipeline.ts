@@ -6,6 +6,11 @@
  * 2. Cascaded turn execution (STT -> LLM response chunks -> TTS audio) with latency & RTF tracking.
  * 3. Full-duplex interruption / barge-in detection that aborts playback on user speech.
  */
+import { liveProvider } from "../../../shared/live/index.ts";
+
+/** What a live model is told for the LLM step (`LIVE=1` only). */
+export const VOICE_SYSTEM =
+  "You are a voice assistant. Answer in one or two short spoken sentences.";
 
 export interface VoicePipelineConfig {
   vadThreshold?: number;
@@ -75,7 +80,18 @@ export class RealtimeVoicePipeline {
       mockTranscript ??
       (this.audioBuffer.length > 0 ? "What is my account balance?" : "Hello?");
 
-    const responseChunks = ["Your current ", "balance is $4,250.00."];
+    let responseChunks = ["Your current ", "balance is $4,250.00."];
+    const live = liveProvider();
+    if (live) {
+      // LIVE=1: the LLM step of the cascade is a local model (shared/live).
+      // The STT and TTS steps stay the lab's stand-ins.
+      responseChunks = [
+        live.chatSync([
+          { role: "system", content: VOICE_SYSTEM },
+          { role: "user", content: transcription },
+        ]).text,
+      ];
+    }
     const responseText = responseChunks.join("");
     const synthesizedSamples = 32000;
     const audioDurationSec = 1.33;

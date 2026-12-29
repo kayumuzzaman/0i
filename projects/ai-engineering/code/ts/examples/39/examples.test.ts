@@ -2,7 +2,13 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { LoreAgent } from "./lore_agent.ts";
+import {
+  AgentLoop,
+  kestrelTools,
+  type Message,
+  type Model,
+  RecordedModel,
+} from "./lore_agent.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const run = (args: string[]) =>
@@ -12,128 +18,67 @@ const run = (args: string[]) =>
     timeout: 20_000,
   });
 
-describe("Chapter 39 Example: Lore Agent & Idempotency", () => {
+/** A model that gives the next reply of a list, whatever it is asked. */
+function scripted(replies: unknown[]) {
+  const seen: Message[][] = [];
+  const model: Model = {
+    reply: async (messages) => {
+      seen.push(messages.map((m) => ({ ...m })));
+      return JSON.stringify(replies.shift());
+    },
+  };
+  return { model, seen };
+}
+
+describe("Chapter 39 example: the agent loop", () => {
   it("matches its recording and the Python track", () => {
-    const expected = readFileSync(
-      new URL("lore_agent.txt", import.meta.url),
-      "utf8",
-    );
-    expect(run(["examples/39/lore_agent.ts"])).toBe(expected);
-    expect(expected).toBe(
+    const here = (name: string) =>
+      readFileSync(new URL(name, import.meta.url), "utf8");
+    const there = (name: string) =>
       readFileSync(
-        new URL("../../../py/examples/39/lore_agent.txt", import.meta.url),
+        new URL(`../../../py/examples/39/${name}`, import.meta.url),
         "utf8",
-      ),
-    );
-  });
-  it("executes read tools directly and performs dry run simulations", () => {
-    const agent = new LoreAgent();
-    agent.registerTool({
-      name: "scale_replicas",
-      description: "Scale replica count",
-      requiresApproval: true,
-      execute: (args, dryRun) =>
-        dryRun
-          ? `[DRY-RUN] scale ${args.target} to ${args.count}`
-          : `Scaled to ${args.count}`,
-    });
-
-    const res = agent.executeAction(
-      "scale_replicas",
-      { target: "api", count: 5 },
-      undefined,
-      true,
-    );
-    expect(res.result).toContain("[DRY-RUN]");
-    expect(res.executed).toBe(false);
-    expect(res.fromCache).toBe(false);
+      );
+    expect(run(["examples/39/lore_agent.ts"])).toBe(here("lore_agent.txt"));
+    expect(here("lore_agent.txt")).toBe(there("lore_agent.txt"));
+    expect(here("recordings.json")).toBe(there("recordings.json"));
   });
 
-  /** An agent with one gated tool; `calls` holds the arguments of each real run. */
-  function gatedAgent() {
-    const agent = new LoreAgent();
-    const calls: Record<string, unknown>[] = [];
-    agent.registerTool({
-      name: "drop",
-      description: "Drop a database",
-      requiresApproval: true,
-      execute: (args) => {
-        calls.push(args);
-        return `Dropped ${args.db}`;
-      },
-    });
-    return { agent, calls };
-  }
-
-  it("refuses a tool that requires approval until these arguments are approved", () => {
-    const { agent, calls } = gatedAgent();
-    const refused = agent.executeAction("drop", { db: "prod" }, "k1");
-    expect(refused.executed).toBe(false);
-    expect(refused.result).toContain("[REFUSED]");
-
-    // An approval for other arguments does not count.
-    agent.approve("drop", { db: "staging" });
-    expect(agent.executeAction("drop", { db: "prod" }, "k1").executed).toBe(
-      false,
-    );
-    expect(calls).toEqual([]);
-
-    agent.approve("drop", { db: "prod" });
-    const done = agent.executeAction("drop", { db: "prod" }, "k1");
-    expect(done).toEqual({
-      executed: true,
-      result: "Dropped prod",
-      fromCache: false,
-    });
-
-    // The approval is used up: a new key needs a new approval.
-    expect(agent.executeAction("drop", { db: "prod" }, "k2").executed).toBe(
-      false,
-    );
-    expect(calls).toEqual([{ db: "prod" }]);
+  it("sends the tool result back to the model", async () => {
+    const { model, seen } = scripted([
+      { tool: "query_metrics", arguments: { service: "a" } },
+      { answer: "ok" },
+    ]);
+    const turn = await new AgentLoop(model, kestrelTools({}), "q").run();
+    expect(turn.status).toBe("completed");
+    expect(seen[1]?.at(-1)?.content).toContain("p99_ms");
   });
 
-  it("refuses an idempotency key that comes back with other arguments", () => {
-    const { agent, calls } = gatedAgent();
-    agent.approve("drop", { db: "prod", force: true });
-    agent.executeAction("drop", { db: "prod", force: true }, "k");
-    agent.approve("drop", { db: "other" });
-    expect(() => agent.executeAction("drop", { db: "other" }, "k")).toThrow(
-      /different payload/,
-    );
-    // The order of the keys does not make another payload.
-    const replay = agent.executeAction(
-      "drop",
-      { force: true, db: "prod" },
-      "k",
-    );
-    expect(replay.fromCache).toBe(true);
-    expect(calls).toHaveLength(1);
+  it("waits for approval and acts once for a repeated key", async () => {
+    const counts: Record<string, number> = {};
+    const { model } = scripted([
+      { tool: "restart_service", arguments: { deployment: "x" } },
+      { answer: "done" },
+    ]);
+    const agent = new AgentLoop(model, kestrelTools(counts), "q");
+    expect((await agent.run()).status).toBe("paused_for_approval");
+    expect(counts).toEqual({});
+    const first = await agent.decide(true, "k");
+    expect(await agent.decide(true, "k")).toBe(first);
+    expect(counts).toEqual({ restart_service: 1 });
   });
 
-  it("deduplicates repeated mutations using idempotency keys", () => {
-    const agent = new LoreAgent();
-    let counter = 0;
-    agent.registerTool({
-      name: "charge_customer",
-      description: "Bill customer credit card",
-      requiresApproval: true,
-      execute: (args) => {
-        counter++;
-        return `Charged $${args.amount} (tx #${counter})`;
-      },
-    });
+  it("stops at the budget", async () => {
+    const call = { tool: "search_docs", arguments: { query: "x" } };
+    const { model } = scripted(Array(9).fill(call));
+    const turn = await new AgentLoop(model, kestrelTools({}), "q", 3).run();
+    expect(turn.status).toBe("budget_exhausted");
+    expect(turn.steps).toHaveLength(3);
+  });
 
-    const key = "tx-key-8899";
-    agent.approve("charge_customer", { amount: 50 });
-    const res1 = agent.executeAction("charge_customer", { amount: 50 }, key);
-    expect(res1.result).toBe("Charged $50 (tx #1)");
-    expect(res1.fromCache).toBe(false);
-
-    // Duplicate call with same key
-    const res2 = agent.executeAction("charge_customer", { amount: 50 }, key);
-    expect(res2.result).toBe("Charged $50 (tx #1)");
-    expect(res2.fromCache).toBe(true);
-    expect(counter).toBe(1);
+  it("refuses to answer a request nobody recorded", async () => {
+    await expect(
+      new RecordedModel({}).reply([{ role: "user", content: "x" }]),
+    ).rejects.toThrow(/no recording/);
   });
 });

@@ -1,5 +1,5 @@
 # pyright: reportMissingImports=false, reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false
-"""Project B's "Run it" command as a standalone, offline file.
+"""Project B's "Run it" command as a standalone file: offline, or live with LIVE=1.
 
 The solution modules are loaded from the book's own project directory; no key
 and no network are needed. The region below is the code shown in the page.
@@ -23,7 +23,10 @@ from dataset import held_out_slice, load_tickets
 from provider import RecordedProvider
 from triage import TriageService
 
-service = TriageService(RecordedProvider())
+from shared.live import provider_from_env
+
+# Offline: the recordings. With LIVE=1: a local model (see Run the code).
+service = TriageService(provider_from_env(RecordedProvider()))
 report = service.evaluate(held_out_slice(load_tickets()))
 print(report["perCategory"])
 print("accuracy", report["accuracy"], "macro F1", report["macroF1"])

@@ -1,78 +1,63 @@
-"""Exercise 35.2 Solution: Canary Traffic Splitter with Automated Rollback."""
+"""Exercise 35.2 solution: a retry policy that reads the provider's own signals.
+
+The rules follow Anthropic's documented SDK behaviour (Errors page, checked
+27 December 2026): obey an ``x-should-retry`` header when the response has
+one; otherwise retry connection errors and timeouts and the statuses 408,
+409, 429 and 500 and above; wait as long as ``retry-after`` says, otherwise
+back off exponentially from 0.5 s up to 8 s. Two choices are this book's,
+not the SDK's: full jitter on the backoff, and giving up (so the caller can
+fall back) when ``retry-after`` asks for more than ``max_retry_after_s``.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 
-@dataclass
-class VersionStats:
-    calls: int
-    errors: int
-    error_rate: float
+@dataclass(frozen=True)
+class ProviderResponse:
+    status: int | None  # None: the connection failed or timed out
+    headers: dict[str, str] = field(default_factory=dict[str, str])  # lower-case names
 
 
-class CanaryTrafficSplitter:
-    def __init__(
-        self,
-        baseline_version: str,
-        candidate_version: str,
-        initial_canary_percent: int = 10,
-        max_error_rate_threshold: float = 0.2,
-        min_calls_before_evaluation: int = 5,
-    ) -> None:
-        self.baseline_version = baseline_version
-        self.candidate_version = candidate_version
-        self.canary_percent = initial_canary_percent
-        self.max_error_rate_threshold = max_error_rate_threshold
-        self.min_calls_before_evaluation = min_calls_before_evaluation
-        self.is_rolled_back = False
-        self.rollback_reason: str | None = None
-        self._stats: dict[str, list[int]] = {
-            baseline_version: [0, 0],  # [calls, errors]
-            candidate_version: [0, 0],
-        }
+@dataclass(frozen=True)
+class RetryDecision:
+    retry: bool
+    delay_s: float
+    reason: str
 
-    def hash_user_id(self, user_id: str) -> int:
-        h = 0
-        for ch in user_id:
-            h = ((h << 5) - h) + ord(ch)
-            h = h & 0xFFFFFFFF
-            if h >= 0x80000000:
-                h -= 0x100000000
-        return abs(h) % 100
 
-    def resolve_version(self, user_id: str) -> str:
-        if self.is_rolled_back or self.canary_percent <= 0:
-            return self.baseline_version
-        bucket = self.hash_user_id(user_id)
-        return (
-            self.candidate_version
-            if bucket < self.canary_percent
-            else self.baseline_version
-        )
+@dataclass(frozen=True)
+class RetryPolicy:
+    max_retries: int = 2
+    base_s: float = 0.5
+    cap_s: float = 8.0
+    max_retry_after_s: float = 60.0
 
-    def record_result(self, version: str, success: bool) -> None:
-        if version not in self._stats:
-            self._stats[version] = [0, 0]
+    def retryable(self, response: ProviderResponse) -> bool:
+        flag = response.headers.get("x-should-retry")
+        if flag in ("true", "false"):
+            return flag == "true"
+        if response.status is None:
+            return True
+        return response.status in (408, 409, 429) or response.status >= 500
 
-        self._stats[version][0] += 1
-        if not success:
-            self._stats[version][1] += 1
-
-        if version == self.candidate_version and not self.is_rolled_back:
-            calls, errors = self._stats[version]
-            if calls >= self.min_calls_before_evaluation:
-                error_rate = errors / calls
-                if error_rate >= self.max_error_rate_threshold:
-                    self.is_rolled_back = True
-                    self.canary_percent = 0
-                    self.rollback_reason = (
-                        f"Candidate error rate {error_rate * 100:.1f}% exceeded "
-                        f"threshold {self.max_error_rate_threshold * 100:.1f}%"
-                    )
-
-    def get_stats(self, version: str) -> VersionStats:
-        calls, errors = self._stats.get(version, [0, 0])
-        rate = errors / calls if calls > 0 else 0.0
-        return VersionStats(calls=calls, errors=errors, error_rate=rate)
+    def decide(
+        self, attempt: int, response: ProviderResponse, rand: Callable[[], float]
+    ) -> RetryDecision:
+        """``attempt`` counts the failed attempts so far, from 0 for the first."""
+        if response.status is not None and 200 <= response.status < 300:
+            return RetryDecision(False, 0.0, "succeeded")
+        if not self.retryable(response):
+            return RetryDecision(False, 0.0, "not retryable")
+        if attempt >= self.max_retries:
+            return RetryDecision(False, 0.0, "retry budget spent")
+        header = response.headers.get("retry-after")
+        if header is not None:
+            wait = float(header)
+            if wait > self.max_retry_after_s:
+                return RetryDecision(False, 0.0, f"retry-after {wait:g} s is too long: fall back")
+            return RetryDecision(True, wait, "retry-after")
+        ceiling = min(self.cap_s, self.base_s * 2**attempt)
+        return RetryDecision(True, rand() * ceiling, "backoff with full jitter")

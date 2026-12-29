@@ -7,6 +7,7 @@
  * There is no hosted deploy pipeline offline: the config object is the seam a
  * deployment system populates, and the evaluation logic is the real thing.
  */
+import { type LiveProvider, liveProvider } from "../../../shared/live/index.ts";
 
 export interface TenantDataPolicy {
   tenantId: string;
@@ -123,6 +124,34 @@ export class ScriptedReleaseProvider implements ReleaseProvider {
     if (!recorded) throw new Error(`no recorded output for prompt: ${prompt}`);
     return recorded;
   }
+}
+
+/**
+ * A local model behind the same seam (`LIVE=1`, `shared/live`). A server error or
+ * an unreachable model throws, so the rollback logic sees a real failure.
+ */
+export class LiveReleaseProvider implements ReleaseProvider {
+  public calls = 0;
+  constructor(private readonly live: LiveProvider) {}
+
+  generate(prompt: string): ProviderOutput {
+    this.calls++;
+    const started = performance.now();
+    const result = this.live.chatSync([{ role: "user", content: prompt }]);
+    return {
+      text: result.text,
+      tokens: result.usage.inputTokens + result.usage.outputTokens,
+      latencyMs: Math.round(performance.now() - started),
+    };
+  }
+}
+
+/** Offline: `recorded`, unchanged. With `LIVE=1`: a local model. */
+export function releaseProviderFromEnv(
+  recorded: ReleaseProvider,
+): ReleaseProvider {
+  const live = liveProvider();
+  return live ? new LiveReleaseProvider(live) : recorded;
 }
 
 export interface RollbackPolicy {

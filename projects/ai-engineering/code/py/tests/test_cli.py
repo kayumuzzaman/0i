@@ -58,15 +58,16 @@ def test_capstone_checks_your_copy_or_a_reference_version() -> None:
 def test_project_letters_map_to_their_folders() -> None:
     r = Path("/r")
     assert parse_args("project", ["A", "--solution"]) == RunArgs("project", "A", True)
-    with pytest.raises(UsageError, match=r"^usage: uv run project A\.\.H \[--solution\]$"):
+    with pytest.raises(UsageError, match=r"^usage: uv run project A\.\.I \[--solution\]$"):
         parse_args("project", ["a"])
     with pytest.raises(UsageError):
-        parse_args("project", ["I"])
+        parse_args("project", ["J"])
     assert resolve(r, RunArgs("project", "A", False)) == (
         r / "projects/a-chatbot/tests",
         r / "projects/a-chatbot/starter",
     )
     assert resolve(r, RunArgs("project", "A", True))[1] == r / "projects/a-chatbot/solution"
+    assert resolve(r, RunArgs("project", "I", True))[1] == r / "projects/i-fine-tune/solution"
 
 
 def test_run_returns_2_for_project_without_code(

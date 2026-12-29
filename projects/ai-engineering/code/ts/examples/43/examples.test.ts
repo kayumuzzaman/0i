@@ -2,7 +2,16 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { LoreOperationsExample, runDemo } from "./lore_operations.ts";
+import {
+  bucketOf,
+  burnRate,
+  Canary,
+  guardedCall,
+  migrationGate,
+  Quota,
+  routeAllowed,
+  shouldPage,
+} from "./lore_operations.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const run = (args: string[]) =>
@@ -12,7 +21,7 @@ const run = (args: string[]) =>
     timeout: 20_000,
   });
 
-describe("Chapter 43 Example: Lore Operations (Capstone v7 Operations Core)", () => {
+describe("Chapter 43 example: operating Lore", () => {
   it("matches its recording and the Python track", () => {
     const expected = readFileSync(
       new URL("lore_operations.txt", import.meta.url),
@@ -26,61 +35,59 @@ describe("Chapter 43 Example: Lore Operations (Capstone v7 Operations Core)", ()
       ),
     );
   });
-  it("enforces tenant quotas and rejects excess consumption", () => {
-    const ops = new LoreOperationsExample();
-    ops.configureTenant({
-      tenantId: "t_test",
-      monthlyQuota: 1000,
-      tokenRatePer1k: 0.002,
-      allowedProviders: ["ollama"],
-      requireLocal: true,
-    });
 
-    expect(ops.recordUsage("t_test", 600)).toBe(true);
-    expect(ops.recordUsage("t_test", 500)).toBe(false);
+  it("refunds a failed call and never calls the provider over quota", () => {
+    const quota = new Quota(1000);
+    let calls = 0;
+    expect(
+      guardedCall(quota, 600, () => {
+        calls++;
+        throw new Error("down");
+      }),
+    ).toContain("refunded");
+    expect(quota.used).toBe(0);
+    expect(guardedCall(quota, 1200, () => ++calls)).toContain("429");
+    expect(calls).toBe(1);
   });
 
-  it("enforces data locality policies", () => {
-    const ops = new LoreOperationsExample();
-    ops.registerProvider("local_engine", true);
-    ops.registerProvider("cloud_in_our_rack", true);
-    ops.registerProvider("openai", false);
-    ops.configureTenant({
-      tenantId: "t_gov",
-      monthlyQuota: 1000,
-      tokenRatePer1k: 0.002,
-      allowedProviders: [
-        "local_engine",
-        "cloud_in_our_rack",
-        "openai",
-        "not_registered",
-      ],
+  it("judges a provider by its stored facts", () => {
+    const providers = new Map([
+      ["local-ish", { local: false, retainsData: false }],
+    ]);
+    const policy = {
+      allowed: ["local-ish"],
       requireLocal: true,
-    });
-
-    expect(ops.checkPolicy("t_gov", "local_engine")).toBe(true);
-    // The stored flag decides, not the name.
-    expect(ops.checkPolicy("t_gov", "cloud_in_our_rack")).toBe(true);
-    expect(ops.checkPolicy("t_gov", "openai")).toBe(false);
-    expect(ops.checkPolicy("t_gov", "not_registered")).toBe(false);
+      zeroRetention: false,
+    };
+    expect(routeAllowed(policy, "local-ish", providers)).toBe(
+      "refused: not local",
+    );
+    expect(routeAllowed(policy, "unknown", providers)).toContain(
+      "not on the tenant's list",
+    );
   });
 
-  it("produces deterministic output matching snapshot", () => {
-    const output = runDemo();
-    expect(output).toContain(
-      "[Quota] tenant_finance: used=2000 remaining=3000 cost=$0.0040 allowed=true",
-    );
-    expect(output).toContain(
-      "[Quota] tenant_finance: request 4000 tokens rejected (quota exceeded)",
-    );
-    expect(output).toContain(
-      "[Canary Route] hash=15 -> model=llama-3.2-canary",
-    );
-    expect(output).toContain(
-      "[Circuit Breaker] Error 3 recorded. Tripped: true (rolled back to llama-3.1-8b)",
-    );
-    expect(output).toContain(
-      "[Migration Gate] baseline=0.8300 candidate=0.8900 delta=+0.0600 approved=true",
-    );
+  it("keeps a user in one bucket and trips after consecutive errors only", () => {
+    expect(bucketOf("t", "u")).toBe(bucketOf("t", "u"));
+    expect(bucketOf("t", "u")).not.toBe(bucketOf("other", "u"));
+    const canary = new Canary(100, 2);
+    for (const ok of [false, true, false]) canary.record(ok);
+    expect(canary.tripped).toBe(false);
+    canary.record(false);
+    expect(canary.tripped).toBe(true);
+    expect(canary.route(0)).toBe("primary");
+  });
+
+  it("holds a migration that loses a critical case", () => {
+    const gate = migrationGate([0.5, 0.9], [1.0, 0.8], [1], 0.01);
+    expect(gate.gain).toBeGreaterThan(0);
+    expect(gate.promote).toBe(false);
+    expect(migrationGate([0.5, 0.9], [1.0, 0.8], [], 0.01).promote).toBe(true);
+  });
+
+  it("pages only when both windows burn fast", () => {
+    expect(burnRate(1, 100, 0.99)).toBeCloseTo(1);
+    expect(shouldPage([300, 1000], [0, 100], 0.99, 14.4).page).toBe(false);
+    expect(shouldPage([300, 1000], [30, 100], 0.99, 14.4).page).toBe(true);
   });
 });

@@ -40,7 +40,7 @@ test-solutions-ts:
 test-solutions-py:
 	cd code/py && for d in exercises/*/; do uv run ex "$$(basename $$d)" --solution || exit 1; done
 	cd code/py && for d in labs/*/; do uv run lab "$$(basename $$d)" --solution || exit 1; done
-	cd code/py && for d in projects/[a-h]-*/; do uv run project "$$(basename $$d | cut -c1 | tr a-h A-H)" --solution || exit 1; done
+	cd code/py && for d in projects/[a-i]-*/; do uv run project "$$(basename $$d | cut -c1 | tr a-i A-I)" --solution || exit 1; done
 	cd code/py && for d in capstone/tests/v*/; do uv run capstone "$$(basename $$d | cut -c2-)" --solution || exit 1; done
 
 test-solutions: test-solutions-ts test-solutions-py

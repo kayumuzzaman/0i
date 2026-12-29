@@ -77,6 +77,18 @@ const rpc = (
 
 type Setup = Awaited<ReturnType<typeof setup>>;
 
+/** The Mcp-Method and Mcp-Name headers a client mirrors from the body. */
+const mirror = (body: unknown): Record<string, string> => {
+  const rpcBody = body as { method?: string; params?: { name?: unknown } };
+  const headers: Record<string, string> = {};
+  if (typeof rpcBody.method === "string")
+    headers["Mcp-Method"] = rpcBody.method;
+  if (typeof rpcBody.params?.name === "string") {
+    headers["Mcp-Name"] = rpcBody.params.name;
+  }
+  return headers;
+};
+
 async function send(
   { app, mcpToken }: Pick<Setup, "app" | "mcpToken">,
   body: unknown,
@@ -90,6 +102,7 @@ async function send(
       ...(headerVersion === null
         ? {}
         : { "MCP-Protocol-Version": headerVersion }),
+      ...mirror(body),
     },
     body: JSON.stringify(body),
   });
@@ -285,6 +298,72 @@ describe("Capstone v3 = v2 + MCP over Streamable HTTP", () => {
     expect(await outcome(rpc("tools/list", {}, old))).toEqual(mismatch);
     expect(await outcome(rpc("tools/list"), "2025-11-25")).toEqual(mismatch);
     expect(await outcome(rpc("tools/list"), null)).toEqual(mismatch);
+  });
+
+  it("refuses a request whose Mcp-Method or Mcp-Name header differs from the body", async () => {
+    const prepared = await setup();
+    const call = rpc("tools/call", {
+      name: "search_docs",
+      arguments: { query: "x" },
+    });
+    const post = async (
+      headers: Record<string, string>,
+      body: unknown = call,
+    ) => {
+      const res = await prepared.app.request("/mcp", {
+        method: "POST",
+        headers: {
+          ...authHeader(prepared.mcpToken),
+          "Content-Type": "application/json",
+          "MCP-Protocol-Version": v3.MCP_PROTOCOL_VERSION,
+          ...headers,
+        },
+        body: JSON.stringify(body),
+      });
+      const json = (await res.json()) as { error?: { code: number } };
+      return [res.status, json.error?.code ?? 0];
+    };
+    expect(await post({ "Mcp-Name": "search_docs" })).toEqual([400, -32020]);
+    expect(
+      await post({ "Mcp-Method": "tools/list", "Mcp-Name": "search_docs" }),
+    ).toEqual([400, -32020]);
+    expect(
+      await post({ "Mcp-Method": "tools/call", "Mcp-Name": "draft_ticket" }),
+    ).toEqual([400, -32020]);
+    // A name sent in the base64 form is decoded before the comparison.
+    const encoded = `=?base64?${Buffer.from("search_docs").toString("base64")}?=`;
+    expect(
+      await post({ "Mcp-Method": "tools/call", "Mcp-Name": encoded }),
+    ).toEqual([200, 0]);
+    // An inconsistent request is refused as inconsistent, even in a version v3
+    // does not speak: -32020 comes before -32022.
+    const old = { [VERSION_KEY]: "2025-11-25", [CAPABILITIES_KEY]: {} };
+    const oldList = rpc("tools/list", {}, old);
+    expect(
+      await post(
+        { "MCP-Protocol-Version": "2025-11-25", "Mcp-Method": "tools/call" },
+        oldList,
+      ),
+    ).toEqual([400, -32020]);
+  });
+
+  it("refuses a request from another origin", async () => {
+    const prepared = await setup();
+    const body = rpc("tools/list");
+    const post = (origin: string) =>
+      prepared.app.request("http://localhost/mcp", {
+        method: "POST",
+        headers: {
+          ...authHeader(prepared.mcpToken),
+          "Content-Type": "application/json",
+          "MCP-Protocol-Version": v3.MCP_PROTOCOL_VERSION,
+          "Mcp-Method": "tools/list",
+          Origin: origin,
+        },
+        body: JSON.stringify(body),
+      });
+    expect((await post("https://evil.example")).status).toBe(403);
+    expect((await post("http://localhost")).status).toBe(200);
   });
 
   it("reports tool execution failures as isError results", async () => {

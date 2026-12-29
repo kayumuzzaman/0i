@@ -14,7 +14,6 @@ const WIDGET_PAGES = [
   "chapters/04-inside-an-llm.html",
   "chapters/13-vector-databases.html",
   "chapters/31-observability.html",
-  "chapters/33-privacy-governance-and-compliance.html",
   "chapters/34-cost-latency-and-reliability.html",
   "chapters/36-building-ai-products.html",
   "chapters/37-agent-front-ends-and-channels.html",
@@ -78,6 +77,7 @@ const collect = async (page: import("@playwright/test").Page, rootSelector: stri
         const svg = el.ownerSVGElement;
         if (svg) {
           for (const rect of svg.querySelectorAll("rect")) {
+            if (rect === el) continue; // a filled rect is the mark, not the paint under it
             const rb = rect.getBBox(), tb = (el as SVGElement & { getBBox(): DOMRect }).getBBox();
             const cx = tb.x + tb.width / 2, cy = tb.y + tb.height / 2;
             if (cx >= rb.x && cx <= rb.x + rb.width && cy >= rb.y && cy <= rb.y + rb.height) {

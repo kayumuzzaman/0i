@@ -1,122 +1,68 @@
 /**
- * Exercise 29.2 Solution: Tri-Metric Summary Evaluation.
+ * Exercise 29.2 Solution: calibrate a judge against your own labels.
  *
- * Computes ROUGE-L (longest common subsequence), token cosine similarity,
- * and calibrated model-based judge scoring, comparing them against human reference scores.
+ * A person labelled some answers pass or fail, and the judge graded the same
+ * answers. These functions say how far the judge can be trusted, and correct
+ * the judge's raw pass rate on unlabelled answers for its measured errors.
  */
 
-export interface SummaryScores {
-  rougeL: number;
-  tokenSimilarity: number;
-  judgeScore: number;
-  humanScore: number;
-  judgeError: number;
+export type Verdict = "pass" | "fail";
+
+export interface Confusion {
+  tp: number;
+  fn: number;
+  tn: number;
+  fp: number;
+  unparsed: number;
 }
 
-export function computeLCS(tokensA: string[], tokensB: string[]): number {
-  const m = tokensA.length;
-  const n = tokensB.length;
-  const dp: number[][] = Array.from({ length: m + 1 }, () =>
-    Array(n + 1).fill(0),
-  );
+export interface Rates {
+  agreement: number;
+  tpr: number;
+  tnr: number;
+  kappa: number;
+}
 
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      if (tokensA[i - 1] === tokensB[j - 1]) {
-        dp[i][j] = dp[i - 1][j - 1] + 1;
-      } else {
-        dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
-      }
-    }
+/** rows are [human, judge]; "pass" is the positive class; a null judge verdict is unparsed. */
+export function confusionMatrix(rows: [Verdict, Verdict | null][]): Confusion {
+  const m: Confusion = { tp: 0, fn: 0, tn: 0, fp: 0, unparsed: 0 };
+  for (const [human, judge] of rows) {
+    if (judge === null) m.unparsed++;
+    else if (human === "pass" && judge === "pass") m.tp++;
+    else if (human === "pass") m.fn++;
+    else if (judge === "fail") m.tn++;
+    else m.fp++;
   }
-
-  return dp[m][n];
+  return m;
 }
 
-export function computeRougeL(prediction: string, reference: string): number {
-  const tokenize = (s: string) =>
-    s
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, " ")
-      .split(/\s+/)
-      .filter(Boolean);
-
-  const predTokens = tokenize(prediction);
-  const refTokens = tokenize(reference);
-
-  if (predTokens.length === 0 || refTokens.length === 0) return 0.0;
-
-  const lcs = computeLCS(predTokens, refTokens);
-  const recall = lcs / refTokens.length;
-  const precision = lcs / predTokens.length;
-
-  if (recall + precision === 0) return 0.0;
-  const f1 = (2 * recall * precision) / (recall + precision);
-  return Math.round(f1 * 100) / 100;
-}
-
-export function computeTokenCosine(
-  prediction: string,
-  reference: string,
-): number {
-  const tokenize = (s: string) =>
-    s
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, " ")
-      .split(/\s+/)
-      .filter(Boolean);
-
-  const predTokens = tokenize(prediction);
-  const refTokens = tokenize(reference);
-
-  const freqA = new Map<string, number>();
-  for (const t of predTokens) freqA.set(t, (freqA.get(t) || 0) + 1);
-
-  const freqB = new Map<string, number>();
-  for (const t of refTokens) freqB.set(t, (freqB.get(t) || 0) + 1);
-
-  const allWords = new Set([...freqA.keys(), ...freqB.keys()]);
-
-  let dotProduct = 0;
-  let normA = 0;
-  let normB = 0;
-
-  for (const w of allWords) {
-    const a = freqA.get(w) || 0;
-    const b = freqB.get(w) || 0;
-    dotProduct += a * b;
-    normA += a * a;
-    normB += b * b;
-  }
-
-  if (normA === 0 || normB === 0) return 0.0;
-  const cosine = dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
-  return Math.round(cosine * 100) / 100;
-}
-
-export function scoreSummary(
-  prediction: string,
-  reference: string,
-  humanScore: number,
-): SummaryScores {
-  const rougeL = computeRougeL(prediction, reference);
-  const tokenSimilarity = computeTokenCosine(prediction, reference);
-
-  // Model judge heuristic combining surface recall & token similarity
-  let judgeScore = 1;
-  const combined = (rougeL + tokenSimilarity) / 2;
-  if (combined >= 0.8) judgeScore = 5;
-  else if (combined >= 0.65) judgeScore = 4;
-  else if (combined >= 0.45) judgeScore = 3;
-  else if (combined >= 0.25) judgeScore = 2;
-
-  const judgeError = Math.abs(judgeScore - humanScore);
-
+/** Agreement, TPR, TNR and Cohen's kappa over the parsed verdicts. */
+export function rates(m: Confusion): Rates {
+  const n = m.tp + m.fn + m.tn + m.fp;
+  if (n === 0) throw new RangeError("no parsed verdicts to score");
+  const agreement = (m.tp + m.tn) / n;
+  const humanPass = (m.tp + m.fn) / n;
+  const judgePass = (m.tp + m.fp) / n;
+  const chance = humanPass * judgePass + (1 - humanPass) * (1 - judgePass);
   return {
-    rougeL,
-    tokenSimilarity,
-    judgeScore,
-    humanScore,
-    judgeError,
+    agreement,
+    tpr: m.tp + m.fn ? m.tp / (m.tp + m.fn) : Number.NaN,
+    tnr: m.tn + m.fp ? m.tn / (m.tn + m.fp) : Number.NaN,
+    kappa: chance === 1 ? 1 : (agreement - chance) / (1 - chance),
   };
+}
+
+/** The true pass rate implied by an observed judge pass rate (Rogan-Gladen), clamped to [0, 1]. */
+export function correctedPassRate(
+  observed: number,
+  tpr: number,
+  tnr: number,
+): number {
+  const youden = tpr + tnr - 1;
+  if (!(youden > 0)) {
+    throw new RangeError(
+      "the judge is no better than chance; its pass rate says nothing",
+    );
+  }
+  return Math.min(1, Math.max(0, (observed + tnr - 1) / youden));
 }

@@ -4,6 +4,8 @@ import json
 import math
 from dataclasses import dataclass
 
+from shared.live import chat_text, live_provider
+
 
 @dataclass
 class UserContext:
@@ -85,15 +87,26 @@ class LoreRagGateway:
         )
         event_id += 1
 
-        for item in ranked_docs:
-            events.append(
-                StreamEvent(
-                    id=event_id,
-                    event="delta",
-                    data=json.dumps({"text": f"From {item.doc.title}: {item.doc.text[:40]}... "}),
-                )
+        live = live_provider()
+        if live is not None:
+            # LIVE=1: the answer text comes from a local model given only the
+            # documents this user may read (shared.live); citations stay below.
+            context = "\n\n".join(f"[{i.doc.id}] {i.doc.title}: {i.doc.text}" for i in ranked_docs)
+            answer = chat_text(
+                live, query, "Answer using only these documents, citing their ids:\n\n" + context
             )
+            events.append(StreamEvent(id=event_id, event="delta", data=json.dumps({"text": answer})))
             event_id += 1
+        for item in ranked_docs:
+            if live is None:
+                events.append(
+                    StreamEvent(
+                        id=event_id,
+                        event="delta",
+                        data=json.dumps({"text": f"From {item.doc.title}: {item.doc.text[:40]}... "}),
+                    )
+                )
+                event_id += 1
             events.append(
                 StreamEvent(
                     id=event_id,

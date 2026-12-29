@@ -50,3 +50,46 @@ def test_chapter36_loss_has_an_infinite_payback() -> None:
     assert math.isclose(eco.monthly_savings, 1.67 - 256.5, abs_tol=0.005)
     assert eco.roi_percentage < 0
     assert eco.payback_months == math.inf
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _run(name: str) -> str:
+    return subprocess.run(
+        [sys.executable, str(ROOT / "examples" / "36" / f"{name}.py")],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=ROOT,
+    ).stdout
+
+
+def test_new_chapter36_examples_match_recordings_and_the_typescript_track() -> None:
+    for name in ("baseline_first", "threshold_choice", "value_test"):
+        expected = (ROOT / "examples" / "36" / f"{name}.txt").read_text(encoding="utf-8")
+        assert _run(name) == expected, name
+        assert expected == (ROOT.parent / "ts" / "examples" / "36" / f"{name}.txt").read_text(
+            encoding="utf-8"
+        ), name
+
+
+def test_the_baseline_never_reads_the_test_labels_to_predict() -> None:
+    mod = runpy.run_path(str(ROOT / "examples" / "36" / "baseline_first.py"))
+    ticket = {"subject": "Invoice shows twice", "body": "We were charged twice.", "labels": {"category": "bug"}}
+    assert mod["rule_label"](ticket) == "billing"
+
+
+def test_wilson_lower_bound_is_below_the_observed_share() -> None:
+    mod = runpy.run_path(str(ROOT / "examples" / "36" / "threshold_choice.py"))
+    assert round(mod["wilson_lower"](60, 63), 3) == 0.869
+    assert mod["wilson_lower"](10, 10) < 1.0
+
+
+def test_the_z_test_matches_the_standard_library() -> None:
+    from statistics import NormalDist
+
+    mod = runpy.run_path(str(ROOT / "examples" / "36" / "value_test.py"))
+    _, z, p, _ = mod["two_proportion"](1560, 2400, 1680, 2400)
+    assert math.isclose(p, 2 * (1 - NormalDist().cdf(z)), abs_tol=1e-6)
+    assert mod["per_arm"](0.65, 0.70) == 1374

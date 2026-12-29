@@ -3,6 +3,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { liveProvider } from "../../../shared/live/index.ts";
 
 export interface PiiScrubResult {
   cleanedText: string;
@@ -146,4 +147,25 @@ export class LoreGuardrailPipeline {
       source: "GENERATED",
     };
   }
+}
+
+/**
+ * Offline: `recorded`, unchanged. With `LIVE=1`: the answer comes from a local model
+ * given the query and the retrieved chunks (`shared/live`). The pipeline scans both
+ * before the call and scrubs the answer after it, so a model that echoes an e-mail
+ * address or an injected image link is caught.
+ */
+export function answerGeneratorFromEnv(
+  recorded: () => string,
+  query: string,
+  retrievedChunks: readonly string[],
+): () => string {
+  const live = liveProvider();
+  if (!live) return recorded;
+  const system = `Answer the question using only these retrieved passages:\n\n${retrievedChunks.join("\n\n")}`;
+  return () =>
+    live.chatSync([
+      { role: "system", content: system },
+      { role: "user", content: query },
+    ]).text;
 }

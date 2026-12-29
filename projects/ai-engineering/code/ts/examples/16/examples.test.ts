@@ -72,3 +72,31 @@ describe("Chapter 16: Tools examples", () => {
     expect(roundTrip.find((i) => i.type === "function_call")).toBeDefined();
   });
 });
+
+describe("Chapter 16: the tool loop", () => {
+  it("matches its recording and the Python track", async () => {
+    const { main } = await import("./loop.ts");
+    const recorded = readFileSync(
+      new URL("./loop.txt", import.meta.url),
+      "utf-8",
+    ).trim();
+    const python = readFileSync(
+      new URL("../../../py/examples/16/loop.txt", import.meta.url),
+      "utf-8",
+    ).trim();
+    expect((await main()).join("\n")).toBe(recorded);
+    expect(python).toBe(recorded);
+  });
+
+  it("refuses a request that does not carry the tool results", async () => {
+    const { RecordedModel, RECORDING, toolLoop } = await import("./loop.ts");
+    const model = new RecordedModel(RECORDING);
+    const forgetful = {
+      next: (messages: { role: string }[], tools: never[]) =>
+        model.next(messages.filter((m) => m.role !== "tool") as never, tools),
+    };
+    await expect(toolLoop(forgetful as never, "q", () => {})).rejects.toThrow(
+      /unrecorded request/,
+    );
+  });
+});

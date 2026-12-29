@@ -34,7 +34,8 @@ export class AmbientVoiceDigestService {
     summary: string;
   } {
     const alerts = signals.filter((s) => s.isAlert);
-    const subsystems = Array.from(new Set(signals.map((s) => s.subsystem)));
+    // Sorted, so the digest does not depend on the order the signals arrived in.
+    const subsystems = [...new Set(signals.map((s) => s.subsystem))].sort();
 
     return {
       digestTitle: `Ambient Daily Digest: Team ${teamId}`,

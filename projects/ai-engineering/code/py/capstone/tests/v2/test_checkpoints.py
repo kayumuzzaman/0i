@@ -1,8 +1,9 @@
 # pyright: reportMissingImports=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false, reportUnknownParameterType=false
-"""Capstone v2 = v1 + recorded agent loop with approvals and idempotency."""
+"""Capstone v2 = v1 + an agent loop with approvals and idempotency."""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from bookrun.target import load
@@ -20,17 +21,30 @@ from capstone.tests._harness import (
 v2 = load("index")
 
 
+def plan_text(tool: str, args: dict[str, object]) -> str:
+    return v2._dumps({"thought": "use a tool", "tool": tool, "arguments": args})
+
+
 def plan(tool: str, args: dict[str, object], prompt: str = "find runbook"):
     request = v2.agent_plan_request(prompt, TENANT)
-    recording = response(
-        [
-            __import__("json").dumps(
-                {"tool": tool, "arguments": args, "thought": "use a tool"}
-            )
-        ],
-        model="lore-planner",
+    return request, response([plan_text(tool, args)], model="lore-planner")
+
+
+def answer(text: str) -> Any:
+    return response(
+        [json.dumps({"thought": "done", "answer": text})], model="lore-planner"
     )
-    return request, recording
+
+
+def next_request(prompt: str, steps: list[tuple[str, str, Any]]) -> Any:
+    """The request of the step after earlier calls: each reply and its observation added."""
+    transcript: list[dict[str, str]] = []
+    for i, (reply, tool, payload) in enumerate(steps):
+        transcript += [
+            {"role": "assistant", "content": reply},
+            v2.observation(i + 1, tool, payload),
+        ]
+    return v2.agent_plan_request(prompt, TENANT, transcript)
 
 
 def test_capabilities_are_cumulative() -> None:
@@ -51,21 +65,98 @@ def test_read_tool_planned_by_recorded_provider() -> None:
             v2.KnowledgeDocument("doc_1", TENANT, "Runbook", "runbook steps", "public")
         )
 
-    prepared = prepare(v2, prompt="x", tokens=["y"], extra=[(req, rec)], setup=setup)
+    follow = next_request(
+        "find runbook",
+        [(plan_text("search_docs", {"query": "runbook"}), "search_docs", ["doc_1"])],
+    )
+    extra = [(req, rec), (follow, answer("See doc_1."))]
+    prepared = prepare(v2, prompt="x", tokens=["y"], extra=extra, setup=setup)
     res = prepared.client.post(
         "/agent/turn", headers=auth(prepared.token), json={"prompt": "find runbook"}
     )
     assert res.status_code == 200
     body = res.json()
+    # Two model calls: the tool result went back to the model, which then answered.
     assert body["status"] == "completed"
     assert body["steps"][0]["result"]["result"] == ["doc_1"]
+    assert body["steps"][1]["finalAnswer"] == "See doc_1."
+    assert body["answer"] == "See doc_1."
+
+
+def test_a_failed_call_goes_back_to_the_model_which_corrects_it() -> None:
+    bad = plan_text("search_docs", {})
+    good = plan_text("search_docs", {"query": "runbook"})
+    error = {"error": 'Missing required parameter: "query"'}
+    extra = [
+        plan("search_docs", {}, "look"),
+        (
+            next_request("look", [(bad, "search_docs", error)]),
+            response([good], model="lore-planner"),
+        ),
+        (
+            next_request(
+                "look", [(bad, "search_docs", error), (good, "search_docs", [])]
+            ),
+            answer("Nothing found."),
+        ),
+    ]
+    prepared = prepare(v2, prompt="x", tokens=["y"], extra=extra)
+    body = prepared.client.post(
+        "/agent/turn", headers=auth(prepared.token), json={"prompt": "look"}
+    ).json()
+    assert body["status"] == "completed"
+    assert body["steps"][0]["result"]["isError"] is True
+    assert body["steps"][0]["result"]["error"] == error["error"]
+    assert body["steps"][1]["result"]["isError"] is False
+
+
+def test_a_reply_that_is_not_json_goes_back_to_the_model() -> None:
+    chatty = "Sure! I will look that up for you."
+    error = {"error": "the reply holds no JSON object"}
+    extra = [
+        (
+            v2.agent_plan_request("look", TENANT),
+            response([chatty], model="lore-planner"),
+        ),
+        (next_request("look", [(chatty, "loop", error)]), answer("Nothing found.")),
+    ]
+    prepared = prepare(v2, prompt="x", tokens=["y"], extra=extra)
+    body = prepared.client.post(
+        "/agent/turn", headers=auth(prepared.token), json={"prompt": "look"}
+    ).json()
+    assert body["status"] == "completed"
+    assert body["steps"][0]["result"]["error"] == error["error"]
+    assert body["answer"] == "Nothing found."
+
+
+def test_the_turn_stops_at_the_step_budget() -> None:
+    prepared = prepare(v2, prompt="x", tokens=["y"])
+    agent = prepared.service.state["agent"]
+    calls = {"n": 0}
+
+    def again(_prompt: str, _session: Any, _transcript: Any = None) -> Any:
+        calls["n"] += 1
+        return v2.AgentPlan("again", tool="search_docs", arguments={"query": "q"})
+
+    agent.plan = again
+    agent.max_steps = 3
+    body = prepared.client.post(
+        "/agent/turn", headers=auth(prepared.token), json={"prompt": "loop"}
+    ).json()
+    assert body["status"] == "budget_exhausted"
+    assert len(body["steps"]) == 3
+    assert calls["n"] == 3
 
 
 def test_write_tool_waits_for_approval() -> None:
-    req, rec = plan(
-        "draft_ticket", {"title": "Follow up", "body": "Details"}, "draft it"
+    args: dict[str, object] = {"title": "Follow up", "body": "Details"}
+    req, rec = plan("draft_ticket", args, "draft it")
+    follow = next_request(
+        "draft it",
+        [(plan_text("draft_ticket", args), "draft_ticket", "ticket:Follow up")],
     )
-    prepared = prepare(v2, prompt="x", tokens=["y"], extra=[(req, rec)])
+    extra = [(req, rec), (follow, answer("Filed ticket:Follow up."))]
+    prepared = prepare(v2, prompt="x", tokens=["y"], extra=extra)
     agent = prepared.service.state["agent"]
     calls = {"n": 0}
     original = agent.tools["draft_ticket"].execute
@@ -100,6 +191,11 @@ def test_write_tool_waits_for_approval() -> None:
     )
     assert approved.status_code == 200
     assert calls["n"] == 1
+    # The approved result went back to the model, and the paused turn finished.
+    turn_after = approved.json()["turn"]
+    assert turn_after["status"] == "completed"
+    assert turn_after["answer"] == "Filed ticket:Follow up."
+    assert len(turn_after["steps"]) == 2
 
 
 def test_idempotent_action_and_validation() -> None:
@@ -121,7 +217,10 @@ def test_idempotent_action_and_validation() -> None:
     res = invalid.client.post(
         "/agent/turn", headers=auth(invalid.token), json={"prompt": "find runbook"}
     )
+    # The validation error went back to the model; no recording answers that request, so
+    # the turn ends as an error instead of running the tool with bad arguments.
     assert res.json()["status"] == "error"
+    assert res.json()["steps"][0]["result"]["isError"] is True
 
 
 def approval_setup() -> Prepared:
@@ -211,8 +310,10 @@ def test_a_tool_runs_with_the_session_of_its_turn() -> None:
     def who_am_i(session: Any) -> str:
         return session.tenant_id
 
-    def plan_who_am_i(_prompt: str, _session: Any) -> Any:
-        return v2.AgentPlan("who_am_i", {}, "")
+    def plan_who_am_i(_prompt: str, _session: Any, transcript: Any = None) -> Any:
+        if transcript:
+            return v2.AgentPlan("", answer=transcript[1]["content"])
+        return v2.AgentPlan("", tool="who_am_i")
 
     agent.register_tool(
         v2.AgentTool(
@@ -226,4 +327,5 @@ def test_a_tool_runs_with_the_session_of_its_turn() -> None:
     for tenant in (TENANT, "team_other"):
         credential = session_for(prepared, tenant_id=tenant)
         turn = post(prepared, credential, "/agent/turn", {"prompt": "who"}).json()
-        assert [s["result"]["result"] for s in turn["steps"]] == [tenant]
+        assert turn["steps"][0]["result"]["result"] == tenant
+        assert turn["answer"] == f'Observation 1 from who_am_i: "{tenant}"'

@@ -2,53 +2,115 @@ import { describe, expect, it } from "vitest";
 import { load } from "../../../scripts/target.ts";
 import type * as ExModule from "../solution/index.ts";
 
-const exMod = await load<typeof ExModule>("index");
+const ex = await load<typeof ExModule>("index");
 
-describe("Exercise 27.3: Distillation KL Divergence Loss", () => {
-  it("computes softened probabilities and combined loss", () => {
-    const studentLogits = [2.0, 1.0, 0.1];
-    const teacherLogits = [3.0, 1.5, 0.2];
-    const target = 0;
-    const temp = 2.0;
-    const alpha = 0.5;
+// The tickets and replies are written for the tests; the replies stand for a
+// teacher's typical mistakes and are not model output.
+const GOOD = '{"category":"bug","priority":"P2","route":"engineering"}';
+const BUG = { category: "bug", priority: "P2", route: "engineering" };
 
-    const res = exMod.computeDistillationLoss(
-      studentLogits,
-      teacherLogits,
-      target,
-      temp,
-      alpha,
+function ticket(
+  id: string,
+  split = "train",
+  body?: string,
+  labels: ExModule.Labels | null = BUG,
+): ExModule.Ticket {
+  const row: ExModule.Ticket = {
+    id,
+    split,
+    subject: `Subject ${id}`,
+    body: body ?? `Body of ${id}.`,
+  };
+  if (labels) row.labels = labels;
+  return row;
+}
+
+const reasons = (r: ExModule.DistillationSet) =>
+  Object.fromEntries(r.dropped.map((d) => [d.id, d.reason]));
+
+describe("Exercise 27.3: build a response-distillation set", () => {
+  it("turns a good reply into one prompt-completion record", () => {
+    const result = ex.buildDistillationSet(
+      [ticket("T1")],
+      [{ ticketId: "T1", text: GOOD }],
     );
-
-    expect(res.ceLoss).toBeCloseTo(0.417, 3);
-    expect(res.kdLoss).toBeGreaterThan(0);
-    expect(res.totalLoss).toBeCloseTo(
-      (1 - alpha) * res.ceLoss + alpha * res.kdLoss,
-      4,
+    expect(result.dropped).toEqual([]);
+    expect(result.kept).toHaveLength(1);
+    const record = result.kept[0]!;
+    expect(record.prompt.map((m) => m.role)).toEqual(["system", "user"]);
+    expect(record.prompt[1]!.content).toBe(
+      "Subject: Subject T1\n\nBody of T1.",
     );
-    expect(res.studentProbs.length).toBe(3);
-    expect(res.teacherProbs.length).toBe(3);
-
-    // Sum of softened probs must equal 1
-    const sumStudent = res.studentProbs.reduce((a, b) => a + b, 0);
-    expect(sumStudent).toBeCloseTo(1.0, 5);
+    expect(record.completion).toEqual([{ role: "assistant", content: GOOD }]);
   });
 
-  it("handles identical student and teacher distributions with 0 KL loss", () => {
-    const logits = [1.5, 0.5, -0.5];
-    const res = exMod.computeDistillationLoss(logits, logits, 0, 2.0, 0.5);
-
-    expect(res.kdLoss).toBeCloseTo(0.0, 5);
-    expect(res.totalLoss).toBeCloseTo(0.5 * res.ceLoss, 4);
+  it("drops fences and sentences around the JSON as format", () => {
+    const replies = [
+      { ticketId: "T1", text: `\`\`\`json\n${GOOD}\n\`\`\`` },
+      { ticketId: "T2", text: `Here you go: ${GOOD}` },
+    ];
+    const result = ex.buildDistillationSet(
+      [ticket("T1"), ticket("T2")],
+      replies,
+    );
+    expect(reasons(result)).toEqual({ T1: "format", T2: "format" });
   });
 
-  it("rejects mismatched logit lengths or invalid target index", () => {
-    expect(() => {
-      exMod.computeDistillationLoss([1.0], [1.0, 2.0], 0);
-    }).toThrow();
+  it("drops unknown keys and values as labels", () => {
+    const replies = [
+      {
+        ticketId: "T1",
+        text: '{"category":"bug","priority":"urgent","route":"engineering"}',
+      },
+      {
+        ticketId: "T2",
+        text: `${GOOD.slice(0, -1)},"reason":"looks like a bug"}`,
+      },
+    ];
+    const result = ex.buildDistillationSet(
+      [ticket("T1"), ticket("T2")],
+      replies,
+    );
+    expect(reasons(result)).toEqual({ T1: "labels", T2: "labels" });
+  });
 
-    expect(() => {
-      exMod.computeDistillationLoss([1.0, 2.0], [1.0, 2.0], 5);
-    }).toThrow();
+  it("never lets a held-out ticket in, however good the reply", () => {
+    const tickets = [ticket("V1", "validation"), ticket("X1", "test")];
+    const replies = [
+      { ticketId: "V1", text: GOOD },
+      { ticketId: "X1", text: "not json" },
+    ];
+    expect(reasons(ex.buildDistillationSet(tickets, replies))).toEqual({
+      V1: "held-out",
+      X1: "held-out",
+    });
+  });
+
+  it("drops a reply that contradicts the gold labels, and keeps one for an unlabelled ticket", () => {
+    const tickets = [ticket("T1"), ticket("T2", "train", undefined, null)];
+    const wrong = '{"category":"bug","priority":"P1","route":"engineering"}';
+    const result = ex.buildDistillationSet(tickets, [
+      { ticketId: "T1", text: wrong },
+      { ticketId: "T2", text: wrong },
+    ]);
+    expect(reasons(result)).toEqual({ T1: "disagrees" });
+    expect(result.kept).toHaveLength(1);
+  });
+
+  it("keeps the first good copy of a duplicate", () => {
+    const tickets = [
+      ticket("T1", "train", "Export is  broken."),
+      ticket("T2", "train", "export is broken."),
+      ticket("T3", "train", "EXPORT is broken."),
+    ];
+    tickets[1]!.subject = tickets[0]!.subject;
+    tickets[2]!.subject = tickets[0]!.subject;
+    const result = ex.buildDistillationSet(tickets, [
+      { ticketId: "T1", text: "no" },
+      { ticketId: "T2", text: GOOD },
+      { ticketId: "T3", text: GOOD },
+    ]);
+    expect(reasons(result)).toEqual({ T1: "format", T3: "duplicate" });
+    expect(result.kept).toHaveLength(1);
   });
 });

@@ -1,49 +1,79 @@
-"""Tests for Exercise 27.3: Distillation KL Divergence Loss."""
+"""Exercise 27.3's tests. The TypeScript twin is in ``code/ts/exercises/27.3/tests/``.
+
+The tickets and replies are written for the tests; the replies stand for a
+teacher's typical mistakes and are not model output.
+"""
 
 from __future__ import annotations
-
-import math
-
-import pytest
 
 from bookrun.target import load
 
 ex = load("index")
 
-
-def test_computes_softened_probabilities_and_combined_loss() -> None:
-    student_logits = [2.0, 1.0, 0.1]
-    teacher_logits = [3.0, 1.5, 0.2]
-    target = 0
-    temp = 2.0
-    alpha = 0.5
-
-    res = ex.compute_distillation_loss(student_logits, teacher_logits, target, temp, alpha)
-
-    ce = float(res["ceLoss"])
-    kd = float(res["kdLoss"])
-    tot = float(res["totalLoss"])
-
-    assert math.isclose(ce, 0.417, abs_tol=1e-3)
-    assert kd > 0
-    assert math.isclose(tot, (1 - alpha) * ce + alpha * kd, rel_tol=1e-4)
-
-    student_probs = res["studentProbs"]
-    assert len(student_probs) == 3
-    assert math.isclose(sum(student_probs), 1.0, rel_tol=1e-5)
+GOOD = '{"category":"bug","priority":"P2","route":"engineering"}'
+BUG = {"category": "bug", "priority": "P2", "route": "engineering"}
 
 
-def test_handles_identical_student_and_teacher_distributions_with_zero_kl_loss() -> None:
-    logits = [1.5, 0.5, -0.5]
-    res = ex.compute_distillation_loss(logits, logits, 0, 2.0, 0.5)
+def ticket(tid: str, split: str = "train", body: str | None = None, labels: dict[str, str] | None = BUG) -> dict[str, object]:
+    row: dict[str, object] = {"id": tid, "split": split, "subject": f"Subject {tid}", "body": body or f"Body of {tid}."}
+    if labels is not None:
+        row["labels"] = labels
+    return row
 
-    assert math.isclose(float(res["kdLoss"]), 0.0, abs_tol=1e-5)
-    assert math.isclose(float(res["totalLoss"]), 0.5 * float(res["ceLoss"]), rel_tol=1e-4)
+
+def reasons(result: dict[str, list[dict[str, str]]]) -> dict[str, str]:
+    return {d["id"]: d["reason"] for d in result["dropped"]}
 
 
-def test_rejects_mismatched_logit_lengths_or_invalid_target_index() -> None:
-    with pytest.raises(ValueError):
-        ex.compute_distillation_loss([1.0], [1.0, 2.0], 0)
+def test_a_good_reply_becomes_one_prompt_completion_record() -> None:
+    result = ex.build_distillation_set([ticket("T1")], [{"ticketId": "T1", "text": GOOD}])
+    assert result["dropped"] == []
+    [record] = result["kept"]
+    assert [m["role"] for m in record["prompt"]] == ["system", "user"]
+    assert record["prompt"][1]["content"] == "Subject: Subject T1\n\nBody of T1."
+    assert record["completion"] == [{"role": "assistant", "content": GOOD}]
 
-    with pytest.raises(ValueError):
-        ex.compute_distillation_loss([1.0, 2.0], [1.0, 2.0], 5)
+
+def test_fences_and_sentences_around_the_json_are_dropped_as_format() -> None:
+    replies = [
+        {"ticketId": "T1", "text": f"```json\n{GOOD}\n```"},
+        {"ticketId": "T2", "text": f"Here you go: {GOOD}"},
+    ]
+    result = ex.build_distillation_set([ticket("T1"), ticket("T2")], replies)
+    assert reasons(result) == {"T1": "format", "T2": "format"}
+
+
+def test_unknown_keys_and_values_are_dropped_as_labels() -> None:
+    replies = [
+        {"ticketId": "T1", "text": '{"category":"bug","priority":"urgent","route":"engineering"}'},
+        {"ticketId": "T2", "text": GOOD[:-1] + ',"reason":"looks like a bug"}'},
+    ]
+    result = ex.build_distillation_set([ticket("T1"), ticket("T2")], replies)
+    assert reasons(result) == {"T1": "labels", "T2": "labels"}
+
+
+def test_a_held_out_ticket_never_enters_the_set_however_good_the_reply() -> None:
+    tickets = [ticket("V1", split="validation"), ticket("X1", split="test")]
+    replies = [{"ticketId": "V1", "text": GOOD}, {"ticketId": "X1", "text": "not json"}]
+    assert reasons(ex.build_distillation_set(tickets, replies)) == {"V1": "held-out", "X1": "held-out"}
+
+
+def test_a_reply_that_contradicts_the_gold_labels_is_dropped_and_unlabelled_tickets_are_kept() -> None:
+    tickets = [ticket("T1"), ticket("T2", labels=None)]
+    wrong = '{"category":"bug","priority":"P1","route":"engineering"}'
+    result = ex.build_distillation_set(tickets, [{"ticketId": "T1", "text": wrong}, {"ticketId": "T2", "text": wrong}])
+    assert reasons(result) == {"T1": "disagrees"}
+    assert len(result["kept"]) == 1
+
+
+def test_the_first_good_copy_of_a_duplicate_is_kept() -> None:
+    tickets = [ticket("T1", body="Export is  broken."), ticket("T2", body="export is broken."), ticket("T3", body="EXPORT is broken.")]
+    tickets[1]["subject"] = tickets[2]["subject"] = tickets[0]["subject"]
+    replies = [
+        {"ticketId": "T1", "text": "no"},
+        {"ticketId": "T2", "text": GOOD},
+        {"ticketId": "T3", "text": GOOD},
+    ]
+    result = ex.build_distillation_set(tickets, replies)
+    assert reasons(result) == {"T1": "format", "T3": "duplicate"}
+    assert len(result["kept"]) == 1

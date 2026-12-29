@@ -29,8 +29,8 @@ function contained(root: string, path: string): boolean {
 
 /** Copy all source files of a reference version into the reader's working copy. */
 export function catchUp(version: string, root: string = TS_ROOT): string {
-  if (!/^[1-7]$/.test(version)) {
-    throw new CatchUpError("usage: pnpm capstone-catch-up 1..7");
+  if (!/^[0-7]$/.test(version)) {
+    throw new CatchUpError("usage: pnpm capstone-catch-up 0..7");
   }
   const source = resolve(root, "capstone", `v${version}`);
   const target = resolve(root, "capstone", "mine");

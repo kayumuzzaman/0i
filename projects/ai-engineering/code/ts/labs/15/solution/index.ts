@@ -27,6 +27,7 @@
  * model download anywhere in it.
  */
 import { readFileSync } from "node:fs";
+import { type LiveProvider, liveProvider } from "../../../shared/live/index.ts";
 import {
   type RankedQuery,
   retrievalMetrics,
@@ -105,6 +106,32 @@ function loadRewrites(): Record<string, RecordedRewrites> {
   };
   cachedRewrites = payload.questions;
   return cachedRewrites;
+}
+
+/**
+ * The instructions a live model gets for the two rewrites (`LIVE=1` only). The
+ * HyDE instruction is the one the recordings were made with.
+ */
+export const LIVE_MULTI_QUERY_INSTRUCTION =
+  "Rewrite this question as one search query that asks the same thing in other words. Answer with the query only.";
+
+/** The two rewrites, asked of a live model from the question alone. */
+function liveRewrites(query: string, live: LiveProvider): RecordedRewrites {
+  const { _hydeInstruction: instruction } = JSON.parse(
+    readFileSync(REWRITES_FILE, "utf8"),
+  ) as { _hydeInstruction: string };
+  const ask = (system: string) =>
+    live
+      .chatSync([
+        { role: "system", content: system },
+        { role: "user", content: query },
+      ])
+      .text.trim();
+  return {
+    ...(rewritesFor(query) ?? ({ question: query } as RecordedRewrites)),
+    multiQuery: ask(LIVE_MULTI_QUERY_INSTRUCTION),
+    hyde: ask(instruction),
+  };
 }
 
 /**
@@ -298,7 +325,9 @@ export function rewriteQuery(
   if (mode !== "multi" && mode !== "hyde" && mode !== "both") {
     throw new RangeError("mode must be 'multi', 'hyde' or 'both'");
   }
-  const recorded = rewritesFor(query);
+  const live = liveProvider();
+  // LIVE=1: a local model writes both rewrites from the question alone.
+  const recorded = live ? liveRewrites(query, live) : rewritesFor(query);
   const out: string[] = [query];
   if (recorded !== undefined) {
     if (mode === "multi" || mode === "both") {

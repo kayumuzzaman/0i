@@ -22,6 +22,7 @@
  * for name, argument for argument, and value for value.
  */
 import { readFileSync } from "node:fs";
+import { liveProvider } from "../../../shared/live/index.ts";
 import {
   type RetrievalMetrics,
   retrievalMetrics,
@@ -255,14 +256,34 @@ export class RagService {
     });
 
     const reply = REPLIES.find((entry) => entry.question === question);
-    if (reply === undefined) {
+    const live = liveProvider();
+    let answerText: string;
+    if (live) {
+      // LIVE=1: the same request body goes to a local model instead.
+      const body = buildRequestBody(prompt);
+      answerText = live.chatSync(
+        body.messages.map((m) => ({
+          role: "user" as const,
+          content: m.content,
+        })),
+      ).text;
+    } else if (reply === undefined) {
       throw new Error(
-        `no recording for that question: ${question}. The lab replays recordings; it does not call a model.`,
+        `no recording for that question: ${question}. The lab replays recordings; run with LIVE=1 against a local model (see Run the code) to ask a model instead.`,
       );
+    } else {
+      answerText = reply.answer;
     }
+    // The relevant documents: the recording's, or the corpus question's.
+    const relevant = reply
+      ? reply.citations.map((citation) => citation.docId)
+      : [
+          ...(loadCorpus().questions.find((entry) => entry.text === question)
+            ?.relevantDocIds ?? []),
+        ];
 
     return {
-      answer: reply.answer,
+      answer: answerText,
       citations,
       retrieved,
       prompt,
@@ -270,7 +291,7 @@ export class RagService {
         [
           {
             ranked: retrieved.map((result) => result.id),
-            relevant: reply.citations.map((citation) => citation.docId),
+            relevant,
           },
         ],
         options.k ?? DEFAULT_K,

@@ -35,4 +35,24 @@ describe("Exercise 42.3: Multi-Store Tombstone Auditor", () => {
     };
     expect(exMod.auditTombstones(missingVector)).toBe(false);
   });
+
+  it("rejects a duplicate store, an empty tombstone and a late purge", () => {
+    const [pg, vec, redis] = validReceipt.targets as [
+      ExModule.TombstoneTarget,
+      ExModule.TombstoneTarget,
+      ExModule.TombstoneTarget,
+    ];
+    const duplicate = { ...validReceipt, targets: [pg, pg, redis] };
+    expect(exMod.auditTombstones(duplicate)).toBe(false);
+    const emptyTombstone = {
+      ...validReceipt,
+      targets: [pg, { ...vec, tombstoneId: "" }, redis],
+    };
+    expect(exMod.auditTombstones(emptyTombstone)).toBe(false);
+    const late = {
+      ...validReceipt,
+      targets: [pg, vec, { ...redis, purgedAt: 1716000200 }],
+    };
+    expect(exMod.auditTombstones(late)).toBe(false);
+  });
 });

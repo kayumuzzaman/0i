@@ -1,5 +1,7 @@
 """Tests for Exercise 40.1: OAuth Scoped Token Exchange."""
 
+import pytest
+
 from bookrun.target import load
 
 ex = load("index")
@@ -54,3 +56,18 @@ def test_issues_random_tokens_and_stores_only_their_hash() -> None:
     assert first not in f"{vars(oauth)}"
     assert oauth.validate_token(first, "tools:read", 2)["valid"] is True
     assert oauth.validate_token(second, "tools:read", 2)["valid"] is True
+
+
+def test_refuses_an_unknown_client_a_wrong_secret_and_a_wider_scope() -> None:
+    oauth = ex.OAuthTokenExchange()
+    oauth.register_client("reader", "reader-secret", ["tools:read"])
+    with pytest.raises(Exception, match="."):  # any refusal with a message
+        oauth.exchange_token("nobody", "reader-secret", "tools:read", 60, 1)
+    with pytest.raises(Exception, match="."):  # any refusal with a message
+        oauth.exchange_token("reader", "wrong-secret", "tools:read", 60, 1)
+    # A subset, not an overlap: one allowed scope does not carry the other.
+    with pytest.raises(Exception, match="."):  # any refusal with a message
+        both = "tools:read tools:execute"
+        oauth.exchange_token("reader", "reader-secret", both, 60, 1)
+    issued = oauth.exchange_token("reader", "reader-secret", "tools:read", 60, 1)
+    assert oauth.validate_token(issued["accessToken"], "tools:read", 2)["valid"]

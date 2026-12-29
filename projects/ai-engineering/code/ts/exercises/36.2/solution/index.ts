@@ -1,63 +1,52 @@
 /**
- * Exercise 36.2 Solution: Human Handoff Router
+ * Exercise 36.2 solution: choose a review threshold you can defend.
+ *
+ * Drafts at or above the threshold are sent without review; the rest go to a
+ * person. Pick the lowest threshold whose sent drafts are correct often
+ * enough, judged by the lower end of the 95% Wilson interval rather than by
+ * the raw share, and only when enough drafts are sent for the estimate to
+ * mean anything.
  */
 
-export interface HandoffRequest {
-  ticketId: string;
-  userMessage: string;
-  confidenceScore: number;
+export interface ThresholdChoice {
+  threshold: number;
+  sent: number;
+  correct: number;
+  lowerBound: number;
+  reviewShare: number;
 }
 
-export type Priority = "URGENT" | "HIGH" | "MEDIUM" | "NORMAL";
-export type TargetQueue =
-  | "INCIDENT_RESPONSE"
-  | "BILLING_OPERATIONS"
-  | "TIER_2_TECHNICAL"
-  | "GENERAL_SUPPORT";
-
-export interface HandoffRoutingResult {
-  ticketId: string;
-  priority: Priority;
-  targetQueue: TargetQueue;
-  reason: string;
+export function wilsonLower(successes: number, n: number, z = 1.96): number {
+  if (n === 0) return 0;
+  const p = successes / n;
+  const centre = p + (z * z) / (2 * n);
+  const margin = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n));
+  return (centre - margin) / (1 + (z * z) / n);
 }
 
-export class HumanHandoffRouter {
-  route(request: HandoffRequest): HandoffRoutingResult {
-    const text = request.userMessage.toLowerCase();
-
-    if (/\b(outage|sev1|breach|data leak|security)\b/i.test(text)) {
+/** Try every distinct score as a threshold, lowest first. */
+export function chooseThreshold(
+  drafts: [number, boolean][],
+  target: number,
+  minSent: number,
+): ThresholdChoice | null {
+  const thresholds = [...new Set(drafts.map(([score]) => score))].sort(
+    (a, b) => a - b,
+  );
+  for (const t of thresholds) {
+    const sent = drafts.filter(([score]) => score >= t).map(([, ok]) => ok);
+    if (sent.length < minSent) break; // higher thresholds only send fewer drafts
+    const correct = sent.filter(Boolean).length;
+    const lowerBound = wilsonLower(correct, sent.length);
+    if (lowerBound >= target) {
       return {
-        ticketId: request.ticketId,
-        priority: "URGENT",
-        targetQueue: "INCIDENT_RESPONSE",
-        reason: "Detected critical security or outage indicator.",
+        threshold: t,
+        sent: sent.length,
+        correct,
+        lowerBound,
+        reviewShare: 1 - sent.length / drafts.length,
       };
     }
-
-    if (/\b(refund|invoice|charge|billing|cancel subscription)\b/i.test(text)) {
-      return {
-        ticketId: request.ticketId,
-        priority: "MEDIUM",
-        targetQueue: "BILLING_OPERATIONS",
-        reason: "Detected commercial or billing inquiry.",
-      };
-    }
-
-    if (request.confidenceScore < 0.5) {
-      return {
-        ticketId: request.ticketId,
-        priority: "HIGH",
-        targetQueue: "TIER_2_TECHNICAL",
-        reason: `Model confidence (${request.confidenceScore.toFixed(2)}) is critically low.`,
-      };
-    }
-
-    return {
-      ticketId: request.ticketId,
-      priority: "NORMAL",
-      targetQueue: "GENERAL_SUPPORT",
-      reason: "Standard assistance handoff.",
-    };
   }
+  return null;
 }

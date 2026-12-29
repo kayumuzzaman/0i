@@ -44,7 +44,7 @@ describe("Exercise 40.3: Voice Transcription & Ambient Digest", () => {
     const digest = svc.aggregateSignalsIntoDigest("data-platform", signals);
     expect(digest.totalSignals).toBe(3);
     expect(digest.alertCount).toBe(2);
-    expect(digest.summary).toContain("redis, postgres");
+    expect(digest.summary).toContain("postgres, redis");
     expect(digest.summary).toContain("2 anomaly warnings");
   });
 });

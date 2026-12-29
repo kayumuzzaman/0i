@@ -87,6 +87,8 @@ export class LoreKnowledgeRetriever {
         accessGroups: doc.requiredGroup ? [doc.requiredGroup] : ["tenant"],
       });
     }
+    // Best first; a stable sort keeps the order the documents were added on a tie.
+    candidates.sort((a, b) => b.score - a.score);
     const allowed = applyAccessFilter(candidates, [...userGroups, "tenant"], {
       tenantId,
     });

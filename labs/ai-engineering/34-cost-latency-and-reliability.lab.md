@@ -8,7 +8,7 @@ Your gateway sends requests to a primary model, with a cheaper one behind it. To
 Time is a number you pass in. No provider is called.
 
 ## code | breaker | Trip, cool down, probe
-see: mental-model
+see: breakers
 
 Write `breaker()` with `allow(now)` and `record(ok, now)`, and a `state` of `'closed'`, `'open'` or `'half-open'`. Times are in milliseconds.
 
@@ -168,7 +168,7 @@ hint: Keep a failure count, a probe success count and the time it opened.
 why: While it is open, users get the fallback at once instead of waiting for the primary to time out, and the primary gets room to recover.
 
 ## code | key | A cache key that cannot leak
-see: mental-model
+see: caching
 
 Write `cacheKey(req)` for the answer cache. Two requests must share a key only if they have the same question (ignoring case and spaces at both ends), the same tenant and the same **set** of access groups.
 
@@ -223,7 +223,7 @@ hint: `JSON.stringify` of an array keeps the parts apart. Sort a copy of the gro
 why: A cache hit skips retrieval, and with it every permission check. The key is the permission check.
 
 ## code | jitter | Retry without a stampede
-see: failure-modes
+see: retries
 
 A hundred callers get a 429 at the same moment. Write `delay(attempt, random)` for **full jitter**: a wait chosen evenly between 0 and the exponential ceiling. The ceiling is 100 ms for attempt 0, doubles each attempt and never exceeds 5,000 ms. `random` returns a number from 0 up to 1.
 

@@ -1,77 +1,94 @@
-"""Tests for Chapter 39 examples (Lore Agent & Idempotency)."""
+"""Tests for the Chapter 39 example: the agent loop, its budget and its approval pause."""
+
+from __future__ import annotations
 
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
-import pytest
-
-PY_ROOT = Path(__file__).resolve().parent.parent
+EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "39" / "lore_agent.py"
 
 
-def test_chapter39_example_output_matches_recorded_txt() -> None:
-    repo_root = Path(__file__).resolve().parent.parent.parent.parent
-    py_script = repo_root / "code" / "py" / "examples" / "39" / "lore_agent.py"
-    expected_txt = repo_root / "code" / "py" / "examples" / "39" / "lore_agent.txt"
+def _load() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("lore_agent_39", EXAMPLE)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["lore_agent_39"] = module
+    spec.loader.exec_module(module)
+    return module
 
-    result = subprocess.run(
-        [sys.executable, str(py_script)],
-        capture_output=True,
-        text=True,
-        check=True,
+
+def test_output_matches_the_recording_and_the_typescript_track() -> None:
+    out = subprocess.run(
+        [sys.executable, str(EXAMPLE)], capture_output=True, text=True, check=True
+    ).stdout
+    assert out == EXAMPLE.with_suffix(".txt").read_text(encoding="utf-8")
+    ts = EXAMPLE.parents[3] / "ts" / "examples" / "39"
+    assert out == (ts / "lore_agent.txt").read_text(encoding="utf-8")
+    assert (EXAMPLE.parent / "recordings.json").read_text() == (
+        ts / "recordings.json"
+    ).read_text()
+
+
+class Scripted:
+    """A model that gives the next reply of a list, whatever it is asked."""
+
+    def __init__(self, replies: list[str]) -> None:
+        self.replies = replies
+        self.seen: list[list[dict[str, str]]] = []
+
+    def reply(self, messages: list[dict[str, str]]) -> str:
+        self.seen.append([dict(m) for m in messages])
+        return self.replies.pop(0)
+
+
+def test_the_tool_result_goes_back_to_the_model() -> None:
+    m = _load()
+    model = Scripted(
+        [
+            json.dumps({"tool": "query_metrics", "arguments": {"service": "a"}}),
+            json.dumps({"answer": "ok"}),
+        ]
     )
-    assert result.stdout == expected_txt.read_text(encoding="utf-8")
+    turn = m.AgentLoop(model, m.kestrel_tools({}), "q").run()
+    assert turn.status == "completed"
+    assert "p99_ms" in model.seen[1][-1]["content"]
 
 
-def _gated_agent() -> tuple[Any, list[dict[str, Any]]]:
-    """An agent with one gated tool; the list holds the arguments of each real run."""
-    spec = importlib.util.spec_from_file_location(
-        "chapter39_lore_agent", PY_ROOT / "examples" / "39" / "lore_agent.py"
+def test_a_write_waits_and_an_approval_counts_once() -> None:
+    m = _load()
+    counts: dict[str, Any] = {}
+    model = Scripted(
+        [
+            json.dumps({"tool": "restart_service", "arguments": {"deployment": "x"}}),
+            json.dumps({"answer": "done"}),
+        ]
     )
-    assert spec is not None and spec.loader is not None
-    mod: Any = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    agent = mod.LoreAgent()
-    calls: list[dict[str, Any]] = []
-
-    def drop(args: dict[str, Any], _dry_run: bool) -> str:
-        calls.append(args)
-        return f"Dropped {args['db']}"
-
-    agent.register_tool(mod.ToolDefinition("drop", "Drop a database", True, drop))
-    return agent, calls
+    agent = m.AgentLoop(model, m.kestrel_tools(counts), "q")
+    assert agent.run().status == "paused_for_approval"
+    assert counts == {}
+    first = agent.decide(True, "k")
+    assert agent.decide(True, "k") is first
+    assert counts == {"restart_service": 1}
 
 
-def test_refuses_a_tool_that_requires_approval_until_these_arguments_are_approved() -> None:
-    agent, calls = _gated_agent()
-    refused = agent.execute_action("drop", {"db": "prod"}, "k1")
-    assert refused["executed"] is False
-    assert "[REFUSED]" in refused["result"]
-
-    # An approval for other arguments does not count.
-    agent.approve("drop", {"db": "staging"})
-    assert agent.execute_action("drop", {"db": "prod"}, "k1")["executed"] is False
-    assert calls == []
-
-    agent.approve("drop", {"db": "prod"})
-    done = agent.execute_action("drop", {"db": "prod"}, "k1")
-    assert done == {"executed": True, "result": "Dropped prod", "fromCache": False}
-
-    # The approval is used up: a new key needs a new approval.
-    assert agent.execute_action("drop", {"db": "prod"}, "k2")["executed"] is False
-    assert calls == [{"db": "prod"}]
+def test_the_budget_stops_a_model_that_never_answers() -> None:
+    m = _load()
+    call = json.dumps({"tool": "search_docs", "arguments": {"query": "x"}})
+    turn = m.AgentLoop(Scripted([call] * 9), m.kestrel_tools({}), "q", 3).run()
+    assert turn.status == "budget_exhausted"
+    assert len(turn.steps) == 3
 
 
-def test_refuses_an_idempotency_key_that_comes_back_with_other_arguments() -> None:
-    agent, calls = _gated_agent()
-    agent.approve("drop", {"db": "prod", "force": True})
-    agent.execute_action("drop", {"db": "prod", "force": True}, "k")
-    agent.approve("drop", {"db": "other"})
-    with pytest.raises(ValueError, match="different payload"):
-        agent.execute_action("drop", {"db": "other"}, "k")
-    # The order of the keys does not make another payload.
-    replay = agent.execute_action("drop", {"force": True, "db": "prod"}, "k")
-    assert replay["fromCache"] is True
-    assert len(calls) == 1
+def test_a_recording_does_not_answer_a_changed_transcript() -> None:
+    m = _load()
+    recorded = m.RecordedModel({})
+    try:
+        recorded.reply([{"role": "user", "content": "anything"}])
+    except LookupError:
+        return
+    raise AssertionError("an unrecorded request must fail")

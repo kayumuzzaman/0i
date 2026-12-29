@@ -1,14 +1,14 @@
 ---
-title: Schedule a batch and keep the memory from running out
+title: Schedule a batch, keep the memory from running out, and quantise
 minutes: 45
-goal: Allocate KV-cache blocks on demand, compare static with continuous batching and find which phase is limited by memory.
+goal: Allocate KV-cache blocks on demand, compare static with continuous batching, find which phase is limited by memory and quantise weights in groups.
 ---
 One GPU serves many requests of different lengths. Your scheduler decides who runs at each step and where their keys and values live. Both choices show up in the latency graph.
 
-This is a step-by-step simulation with made-up request lengths. No model or GPU is involved.
+This is a step-by-step simulation with made-up request lengths and weights. No model or GPU is involved.
 
 ## code | blocks | Hand out blocks, take them back
-see: mental-model
+see: batching
 
 Write `pool(total, blockSize)` with three methods:
 
@@ -150,7 +150,7 @@ hint: Keep a list of free block numbers and a map from sequence to its blocks.
 why: Because any free block will do, there is no external fragmentation, and the only waste is the empty end of each last block.
 
 ## code | batch | Let newcomers join
-see: mental-model
+see: batching
 
 Each request needs a number of decode steps. A batch holds at most `slots` requests, and one step advances every request in it by one token. Write `continuous(lengths, slots)`: return the step number (from 1) at which each request finishes. Requests are admitted in order, **as soon as a slot is free**.
 
@@ -207,7 +207,7 @@ hint: Track for each slot the step at which it becomes free. The next request ta
 why: In the first test static batching finishes the last request at step 12, continuous batching at step 6, with the same hardware.
 
 ## number | roofline | Which side of the roof is decoding on?
-see: check-yourself
+see: phases
 An 8 billion parameter model in FP16 (2 bytes each) decodes one sequence. Each new token reads all the weights once and costs 2 floating-point operations per parameter. A GPU delivers 990 TFLOPS and 3.35 TB/s of memory bandwidth.
 
 field: Arithmetic intensity of decoding, one sequence || 1 || 0 || FLOP/byte
@@ -215,3 +215,84 @@ field: The GPU's knee point (peak FLOPS divided by bandwidth) || 295.5 || 1% || 
 field: Most tokens per second this one sequence can reach from memory bandwidth alone || 209 || 1% || tokens/s
 hint: Bytes per token are 16 billion. Divide the bandwidth by that.
 why: At 1 against about 295, the arithmetic units wait for memory. Batching shares each read of the weights among many sequences, which is why it raises throughput so much.
+
+## code | quantise | Give each group its own scale
+see: quantisation
+
+Write `quantise(weights, bits, group)`: split `weights` into consecutive groups of `group` numbers (the last may be shorter). For each group, the scale is its largest absolute value divided by `qmax = 2^(bits-1) - 1` (127 for 8 bits, 7 for 4). Store each weight as the nearest whole number to `w / scale`, kept between `-qmax` and `qmax`, and return the de-quantised values `q * scale`, in order. A group of zeros stays zeros.
+
+```ts setup
+const W = [0.02, -0.01, 0.015, -0.02, 1.4, 0.01, -0.015, 0.005];
+const err = (a: number[], b: number[]) => a.reduce((s, x, i) => s + Math.abs(x - b[i]!), 0) / a.length;
+```
+
+```ts starter
+function quantise(weights: number[], bits: number, group: number): number[] {
+  return weights.map((w) => Math.round(w * 100) / 100);
+}
+```
+
+```ts tests
+test('8 bits with small groups barely moves the weights', () => {
+  const q = quantise(W, 8, 2);
+  assert.equal(q.length, W.length);
+  assert.ok(err(W, q) < 1e-3, `mean error ${err(W, q)}`);
+});
+test('4 bits with one scale lets the large weight wipe out the small ones', () => {
+  const q = quantise(W, 4, W.length);
+  assert.close(q[4]!, 1.4, 1e-9, 'the largest weight maps to qmax exactly');
+  assert.deepEqual(q.filter((v, i) => i !== 4), [0, 0, 0, 0, 0, 0, 0]);
+});
+test('smaller groups keep the small weights alive at 4 bits', () => {
+  const q = quantise(W, 4, 4);
+  assert.ok(q.slice(0, 4).every((v) => v !== 0), 'the first group has no large weight');
+  assert.ok(err(W, q) < err(W, quantise(W, 4, W.length)));
+});
+test('4 bits uses the signed steps from -7 to 7 of the group scale', () => {
+  const q = quantise([1, 0.6, 0.3, -0.75], 4, 4);
+  [1, 4 / 7, 2 / 7, -5 / 7].forEach((want, i) => assert.close(q[i]!, want, 1e-9, `weight ${i}`));
+});
+test('a group of zeros stays zeros, and a short last group is fine', () => {
+  assert.deepEqual(quantise([0, 0, 0, 0.5, -0.25], 8, 3), quantise([0, 0, 0], 8, 3).concat(quantise([0.5, -0.25], 8, 3)));
+  assert.deepEqual(quantise([0, 0, 0], 8, 3), [0, 0, 0]);
+});
+```
+
+```ts solution
+function quantise(weights: number[], bits: number, group: number): number[] {
+  const qmax = 2 ** (bits - 1) - 1;
+  const out: number[] = [];
+  for (let start = 0; start < weights.length; start += group) {
+    const chunk = weights.slice(start, start + group);
+    const scale = Math.max(...chunk.map(Math.abs)) / qmax;
+    for (const w of chunk) {
+      out.push(scale === 0 ? 0 : Math.max(-qmax, Math.min(qmax, Math.round(w / scale))) * scale);
+    }
+  }
+  return out;
+}
+```
+
+```ts wrong | Uses one scale for the whole list, whatever the group size
+function quantise(weights: number[], bits: number, group: number): number[] {
+  const qmax = 2 ** (bits - 1) - 1;
+  const scale = Math.max(...weights.map(Math.abs)) / qmax;
+  return weights.map((w) => (scale === 0 ? 0 : Math.round(w / scale) * scale));
+}
+```
+
+```ts wrong | Uses the unsigned range, 2^bits - 1, so the step is half what the signed format can hold
+function quantise(weights: number[], bits: number, group: number): number[] {
+  const qmax = 2 ** bits - 1;
+  const out: number[] = [];
+  for (let start = 0; start < weights.length; start += group) {
+    const chunk = weights.slice(start, start + group);
+    const scale = Math.max(...chunk.map(Math.abs)) / qmax;
+    for (const w of chunk) out.push(scale === 0 ? 0 : Math.round(w / scale) * scale);
+  }
+  return out;
+}
+```
+
+hint: Work group by group: find the group's largest absolute value, divide it by qmax, and use that one scale for every weight in the group.
+why: The step is set by the group's largest weight, so one large weight costs precision only inside its own group. That is why 4-bit formats keep a scale per 32 or 64 weights.

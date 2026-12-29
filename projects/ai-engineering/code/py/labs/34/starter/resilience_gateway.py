@@ -5,9 +5,12 @@ Complete the TODO sections to pass all checkpoints.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
+
+from shared.live import LiveProvider, live_provider
 
 
 @dataclass
@@ -104,6 +107,37 @@ class ScriptedProvider(ModelProvider):
         # TODO: script failures and prompt-keyed recorded outputs.
         raise NotImplementedError
 
+
+class LiveModelProvider(ModelProvider):
+    """A local model behind the same seam (``LIVE=1``, ``shared.live``).
+
+    A server error or an unreachable model raises ``LiveError``, so the
+    breaker and the fallback react to a real outage, and the latency is the
+    measured wall time of the call.
+    """
+
+    def __init__(self, name: str, cost_per_token: float, live: LiveProvider) -> None:
+        super().__init__(name, cost_per_token)
+        self.live = live
+        self.calls = 0
+
+    def generate(self, prompt: str) -> ProviderResult:
+        self.calls += 1
+        started = time.monotonic()
+        # A LiveError (server error, model unreachable) propagates as the outage.
+        result = self.live.chat([{"role": "user", "content": prompt}])
+        usage = result["usage"]
+        return ProviderResult(
+            text=result["text"],
+            tokens=usage["inputTokens"] + usage["outputTokens"],
+            latency_ms=int((time.monotonic() - started) * 1000),
+        )
+
+
+def model_provider_from_env(recorded: ModelProvider) -> ModelProvider:
+    """Offline: ``recorded``, unchanged. With ``LIVE=1``: a local model, same name and price."""
+    live = live_provider()
+    return recorded if live is None else LiveModelProvider(recorded.name, recorded.cost_per_token, live)
 
 @dataclass
 class GatewayRequest:

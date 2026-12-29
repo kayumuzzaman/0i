@@ -1,7 +1,10 @@
 """Lab 11's recorded session: two sessions over one memory file, a forget, and
-a look at what the packer put in the window. Offline only.
+a look at what the packer put in the window. Offline by default.
 
-Run it with ``uv run python labs/11/run.py --solution`` from ``code/py``.
+Run it with ``uv run python labs/11/run.py --solution`` from ``code/py``. With
+``LIVE=1`` the assistant's replies in session 2 and after the forget come from
+a local model (``shared.live``) that sees only the remembered facts the store
+recalled for that turn; the memory, the recall and the packing are unchanged.
 """
 
 from __future__ import annotations
@@ -70,6 +73,21 @@ def sources_for(question: str, facts: list[dict[str, str]]) -> list[dict[str, ob
     return sources
 
 
+def reply_for(said: str, recorded: str, memories: list[dict[str, str]]) -> str:
+    """The recorded reply, or with ``LIVE=1`` a local model's, given only the recalled facts."""
+    from shared.live import chat_text, live_provider
+
+    live = live_provider()
+    if live is None:
+        return recorded
+    facts = "\n".join(f"- {m['text']}" for m in memories) or "(nothing remembered)"
+    system = (
+        "You are a chat assistant with a memory. Answer in one sentence, using only "
+        f"these remembered facts about the user:\n{facts}"
+    )
+    return chat_text(live, said, system).strip()
+
+
 def main(argv: list[str]) -> int:
     if any(arg != "--solution" for arg in argv) or len(argv) > 1:
         print("usage: run.py [--solution]", file=sys.stderr)
@@ -108,7 +126,7 @@ def main(argv: list[str]) -> int:
         for turn in SECOND_SESSION:
             recalled = second.recall("sam", turn["query"])
             print(f"you: {turn['said']}")
-            print(f"assistant: {turn['reply']}")
+            print(f"assistant: {reply_for(turn['said'], turn['reply'], recalled['memories'])}")
             packed = packContext(sources_for(turn["said"], recalled["memories"]), 200)
             packed_ids = ", ".join(p["id"] for p in packed["packed"]) or "(nothing)"
             dropped = ", ".join(f"{d['id']}:{d['reason']}" for d in packed["dropped"])
@@ -132,7 +150,7 @@ def main(argv: list[str]) -> int:
         for turn in AFTER_FORGET:
             recalled = second.recall("sam", turn["query"])
             print(f"you: {turn['said']}")
-            print(f"assistant: {turn['reply']}")
+            print(f"assistant: {reply_for(turn['said'], turn['reply'], recalled['memories'])}")
             in_hand = ", ".join(m["id"] for m in recalled["memories"]) or "(none)"
             print(f"  memories in hand: {in_hand}")
     return 0

@@ -21,7 +21,7 @@ export interface TraceSummary {
 
 export function aggregateTraceTree(_spans: Span[]): TraceSummary {
   // TODO: Aggregate duration, token counts, cost estimate, and failed span IDs.
-  // Cost at Claude Sonnet 5.5 rates: $2 per million input tokens, $10 per million output.
+  // Cost at EXAMPLE prices, not a provider's: $2 per million input tokens, $10 per million output.
   return {
     totalDurationMs: 0,
     totalTokens: 0,

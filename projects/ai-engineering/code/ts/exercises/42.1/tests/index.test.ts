@@ -16,4 +16,13 @@ describe("Exercise 42.1: PII Token Scrubber", () => {
     expect(scrubbed).not.toContain("555-234-5678");
     expect(scrubbed).not.toContain("000-12-3456");
   });
+
+  it("leaves the rest of the text alone", () => {
+    const scrubber = new exMod.PiiTokenScrubber();
+    const raw =
+      "Order 123456789012 shipped; SSN 000-12-3456, call 555.234.5678.";
+    expect(scrubber.scrub(raw)).toBe(
+      "Order 123456789012 shipped; SSN <REDACTED_SSN>, call <REDACTED_PHONE>.",
+    );
+  });
 });

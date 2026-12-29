@@ -66,3 +66,17 @@ it("graph.ts output matches the recorded graph.txt", async () => {
   }
   expect(lines.join("\n").trim()).toBe(recorded.trim());
 });
+
+it("the hand-built graph runtime matches its recording and the Python track", async () => {
+  const { main } = await import("./minigraph.ts");
+  const ts = readFileSync(
+    new URL("./minigraph.txt", import.meta.url),
+    "utf-8",
+  ).trim();
+  const py = readFileSync(
+    new URL("../../../py/examples/19/minigraph.txt", import.meta.url),
+    "utf-8",
+  ).trim();
+  expect((await main()).join("\n")).toBe(ts);
+  expect(py).toBe(ts);
+});

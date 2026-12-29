@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlsplit
 
+from shared.live import chat_text, live_provider
+
 # An inline Markdown image with a plain https URL: ![alt](url "title")
 INLINE_IMAGE = re.compile(r'!\[[^\[\]]*\]\((https://[^\s()<>\\]+)(?:\s+"[^"]*")?\)')
 
@@ -131,3 +133,19 @@ class LoreGuardrailPipeline:
             answer=scrubbed_answer,
             source="GENERATED",
         )
+
+
+def answer_generator_from_env(
+    recorded: Callable[[], str], query: str, retrieved_chunks: Sequence[str]
+) -> Callable[[], str]:
+    """Offline: ``recorded``, unchanged. With ``LIVE=1``: the answer comes from a
+    local model given the query and the retrieved chunks (``shared.live``). The
+    pipeline scans both before the call and scrubs the answer after it, so a
+    model that echoes an e-mail address or an injected image link is caught."""
+    live = live_provider()
+    if live is None:
+        return recorded
+    system = "Answer the question using only these retrieved passages:\n\n" + "\n\n".join(
+        retrieved_chunks
+    )
+    return lambda: chat_text(live, query, system)

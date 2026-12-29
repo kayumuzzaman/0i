@@ -37,12 +37,16 @@ class SseCodec:
             data_lines: list[str] = []
 
             for line in re.split(r"\r?\n", block):
-                if line.startswith("id:"):
-                    msg_id = line[3:].strip()
-                elif line.startswith("event:"):
-                    msg_event = line[6:].strip()
-                elif line.startswith("data:"):
-                    data_lines.append(line[5:].strip())
+                if line.startswith(":"):
+                    continue  # a comment line, often a keep-alive
+                field, _, value = line.partition(":")
+                value = value.removeprefix(" ")  # the spec removes one space, no more
+                if field == "id":
+                    msg_id = value
+                elif field == "event":
+                    msg_event = value
+                elif field == "data":
+                    data_lines.append(value)
 
             if data_lines or msg_id is not None or msg_event is not None:
                 messages.append(

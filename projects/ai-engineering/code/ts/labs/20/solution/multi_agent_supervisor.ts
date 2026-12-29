@@ -21,6 +21,7 @@ import {
   type ResponsesTool,
   toResponsesItems,
 } from "../../../shared/agents/index.ts";
+import { responsesSeamFromEnv } from "../../../shared/live/index.ts";
 
 export type WorkerHandler = (
   prompt: string,
@@ -51,6 +52,21 @@ export interface RoutingSeam {
   responses: {
     create(params: RoutingParams): Promise<{ output: ResponsesItem[] }>;
   };
+}
+
+/** What a live model is told before it routes (`LIVE=1` only). */
+export function liveRoutingSystem(
+  roles: readonly string[],
+  steps: readonly WorkflowStep[],
+): string {
+  const listed = steps
+    .map((step, index) => `Step ${index}: ${step.prompt}`)
+    .join("\n");
+  return (
+    `You are the supervisor of a team of workers. The workers are: ${roles.join(", ")}. ` +
+    `The steps are:\n${listed}\n` +
+    "When asked to choose the next worker for a step, call route_to_worker with the role of the worker that should do it."
+  );
 }
 
 /** A deterministic recorded provider; each call returns one recorded turn. */
@@ -172,15 +188,20 @@ export class MultiAgentSupervisor {
     const provider =
       options.routingProvider ??
       this.routingProvider ??
-      recordedRoutingProvider(
-        steps.map((step, index) => [
-          {
-            type: "function_call",
-            call_id: `route_${index}`,
-            name: "route_to_worker",
-            arguments: JSON.stringify({ role: step.role }),
-          },
-        ]),
+      // Offline: a recording that follows the steps. With LIVE=1: a local
+      // model routes, told the workers and the steps (shared/live).
+      responsesSeamFromEnv(
+        recordedRoutingProvider(
+          steps.map((step, index) => [
+            {
+              type: "function_call",
+              call_id: `route_${index}`,
+              name: "route_to_worker",
+              arguments: JSON.stringify({ role: step.role }),
+            },
+          ]),
+        ),
+        liveRoutingSystem([...this.workers.keys()], steps),
       );
 
     const graph = new StateGraph(supervisorState)

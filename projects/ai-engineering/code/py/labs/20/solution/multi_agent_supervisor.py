@@ -25,6 +25,7 @@ from shared.agents import (
     from_responses_items,
     to_responses_items,
 )
+from shared.live import responses_seam_from_env
 
 
 class WorkerHandler(Protocol):
@@ -73,6 +74,17 @@ def recorded_routing_provider(
             return {"output": list(turns[turn])}
 
     return Provider()
+
+
+def live_routing_system(roles: list[str], steps: list[WorkflowStep]) -> str:
+    """What a live model is told before it routes (``LIVE=1`` only)."""
+    listed = "\n".join(f"Step {i}: {step['prompt']}" for i, step in enumerate(steps))
+    return (
+        "You are the supervisor of a team of workers. The workers are: "
+        f"{', '.join(roles)}. The steps are:\n{listed}\n"
+        "When asked to choose the next worker for a step, call route_to_worker "
+        "with the role of the worker that should do it."
+    )
 
 
 def route_decision_from(items: list[ResponsesItem]) -> str:
@@ -174,18 +186,23 @@ class MultiAgentSupervisor:
         provider = (
             routing_provider
             or self._routing_provider
-            or recorded_routing_provider(
-                [
+            # Offline: a recording that follows the steps. With LIVE=1: a local
+            # model routes, told the workers and the steps (shared.live).
+            or responses_seam_from_env(
+                recorded_routing_provider(
                     [
-                        {
-                            "type": "function_call",
-                            "call_id": f"route_{index}",
-                            "name": "route_to_worker",
-                            "arguments": json.dumps({"role": step["role"]}),
-                        }
+                        [
+                            {
+                                "type": "function_call",
+                                "call_id": f"route_{index}",
+                                "name": "route_to_worker",
+                                "arguments": json.dumps({"role": step["role"]}),
+                            }
+                        ]
+                        for index, step in enumerate(steps)
                     ]
-                    for index, step in enumerate(steps)
-                ]
+                ),
+                live_routing_system(list(self._workers), steps),
             )
         )
 

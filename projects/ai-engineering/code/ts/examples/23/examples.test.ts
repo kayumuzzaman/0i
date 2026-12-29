@@ -25,4 +25,23 @@ describe("Chapter 23 Examples: Computer Use & Browser Agents", () => {
     );
     expect(`${logs.join("\n")}\n`).toBe(expectedTxt);
   });
+
+  it("runs the navigator harness and matches both recordings", async () => {
+    const { execSync } = await import("node:child_process");
+    const recorded = fs.readFileSync(
+      path.join(__dirname, "navigator.txt"),
+      "utf8",
+    );
+    const output = execSync("tsx examples/23/navigator.ts", {
+      cwd: path.join(__dirname, "../.."),
+      encoding: "utf8",
+    });
+    expect(output).toBe(recorded);
+    expect(recorded).toBe(
+      fs.readFileSync(
+        path.join(__dirname, "../../../py/examples/23/navigator.txt"),
+        "utf8",
+      ),
+    );
+  });
 });

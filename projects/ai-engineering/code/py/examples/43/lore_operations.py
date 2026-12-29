@@ -1,136 +1,267 @@
-"""Chapter 43 Example: Lore Operations (Capstone v7 Operations Core).
+"""Chapter 43 example: operating Lore (capstone v7), with every number computed here.
 
-Demonstrates multi-tenancy, quotas, data locality routing, canary rollouts, and migration eval gates.
+1. A token quota that reserves before the call and settles or refunds after it.
+2. A provider policy that reads stored facts about a provider, never its name.
+3. A canary that takes a stable share of users and a breaker that sends them back.
+4. A migration gate that looks at the cases, not only at the mean.
+5. SLO alerting on burn rate over a long and a short window.
+
+The tenants, users, scores and request counts are EXAMPLE data. No model runs.
+Run: uv run python examples/43/lore_operations.py
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
+# region quota
 @dataclass
-class TenantQuota:
-    tenant_id: str
-    monthly_quota: int
-    token_rate_per_1k: float
-    allowed_providers: list[str]
+class Quota:
+    """A monthly token quota. Reserve an estimate first; settle with the real count."""
+
+    limit: int
+    used: int = 0
+
+    def reserve(self, estimate: int) -> bool:
+        if self.used + estimate > self.limit:
+            return False
+        self.used += (
+            estimate  # taken now, so two calls at once cannot both get the last tokens
+        )
+        return True
+
+    def settle(self, estimate: int, actual: int) -> None:
+        self.used += actual - estimate
+
+    def refund(self, estimate: int) -> None:
+        self.used -= estimate
+
+
+def guarded_call(quota: Quota, estimate: int, provider: Callable[[], int]) -> str:
+    """Call the provider only when the reservation succeeds; give tokens back if it fails."""
+    if not quota.reserve(estimate):
+        return "429 quota exceeded (provider not called)"
+    try:
+        actual = provider()
+    except RuntimeError:
+        quota.refund(estimate)
+        return "502 provider failed (estimate refunded)"
+    quota.settle(estimate, actual)
+    return f"200 used {actual}"
+
+
+# endregion quota
+
+
+# region policy
+@dataclass(frozen=True)
+class ProviderFacts:
+    local: bool
+    retains_data: bool
+
+
+@dataclass(frozen=True)
+class TenantPolicy:
+    allowed: tuple[str, ...]
     require_local: bool
+    zero_retention: bool
 
 
-class LoreOperationsExample:
-    def __init__(self) -> None:
-        # Whether a provider runs on our own machines. Its name proves nothing.
-        self.local_flags: dict[str, bool] = {}
-        self.quotas: dict[str, TenantQuota] = {}
-        self.usage: dict[str, int] = {}
+def route_allowed(
+    policy: TenantPolicy, name: str, providers: dict[str, ProviderFacts]
+) -> str:
+    """The stored facts decide. A provider called "local-gpu" is not local unless they say so."""
+    if name not in policy.allowed:
+        return "refused: not on the tenant's list"
+    facts = providers.get(name)
+    if facts is None:
+        return "refused: no stored facts for this provider"
+    if policy.require_local and not facts.local:
+        return "refused: not local"
+    if policy.zero_retention and facts.retains_data:
+        return "refused: retains data"
+    return "allowed"
 
-    def register_provider(self, name: str, local: bool) -> None:
-        self.local_flags[name] = local
 
-    def configure_tenant(self, q: TenantQuota) -> None:
-        self.quotas[q.tenant_id] = q
-        if q.tenant_id not in self.usage:
-            self.usage[q.tenant_id] = 0
+# endregion policy
 
-    def record_usage(self, tenant_id: str, tokens: int) -> bool:
-        q = self.quotas.get(tenant_id)
-        if not q:
-            return False
-        current = self.usage.get(tenant_id, 0)
-        if current + tokens > q.monthly_quota:
-            print(f"[Quota] {tenant_id}: request {tokens} tokens rejected (quota exceeded)")
-            return False
-        updated = current + tokens
-        self.usage[tenant_id] = updated
-        cost = f"{(updated / 1000) * q.token_rate_per_1k:.4f}"
-        remaining = q.monthly_quota - updated
-        print(f"[Quota] {tenant_id}: used={updated} remaining={remaining} cost=${cost} allowed=true")
-        return True
 
-    def check_policy(self, tenant_id: str, provider: str) -> bool:
-        q = self.quotas.get(tenant_id)
-        if not q:
-            return False
+# region canary
+def bucket_of(tenant_id: str, user_id: str) -> int:
+    """The same user always lands in the same bucket, so their answers do not flip."""
+    owner = json.dumps([tenant_id, user_id], separators=(",", ":"))
+    return int(hashlib.sha256(owner.encode()).hexdigest()[:8], 16) % 100
 
-        if provider not in q.allowed_providers:
-            print(f"[Policy] {tenant_id} -> {provider}: approved=false (unlisted provider)")
-            return False
 
-        if q.require_local and not self.local_flags.get(provider):
-            print(f"[Policy] {tenant_id} -> {provider}: approved=false (not a local provider)")
-            return False
+@dataclass
+class Canary:
+    weight: int
+    max_consecutive_errors: int
+    consecutive_errors: int = 0
+    tripped: bool = False
 
-        print(f"[Policy] {tenant_id} -> {provider}: approved=true")
-        return True
+    def route(self, bucket: int) -> str:
+        return "canary" if not self.tripped and bucket < self.weight else "primary"
+
+    def record(self, ok: bool) -> None:
+        self.consecutive_errors = 0 if ok else self.consecutive_errors + 1
+        if self.consecutive_errors >= self.max_consecutive_errors:
+            self.tripped = True
+
+
+# endregion canary
+
+
+# region gate
+def mean(xs: list[float]) -> float:
+    # A plain loop, as in the TypeScript track: Python 3.12's sum() rounds differently.
+    total = 0.0
+    for x in xs:
+        total += x
+    return total / len(xs)
+
+
+def migration_gate(
+    baseline: list[float], candidate: list[float], critical: list[int], min_gain: float
+) -> dict[str, object]:
+    """Promote only on a real gain that does not cost any critical case."""
+    gain = mean(candidate) - mean(baseline)
+    worse = [i for i, b in enumerate(baseline) if candidate[i] < b]
+    critical_worse = [i for i in worse if i in critical]
+    promote = gain >= min_gain and not critical_worse
+    return {
+        "gain": gain,
+        "worse": worse,
+        "critical_worse": critical_worse,
+        "promote": promote,
+    }
+
+
+# endregion gate
+
+
+# region burn
+def burn_rate(errors: int, total: int, slo: float) -> float:
+    """How fast the error budget burns: 1.0 spends exactly the budget over the SLO period."""
+    return errors / total / (1 - slo)
+
+
+def should_page(
+    long: tuple[int, int], short: tuple[int, int], slo: float, threshold: float
+) -> dict[str, float | bool]:
+    """Page only when both the long window and the short window burn fast enough."""
+    lng = burn_rate(*long, slo)
+    sht = burn_rate(*short, slo)
+    return {"long": lng, "short": sht, "page": lng >= threshold and sht >= threshold}
+
+
+# endregion burn
 
 
 def main() -> None:
-    ops = LoreOperationsExample()
-    ops.register_provider("ollama_local", True)
-    ops.register_provider("mistral_eu", False)
-    ops.register_provider("public_cloud_us", False)
+    print("1. Quota: reserve, then settle or refund")
+    quota = Quota(5000)
 
-    # 1. Quota & Cost Attribution
-    ops.configure_tenant(
-        TenantQuota(
-            tenant_id="tenant_finance",
-            monthly_quota=5000,
-            token_rate_per_1k=0.002,
-            allowed_providers=["ollama_local", "mistral_eu"],
-            require_local=True,
+    def fails() -> int:
+        raise RuntimeError("provider timeout")
+
+    calls: list[tuple[str, int, Callable[[], int]]] = [
+        ("chat", 1200, lambda: 900),
+        ("agent step", 1200, fails),
+        ("digest", 4500, lambda: 4100),
+        ("chat", 1200, lambda: 1350),
+    ]
+    provider_calls = 0
+    for what, estimate, provider in calls:
+
+        def counted(p: Callable[[], int] = provider) -> int:
+            nonlocal provider_calls
+            provider_calls += 1
+            return p()
+
+        outcome = guarded_call(quota, estimate, counted)
+        print(
+            f"   {what:<10} estimate {estimate:>4} -> {outcome}; used {quota.used}/{quota.limit}"
         )
-    )
+    print(f"   provider calls: {provider_calls} of {len(calls)}")
 
-    ops.record_usage("tenant_finance", 2000)
-    ops.record_usage("tenant_finance", 4000)
+    print("\n2. Policy: stored facts, not names")
+    providers = {
+        "ollama_local": ProviderFacts(local=True, retains_data=False),
+        "local-gpu-proxy": ProviderFacts(local=False, retains_data=False),
+        "hosted_eu": ProviderFacts(local=False, retains_data=True),
+    }
+    tenants = [
+        (
+            "kestrel",
+            TenantPolicy(("ollama_local", "local-gpu-proxy", "hosted_eu"), False, True),
+        ),
+        ("osprey", TenantPolicy(("ollama_local", "local-gpu-proxy"), True, True)),
+    ]
+    for tenant, policy in tenants:
+        for name in ["ollama_local", "local-gpu-proxy", "hosted_eu"]:
+            print(
+                f"   {tenant:<7} -> {name:<15} {route_allowed(policy, name, providers)}"
+            )
 
-    # 2. Data Locality Policy
-    ops.configure_tenant(
-        TenantQuota(
-            tenant_id="tenant_eu_gov",
-            monthly_quota=10000,
-            token_rate_per_1k=0.0015,
-            allowed_providers=["ollama_local", "public_cloud_us"],
-            require_local=True,
+    print("\n3. Canary: a stable 10% of users, and a breaker")
+    canary = Canary(10, 3)
+    users = [f"user-{i:03d}" for i in range(1000)]
+
+    def share() -> int:
+        return sum(
+            1 for u in users if canary.route(bucket_of("kestrel", u)) == "canary"
         )
-    )
 
-    ops.check_policy("tenant_eu_gov", "ollama_local")
-    ops.check_policy("tenant_eu_gov", "public_cloud_us")
-    ops.check_policy("tenant_finance", "mistral_eu")
-
-    # 3. Canary & Circuit Breaker
-    errors = 0
-    max_errors = 3
-    canary_weight = 20
-    primary_model = "llama-3.1-8b"
-    canary_model = "llama-3.2-canary"
-
-    def route(h: int) -> str:
-        if errors >= max_errors:
-            return primary_model
-        return canary_model if (h % 100) < canary_weight else primary_model
-
-    print(f"[Canary Route] hash=15 -> model={route(15)}")
-    print(f"[Canary Route] hash=60 -> model={route(60)}")
-
-    while errors < max_errors:
-        errors += 1
-        tripped = errors >= max_errors
-        rollback = f" (rolled back to {primary_model})" if tripped else ""
-        print(f"[Circuit Breaker] Error {errors} recorded. Tripped: {str(tripped).lower()}{rollback}")
-
-    print(f"[Canary Route] hash=15 -> model={route(15)}")
-
-    # 4. Model Migration Eval Gate
-    baseline_avg = 0.83
-    candidate_avg = 0.89
-    min_delta = 0.05
-    delta = candidate_avg - baseline_avg
+    print(f"   users on the canary: {share()} of {len(users)}")
+    b = bucket_of("kestrel", "user-007")
     print(
-        f"[Migration Gate] baseline={baseline_avg:.4f} candidate={candidate_avg:.4f} "
-        f"delta={delta:+.4f} approved={str(delta >= min_delta).lower()}"
+        f"   user-007 bucket {b}, again {bucket_of('kestrel', 'user-007')}: {canary.route(b)}"
     )
+    for i, ok in enumerate([True, False, True, False, False, False]):
+        canary.record(ok)
+        tripped = "true" if canary.tripped else "false"
+        print(
+            f"   canary call {i + 1}: {'ok  ' if ok else 'fail'} "
+            f"consecutive errors {canary.consecutive_errors} tripped {tripped}"
+        )
+    print(f"   users on the canary after the trip: {share()}")
+
+    print("\n4. Migration gate: the mean and the cases")
+    baseline = [0.9, 0.8, 0.7, 0.9, 0.6, 0.95, 0.75, 0.8, 0.9, 0.7]
+    candidates = [
+        ("candidate A", [0.95, 0.85, 0.8, 0.9, 0.7, 0.75, 0.85, 0.85, 0.95, 0.8]),
+        ("candidate B", [0.92, 0.82, 0.78, 0.88, 0.66, 0.95, 0.8, 0.84, 0.9, 0.74]),
+    ]
+    critical = [5]  # case 6: the outage runbook question
+    print(f"   baseline mean {mean(baseline):.2f}; critical case: 6")
+    for name, scores in candidates:
+        g = migration_gate(baseline, scores, critical, 0.02)
+        gain = float(g["gain"])  # type: ignore[arg-type]
+        worse = ", ".join(str(i + 1) for i in g["worse"]) or "none"  # type: ignore[attr-defined]
+        verdict = "promote" if g["promote"] else "hold"
+        sign = "+" if gain >= 0 else ""
+        print(
+            f"   {name}: mean {mean(scores):.2f} gain {sign}{gain:.2f} worse on: {worse} -> {verdict}"
+        )
+
+    print("\n5. SLO 99.5%: page on burn rate, two windows")
+    slo = 0.995
+    checks = [
+        ("1 h / 5 min at 14.4", (120, 2000), (15, 160), 14.4),
+        ("6 h / 30 min at 6", (400, 12000), (70, 1000), 6.0),
+        ("after the fix, 1 h / 5 min", (310, 2000), (0, 170), 14.4),
+    ]
+    for name, long, short, threshold in checks:
+        r = should_page(long, short, slo, threshold)
+        print(
+            f"   {name:<27} long {r['long']:>5.2f} short {r['short']:>5.2f} -> "
+            f"{'PAGE' if r['page'] else 'no page'}"
+        )
 
 
 if __name__ == "__main__":

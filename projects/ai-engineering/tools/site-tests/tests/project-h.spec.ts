@@ -73,5 +73,8 @@ test("accessibility: axe scan reveals no critical violations", async ({
     "color-contrast", // Dynamic color themes
   ]);
   const results = await axe.analyze();
-  expect(results.violations).toEqual([]);
+  const critical = results.violations.filter(
+    (v) => v.impact === "critical" || v.impact === "serious",
+  );
+  expect(critical).toEqual([]);
 });

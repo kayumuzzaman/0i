@@ -1,40 +1,38 @@
-"""Exercise 36.2 Starter: Human Handoff Router."""
+"""Exercise 36.2 starter: choose a review threshold you can defend.
+
+Drafts at or above the threshold are sent without review; the rest go to a
+person. Implement:
+
+- ``wilson_lower(successes, n)``: the lower end of the 95% Wilson score
+  interval (z = 1.96); 0.0 when ``n`` is 0.
+- ``choose_threshold(drafts, target, min_sent)``: try every distinct score
+  in ``drafts`` as a threshold, lowest first. Return the first one where at
+  least ``min_sent`` drafts are sent and the Wilson lower bound of their
+  share correct is at least ``target``; ``None`` if there is none.
+  ``review_share`` is the share of all drafts that go to a person.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
-
-Priority = Literal["URGENT", "HIGH", "MEDIUM", "NORMAL"]
-TargetQueue = Literal[
-    "INCIDENT_RESPONSE",
-    "BILLING_OPERATIONS",
-    "TIER_2_TECHNICAL",
-    "GENERAL_SUPPORT",
-]
 
 
-@dataclass
-class HandoffRequest:
-    ticket_id: str
-    user_message: str
-    confidence_score: float
+@dataclass(frozen=True)
+class ThresholdChoice:
+    threshold: float
+    sent: int
+    correct: int
+    lower_bound: float
+    review_share: float
 
 
-@dataclass
-class HandoffRoutingResult:
-    ticket_id: str
-    priority: Priority
-    target_queue: TargetQueue
-    reason: str
+def wilson_lower(successes: int, n: int, z: float = 1.96) -> float:
+    # TODO: the Wilson score interval's lower end.
+    return successes / n if n else 0.0
 
 
-class HumanHandoffRouter:
-    def route(self, request: HandoffRequest) -> HandoffRoutingResult:
-        # TODO: Route request based on outage/security keywords, billing inquiries, and low confidence thresholds
-        return HandoffRoutingResult(
-            ticket_id=request.ticket_id,
-            priority="NORMAL",
-            target_queue="GENERAL_SUPPORT",
-            reason="Not implemented",
-        )
+def choose_threshold(
+    drafts: list[tuple[float, bool]], target: float, min_sent: int
+) -> ThresholdChoice | None:
+    # TODO: lowest threshold whose sent drafts pass on the lower bound.
+    return None

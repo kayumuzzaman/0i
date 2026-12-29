@@ -67,4 +67,18 @@ describe("Chapter 20 Examples: Multi-Agent Systems & Frameworks", () => {
     expect(logs.join("\n")).not.toContain("O(1) get/put");
     expect(supervisor.getContext("code")).toBe("CHANGED RECORDING for code");
   });
+
+  it("runs the coordination example and matches both recordings", () => {
+    const expected = readFileSync(
+      new URL("coordination.txt", import.meta.url),
+      "utf8",
+    );
+    expect(run(["examples/20/coordination.ts"])).toBe(expected);
+    expect(expected).toBe(
+      readFileSync(
+        new URL("../../../py/examples/20/coordination.txt", import.meta.url),
+        "utf8",
+      ),
+    );
+  });
 });

@@ -1,6 +1,8 @@
-"""Tests for Exercise 27.1: ChatML Formatter."""
+"""Exercise 27.1's tests. The TypeScript twin is in ``code/ts/exercises/27.1/tests/``."""
 
 from __future__ import annotations
+
+from typing import Any
 
 import pytest
 
@@ -8,38 +10,59 @@ from bookrun.target import load
 
 ex = load("index")
 
-
-def test_formats_single_turn_into_valid_chatml_token() -> None:
-    formatted = ex.format_chat_message({"role": "user", "content": "Hello world"})
-    assert formatted == "<|im_start|>user\nHello world<|im_end|>"
-
-
-def test_formats_multi_turn_conversation_joined_by_newlines() -> None:
-    conversation = [
-        {"role": "system", "content": "You are a concise assistant."},
-        {"role": "user", "content": "What is distillation?"},
-        {"role": "assistant", "content": "Transferring dark knowledge to a smaller model."},
-    ]
-    expected = (
-        "<|im_start|>system\nYou are a concise assistant.<|im_end|>\n"
-        "<|im_start|>user\nWhat is distillation?<|im_end|>\n"
-        "<|im_start|>assistant\nTransferring dark knowledge to a smaller model.<|im_end|>"
-    )
-    assert ex.format_chatml(conversation) == expected
+PROMPT = [
+    {"role": "system", "content": "Reply with JSON."},
+    {"role": "user", "content": "Subject: Export is broken\n\nThe CSV export times out."},
+]
+REPLY = [{"role": "assistant", "content": '{"category":"bug"}'}]
 
 
-def test_rejects_invalid_role_with_descriptive_error() -> None:
-    with pytest.raises(ValueError, match="Invalid role"):
-        ex.format_chat_message({"role": "operator", "content": "Test"})
+def test_every_prompt_token_is_ignored_and_every_reply_token_is_trained() -> None:
+    tok = ex.StubTokenizer()
+    example = ex.build_example(tok, PROMPT, REPLY)
+    assert len(example["labels"]) == len(example["inputIds"])
+    trained = [i for i, label in zip(example["inputIds"], example["labels"], strict=True) if label != ex.IGNORE]
+    assert tok.decode(trained) == '{"category":"bug"}<|im_end|>\n'
 
 
-def test_rejects_empty_or_whitespace_only_content() -> None:
-    with pytest.raises(ValueError, match="cannot be empty"):
-        ex.format_chat_message({"role": "user", "content": "   "})
+def test_the_labels_are_the_input_ids_where_they_are_not_ignored() -> None:
+    example = ex.build_example(ex.StubTokenizer(), PROMPT, REPLY)
+    for i, label in zip(example["inputIds"], example["labels"], strict=True):
+        assert label in (ex.IGNORE, i)
+    assert example["labels"][0] == ex.IGNORE, "the first token is the prompt's"
 
 
-def test_keeps_the_content_exactly_as_written() -> None:
-    # Whitespace in a training sample is part of what the model learns.
-    code = "def f():\n    return 1\n"
-    formatted = ex.format_chat_message({"role": "assistant", "content": code})
-    assert formatted == f"<|im_start|>assistant\n{code}<|im_end|>"
+def test_a_missing_system_turn_still_gets_the_templates_default_and_it_is_not_trained() -> None:
+    tok = ex.StubTokenizer()
+    example = ex.build_example(tok, PROMPT[1:], REPLY)
+    text = tok.decode(example["inputIds"])
+    assert text.startswith("<|im_start|>system\nYou are Qwen")
+    trained = [i for i, label in zip(example["inputIds"], example["labels"], strict=True) if label != ex.IGNORE]
+    assert "You are Qwen" not in tok.decode(trained)
+
+
+def test_a_template_that_rewrites_the_prompt_is_refused() -> None:
+    class Rewriting:
+        """A tokenizer whose template drops text once a reply follows."""
+
+        def __init__(self) -> None:
+            self.inner: Any = ex.StubTokenizer()
+
+        def apply_chat_template(
+            self, messages: list[dict[str, str]], tokenize: bool = False, add_generation_prompt: bool = False
+        ) -> str:
+            text = str(self.inner.apply_chat_template(messages, tokenize, add_generation_prompt))
+            return text if add_generation_prompt else text.replace("CSV ", "")
+
+        def encode(self, text: str) -> list[int]:
+            return list(self.inner.encode(text))
+
+    with pytest.raises(ValueError):
+        ex.build_example(Rewriting(), PROMPT, REPLY)
+
+
+def test_the_trained_fraction_counts_only_labelled_tokens() -> None:
+    example = ex.build_example(ex.StubTokenizer(), PROMPT, REPLY)
+    trained = sum(1 for label in example["labels"] if label != ex.IGNORE)
+    assert ex.trained_fraction(example) == pytest.approx(trained / len(example["labels"]))
+    assert 0 < ex.trained_fraction(example) < 0.5

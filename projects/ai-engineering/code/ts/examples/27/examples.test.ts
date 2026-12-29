@@ -1,37 +1,50 @@
-import fs from "node:fs";
-import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
-import { DatasetDistillationPipeline } from "./dataset_distillation.ts";
+import { expect, test } from "vitest";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const run = (args: string[]) =>
+  execFileSync(process.execPath, ["node_modules/tsx/dist/cli.mjs", ...args], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: 20_000,
+  });
 
-describe("Chapter 27 Examples: Dataset Distillation & Fine-Tuning", () => {
-  it("runs pipeline and matches recorded distillation output", () => {
-    const pipeline = new DatasetDistillationPipeline();
-    const logs = pipeline.runPipeline();
-
-    expect(
-      logs.some((l) =>
-        l.includes(
-          "[DatasetDistillation] Ingesting 1,000 raw conversational pairs",
-        ),
-      ),
-    ).toBe(true);
-    expect(
-      logs.some((l) =>
-        l.includes("[Curator] Filtered 42 low-quality/duplicate samples"),
-      ),
-    ).toBe(true);
-    expect(logs.some((l) => l.includes("ChatML schema"))).toBe(true);
-    expect(
-      logs.some((l) => l.includes("model_distilled_1.5b.safetensors")),
-    ).toBe(true);
-
-    const expectedTxt = fs.readFileSync(
-      path.join(__dirname, "dataset_distillation.txt"),
+for (const name of ["chat_template", "lora", "distil_set"]) {
+  test(`${name} matches its recording and the Python track`, () => {
+    const expected = readFileSync(
+      new URL(`${name}.txt`, import.meta.url),
       "utf8",
     );
-    expect(`${logs.join("\n")}\n`).toBe(expectedTxt);
+    expect(run([`examples/27/${name}.ts`])).toBe(expected);
+    expect(expected).toBe(
+      readFileSync(
+        new URL(`../../../py/examples/27/${name}.txt`, import.meta.url),
+        "utf8",
+      ),
+    );
   });
+}
+
+test("the loss is computed on the assistant's reply and nothing else", () => {
+  const out = readFileSync(
+    new URL("chat_template.txt", import.meta.url),
+    "utf8",
+  );
+  expect(out).toContain(
+    'the text {"category":"bug","priority":"P2","route":"engineering"}<|im_end|>\\n',
+  );
+});
+
+test("the parameter count agrees with the model card's 0.49B", () => {
+  const out = readFileSync(new URL("lora.txt", import.meta.url), "utf8");
+  expect(out).toContain("parameters: 494,032,768 (0.49B)");
+  expect(out).toContain("the same to 12 decimal places: yes");
+});
+
+test("no held-out ticket reaches the distillation set", () => {
+  const out = readFileSync(new URL("distil_set.txt", import.meta.url), "utf8");
+  expect(out).toContain("KES-TICKET-0081  drop  ticket is in the test split");
+  expect(out).toContain("Kept 5 of 12 replies.");
 });

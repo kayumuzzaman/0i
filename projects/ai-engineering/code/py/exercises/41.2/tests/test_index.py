@@ -25,3 +25,13 @@ def test_evaluates_faithfulness_and_detects_ungrounded() -> None:
     assert len(result.grounded_claims) == 2
     assert len(result.ungrounded_claims) == 1
     assert "WAL logs" in result.ungrounded_claims[0]
+
+
+def test_a_claim_with_the_right_words_and_a_wrong_number_is_ungrounded() -> None:
+    evaluator = ex.FaithfulnessEvaluator()
+    context = "Ingestion batches are capped at 200 records."
+    result = evaluator.evaluate_claims(
+        ["Ingestion batches are capped at 500 records."], context
+    )
+    assert result.score == 0
+    assert result.ungrounded_claims == ["Ingestion batches are capped at 500 records."]

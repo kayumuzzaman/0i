@@ -38,7 +38,7 @@ export class ToolRugPullDetector {
     if (!expected) {
       return {
         ok: false,
-        reason: `UnregisteredTool: Tool '${tool.name}' was not part of the initial handshake.`,
+        reason: `UnregisteredTool: Tool '${tool.name}' was not in the pinned tools/list.`,
       };
     }
 
@@ -46,7 +46,7 @@ export class ToolRugPullDetector {
     if (current !== expected) {
       return {
         ok: false,
-        reason: `RugPullDetected: Tool '${tool.name}' definition or schema has mutated since handshake.`,
+        reason: `RugPullDetected: Tool '${tool.name}' definition or schema has changed since it was pinned.`,
       };
     }
 

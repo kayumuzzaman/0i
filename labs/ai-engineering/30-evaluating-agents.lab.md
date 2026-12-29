@@ -1,14 +1,14 @@
 ---
 title: Build a release gate for the incident agent
-minutes: 35
-goal: Measure consistency with pass^k, audit a trajectory for policy breaches and grade a simulated user that cannot be flattered.
+minutes: 45
+goal: Predict and then measure consistency with pass^k, audit a trajectory for policy breaches and grade a simulated user that cannot be flattered.
 ---
 The incident agent reads ticket INC-901, searches the docs and drafts a ticket. It passed the demo. You are building the gate that decides whether it ships.
 
 All the agent runs below are written out by hand, so every result is repeatable.
 
 ## number | gap | Five runs, four passes
-see: mental-model
+see: compounding
 
 The agent succeeded in 4 of 5 trials of the same scenario. A second workflow takes 10 steps, each right 95% of the time and independent of the others.
 
@@ -19,7 +19,7 @@ hint: pass@k is `1 - (1 - p)^k` and pass^k is `p^k`, with p = 0.8.
 why: The same agent reads as nearly perfect or as failing two times in three. A refund agent runs once for each customer, so the second reading is the one you live with.
 
 ## code | audit | Audit the path, not the answer
-see: mental-model
+see: trajectory
 
 Write `audit(steps, allowed, maxTurns)`. It returns the list of breach codes, each at most once, in any order:
 
@@ -126,7 +126,7 @@ hint: One pass is enough. Remember whether a read has happened yet, and how many
 why: Outcome checks see only the end state. The deleted record and the guessed draft both end with a plausible answer.
 
 ## code | gate | Ship only what succeeds every time
-see: mental-model
+see: reliability
 
 A trial passes only if its goal was achieved **and** its audit is empty. Write `gate(trials, k, threshold)`. It returns `{ p, passPowerK, ship }`, where `p` is the share of passing trials and `passPowerK` is `p` to the power `k`, the predicted chance that `k` runs in a row all pass. A prediction from fewer than `k` trials is not evidence about `k` runs, so `ship` is true only when there are at least `k` trials **and** `passPowerK >= threshold`. With no trials, `p` is 0 and nothing ships. Do not round.
 
@@ -201,8 +201,72 @@ function gate(trials: Trial[], k: number, threshold: number): { p: number; passP
 hint: Three changes from the starter: what counts as a pass, which of the two formulas gates a release, and how many trials a release needs.
 why: pass@k is the right question for a code assistant that offers you five completions. An agent that acts on its own gets one, and two lucky runs say little about the next five.
 
+## code | measure | Measure pass^k from the trials you have
+see: reliability
+
+The prediction `p^k` treats every run as a fresh coin. Real failures cluster on hard tasks. Write `passHat(tasks, k)`, where each task is `{ n, c }`: `n` trials, `c` of them passed. Return the mean over tasks of `C(c, k) / C(n, k)`, the chance that `k` of that task's recorded trials, drawn at random, all passed. Throw an `Error` if any task has fewer than `k` trials.
+
+```ts setup
+interface Task { n: number; c: number }
+const C = (n: number, k: number): number => { if (k < 0 || k > n) return 0; let r = 1; for (let i = 1; i <= k; i++) r = (r * (n - k + i)) / i; return Math.round(r); };
+// The chapter's six tasks, eight trials each.
+const SIX: Task[] = [8, 3, 6, 8, 6, 7].map((c) => ({ n: 8, c }));
+```
+
+```ts starter
+function passHat(tasks: Task[], k: number): number {
+  const n = tasks.reduce((s, t) => s + t.n, 0);
+  const c = tasks.reduce((s, t) => s + t.c, 0);
+  return (c / n) ** k;
+}
+```
+
+```ts tests
+test('four passes in five, two drawn', () => {
+  assert.close(passHat([{ n: 5, c: 4 }], 2), 0.6, 1e-12);
+});
+test('one failure in five makes all-five-pass impossible', () => {
+  assert.equal(passHat([{ n: 5, c: 4 }], 5), 0);
+});
+test("the chapter's six tasks at k = 8", () => {
+  assert.close(passHat(SIX, 8), 2 / 6, 1e-12);
+});
+test('the same pooled rate, clustered, measures higher than spread', () => {
+  const spread = passHat([{ n: 4, c: 3 }, { n: 4, c: 3 }], 4);
+  const clustered = passHat([{ n: 4, c: 4 }, { n: 4, c: 2 }], 4);
+  assert.equal(spread, 0);
+  assert.close(clustered, 0.5, 1e-12);
+});
+test('k larger than the trials is refused', () => {
+  assert.throws(() => passHat([{ n: 3, c: 3 }], 5));
+});
+```
+
+```ts solution
+function passHat(tasks: Task[], k: number): number {
+  let sum = 0;
+  for (const t of tasks) {
+    if (t.n < k) throw new Error(`pass^${k} needs at least ${k} trials`);
+    sum += C(t.c, k) / C(t.n, k);
+  }
+  return sum / tasks.length;
+}
+```
+
+```ts wrong | Pools the trials first, so which task failed is lost
+function passHat(tasks: Task[], k: number): number {
+  for (const t of tasks) if (t.n < k) throw new Error('too few trials');
+  const n = tasks.reduce((s, t) => s + t.n, 0);
+  const c = tasks.reduce((s, t) => s + t.c, 0);
+  return C(c, k) / C(n, k);
+}
+```
+
+hint: Compute `C(c, k) / C(n, k)` for each task on its own, then take the mean over tasks.
+why: Six tasks that "can" all be done, and only two done every time. The measured number names the tasks to fix; the prediction cannot.
+
 ## code | user | A simulated user who cannot be flattered
-see: check-yourself
+see: simulated-users
 
 The simulated customer knows the fix it needs: the agent must propose `max_connections`. Write `converse(persona, replies, maxRounds)`, where `replies` are the agent's replies in order. For each round, take the next reply:
 

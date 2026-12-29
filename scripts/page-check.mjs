@@ -72,6 +72,12 @@ function pages() {
   for (const f of ['lld-design-it-yourself.html', 'hld-design-it-yourself.html', 'about.html']) add(`system-design/${f}`, { full: true });
   for (const f of built('system-design', /class="note decide"|<details class="reveal"/)) add(`system-design/${f}`);
   for (const f of built('labs/system-design', /no starter code/i)) add(`labs/system-design/${f}`, { lab: true, needBare: true });
+  // AI Engineering: chapters 16 to 43 were rewritten, Project I is new, and the capstone and Run the code
+  // changed with them. Their labs are checked too.
+  // Their first screen only: some are too long for one full-page picture.
+  for (const f of built('ai-engineering/chapters', /./)) if (Number(f.slice(0, 2)) >= 16) add(`ai-engineering/chapters/${f}`);
+  for (const f of ['projects/i-fine-tune.html', 'capstone.html', 'run-the-code.html']) add(`ai-engineering/${f}`, { full: true });
+  for (const f of built('labs/ai-engineering', /./)) if (Number(f.slice(0, 2)) >= 16) add(`labs/ai-engineering/${f}`, { lab: true });
   return list;
 }
 

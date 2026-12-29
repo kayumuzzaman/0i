@@ -1,66 +1,46 @@
-"""Exercise 36.2 Solution: Human Handoff Router."""
+"""Exercise 36.2 solution: choose a review threshold you can defend.
+
+Drafts at or above the threshold are sent without review; the rest go to a
+person. Pick the lowest threshold whose sent drafts are correct often enough,
+judged by the lower end of the 95% Wilson interval rather than by the raw
+share, and only when enough drafts are sent for the estimate to mean
+anything.
+"""
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
-from typing import Literal
-
-Priority = Literal["URGENT", "HIGH", "MEDIUM", "NORMAL"]
-TargetQueue = Literal[
-    "INCIDENT_RESPONSE",
-    "BILLING_OPERATIONS",
-    "TIER_2_TECHNICAL",
-    "GENERAL_SUPPORT",
-]
+from math import sqrt
 
 
-@dataclass
-class HandoffRequest:
-    ticket_id: str
-    user_message: str
-    confidence_score: float
+@dataclass(frozen=True)
+class ThresholdChoice:
+    threshold: float
+    sent: int
+    correct: int
+    lower_bound: float
+    review_share: float
 
 
-@dataclass
-class HandoffRoutingResult:
-    ticket_id: str
-    priority: Priority
-    target_queue: TargetQueue
-    reason: str
+def wilson_lower(successes: int, n: int, z: float = 1.96) -> float:
+    if n == 0:
+        return 0.0
+    p = successes / n
+    centre = p + z * z / (2 * n)
+    margin = z * sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    return (centre - margin) / (1 + z * z / n)
 
 
-class HumanHandoffRouter:
-    def route(self, request: HandoffRequest) -> HandoffRoutingResult:
-        text = request.user_message.lower()
-
-        if re.search(r"\b(outage|sev1|breach|data leak|security)\b", text, re.IGNORECASE):
-            return HandoffRoutingResult(
-                ticket_id=request.ticket_id,
-                priority="URGENT",
-                target_queue="INCIDENT_RESPONSE",
-                reason="Detected critical security or outage indicator.",
-            )
-
-        if re.search(r"\b(refund|invoice|charge|billing|cancel subscription)\b", text, re.IGNORECASE):
-            return HandoffRoutingResult(
-                ticket_id=request.ticket_id,
-                priority="MEDIUM",
-                target_queue="BILLING_OPERATIONS",
-                reason="Detected commercial or billing inquiry.",
-            )
-
-        if request.confidence_score < 0.5:
-            return HandoffRoutingResult(
-                ticket_id=request.ticket_id,
-                priority="HIGH",
-                target_queue="TIER_2_TECHNICAL",
-                reason=f"Model confidence ({request.confidence_score:.2f}) is critically low.",
-            )
-
-        return HandoffRoutingResult(
-            ticket_id=request.ticket_id,
-            priority="NORMAL",
-            target_queue="GENERAL_SUPPORT",
-            reason="Standard assistance handoff.",
-        )
+def choose_threshold(
+    drafts: list[tuple[float, bool]], target: float, min_sent: int
+) -> ThresholdChoice | None:
+    """Try every distinct score as a threshold, lowest first."""
+    for t in sorted({score for score, _ in drafts}):
+        sent = [ok for score, ok in drafts if score >= t]
+        if len(sent) < min_sent:
+            break  # higher thresholds only send fewer drafts
+        correct = sum(sent)
+        lower = wilson_lower(correct, len(sent))
+        if lower >= target:
+            return ThresholdChoice(t, len(sent), correct, lower, 1 - len(sent) / len(drafts))
+    return None

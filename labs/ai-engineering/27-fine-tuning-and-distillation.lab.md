@@ -1,14 +1,14 @@
 ---
-title: Curate a training set, count the memory and distil a teacher
+title: Curate a training set, mask the loss and distil a teacher
 minutes: 45
-goal: Split data without leaking, size LoRA against full fine-tuning and write the distillation loss with its T².
+goal: Split data without leaking, size LoRA against full fine-tuning, train on the reply only and write the distillation loss with its T².
 ---
 Kestrel wants a small model that triages tickets as well as a large one does. Three things decide whether the run is worth anything: the data, the memory and the loss.
 
-The logits are a few numbers in the page. Nothing is trained on a GPU and no model is called.
+The logits and the tokens are a few numbers in the page. Nothing is trained on a GPU and no model is called.
 
 ## code | curate | Split without leaking
-see: mental-model
+see: data
 
 Write `curate(rows)`. Return `{ train, val }`.
 
@@ -105,7 +105,7 @@ hint: Clean the whole list first, then cut it.
 why: A validation example the model trained on makes the score measure memory, not skill.
 
 ## number | memory | Full fine-tuning against LoRA
-see: mental-model
+see: lora
 A model has 7,000,000,000 parameters in FP32 (4 bytes each). Full fine-tuning with AdamW holds, for every parameter, the weight, its gradient and two moments.
 
 With LoRA the base weights are frozen (still in memory, 4 bytes each) and there are 40,000,000 adapter parameters, each with all four values. Ignore activations. Use 1 GB = 1,000,000,000 bytes.
@@ -115,8 +115,82 @@ field: Memory with LoRA || 28.64 || 0.1 || GB
 hint: Full: 7e9 × 16 bytes. LoRA: 7e9 × 4 bytes for the frozen base, plus 40e6 × 16 bytes.
 why: LoRA removes almost all of the training state. The base model itself still has to fit, which is why it is often combined with a smaller number format.
 
+## code | mask | Train on the reply only
+see: data
+
+The model's chat template lays a conversation out as text, and the loss should be computed only on the reply the model must write. Write `labels(prompt, reply)`: encode the whole conversation (`render([...prompt, reply], false)`), and return one label per token, `-100` for every token of the prompt as rendered with the generation prompt (`render(prompt, true)`), and the token's own id after that. Throw if the full text does not start with that prompt text.
+
+```ts setup
+interface Msg { role: string; content: string }
+function render(messages: Msg[], addGenerationPrompt: boolean): string {
+  let out = messages[0]?.role === 'system' ? '' : '<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n';
+  for (const m of messages) out += `<|im_start|>${m.role}\n${m.content}<|im_end|>\n`;
+  return addGenerationPrompt ? out + '<|im_start|>assistant\n' : out;
+}
+const vocab = new Map<string, number>();
+function encode(text: string): number[] {
+  return (text.match(/<\|im_start\|>|<\|im_end\|>|\w+|\s|[^\w\s]/g) ?? []).map((t) => {
+    if (!vocab.has(t)) vocab.set(t, vocab.size + 1);
+    return vocab.get(t)!;
+  });
+}
+const decode = (ids: number[]) => ids.map((i) => [...vocab].find(([, v]) => v === i)![0]).join('');
+const PROMPT: Msg[] = [{ role: 'system', content: 'Reply with JSON.' }, { role: 'user', content: 'Export is broken' }];
+const REPLY: Msg = { role: 'assistant', content: '{"category":"bug"}' };
+```
+
+```ts starter
+function labels(prompt: Msg[], reply: Msg): number[] {
+  return encode(render([...prompt, reply], false));
+}
+```
+
+```ts tests
+test('every label is -100 or the token itself', () => {
+  const ids = encode(render([...PROMPT, REPLY], false));
+  const out = labels(PROMPT, REPLY);
+  assert.equal(out.length, ids.length);
+  assert.ok(out.every((l, i) => l === -100 || l === ids[i]));
+});
+test('only the reply and its end marker are trained', () => {
+  const out = labels(PROMPT, REPLY);
+  assert.equal(decode(out.filter((l) => l !== -100)), '{"category":"bug"}<|im_end|>\n', 'the assistant header belongs to the prompt');
+});
+test('the default system turn is masked too', () => {
+  const out = labels(PROMPT.slice(1), REPLY);
+  assert.ok(!decode(out.filter((l) => l !== -100)).includes('Qwen'));
+});
+```
+
+```ts solution
+function labels(prompt: Msg[], reply: Msg): number[] {
+  const head = render(prompt, true);
+  const full = render([...prompt, reply], false);
+  if (!full.startsWith(head)) throw new Error('the prompt renders differently once the reply is added');
+  const n = encode(head).length;
+  return encode(full).map((id, i) => (i < n ? -100 : id));
+}
+```
+
+```ts wrong | Masks the prompt without the generation prompt, so the assistant header is trained
+function labels(prompt: Msg[], reply: Msg): number[] {
+  const n = encode(render(prompt, false)).length;
+  return encode(render([...prompt, reply], false)).map((id, i) => (i < n ? -100 : id));
+}
+```
+
+```ts wrong | Masks the reply instead of the prompt
+function labels(prompt: Msg[], reply: Msg): number[] {
+  const n = encode(render(prompt, true)).length;
+  return encode(render([...prompt, reply], false)).map((id, i) => (i < n ? id : -100));
+}
+```
+
+hint: Render the prompt with the generation prompt; it ends where the model starts writing. Mask that many tokens.
+why: With the loss on every token, most of the gradient teaches the model to predict the ticket it is given, not the triage it must write.
+
 ## code | distil | The distillation loss
-see: check-yourself
+see: distillation
 
 Write `loss(student, teacher, label, T, alpha)` on logits:
 

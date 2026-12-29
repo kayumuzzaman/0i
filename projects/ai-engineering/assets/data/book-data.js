@@ -439,6 +439,12 @@ window.BOOK_DATA = {
    "path": "projects/h-chatbot-to-production.html",
    "title": "Taking the chatbot to production"
   },
+  "pI": {
+   "hours": 8.0,
+   "kind": "project",
+   "path": "projects/i-fine-tune.html",
+   "title": "Fine-tune a small open model"
+  },
   "run-the-code": {
    "hours": 0.0,
    "kind": "page",
@@ -568,6 +574,7 @@ window.BOOK_DATA = {
   "projects/f-voice-assistant.html",
   "projects/g-distil-and-serve.html",
   "projects/h-chatbot-to-production.html",
+  "projects/i-fine-tune.html",
   "run-the-code.html"
  ],
  "repo": {

@@ -72,4 +72,21 @@ describe("Exercise 40.1: OAuth Scoped Token Exchange", () => {
     expect(oauth.validateToken(first, "tools:read", 2).valid).toBe(true);
     expect(oauth.validateToken(second, "tools:read", 2).valid).toBe(true);
   });
+
+  it("refuses an unknown client, a wrong secret and a wider scope", () => {
+    const oauth = new exMod.OAuthTokenExchange();
+    oauth.registerClient("reader", "reader-secret", ["tools:read"]);
+    const exchange = (id: string, secret: string, scope: string) => () =>
+      oauth.exchangeToken(id, secret, scope, 60, 1);
+    expect(exchange("nobody", "reader-secret", "tools:read")).toThrow();
+    expect(exchange("reader", "wrong-secret", "tools:read")).toThrow();
+    // A subset, not an overlap: one allowed scope does not carry the other.
+    expect(
+      exchange("reader", "reader-secret", "tools:read tools:execute"),
+    ).toThrow();
+    const issued = exchange("reader", "reader-secret", "tools:read")();
+    expect(oauth.validateToken(issued.accessToken, "tools:read", 2).valid).toBe(
+      true,
+    );
+  });
 });

@@ -16,8 +16,8 @@ class CatchUpError(Exception):
 
 
 def catch_up(version: str, root: Path = PY_ROOT) -> Path:
-    if not re.fullmatch(r"[1-7]", version):
-        raise CatchUpError("usage: uv run capstone-catch-up 1..7")
+    if not re.fullmatch(r"[0-7]", version):
+        raise CatchUpError("usage: uv run capstone-catch-up 0..7")
     source = (root.resolve() / "capstone" / f"v{version}").resolve(strict=True)
     target = (root.resolve() / "capstone" / "mine").resolve()
     if not source.is_relative_to(root.resolve()):

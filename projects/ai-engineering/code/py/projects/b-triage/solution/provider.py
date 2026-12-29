@@ -31,10 +31,23 @@ below, so the acceptance test can point at them.
 The recorded answers are this project's **EXAMPLE** data: they are authored,
 not measured. What *is* measured is the score of this fixture against the
 held-out split's gold labels -- that is a real measurement on synthetic data.
+
+## A recording answers one prompt, not every prompt
+
+Each recording was made with one prompt: version 2 of the template. The key is
+the ticket's subject **and** a fingerprint of the prompt's instructions (the
+system prompt with its CONTEXT section, which holds the ticket, left out). A
+request with the same subject but different instructions -- version 1, or a
+version 2 you edited -- has no recording, and the provider says so instead of
+replaying an answer that was never given to that prompt. Otherwise two prompt
+versions would always score the same, and the comparison would look like a
+result when it is an artefact of the replay. To see what a model does with a
+changed prompt, run with ``LIVE=1`` against a local model (``shared.live``).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from collections.abc import Iterator
@@ -48,6 +61,12 @@ if str(_LAB07) not in sys.path:
 
 from chatkit import ChatChunk, ChatOptions, ChatResult, Message, Provider
 
+from shared.live import NO_RECORDING_HINT
+
+
+class NoRecordingForPrompt(ValueError):
+    """The ticket is recorded, but not with this prompt."""
+
 
 class TriageAnswer(TypedDict):
     """The structured answer the model returns."""
@@ -59,15 +78,55 @@ class TriageAnswer(TypedDict):
 
 
 class Recording(TypedDict):
-    """One recorded exchange: the subject it answers, and the answer itself."""
+    """One recorded exchange: the subject it answers, the prompt it was made
+    with, and the answer itself."""
 
     subject: str
+    promptVersion: int
+    promptFingerprint: str
     answer: TriageAnswer
     wrong: bool
 
 
+# region fingerprint
+def instructions_of(system: str) -> str:
+    """The system prompt without its CONTEXT section: the prompt's instructions.
+
+    The CONTEXT section holds the ticket, so it differs for every request;
+    everything else is the template. Two requests built from the same template
+    have the same instructions, whatever the ticket says.
+    """
+    kept: list[str] = []
+    skipping = False
+    for line in system.split("\n"):
+        if line.startswith("## "):
+            skipping = line == "## CONTEXT"
+        if not skipping:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def prompt_fingerprint(system: str) -> str:
+    """The first 16 hex digits of the SHA-256 of the prompt's instructions."""
+    return hashlib.sha256(instructions_of(system).encode("utf-8")).hexdigest()[:16]
+# endregion fingerprint
+
+
+#: The prompt every recording below was made with: version 2 of the template,
+#: whose instructions have this fingerprint. A test rebuilds version 2 and
+#: checks that the two still agree.
+RECORDED_PROMPT_VERSION = 2
+RECORDED_PROMPT_FINGERPRINT = "7e3ad324e2632336"
+
+
 def _recording(subject: str, answer: TriageAnswer, wrong: bool = False) -> Recording:
-    return {"subject": subject, "answer": answer, "wrong": wrong}
+    return {
+        "subject": subject,
+        "promptVersion": RECORDED_PROMPT_VERSION,
+        "promptFingerprint": RECORDED_PROMPT_FINGERPRINT,
+        "answer": answer,
+        "wrong": wrong,
+    }
 
 
 #: The recorded answers, one per subject.
@@ -165,6 +224,11 @@ RECORDINGS: list[Recording] = [
 ]
 
 
+def system_of(messages: list[Message]) -> str:
+    """The system prompt inside the request, or an empty string."""
+    return "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+
+
 def subject_of(messages: list[Message]) -> str:
     """The ticket subject inside the request.
 
@@ -199,10 +263,17 @@ class RecordedProvider:
     def get_model_id(self, alias: str) -> str:
         return alias
 
-    def find(self, subject: str) -> TriageAnswer | None:
-        """The recorded answer for a subject, or ``None`` when there is none."""
+    def find(self, subject: str, fingerprint: str | None = None) -> TriageAnswer | None:
+        """The recorded answer for a subject and a prompt, or ``None``.
+
+        With no fingerprint, any prompt matches: that is only for reading the
+        table, never for answering a request.
+        """
         for recording in self.recordings:
-            if recording["subject"] == subject:
+            if recording["subject"] == subject and fingerprint in (
+                None,
+                recording["promptFingerprint"],
+            ):
                 return recording["answer"]
         return None
 
@@ -212,11 +283,22 @@ class RecordedProvider:
         opts: ChatOptions = options or {}
         self.requests.append({"messages": messages, "options": opts})
         subject = subject_of(messages)
-        answer = self.find(subject)
-        if answer is None:
+        fingerprint = prompt_fingerprint(system_of(messages))
+        recorded = [r for r in self.recordings if r["subject"] == subject]
+        if not recorded:
             raise ValueError(
                 f"no recording for the ticket {json.dumps(subject)}: the recorded "
                 "provider answers only the tickets it was given"
+            )
+        answer = self.find(subject, fingerprint)
+        if answer is None:
+            made_with = recorded[0]
+            raise NoRecordingForPrompt(
+                f"no recording for this prompt: the ticket {json.dumps(subject)} was "
+                f"recorded with prompt version {made_with['promptVersion']} "
+                f"(instructions {made_with['promptFingerprint']}), and this request's "
+                f"instructions are {fingerprint}. A recording cannot say what a model "
+                f"would answer to a different prompt: {NO_RECORDING_HINT}"
             )
         text = json.dumps(answer)
         yield {"type": "text", "text": text}

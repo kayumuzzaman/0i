@@ -1,6 +1,6 @@
 ---
 title: Roll out a new model without betting every user on it
-minutes: 35
+minutes: 45
 goal: Put policy checks before routing, keep each user on one version and roll a bad canary back.
 ---
 Version `v1.1.0-rc` of the assistant is ready. You will give it to a slice of users, and take it away again if it misbehaves. Tenant Acme's data may not leave the EU.
@@ -182,3 +182,17 @@ function rolledBackAfter(results: ('ok' | 'error' | 'invalid')[]): number {
 
 hint: Keep a running count of everything that is not `'ok'`.
 why: Silent semantic faults answer 200. A rollback that only reads status codes leaves them running.
+
+## number | burn | Page, ticket or sleep?
+see: monitoring
+
+Kestrel's SLO is that 99% of answers are good over 30 days, so 1% may be bad. A bad answer is an error **or** an HTTP 200 answer that fails the online checks. A new release started refusing billing questions an hour ago.
+
+In the last hour the service gave 12,000 answers and 1,800 were bad. In the last 5 minutes it gave 1,000 answers and 150 were bad. The page rule is: the 1-hour **and** the 5-minute burn rates are both above 14.4.
+
+field: Burn rate over the last hour || 15 || 0.05
+field: Burn rate over the last 5 minutes || 15 || 0.05
+field: Days until the 30-day budget is gone if this rate holds || 2 || 0.05 || days
+field: Burn rate if only the 24 HTTP errors in that hour were counted || 0.2 || 0.005
+hint: Burn rate is the bad share divided by the budget: 1,800 / 12,000 is 15%, and 15% / 1% is 15. At a burn rate of 1 the budget lasts exactly 30 days.
+why: Both windows are over 14.4, so this pages. A dashboard of status codes shows a burn rate of 0.2 for the same hour and stays green while the budget empties in two days.

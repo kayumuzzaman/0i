@@ -50,3 +50,10 @@ def test_parses_raw_sse_chunks() -> None:
     assert parsed[1].id == "2"
     assert parsed[1].event == "text-delta"
     assert parsed[1].data == '{"text":"Welcome"}'
+
+
+def test_keeps_spaces_in_data_and_skips_comments() -> None:
+    codec = ex_mod.SseCodec()
+    parsed = codec.parse(": keep-alive\n\ndata:  two\ndata: end \n\n")
+    assert len(parsed) == 1
+    assert parsed[0].data == " two\nend "

@@ -7,6 +7,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from shared.live import chat_text, live_provider
+
 FailureMode = Literal["unauthorized_leakage", "hallucination", "retrieval_miss", "clean"]
 
 
@@ -238,6 +240,18 @@ def check_golden_regression(
 ) -> dict[str, Any]:
     delta = current.pass_rate - baseline_pass_rate
     return {"regressed": delta < -tolerance, "delta": round(delta, 3)}
+
+
+def candidate_from_env(
+    recorded: Callable[[str], str], system: str | None = None
+) -> Callable[[str], str]:
+    """Offline: ``recorded``, unchanged. With ``LIVE=1``: each golden input goes to
+    a local model (``shared.live``), so ``run_golden_set`` scores a real model's
+    answers against the held-out facts. The gold answers still never reach it."""
+    live = live_provider()
+    if live is None:
+        return recorded
+    return lambda text: chat_text(live, text, system)
 
 
 runGoldenSet = run_golden_set

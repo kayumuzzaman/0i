@@ -21,6 +21,7 @@ import {
   fromResponsesItems,
   type ResponsesItem,
 } from "../../../shared/agents/index.ts";
+import { responsesSeamFromEnv } from "../../../shared/live/index.ts";
 
 export interface IssueItem {
   id: string;
@@ -115,6 +116,10 @@ export const defaultTriageRecordings: Readonly<
   ],
 };
 
+/** The instruction a live model gets with each issue (`LIVE=1` only). */
+export const TRIAGE_SYSTEM =
+  "You triage one Kestrel issue overnight. The issue arrives as JSON. Answer with one sentence that starts 'Decision:' and says what to do with it.";
+
 /** Fail closed on an id that is not in the recording. */
 export function recordedTriageProvider(
   script: Readonly<Record<string, readonly ResponsesItem[]>>,
@@ -186,7 +191,12 @@ export class AmbientTriageAgent {
       ? structuredClone(initialCheckpoint)
       : { completedIssueIds: [], inbox: [] };
     this.provider =
-      options.provider ?? recordedTriageProvider(defaultTriageRecordings);
+      options.provider ??
+      // Offline: the recording. With LIVE=1: a local model decides (shared/live).
+      responsesSeamFromEnv(
+        recordedTriageProvider(defaultTriageRecordings),
+        TRIAGE_SYSTEM,
+      );
     this.downstream = options.downstream ?? createDownstreamLedger();
     this.checkpointer = options.checkpointer ?? new MemorySaver();
     this.threadId =

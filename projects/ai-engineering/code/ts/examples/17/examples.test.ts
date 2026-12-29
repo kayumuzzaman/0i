@@ -77,3 +77,31 @@ test("MUTATION: a provider with no recorded turn fails closed", async () => {
     routeTicket({ id: "T", message: "anything" }, provider),
   ).rejects.toThrow(/Unparseable recorded model response/);
 });
+
+test("workflows match their recording and the Python track", async () => {
+  const { main } = await import("./workflows.ts");
+  const ts = readFileSync(
+    new URL("./workflows.txt", import.meta.url),
+    "utf-8",
+  ).trim();
+  const py = readFileSync(
+    new URL("../../../py/examples/17/workflows.txt", import.meta.url),
+    "utf-8",
+  ).trim();
+  expect((await main()).join("\n")).toBe(ts);
+  expect(py).toBe(ts);
+});
+
+test("the Tree of Thoughts search matches its recording and the Python track", async () => {
+  const { main } = await import("./tot.ts");
+  const ts = readFileSync(
+    new URL("./tot.txt", import.meta.url),
+    "utf-8",
+  ).trim();
+  const py = readFileSync(
+    new URL("../../../py/examples/17/tot.txt", import.meta.url),
+    "utf-8",
+  ).trim();
+  expect(main().join("\n")).toBe(ts);
+  expect(py).toBe(ts);
+});

@@ -19,7 +19,8 @@ class IdempotentRunner:
     def __init__(self) -> None:
         self.ledger: dict[str, Any] = {}
 
-    def run(self, key: str, action_fn: Callable[[], T]) -> ActionRecord[T]:
-        # TODO: Implement idempotency check and storage
+    def run(self, key: str, action_fn: Callable[[], T], payload: object = None) -> ActionRecord[T]:
+        # TODO: Implement the idempotency check and storage. A key reused with a
+        # different payload raises ValueError; a failed action is not recorded.
         result = action_fn()
         return ActionRecord(key=key, result=result, reused=False)

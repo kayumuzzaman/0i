@@ -1,9 +1,16 @@
 # pyright: reportMissingImports=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false, reportUnknownParameterType=false
-"""Lore Capstone v2 = v1 + a recorded agent loop over the shared tool registry.
+"""Lore Capstone v2 = v1 + an agent loop with real tool execution.
 
-Write tools pause until a person of the same tenant approves, and an approval that is
-sent twice returns the stored observation instead of acting twice. Nothing about a turn
-lives in a shared field: two users can run turns at the same time.
+The loop: ask the model for its next step, run the tool it names through the shared
+ToolRegistry, append the result to the transcript and ask again, until the model gives an
+answer or the step budget runs out. A write tool pauses the loop until a person of the
+same tenant approves; the approved result goes back to the model and the loop goes on. An
+approval that is sent twice returns the stored outcome instead of acting twice. Nothing
+about a turn lives in a shared field: two users can run turns at the same time.
+
+Every model call goes through the inherited `service.complete` seam, so it is recorded
+offline. With LIVE=1 and no provider passed in, the service asks a local model through the
+book's shared live switch instead (see Run the code).
 """
 
 from __future__ import annotations
@@ -13,7 +20,7 @@ import json
 import sys
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +28,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from shared.agents import ToolCall, ToolRegistry, ToolResult, validate_arguments
+from shared.live import LiveProvider, live_provider
 
 _CAPSTONE = Path(__file__).resolve().parent.parent
 if str(_CAPSTONE) not in sys.path:
@@ -59,6 +67,9 @@ start_server = _P.start_server
 VERSION = "v2"
 V2_CAPABILITIES = ["agent.tool-loop", "agent.approval", "agent.idempotency"]
 
+# How many model calls one turn may make before it stops without an answer.
+DEFAULT_MAX_STEPS = 4
+
 
 @dataclass
 class AgentTool:
@@ -85,24 +96,133 @@ class AgentStep:
 
 @dataclass(frozen=True)
 class AgentPlan:
-    tool: str
-    arguments: dict[str, Any]
+    """What the model decided for one step: a tool call, or the answer."""
+
     thought: str
+    tool: str | None = None
+    arguments: dict[str, Any] = field(default_factory=dict)
+    answer: str | None = None
+    # The model's reply as it came; it goes back into the transcript verbatim.
+    raw: str | None = None
+    # Set when the reply could not be read as either; it goes back to the model.
+    error: str | None = None
 
 
 @dataclass
 class AgentTurn:
-    status: str
+    turn_id: str
+    status: str  # completed | paused_for_approval | budget_exhausted | error
     steps: list[AgentStep]
+    answer: str | None = None
 
 
-def agent_plan_request(prompt: str, tenant_id: str) -> ProviderRequest:
+SEARCH_DOCS: dict[str, Any] = {
+    "name": "search_docs",
+    "description": "Read-only search of authorised documents",
+    "parameters": {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+    },
+}
+DRAFT_TICKET: dict[str, Any] = {
+    "name": "draft_ticket",
+    "description": "Write a follow-up ticket (requires approval)",
+    "parameters": {
+        "type": "object",
+        "properties": {"title": {"type": "string"}, "body": {"type": "string"}},
+        "required": ["title", "body"],
+    },
+}
+# The tools the model is told about. The default service offers exactly these two.
+BUILTIN_TOOLS: list[dict[str, Any]] = [SEARCH_DOCS, DRAFT_TICKET]
+
+
+def _dumps(value: Any) -> str:
+    """JSON as JavaScript's JSON.stringify writes it, so both tracks send the same text."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def agent_system_prompt(tools: list[dict[str, Any]]) -> str:
+    """The instructions of every step: the tools, and the one reply format the loop reads."""
+    lines = [
+        f"- {t['name']}: {t['description']}. Arguments: {_dumps(t['parameters'])}"
+        for t in tools
+    ]
+    return "\n".join(
+        [
+            "You are Lore, Kestrel's knowledge assistant. You may use these tools:",
+            *lines,
+            "Reply with one JSON object and nothing else.",
+            'To use a tool: {"thought": "...", "tool": "<name>", "arguments": {...}}',
+            'To answer: {"thought": "...", "answer": "..."}',
+            "Each tool result comes back to you as an Observation. Answer only from them.",
+        ]
+    )
+
+
+def agent_plan_request(
+    prompt: str,
+    tenant_id: str,
+    transcript: list[dict[str, str]] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+) -> ProviderRequest:
+    """The request for one step. The transcript holds every earlier reply and observation."""
     return ProviderRequest(
         purpose="agent-plan",
         model="lore-planner",
         tenant_id=tenant_id,
-        messages=[{"role": "user", "content": prompt}],
+        messages=[
+            {"role": "system", "content": agent_system_prompt(tools or BUILTIN_TOOLS)},
+            {"role": "user", "content": prompt},
+            *(transcript or []),
+        ],
     )
+
+
+def observation(n: int, tool: str, payload: Any) -> dict[str, str]:
+    """What goes back to the model after step `n`. No random ids: a recording must match."""
+    return {
+        "role": "user",
+        "content": f"Observation {n} from {tool}: {_dumps(payload)}",
+    }
+
+
+def parse_plan(raw: str) -> AgentPlan:
+    """Read a reply as a plan. Models wrap JSON in prose or code fences, so cut it out."""
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("the reply holds no JSON object")
+    try:
+        parsed = json.loads(raw[start : end + 1])
+    except json.JSONDecodeError:
+        raise ValueError("the reply's JSON does not parse") from None
+    if not isinstance(parsed, dict):
+        raise TypeError("the reply is neither a tool call nor an answer")
+    said = parsed.get("thought")
+    thought = said if isinstance(said, str) else ""
+    if isinstance(parsed.get("answer"), str):
+        return AgentPlan(thought=thought, answer=parsed["answer"], raw=raw)
+    if isinstance(parsed.get("tool"), str):
+        args = parsed.get("arguments")
+        return AgentPlan(
+            thought=thought,
+            tool=parsed["tool"],
+            arguments=args if isinstance(args, dict) else {},
+            raw=raw,
+        )
+    raise ValueError("the reply is neither a tool call nor an answer")
+
+
+@dataclass
+class TurnState:
+    """One turn while it runs or waits. Kept with its approval, never in a shared field."""
+
+    id: str
+    prompt: str
+    session: Any
+    transcript: list[dict[str, str]] = field(default_factory=list)
+    steps: list[AgentStep] = field(default_factory=list)
 
 
 @dataclass
@@ -115,6 +235,10 @@ class ApprovalCase:
     decision: str = "waiting"
     # The key the call was approved with.
     key: str | None = None
+    # The paused turn, when the call came from the loop (an MCP call has none).
+    turn: TurnState | None = None
+    # The reply that asked for the call, for the transcript.
+    raw: str = ""
 
 
 @dataclass
@@ -135,10 +259,28 @@ def _hash_payload(payload: Any) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
+def _payload_of(result: ToolResult) -> Any:
+    """What a tool result looks like to the model: the value, or the error."""
+    return (
+        {"error": result.get("error")}
+        if result.get("isError")
+        else result.get("result")
+    )
+
+
+def _plan_json(plan: AgentPlan) -> str:
+    if plan.answer is not None:
+        return _dumps({"thought": plan.thought, "answer": plan.answer})
+    return _dumps(
+        {"thought": plan.thought, "tool": plan.tool, "arguments": plan.arguments}
+    )
+
+
 class LoreAgentRuntime:
     def __init__(self, service: LoreService) -> None:
         self.service = service
         self.tools: dict[str, AgentTool] = {}
+        self.max_steps = DEFAULT_MAX_STEPS
         self._approvals: dict[str, ApprovalCase] = {}
         self._idempotency: dict[str, IdempotencyRecord] = {}
         self._last_results: dict[str, list[str]] = {}
@@ -146,6 +288,13 @@ class LoreAgentRuntime:
     def register_tool(self, tool: AgentTool) -> LoreAgentRuntime:
         self.tools[tool.name] = tool
         return self
+
+    def tool_specs(self) -> list[dict[str, Any]]:
+        """What the model is told about, in the order the tools were registered."""
+        return [
+            {"name": t.name, "description": t.description, "parameters": t.parameters}
+            for t in self.tools.values()
+        ]
 
     def _execute(self, call: ToolCall, session: Any) -> ToolResult:
         """Run one call through the shared registry, bound to the user of the turn."""
@@ -166,18 +315,20 @@ class LoreAgentRuntime:
         """What the last approved call of this user returned; later chats may use it."""
         return self._last_results.get(owner_key(session.tenant_id, session.user_id), [])
 
-    def plan(self, prompt: str, session: Any) -> AgentPlan:
-        response = self.service.complete(
-            agent_plan_request(prompt, session.tenant_id), session
+    def plan(
+        self, prompt: str, session: Any, transcript: list[dict[str, str]] | None = None
+    ) -> AgentPlan:
+        """One model call: the next step, read from the reply. No canned answer."""
+        request = agent_plan_request(
+            prompt, session.tenant_id, transcript or [], self.tool_specs()
         )
-        parsed = json.loads("".join(response.tokens))
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("tool"), str):
-            raise TypeError("recorded plan is not a tool call")
-        return AgentPlan(
-            tool=parsed["tool"],
-            arguments=parsed.get("arguments") or {},
-            thought=parsed.get("thought", ""),
-        )
+        response = self.service.complete(request, session)
+        raw = "".join(response.tokens)
+        try:
+            return parse_plan(raw)
+        except (ValueError, TypeError) as error:
+            # A reply the loop cannot read is the model's mistake too: it is told, not crashed.
+            return AgentPlan(thought="", raw=raw, error=str(error))
 
     def _prepare(self, name: str, args: dict[str, Any], session: Any) -> ToolCall:
         """Check a call against its tool and the user's scopes. Nothing runs here."""
@@ -199,27 +350,95 @@ class LoreAgentRuntime:
         self._approvals[call["id"]] = ApprovalCase(call, session)
         return call
 
-    def run_turn(
-        self, prompt: str, session: Any, plan: AgentPlan | None = None
-    ) -> AgentTurn:
+    def run_turn(self, prompt: str, session: Any) -> AgentTurn:
+        return self._loop(TurnState(f"turn_{uuid.uuid4()}", prompt, session))
+
+    def _remember(self, state: TurnState, raw: str, tool: str, payload: Any) -> None:
+        """Put a step's reply and its observation into the transcript the model sees next."""
+        state.transcript.append({"role": "assistant", "content": raw})
+        state.transcript.append(observation(len(state.steps), tool, payload))
+
+    # region loop
+    def _loop(self, state: TurnState) -> AgentTurn:
+        """Ask, act, observe, ask again: until an answer, a pause or the end of the budget."""
         try:
-            decided = plan or self.plan(prompt, session)
-            thought, name, args = decided.thought, decided.tool, decided.arguments
-            tool = self.tools.get(name)
-            if tool and tool.requires_approval:
-                call = self.request_approval(name, args, session)
-                step = AgentStep(thought=thought, tool_call=call)
-                return AgentTurn("paused_for_approval", [step])
-            call = self._prepare(name, args, session)
-            result = self._execute(call, session)
-            step = AgentStep(thought=thought, tool_call=call, result=result)
-            return AgentTurn("error" if result.get("isError") else "completed", [step])
+            while len(state.steps) < self.max_steps:
+                decided = self.plan(state.prompt, state.session, state.transcript)
+                raw = decided.raw if decided.raw is not None else _plan_json(decided)
+                if decided.error is not None:
+                    unread: ToolResult = {
+                        "callId": "",
+                        "name": "loop",
+                        "result": None,
+                        "error": decided.error,
+                        "isError": True,
+                    }
+                    state.steps.append(AgentStep(thought="", result=unread))
+                    self._remember(state, raw, "loop", _payload_of(unread))
+                    continue
+                if decided.answer is not None:
+                    state.steps.append(
+                        AgentStep(thought=decided.thought, final_answer=decided.answer)
+                    )
+                    return AgentTurn(state.id, "completed", state.steps, decided.answer)
+                name, args = decided.tool or "", decided.arguments
+                try:
+                    call = self._prepare(name, args, state.session)
+                except AccessDeniedError:
+                    raise
+                except Exception as error:  # noqa: BLE001
+                    # A wrong call is the model's mistake to fix: it sees the error and tries again.
+                    failed: ToolResult = {
+                        "callId": "",
+                        "name": name,
+                        "result": None,
+                        "error": str(error),
+                        "isError": True,
+                    }
+                    state.steps.append(
+                        AgentStep(
+                            thought=decided.thought,
+                            tool_call={"id": "", "name": name, "arguments": args},
+                            result=failed,
+                        )
+                    )
+                    self._remember(state, raw, name, _payload_of(failed))
+                    continue
+                tool = self.tools.get(name)
+                if tool and tool.requires_approval:
+                    self._approvals[call["id"]] = ApprovalCase(
+                        call, state.session, turn=state, raw=raw
+                    )
+                    state.steps.append(
+                        AgentStep(thought=decided.thought, tool_call=call)
+                    )
+                    return AgentTurn(state.id, "paused_for_approval", state.steps)
+                result = self._execute(call, state.session)
+                state.steps.append(
+                    AgentStep(thought=decided.thought, tool_call=call, result=result)
+                )
+                self._remember(state, raw, name, _payload_of(result))
+            return AgentTurn(state.id, "budget_exhausted", state.steps)
         except AccessDeniedError:
             # A refusal keeps its HTTP status; any other failure ends the turn as an error.
             raise
         except Exception as error:  # noqa: BLE001
-            step = AgentStep(thought=str(error), final_answer="error")
-            return AgentTurn("error", [step])
+            state.steps.append(AgentStep(thought=str(error), final_answer="error"))
+            return AgentTurn(state.id, "error", state.steps)
+
+    # endregion loop
+
+    def _resume(
+        self, found: ApprovalCase, payload: Any, result: ToolResult | None = None
+    ) -> AgentTurn | None:
+        """Give the outcome of a decided call back to the model, and let the turn go on."""
+        state = found.turn
+        if state is None:
+            return None
+        if result is not None and state.steps:
+            state.steps[-1].result = result
+        self._remember(state, found.raw, found.call["name"], payload)
+        return self._loop(state)
 
     def resolve_approval(
         self,
@@ -227,7 +446,8 @@ class LoreAgentRuntime:
         approved: bool,
         approver: Any,
         idempotency_key: str | None = None,
-    ) -> AgentStep:
+    ) -> dict[str, Any]:
+        """Decide a waiting call. Returns `{"step": ..., "turn": ...}` as JSON-ready data."""
         found = self._approvals.get(call_id)
         # The same answer for an unknown call and for a call of another tenant.
         if not found or found.session.tenant_id != approver.tenant_id:
@@ -239,7 +459,10 @@ class LoreAgentRuntime:
                 raise ApprovalError(409, f"the call was already {found.decision}")
             found.decision = "rejected"
             self._last_results[owner] = []
-            return AgentStep(thought="Operator rejected the tool call.")
+            step = AgentStep(thought="Operator rejected the tool call.")
+            # The model is told, and may answer without the write.
+            turn = self._resume(found, {"rejected": "the operator said no"})
+            return _outcome_json(step, turn)
 
         if not idempotency_key:
             raise ApprovalError(400, "an approval needs an idempotencyKey")
@@ -253,17 +476,18 @@ class LoreAgentRuntime:
             found.decision = "approved"
             found.key = key
 
-        def act() -> ToolResult:
+        def act() -> dict[str, Any]:
             # Before the tool runs, so that a second key cannot start it again.
             approve()
-            return self._execute(call, session)
+            result = self._execute(call, session)
+            value = result.get("result")
+            self._last_results[owner] = [json.dumps(value)] if value else []
+            step = AgentStep(thought="Operator approved the tool call.", result=result)
+            return _outcome_json(step, self._resume(found, _payload_of(result), result))
 
-        result = self.execute_idempotent(key, [call["name"], call["arguments"]], act)
+        outcome = self.execute_idempotent(key, [call["name"], call["arguments"]], act)
         approve()
-        self._last_results[owner] = (
-            [json.dumps(result["result"])] if result.get("result") else []
-        )
-        return AgentStep(thought="Operator approved the tool call.", result=result)
+        return outcome
 
     def execute_idempotent(
         self, key: str, payload: Any, action: Callable[[], Any]
@@ -284,11 +508,40 @@ class LoreAgentRuntime:
         return value
 
 
+class LiveLoreProvider:
+    """The capstone's seam over the book's shared live switch (`code/py/shared/live`).
+
+    With LIVE=1 it asks a local model through an OpenAI-compatible endpoint (Ollama by
+    default). The switch ignores LIVE=1 while pytest runs, so the checkpoints stay recorded.
+    """
+
+    def __init__(self, live: LiveProvider) -> None:
+        self._live = live
+
+    def complete(self, request: ProviderRequest) -> ProviderResponse:
+        result = self._live.chat(request.messages)
+        return ProviderResponse(
+            provider=self._live.id,
+            model=result["model"],
+            tokens=[result["text"]],
+            usage={
+                "inputTokens": result["usage"]["inputTokens"],
+                "outputTokens": result["usage"]["outputTokens"],
+            },
+            # A model on your own machine keeps nothing.
+            retained=False,
+        )
+
+
 def agent_of(service: LoreService) -> LoreAgentRuntime:
     return service.state["agent"]
 
 
 def create_service(**options: Any) -> LoreService:
+    # Offline by default: the recorded seam. LIVE=1 with no provider asks a local model.
+    live = live_provider() if options.get("provider") is None else None
+    if live is not None:
+        options = {**options, "provider": LiveLoreProvider(live)}
     service = _P.create_service(**options)
     service.capabilities.extend(V2_CAPABILITIES)
     service.scopes.extend(["agent:run", "agent:approve"])
@@ -302,27 +555,10 @@ def create_service(**options: Any) -> LoreService:
             )
         ]
 
+    agent.register_tool(AgentTool(**SEARCH_DOCS, execute=search))
     agent.register_tool(
         AgentTool(
-            name="search_docs",
-            description="Read-only search of authorised documents",
-            parameters={
-                "type": "object",
-                "properties": {"query": {"type": "string"}},
-                "required": ["query"],
-            },
-            execute=search,
-        )
-    )
-    agent.register_tool(
-        AgentTool(
-            name="draft_ticket",
-            description="Write a follow-up ticket (requires approval)",
-            parameters={
-                "type": "object",
-                "properties": {"title": {"type": "string"}, "body": {"type": "string"}},
-                "required": ["title", "body"],
-            },
+            **DRAFT_TICKET,
             execute=lambda _session, **args: f"ticket:{args.get('title', '')}",  # pyright: ignore[reportUnknownLambdaType]
             requires_approval=True,
         )
@@ -359,8 +595,7 @@ def create_app(
             body = await _json(request)
             if not isinstance(body.get("prompt"), str):
                 return JSONResponse({"error": "prompt must be a string"}, 400)
-            turn = agent_of(svc).run_turn(body["prompt"], session)
-            return {"status": turn.status, "steps": [_step_json(s) for s in turn.steps]}
+            return _turn_json(agent_of(svc).run_turn(body["prompt"], session))
 
         @app.post("/agent/approve")
         async def approve(request: Request):
@@ -374,7 +609,7 @@ def create_app(
             if not body.get("callId") or not isinstance(body.get("approved"), bool):
                 return JSONResponse({"error": "callId and approved are required"}, 400)
             try:
-                step = agent_of(svc).resolve_approval(
+                return agent_of(svc).resolve_approval(
                     body["callId"],
                     body["approved"],
                     session,
@@ -382,7 +617,6 @@ def create_app(
                 )
             except ApprovalError as error:
                 return JSONResponse({"error": str(error)}, error.status)
-            return {"step": _step_json(step)}
 
         if extend:
             extend(app, svc)
@@ -401,3 +635,21 @@ def _step_json(step: AgentStep) -> dict[str, Any]:
         "result": step.result,
         "finalAnswer": step.final_answer,
     }
+
+
+def _turn_json(turn: AgentTurn) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "turnId": turn.turn_id,
+        "status": turn.status,
+        "steps": [_step_json(s) for s in turn.steps],
+    }
+    if turn.answer is not None:
+        body["answer"] = turn.answer
+    return body
+
+
+def _outcome_json(step: AgentStep, turn: AgentTurn | None) -> dict[str, Any]:
+    body: dict[str, Any] = {"step": _step_json(step)}
+    if turn is not None:
+        body["turn"] = _turn_json(turn)
+    return body

@@ -177,8 +177,12 @@ class Observed:
 
 def test_every_provider_call_is_guarded_not_only_the_chat() -> None:
     def answer(request: Any) -> str:
-        plan = {"tool": "search_docs", "arguments": {"query": "x"}}
-        return json.dumps(plan) if request.purpose == "agent-plan" else "ok"
+        # The agent's first step calls a tool; its second, which sees the result, answers.
+        if request.purpose != "agent-plan":
+            return "ok"
+        if len(request.messages) > 2:
+            return json.dumps({"answer": "done"})
+        return json.dumps({"tool": "search_docs", "arguments": {"query": "x"}})
 
     seen = Observed(answer)
     personal = "Ticket for alice@x.dev, SSN 123-45-6789"
@@ -195,14 +199,19 @@ def test_every_provider_call_is_guarded_not_only_the_chat() -> None:
         ]
 
     assert statuses(personal) == [200, 200, 200]
-    assert [r.purpose for r in seen.received] == ["chat", "agent-plan", "ambient-digest"]
+    assert [r.purpose for r in seen.received] == [
+        "chat",
+        "agent-plan",
+        "agent-plan",
+        "ambient-digest",
+    ]
     for request in seen.received:
         sent = json.dumps(request.messages)
         assert "<REDACTED_EMAIL>, SSN <REDACTED_SSN>" in sent
         assert "alice@x.dev" not in sent
 
     assert statuses(injected) == [403, 403, 403]
-    assert len(seen.received) == 3
+    assert len(seen.received) == 4
 
 
 def test_a_gateway_answer_is_reused_only_inside_the_same_tenant_and_groups() -> None:

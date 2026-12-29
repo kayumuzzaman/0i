@@ -26,6 +26,14 @@ The one mistake is the prompt-injection fixture: the model calls the security
 ticket a billing question and routes it to support.
 
 Accuracy is 14/15, the macro F1 is (1 + 1 + 1 + 6/7 + 4/5) / 5.
+
+## The recordings were made with prompt version 2
+
+A recording answers one ticket *with one prompt*. Asking the recorded provider
+about prompt version 1 is refused with "no recording for this prompt", because
+replaying version 2's answers would make the two versions score the same and
+call it a measurement. The version plumbing itself is tested with a small
+test double that answers any prompt.
 """
 
 from __future__ import annotations
@@ -49,6 +57,9 @@ ticket_input = dataset.ticket_input
 
 RecordedProvider = provider_module.RecordedProvider
 RECORDINGS = provider_module.RECORDINGS
+NoRecordingForPrompt = provider_module.NoRecordingForPrompt
+RECORDED_PROMPT_FINGERPRINT = provider_module.RECORDED_PROMPT_FINGERPRINT
+prompt_fingerprint = provider_module.prompt_fingerprint
 
 CATEGORIES = triage_module.CATEGORIES
 PROMPT_ID = triage_module.PROMPT_ID
@@ -77,6 +88,35 @@ def setup() -> tuple[Any, Any]:
     provider = RecordedProvider()
     service = TriageService(provider)
     return provider, service
+
+
+class AnyPromptProvider:
+    """A test double: one fixed, valid answer to every request, whatever the
+    prompt. It exists only to test that the service selects and logs prompt
+    versions; it says nothing about how either version would score."""
+
+    id = "any-prompt"
+    supports_structured_output = True
+    supports_prompt_caching = False
+    supports_tools = False
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+
+    def get_model_id(self, alias: str) -> str:
+        return alias
+
+    def chat(self, messages: list[Any], options: Any = None) -> dict[str, Any]:
+        self.requests.append({"messages": messages, "options": options or {}})
+        return {
+            "text": '{"category":"bug","priority":"P2","route":"engineering","confidence":0.5}',
+            "toolCalls": [],
+            "stopReason": "stop",
+            "providerStopReason": "stop",
+            "usage": {"inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0, "cacheWriteTokens": 0},
+            "model": "any-prompt",
+            "droppedSettings": [],
+        }
 
 
 def test_classifies_a_ticket_offline() -> None:
@@ -166,7 +206,8 @@ def test_structured_output_is_parsed_into_separate_fields_a_bad_answer_is_refuse
 
 def test_prompt_versions_are_selectable() -> None:
     """The same ticket classified with two prompt versions records both."""
-    _, service = setup()
+    provider = AnyPromptProvider()
+    service = TriageService(provider)
     ticket = held_out_slice(TICKETS)[0]
 
     first = service.triage(ticket, 1)
@@ -188,6 +229,47 @@ def test_prompt_versions_are_selectable() -> None:
     assert service.registry.ids() == [PROMPT_ID]
     assert service.registry.count(PROMPT_ID) == 2
     assert [v["version"] for v in service.versions()] == [1, 2]
+    # Each request carried its own version's prompt.
+    systems = [r["messages"][0]["content"] for r in provider.requests]
+    assert systems == [first["prompt"]["text"], second["prompt"]["text"]]
+
+
+def test_prompt_versions_are_selectable_the_recordings_answer_only_their_own_prompt() -> None:
+    """The recorded provider refuses a prompt it was not recorded with."""
+    provider, service = setup()
+    ticket = held_out_slice(TICKETS)[0]
+
+    # Version 2 is the prompt the recordings were made with.
+    assert service.triage(ticket, 2)["triage"]["category"] == "bug"
+    # Version 1 is not: no answer is replayed, and nothing is logged.
+    with pytest.raises(NoRecordingForPrompt, match="no recording for this prompt") as error:
+        service.triage(ticket, 1)
+    assert "LIVE=1" in str(error.value)
+    assert [entry["promptVersion"] for entry in service.log] == [2]
+    # So version 1 cannot be scored offline either.
+    with pytest.raises(NoRecordingForPrompt):
+        service.evaluate(held_out_slice(TICKETS), 1)
+
+    # An edited version 2 is a different prompt too.
+    service.registry.register(
+        PROMPT_ID,
+        {**triage_module.v2_parts(), "role": "You are a careful triage assistant."},
+    )
+    with pytest.raises(NoRecordingForPrompt, match="recorded with prompt version 2"):
+        service.triage(ticket)
+    assert len(provider.requests) == 4
+
+
+def test_prompt_versions_are_selectable_the_recordings_were_made_with_version_2() -> None:
+    """Every request version 2 builds has the fingerprint the recordings carry."""
+    provider, service = setup()
+    service.evaluate(held_out_slice(TICKETS), 2)
+    assert len(provider.requests) == 15
+    for request in provider.requests:
+        system = request["messages"][0]["content"]
+        assert prompt_fingerprint(system) == RECORDED_PROMPT_FINGERPRINT
+    assert {r["promptFingerprint"] for r in RECORDINGS} == {RECORDED_PROMPT_FINGERPRINT}
+    assert {r["promptVersion"] for r in RECORDINGS} == {2}
 
 
 def test_prompt_versions_are_selectable_an_unknown_version_is_refused() -> None:

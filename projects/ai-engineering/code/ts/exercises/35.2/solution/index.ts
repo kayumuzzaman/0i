@@ -1,79 +1,80 @@
 /**
- * Exercise 35.2 Solution: Canary Traffic Splitter with Automated Rollback
+ * Exercise 35.2 solution: a retry policy that reads the provider's own signals.
+ *
+ * The rules follow Anthropic's documented SDK behaviour (Errors page, checked
+ * 27 December 2026): obey an `x-should-retry` header when the response has
+ * one; otherwise retry connection errors and timeouts and the statuses 408,
+ * 409, 429 and 500 and above; wait as long as `retry-after` says, otherwise
+ * back off exponentially from 0.5 s up to 8 s. Two choices are this book's:
+ * full jitter on the backoff, and giving up (so the caller can fall back)
+ * when `retry-after` asks for more than `maxRetryAfterS`.
  */
 
-export interface VersionStats {
-  calls: number;
-  errors: number;
-  errorRate: number;
+export interface ProviderResponse {
+  status: number | null; // null: the connection failed or timed out
+  headers: Record<string, string>; // lower-case names
 }
 
-export class CanaryTrafficSplitter {
-  public canaryPercent: number;
-  public isRolledBack = false;
-  public rollbackReason: string | null = null;
-  private stats: Record<string, { calls: number; errors: number }> = {};
+export interface RetryDecision {
+  retry: boolean;
+  delayS: number;
+  reason: string;
+}
 
-  constructor(
-    public readonly baselineVersion: string,
-    public readonly candidateVersion: string,
-    initialCanaryPercent: number = 10,
-    public readonly maxErrorRateThreshold: number = 0.2,
-    public readonly minCallsBeforeEvaluation: number = 5,
-  ) {
-    this.canaryPercent = initialCanaryPercent;
-    this.stats[baselineVersion] = { calls: 0, errors: 0 };
-    this.stats[candidateVersion] = { calls: 0, errors: 0 };
+export class RetryPolicy {
+  readonly maxRetries: number;
+  readonly baseS: number;
+  readonly capS: number;
+  readonly maxRetryAfterS: number;
+
+  constructor(maxRetries = 2, baseS = 0.5, capS = 8, maxRetryAfterS = 60) {
+    this.maxRetries = maxRetries;
+    this.baseS = baseS;
+    this.capS = capS;
+    this.maxRetryAfterS = maxRetryAfterS;
   }
 
-  hashUserId(userId: string): number {
-    let hash = 0;
-    for (let i = 0; i < userId.length; i++) {
-      hash = (hash << 5) - hash + userId.charCodeAt(i);
-      hash |= 0;
-    }
-    return Math.abs(hash) % 100;
+  retryable(response: ProviderResponse): boolean {
+    const flag = response.headers["x-should-retry"];
+    if (flag === "true" || flag === "false") return flag === "true";
+    if (response.status === null) return true;
+    return [408, 409, 429].includes(response.status) || response.status >= 500;
   }
 
-  resolveVersion(userId: string): string {
-    if (this.isRolledBack || this.canaryPercent <= 0) {
-      return this.baselineVersion;
+  /** `attempt` counts the failed attempts so far, from 0 for the first. */
+  decide(
+    attempt: number,
+    response: ProviderResponse,
+    rand: () => number,
+  ): RetryDecision {
+    if (
+      response.status !== null &&
+      response.status >= 200 &&
+      response.status < 300
+    ) {
+      return { retry: false, delayS: 0, reason: "succeeded" };
     }
-    const bucket = this.hashUserId(userId);
-    return bucket < this.canaryPercent
-      ? this.candidateVersion
-      : this.baselineVersion;
-  }
-
-  recordResult(version: string, success: boolean): void {
-    if (!this.stats[version]) {
-      this.stats[version] = { calls: 0, errors: 0 };
-    }
-    this.stats[version].calls += 1;
-    if (!success) {
-      this.stats[version].errors += 1;
-    }
-
-    if (version === this.candidateVersion && !this.isRolledBack) {
-      const c = this.stats[version];
-      if (c.calls >= this.minCallsBeforeEvaluation) {
-        const errorRate = c.errors / c.calls;
-        if (errorRate >= this.maxErrorRateThreshold) {
-          this.isRolledBack = true;
-          this.canaryPercent = 0;
-          this.rollbackReason = `Candidate error rate ${(errorRate * 100).toFixed(1)}% exceeded threshold ${(this.maxErrorRateThreshold * 100).toFixed(1)}%`;
-        }
+    if (!this.retryable(response))
+      return { retry: false, delayS: 0, reason: "not retryable" };
+    if (attempt >= this.maxRetries)
+      return { retry: false, delayS: 0, reason: "retry budget spent" };
+    const header = response.headers["retry-after"];
+    if (header !== undefined) {
+      const wait = Number(header);
+      if (wait > this.maxRetryAfterS) {
+        return {
+          retry: false,
+          delayS: 0,
+          reason: `retry-after ${wait} s is too long: fall back`,
+        };
       }
+      return { retry: true, delayS: wait, reason: "retry-after" };
     }
-  }
-
-  getStats(version: string): VersionStats {
-    const s = this.stats[version] || { calls: 0, errors: 0 };
-    const rate = s.calls > 0 ? s.errors / s.calls : 0;
+    const ceiling = Math.min(this.capS, this.baseS * 2 ** attempt);
     return {
-      calls: s.calls,
-      errors: s.errors,
-      errorRate: rate,
+      retry: true,
+      delayS: rand() * ceiling,
+      reason: "backoff with full jitter",
     };
   }
 }

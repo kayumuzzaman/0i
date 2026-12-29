@@ -51,3 +51,28 @@ def test_builds_parameterized_sql_predicate() -> None:
     assert predicate["whereClause"] == "tenant_id = ? AND access_groups && ?"
     assert predicate["params"][0] == "platform"
     assert predicate["params"][1] == ["infra", "sre"]
+
+
+def test_rejects_a_token_whose_header_names_another_algorithm() -> None:
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    secret = "test-jwt-secret-key-42"
+    filter_obj = ex.JwtTenantFilter(secret)
+
+    def b64(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+    payload = b64(json.dumps({"userId": "u", "teamId": "t", "exp": 10**10}).encode())
+    # A correct HMAC, but the header claims "none": the header is not to be trusted.
+    header = b64(json.dumps({"alg": "none", "typ": "JWT"}).encode())
+    mac = hmac.new(secret.encode(), f"{header}.{payload}".encode(), hashlib.sha256)
+    res = filter_obj.decode_and_validate(
+        f"{header}.{payload}.{b64(mac.digest())}", "t", 0
+    )
+    assert res["valid"] is False
+    assert (
+        filter_obj.decode_and_validate(f"{header}.{payload}.", "t", 0)["valid"] is False
+    )

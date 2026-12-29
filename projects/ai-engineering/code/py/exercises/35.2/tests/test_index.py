@@ -1,4 +1,4 @@
-"""Tests for Exercise 35.2: Canary Traffic Splitter with Automated Rollback."""
+"""Tests for Exercise 35.2: a retry policy that reads the provider's own signals."""
 
 from __future__ import annotations
 
@@ -6,54 +6,43 @@ import math
 
 from bookrun.target import load
 
-ex_mod = load("index")
+ex = load("index")
+half = lambda: 0.5  # a fixed "random" draw keeps the tests exact
 
 
-def test_deterministic_user_routing() -> None:
-    splitter = ex_mod.CanaryTrafficSplitter(
-        "v1.0", "v2.0-rc", 25, 0.2, 5
-    )
-
-    v1 = splitter.resolve_version("alice")
-    v2 = splitter.resolve_version("alice")
-    assert v1 == v2
-
-    splitter.canary_percent = 0
-    assert splitter.resolve_version("alice") == "v1.0"
+def resp(status: int | None, **headers: str) -> object:
+    return ex.ProviderResponse(status, {k.replace("_", "-"): v for k, v in headers.items()})
 
 
-def test_triggers_automated_rollback_on_breach() -> None:
-    splitter = ex_mod.CanaryTrafficSplitter(
-        "v1.0", "v2.0-rc", 100, 0.3, 5
-    )
-
-    splitter.record_result("v2.0-rc", True)
-    splitter.record_result("v2.0-rc", True)
-    splitter.record_result("v2.0-rc", True)
-    splitter.record_result("v2.0-rc", False)
-    assert splitter.is_rolled_back is False
-
-    splitter.record_result("v2.0-rc", False)
-    assert splitter.is_rolled_back is True
-    assert splitter.canary_percent == 0
-    assert splitter.rollback_reason is not None
-    assert "Candidate error rate 40.0%" in splitter.rollback_reason
-
-    assert splitter.resolve_version("any-user") == "v1.0"
+def test_only_retryable_failures_are_retried() -> None:
+    policy = ex.RetryPolicy()
+    for status in (None, 408, 409, 429, 500, 503, 529):
+        assert policy.decide(0, resp(status), half).retry, status
+    for status in (200, 400, 401, 403, 404, 413):
+        assert not policy.decide(0, resp(status), half).retry, status
 
 
-def test_retains_candidate_when_healthy() -> None:
-    splitter = ex_mod.CanaryTrafficSplitter(
-        "v1.0", "v2.0-rc", 100, 0.25, 5
-    )
+def test_the_provider_header_wins() -> None:
+    policy = ex.RetryPolicy()
+    assert not policy.decide(0, resp(500, x_should_retry="false"), half).retry
+    assert policy.decide(0, resp(400, x_should_retry="true"), half).retry
 
-    for _ in range(9):
-        splitter.record_result("v2.0-rc", True)
-    splitter.record_result("v2.0-rc", False)
 
-    assert splitter.is_rolled_back is False
-    assert splitter.canary_percent == 100
-    stats = splitter.get_stats("v2.0-rc")
-    assert stats.calls == 10
-    assert stats.errors == 1
-    assert math.isclose(stats.error_rate, 0.1, rel_tol=1e-5)
+def test_backoff_doubles_with_full_jitter_and_stops_at_the_cap() -> None:
+    policy = ex.RetryPolicy(max_retries=10)
+    delays = [policy.decide(a, resp(529), half).delay_s for a in range(7)]
+    assert delays == [0.25, 0.5, 1.0, 2.0, 4.0, 4.0, 4.0]
+    assert policy.decide(3, resp(529), lambda: 0.0).delay_s == 0.0
+
+
+def test_retry_after_is_obeyed_unless_it_is_too_long() -> None:
+    policy = ex.RetryPolicy()
+    d = policy.decide(0, resp(429, retry_after="3"), half)
+    assert d.retry and math.isclose(d.delay_s, 3.0)
+    assert not policy.decide(0, resp(429, retry_after="120"), half).retry
+
+
+def test_the_retry_budget_is_respected() -> None:
+    policy = ex.RetryPolicy(max_retries=2)
+    assert policy.decide(1, resp(529), half).retry
+    assert not policy.decide(2, resp(529), half).retry

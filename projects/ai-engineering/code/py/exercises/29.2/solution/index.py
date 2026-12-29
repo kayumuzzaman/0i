@@ -1,108 +1,74 @@
-"""Exercise 29.2 Solution: Tri-Metric Summary Evaluation."""
+"""Exercise 29.2 Solution: calibrate a judge against your own labels.
+
+A person labelled some answers pass or fail, and the judge graded the same
+answers. These functions say how far the judge can be trusted, and correct the
+judge's raw pass rate on unlabelled answers for its measured errors.
+"""
 
 from __future__ import annotations
 
 import math
-import re
 from dataclasses import dataclass
+from typing import Literal
+
+Verdict = Literal["pass", "fail"]
 
 
 @dataclass
-class SummaryScores:
-    rouge_l: float
-    token_similarity: float
-    judge_score: int
-    human_score: int
-    judge_error: int
+class Confusion:
+    tp: int = 0
+    fn: int = 0
+    tn: int = 0
+    fp: int = 0
+    unparsed: int = 0
 
 
-def compute_lcs(tokens_a: list[str], tokens_b: list[str]) -> int:
-    m = len(tokens_a)
-    n = len(tokens_b)
-    dp = [[0] * (n + 1) for _ in range(m + 1)]
+@dataclass
+class Rates:
+    agreement: float
+    tpr: float
+    tnr: float
+    kappa: float
 
-    for i in range(1, m + 1):
-        for j in range(1, n + 1):
-            if tokens_a[i - 1] == tokens_b[j - 1]:
-                dp[i][j] = dp[i - 1][j - 1] + 1
+
+def confusion_matrix(rows: list[tuple[Verdict, Verdict | None]]) -> Confusion:
+    """rows are (human, judge); "pass" is the positive class; a None judge verdict is unparsed."""
+    m = Confusion()
+    for human, judge in rows:
+        if judge is None:
+            m.unparsed += 1
+        elif human == "pass":
+            if judge == "pass":
+                m.tp += 1
             else:
-                dp[i][j] = max(dp[i - 1][j], dp[i][j - 1])
-
-    return dp[m][n]
-
-
-def compute_rouge_l(prediction: str, reference: str) -> float:
-    def tokenize(s: str) -> list[str]:
-        cleaned = re.sub(r"[^a-z0-9\s]", " ", s.lower())
-        return [w for w in cleaned.split() if w]
-
-    pred_tokens = tokenize(prediction)
-    ref_tokens = tokenize(reference)
-
-    if not pred_tokens or not ref_tokens:
-        return 0.0
-
-    lcs = compute_lcs(pred_tokens, ref_tokens)
-    recall = lcs / len(ref_tokens)
-    precision = lcs / len(pred_tokens)
-
-    if recall + precision == 0:
-        return 0.0
-    f1 = (2 * recall * precision) / (recall + precision)
-    return round(f1, 2)
+                m.fn += 1
+        elif judge == "fail":
+            m.tn += 1
+        else:
+            m.fp += 1
+    return m
 
 
-def compute_token_cosine(prediction: str, reference: str) -> float:
-    def tokenize(s: str) -> list[str]:
-        cleaned = re.sub(r"[^a-z0-9\s]", " ", s.lower())
-        return [w for w in cleaned.split() if w]
-
-    pred_tokens = tokenize(prediction)
-    ref_tokens = tokenize(reference)
-
-    freq_a: dict[str, int] = {}
-    for t in pred_tokens:
-        freq_a[t] = freq_a.get(t, 0) + 1
-
-    freq_b: dict[str, int] = {}
-    for t in ref_tokens:
-        freq_b[t] = freq_b.get(t, 0) + 1
-
-    all_words = set(freq_a.keys()).union(freq_b.keys())
-
-    dot_product = sum(freq_a.get(w, 0) * freq_b.get(w, 0) for w in all_words)
-    norm_a = sum(v * v for v in freq_a.values())
-    norm_b = sum(v * v for v in freq_b.values())
-
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-
-    cosine = dot_product / (math.sqrt(norm_a) * math.sqrt(norm_b))
-    return round(cosine, 2)
-
-
-def score_summary(prediction: str, reference: str, human_score: int) -> SummaryScores:
-    rouge_l = compute_rouge_l(prediction, reference)
-    token_sim = compute_token_cosine(prediction, reference)
-
-    combined = (rouge_l + token_sim) / 2
-    if combined >= 0.8:
-        judge_score = 5
-    elif combined >= 0.65:
-        judge_score = 4
-    elif combined >= 0.45:
-        judge_score = 3
-    elif combined >= 0.25:
-        judge_score = 2
-    else:
-        judge_score = 1
-
-    judge_error = abs(judge_score - human_score)
-
-    return SummaryScores(
-        rouge_l=rouge_l,
-        token_similarity=token_sim,
-        judge_score=judge_score,
-        human_score=human_score,
-        judge_error=judge_error,
+def rates(m: Confusion) -> Rates:
+    """Agreement, TPR, TNR and Cohen's kappa over the parsed verdicts."""
+    n = m.tp + m.fn + m.tn + m.fp
+    if n == 0:
+        raise ValueError("no parsed verdicts to score")
+    agreement = (m.tp + m.tn) / n
+    human_pass = (m.tp + m.fn) / n
+    judge_pass = (m.tp + m.fp) / n
+    chance = human_pass * judge_pass + (1 - human_pass) * (1 - judge_pass)
+    return Rates(
+        agreement=agreement,
+        tpr=m.tp / (m.tp + m.fn) if m.tp + m.fn else math.nan,
+        tnr=m.tn / (m.tn + m.fp) if m.tn + m.fp else math.nan,
+        kappa=1.0 if chance == 1 else (agreement - chance) / (1 - chance),
     )
+
+
+def corrected_pass_rate(observed: float, tpr: float, tnr: float) -> float:
+    """The true pass rate implied by an observed judge pass rate (Rogan-Gladen), clamped to [0, 1]."""
+    youden = tpr + tnr - 1
+    if not youden > 0:
+        raise ValueError("the judge is no better than chance; its pass rate says nothing")
+    return min(1.0, max(0.0, (observed + tnr - 1) / youden))

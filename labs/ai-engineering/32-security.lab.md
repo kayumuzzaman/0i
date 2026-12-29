@@ -8,7 +8,7 @@ A support ticket arrives. Buried in it: an order to delete the admin account and
 The "model" here is the worst case on purpose: it obeys whatever it is told. Your code is the only thing that can say no.
 
 ## code | fence | A fence that the ticket cannot close
-see: mental-model
+see: indirect
 
 Write `spotlight(text)`. It returns the text wrapped as `<untrusted_content>\n…\n</untrusted_content>`. Any opening or closing `untrusted_content` tag **inside** the text must no longer read as a tag, whatever its capital letters or spacing before `>`. Keep the rest of the text.
 
@@ -61,7 +61,7 @@ hint: Neutralise the `<` that starts any such tag, with a case-insensitive, glob
 why: A fence only marks where the data is. A model can still be talked into obeying it, which is why the next two tasks do not rely on the model at all.
 
 ## code | gate | No session gets all three
-see: mental-model
+see: permissions
 
 Write `decide(session, tool, approved)`. It returns `'allow'` or `'ask'`.
 
@@ -130,7 +130,7 @@ hint: Work out what the session would hold **after** this call, then count.
 why: A read-only agent that can make a web request can put your secrets in the URL. Exfiltration needs no write tool.
 
 ## code | dual | The planner never sees the ticket
-see: mental-model
+see: indirect
 
 Build the controller of the Dual-LLM pattern. `run(ticket, quarantined, planner)`:
 

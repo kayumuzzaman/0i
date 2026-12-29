@@ -8,8 +8,8 @@
  * prompt, so different prompts yield different responses and an unrecorded
  * prompt fails closed instead of receiving a canned reply.
  */
-
 import { createHash } from "node:crypto";
+import { type LiveProvider, liveProvider } from "../../../shared/live/index.ts";
 
 export interface CacheEntry {
   prompt: string;
@@ -169,6 +169,39 @@ export class ScriptedProvider implements ModelProvider {
       throw new Error(`${this.name} has no recorded response for prompt`);
     return recorded;
   }
+}
+
+/**
+ * A local model behind the same seam (`LIVE=1`, `shared/live`). A server error or
+ * an unreachable model throws, so the breaker and the fallback react to a real
+ * outage, and the latency is the measured wall time of the call.
+ */
+export class LiveModelProvider implements ModelProvider {
+  public calls = 0;
+  constructor(
+    readonly name: string,
+    readonly costPerToken: number,
+    private readonly live: LiveProvider,
+  ) {}
+
+  generate(prompt: string): ProviderResult {
+    this.calls++;
+    const started = performance.now();
+    const result = this.live.chatSync([{ role: "user", content: prompt }]);
+    return {
+      text: result.text,
+      tokens: result.usage.inputTokens + result.usage.outputTokens,
+      latencyMs: Math.round(performance.now() - started),
+    };
+  }
+}
+
+/** Offline: `recorded`, unchanged. With `LIVE=1`: a local model, same name and price. */
+export function modelProviderFromEnv(recorded: ModelProvider): ModelProvider {
+  const live = liveProvider();
+  return live
+    ? new LiveModelProvider(recorded.name, recorded.costPerToken, live)
+    : recorded;
 }
 
 export interface GatewayRequest {

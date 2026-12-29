@@ -33,9 +33,9 @@ from contracts import (
     StepEvent,
 )
 from provider import (
-    RecordedResearchProvider,
     assert_safe_request_payload,
     authored_quotes,
+    research_provider_from_env,
 )
 from tools import create_research_tool_registry, load_full_documents
 
@@ -75,7 +75,8 @@ class DeepResearchAgent:
         search_limit: int = 3,
         on_step: Callable[[StepEvent], None] | None = None,
     ) -> None:
-        self.provider: ResearchProvider = provider or RecordedResearchProvider()
+        # Offline: the recordings. With LIVE=1: a local model (shared.live).
+        self.provider: ResearchProvider = provider or research_provider_from_env()
         self.tools: ToolRegistry = tool_registry or create_research_tool_registry(reader)
         self.max_iterations = max_iterations
         self.search_limit = search_limit

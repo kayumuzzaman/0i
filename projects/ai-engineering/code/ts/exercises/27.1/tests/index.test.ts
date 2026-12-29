@@ -2,53 +2,71 @@ import { describe, expect, it } from "vitest";
 import { load } from "../../../scripts/target.ts";
 import type * as ExModule from "../solution/index.ts";
 
-const exMod = await load<typeof ExModule>("index");
+const ex = await load<typeof ExModule>("index");
 
-describe("Exercise 27.1: ChatML Formatter", () => {
-  it("formats single turn into valid ChatML token", () => {
-    const formatted = exMod.formatChatMessage({
-      role: "user",
-      content: "Hello world",
+const PROMPT = [
+  { role: "system", content: "Reply with JSON." },
+  {
+    role: "user",
+    content: "Subject: Export is broken\n\nThe CSV export times out.",
+  },
+];
+const REPLY = [{ role: "assistant", content: '{"category":"bug"}' }];
+
+const trainedIds = (e: ExModule.Example) =>
+  e.inputIds.filter((_, i) => e.labels[i] !== ex.IGNORE);
+
+describe("Exercise 27.1: mask the prompt out of the loss", () => {
+  it("ignores every prompt token and trains every reply token", () => {
+    const tok = new ex.StubTokenizer();
+    const example = ex.buildExample(tok, PROMPT, REPLY);
+    expect(example.labels).toHaveLength(example.inputIds.length);
+    expect(tok.decode(trainedIds(example))).toBe(
+      '{"category":"bug"}<|im_end|>\n',
+    );
+  });
+
+  it("uses the input ids as labels where they are not ignored", () => {
+    const example = ex.buildExample(new ex.StubTokenizer(), PROMPT, REPLY);
+    example.labels.forEach((label, i) => {
+      expect([ex.IGNORE, example.inputIds[i]]).toContain(label);
     });
-    expect(formatted).toBe("<|im_start|>user\nHello world<|im_end|>");
+    expect(example.labels[0]).toBe(ex.IGNORE);
   });
 
-  it("formats multi-turn conversation joined by newlines", () => {
-    const conversation: ExModule.ChatMessage[] = [
-      { role: "system", content: "You are a concise assistant." },
-      { role: "user", content: "What is distillation?" },
-      {
-        role: "assistant",
-        content: "Transferring dark knowledge to a smaller model.",
-      },
-    ];
-    const expected =
-      "<|im_start|>system\nYou are a concise assistant.<|im_end|>\n" +
-      "<|im_start|>user\nWhat is distillation?<|im_end|>\n" +
-      "<|im_start|>assistant\nTransferring dark knowledge to a smaller model.<|im_end|>";
-
-    expect(exMod.formatChatML(conversation)).toBe(expected);
+  it("still gets the template's default system turn, and does not train it", () => {
+    const tok = new ex.StubTokenizer();
+    const example = ex.buildExample(tok, PROMPT.slice(1), REPLY);
+    expect(
+      tok
+        .decode(example.inputIds)
+        .startsWith("<|im_start|>system\nYou are Qwen"),
+    ).toBe(true);
+    expect(tok.decode(trainedIds(example))).not.toContain("You are Qwen");
   });
 
-  it("rejects invalid role with descriptive error", () => {
-    expect(() => {
-      exMod.formatChatMessage({ role: "operator", content: "Test" });
-    }).toThrow(/Invalid role/);
+  it("refuses a template that rewrites the prompt", () => {
+    class Rewriting extends ex.StubTokenizer {
+      override applyChatTemplate(
+        messages: ExModule.Message[],
+        addGenerationPrompt = false,
+      ): string {
+        const text = super.applyChatTemplate(messages, addGenerationPrompt);
+        // Like a template that drops earlier reasoning once a reply follows.
+        return addGenerationPrompt ? text : text.replace("CSV ", "");
+      }
+    }
+    expect(() => ex.buildExample(new Rewriting(), PROMPT, REPLY)).toThrow();
   });
 
-  it("rejects empty or whitespace-only content", () => {
-    expect(() => {
-      exMod.formatChatMessage({ role: "user", content: "   " });
-    }).toThrow(/cannot be empty/);
-  });
-
-  it("keeps the content exactly as written", () => {
-    // Whitespace in a training sample is part of what the model learns.
-    const code = "def f():\n    return 1\n";
-    const formatted = exMod.formatChatMessage({
-      role: "assistant",
-      content: code,
-    });
-    expect(formatted).toBe(`<|im_start|>assistant\n${code}<|im_end|>`);
+  it("counts only labelled tokens in the trained fraction", () => {
+    const example = ex.buildExample(new ex.StubTokenizer(), PROMPT, REPLY);
+    const trained = example.labels.filter((l) => l !== ex.IGNORE).length;
+    expect(ex.trainedFraction(example)).toBeCloseTo(
+      trained / example.labels.length,
+      10,
+    );
+    expect(ex.trainedFraction(example)).toBeGreaterThan(0);
+    expect(ex.trainedFraction(example)).toBeLessThan(0.5);
   });
 });

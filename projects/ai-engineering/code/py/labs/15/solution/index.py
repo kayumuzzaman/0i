@@ -55,6 +55,7 @@ from lab import (
     recordedScoresForId,
 )
 
+from shared.live import LiveProvider, chat_text, live_provider
 from shared.metrics import RankedQuery, retrievalMetrics
 from shared.reranker import rerank as learnedRerank
 from shared.retrieval import (
@@ -143,6 +144,26 @@ def _load_rewrites() -> dict[str, dict[str, str]]:
     payload = json.loads(_REWRITES_FILE.read_text(encoding="utf-8"))
     _cached_rewrites = cast(dict[str, dict[str, str]], payload["questions"])
     return _cached_rewrites
+
+
+#: The instructions a live model gets for the two rewrites (``LIVE=1`` only).
+#: The HyDE instruction is the one the recordings were made with.
+LIVE_MULTI_QUERY_INSTRUCTION = (
+    "Rewrite this question as one search query that asks the same thing in other "
+    "words. Answer with the query only."
+)
+
+
+def _live_rewrites(query: str, live: LiveProvider) -> dict[str, str]:
+    """The two rewrites, asked of a live model from the question alone."""
+    import json
+
+    instruction = json.loads(_REWRITES_FILE.read_text(encoding="utf-8"))["_hydeInstruction"]
+    return {
+        "question": query,
+        "multiQuery": chat_text(live, query, LIVE_MULTI_QUERY_INSTRUCTION).strip(),
+        "hyde": chat_text(live, query, instruction).strip(),
+    }
 
 
 def _rewrites_for(query: str) -> dict[str, str] | None:
@@ -306,7 +327,9 @@ def rewriteQuery(query: str, options: RewriteOptions | None = None) -> list[str]
     mode = opts.get("mode", "both")
     if mode not in ("multi", "hyde", "both"):
         raise ValueError("mode must be 'multi', 'hyde' or 'both'")
-    recorded = _rewrites_for(query)
+    live = live_provider()
+    # LIVE=1: a local model writes both rewrites from the question alone.
+    recorded = _live_rewrites(query, live) if live is not None else _rewrites_for(query)
     out = [query]
     if recorded is not None:
         if mode in ("multi", "both"):

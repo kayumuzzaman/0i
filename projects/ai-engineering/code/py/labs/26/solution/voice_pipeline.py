@@ -11,6 +11,11 @@ from __future__ import annotations
 import math
 from typing import TypedDict
 
+from shared.live import chat_text, live_provider
+
+#: What a live model is told for the LLM step (``LIVE=1`` only).
+VOICE_SYSTEM = "You are a voice assistant. Answer in one or two short spoken sentences."
+
 
 class VadResult(TypedDict):
     isSpeech: bool
@@ -75,6 +80,11 @@ class RealtimeVoicePipeline:
         )
 
         response_chunks = ["Your current ", "balance is $4,250.00."]
+        live = live_provider()
+        if live is not None:
+            # LIVE=1: the LLM step of the cascade is a local model (shared.live).
+            # The STT and TTS steps stay the lab's stand-ins.
+            response_chunks = [chat_text(live, transcription, VOICE_SYSTEM)]
         response_text = "".join(response_chunks)
         synthesized_samples = 32000
         audio_duration_sec = 1.33

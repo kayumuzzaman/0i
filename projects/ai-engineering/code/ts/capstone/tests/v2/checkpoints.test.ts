@@ -13,13 +13,29 @@ import {
 } from "../_harness.ts";
 
 const v2 = await load<typeof V2Module>("index");
+const agentOf = (service: Prepared["service"]) =>
+  service.state.agent as V2Module.LoreAgentRuntime;
 
+const planText = (tool: string, args: Record<string, unknown>) =>
+  JSON.stringify({ thought: "use a tool", tool, arguments: args });
 const planResponse = (tool: string, args: Record<string, unknown>) =>
-  response([JSON.stringify({ tool, arguments: args, thought: "use a tool" })], {
+  response([planText(tool, args)], { model: "lore-planner" });
+const answerResponse = (answer: string) =>
+  response([JSON.stringify({ thought: "done", answer })], {
     model: "lore-planner",
   });
+/** The request of the step after one tool call: the reply and its observation added. */
+const nextRequest = (prompt: string, steps: Array<[string, string, unknown]>) =>
+  v2.agentPlanRequest(
+    prompt,
+    TENANT,
+    steps.flatMap(([reply, tool, payload], i) => [
+      { role: "assistant" as const, content: reply },
+      v2.observation(i + 1, tool, payload),
+    ]),
+  );
 
-describe("Capstone v2 = v1 + recorded agent loop", () => {
+describe("Capstone v2 = v1 + an agent loop", () => {
   it("keeps v0/v1 capabilities and adds the agent loop", async () => {
     const { app } = await prepare(v2 as never, { prompt: "x", tokens: ["y"] });
     const list = await capabilities(app);
@@ -43,6 +59,16 @@ describe("Capstone v2 = v1 + recorded agent loop", () => {
           request: plan,
           response: planResponse("search_docs", { query: "runbook" }),
         },
+        {
+          request: nextRequest("find runbook", [
+            [
+              planText("search_docs", { query: "runbook" }),
+              "search_docs",
+              ["doc_1"],
+            ],
+          ]),
+          response: answerResponse("See doc_1."),
+        },
       ],
       setup: (service) =>
         (
@@ -63,10 +89,115 @@ describe("Capstone v2 = v1 + recorded agent loop", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       status: string;
-      steps: Array<{ result?: { result?: unknown } }>;
+      answer?: string;
+      steps: Array<{ result?: { result?: unknown }; finalAnswer?: string }>;
     };
+    // Two model calls: the tool result went back to the model, which then answered.
     expect(body.status).toBe("completed");
     expect(body.steps[0]?.result?.result).toEqual(["doc_1"]);
+    expect(body.steps[1]?.finalAnswer).toBe("See doc_1.");
+    expect(body.answer).toBe("See doc_1.");
+  });
+
+  it("gives a failed call back to the model, which corrects it", async () => {
+    const bad = planText("search_docs", {});
+    const good = planText("search_docs", { query: "runbook" });
+    const error = { error: 'Missing required parameter: "query"' };
+    const { app, token } = await prepare(v2 as never, {
+      prompt: "x",
+      tokens: ["y"],
+      extra: [
+        {
+          request: v2.agentPlanRequest("look", TENANT),
+          response: planResponse("search_docs", {}),
+        },
+        {
+          request: nextRequest("look", [[bad, "search_docs", error]]),
+          response: planResponse("search_docs", { query: "runbook" }),
+        },
+        {
+          request: nextRequest("look", [
+            [bad, "search_docs", error],
+            [good, "search_docs", []],
+          ]),
+          response: answerResponse("Nothing found."),
+        },
+      ],
+    });
+    const res = await app.request("/agent/turn", {
+      method: "POST",
+      headers: { ...authHeader(token), "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "look" }),
+    });
+    const body = (await res.json()) as {
+      status: string;
+      steps: Array<{ result?: { isError?: boolean; error?: string } }>;
+    };
+    expect(body.status).toBe("completed");
+    expect(body.steps[0]?.result).toMatchObject({
+      isError: true,
+      error: error.error,
+    });
+    expect(body.steps[1]?.result?.isError).toBe(false);
+  });
+
+  it("gives a reply that is not JSON back to the model", async () => {
+    const chatty = "Sure! I will look that up for you.";
+    const error = { error: "the reply holds no JSON object" };
+    const { app, token } = await prepare(v2 as never, {
+      prompt: "x",
+      tokens: ["y"],
+      extra: [
+        {
+          request: v2.agentPlanRequest("look", TENANT),
+          response: response([chatty], { model: "lore-planner" }),
+        },
+        {
+          request: nextRequest("look", [[chatty, "loop", error]]),
+          response: answerResponse("Nothing found."),
+        },
+      ],
+    });
+    const res = await app.request("/agent/turn", {
+      method: "POST",
+      headers: { ...authHeader(token), "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "look" }),
+    });
+    const body = (await res.json()) as {
+      status: string;
+      answer?: string;
+      steps: Array<{ result?: { error?: string } }>;
+    };
+    expect(body.status).toBe("completed");
+    expect(body.steps[0]?.result?.error).toBe(error.error);
+    expect(body.answer).toBe("Nothing found.");
+  });
+
+  it("stops at the step budget when the model never answers", async () => {
+    const { app, token, service } = await prepare(v2 as never, {
+      prompt: "x",
+      tokens: ["y"],
+    });
+    const agent = agentOf(service);
+    let calls = 0;
+    agent.plan = async () => {
+      calls++;
+      return {
+        thought: "again",
+        tool: "search_docs",
+        arguments: { query: "q" },
+      };
+    };
+    agent.maxSteps = 3;
+    const res = await app.request("/agent/turn", {
+      method: "POST",
+      headers: { ...authHeader(token), "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "loop" }),
+    });
+    const body = (await res.json()) as { status: string; steps: unknown[] };
+    expect(body.status).toBe("budget_exhausted");
+    expect(body.steps).toHaveLength(3);
+    expect(calls).toBe(3);
   });
 
   it("pauses a write tool for approval and executes it only after approval", async () => {
@@ -81,6 +212,16 @@ describe("Capstone v2 = v1 + recorded agent loop", () => {
             title: "Follow up",
             body: "Details",
           }),
+        },
+        {
+          request: nextRequest("draft it", [
+            [
+              planText("draft_ticket", { title: "Follow up", body: "Details" }),
+              "draft_ticket",
+              "ticket:Follow up",
+            ],
+          ]),
+          response: answerResponse("Filed ticket:Follow up."),
         },
       ],
     });
@@ -138,6 +279,13 @@ describe("Capstone v2 = v1 + recorded agent loop", () => {
     });
     expect(approved.status).toBe(200);
     expect(executions).toBe(1);
+    // The approved result went back to the model, and the paused turn finished.
+    const outcome = (await approved.json()) as {
+      turn?: { status: string; answer?: string; steps: unknown[] };
+    };
+    expect(outcome.turn?.status).toBe("completed");
+    expect(outcome.turn?.answer).toBe("Filed ticket:Follow up.");
+    expect(outcome.turn?.steps).toHaveLength(2);
 
     const idempotent = service.state.agent as {
       executeIdempotent: (
@@ -185,6 +333,7 @@ describe("Capstone v2 = v1 + recorded agent loop", () => {
         error?: string;
         step?: { result?: { result?: unknown } };
         steps?: Array<{ toolCall?: { id: string } }>;
+        answer?: string;
       };
       return { status: res.status, ...json };
     };
@@ -276,12 +425,13 @@ describe("Capstone v2 = v1 + recorded agent loop", () => {
         requiresApproval: false,
         execute: (_args, session) => session.tenantId,
       });
-      const plan = { tool: "who_am_i", arguments: {}, thought: "" };
-      agent.plan = async (_prompt, { tenantId }) => {
+      agent.plan = async (_prompt, { tenantId }, transcript = []) => {
         await new Promise((done) =>
           setTimeout(done, tenantId === TENANT ? 10 : 1),
         );
-        return plan;
+        return transcript.length
+          ? { thought: "", answer: transcript[1]?.content ?? "" }
+          : { thought: "", tool: "who_am_i", arguments: {} };
       };
       const stranger = sessionFor(prepared, { tenantId: "team_other" });
       const [mine, theirs] = await Promise.all(
@@ -289,10 +439,12 @@ describe("Capstone v2 = v1 + recorded agent loop", () => {
           post(prepared, credential, "/agent/turn", { prompt: "who" }),
         ),
       );
-      expect(mine?.steps).toMatchObject([{ result: { result: TENANT } }]);
+      expect(mine?.steps).toMatchObject([{ result: { result: TENANT } }, {}]);
       expect(theirs?.steps).toMatchObject([
         { result: { result: "team_other" } },
+        {},
       ]);
+      expect(mine?.answer).toBe(`Observation 1 from who_am_i: "${TENANT}"`);
     });
   });
 
@@ -308,7 +460,13 @@ describe("Capstone v2 = v1 + recorded agent loop", () => {
       headers: { ...authHeader(token), "Content-Type": "application/json" },
       body: JSON.stringify({ prompt: "bad" }),
     });
-    const body = (await res.json()) as { status: string };
+    // The validation error went back to the model; no recording answers that request,
+    // so the turn ends as an error instead of running the tool with bad arguments.
+    const body = (await res.json()) as {
+      status: string;
+      steps: Array<{ result?: { isError?: boolean } }>;
+    };
     expect(body.status).toBe("error");
+    expect(body.steps[0]?.result?.isError).toBe(true);
   });
 });

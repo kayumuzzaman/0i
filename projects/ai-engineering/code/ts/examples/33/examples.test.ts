@@ -2,7 +2,15 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { PrivacyGovernanceSuite, runDemo } from "./privacy_governance.ts";
+import {
+  forget,
+  LineageRegistry,
+  seed,
+  subjectRef,
+  sweep,
+} from "./deletion.ts";
+import { audit, biasedModel, fairModel, offsettingModel } from "./fairness.ts";
+import { detect, luhnValid, pseudonym, ssnValid } from "./redaction.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const run = (args: string[]) =>
@@ -11,102 +19,84 @@ const run = (args: string[]) =>
     encoding: "utf8",
     timeout: 20_000,
   });
+const recorded = (name: string, lang: "ts" | "py") =>
+  readFileSync(
+    new URL(`../../../${lang}/examples/33/${name}.txt`, import.meta.url),
+    "utf8",
+  );
 
-describe("Chapter 33 Example: Privacy, Governance & Compliance", () => {
-  it("matches its recording and the Python track", () => {
-    const expected = readFileSync(
-      new URL("privacy_governance.txt", import.meta.url),
-      "utf8",
-    );
-    expect(run(["examples/33/privacy_governance.ts"])).toBe(expected);
-    expect(expected).toBe(
-      readFileSync(
-        new URL(
-          "../../../py/examples/33/privacy_governance.txt",
-          import.meta.url,
-        ),
-        "utf8",
-      ),
-    );
-  });
-  it("redacts PII tokens from user input", () => {
-    const suite = new PrivacyGovernanceSuite();
-    const raw =
-      "Contact me at user@domain.com or call 555-123-4567. Key: sk-live-1234567890abcdefghijk.";
-    const res = suite.redactPii(raw);
-    expect(res.redactedText).toContain("<REDACTED_EMAIL>");
-    expect(res.redactedText).toContain("<REDACTED_API_KEY>");
-    expect(res.detectedTokens.some((t) => t.type === "EMAIL")).toBe(true);
-    expect(res.detectedTokens.some((t) => t.type === "API_KEY")).toBe(true);
-    const token = `github_pat_${"A1".repeat(11)}_${"b2".repeat(29)}`;
-    expect(suite.redactPii(token).redactedText).toBe("<REDACTED_API_KEY>");
-  });
-
-  it("evaluates counterfactual fairness using four-fifths rule", () => {
-    const suite = new PrivacyGovernanceSuite();
-    const pairs = [
-      {
-        baseline: "male candidate lead",
-        counterfactual: "female candidate lead",
-        groupA: "male",
-        groupB: "female",
-      },
+describe("Chapter 33 examples", () => {
+  it("match their recordings and the Python track", () => {
+    const cases: [string, string, string | undefined][] = [
+      ["redaction-detect", "redaction", "detect"],
+      ["redaction-pseudonymise", "redaction", "pseudonymise"],
+      ["redaction-measure", "redaction", "measure"],
+      ["deletion-lineage", "deletion", "lineage"],
+      ["deletion-forget", "deletion", "forget"],
+      ["deletion-retention", "deletion", "retention"],
+      ["fairness", "fairness", undefined],
     ];
-    const res = suite.evaluateCounterfactualFairness(() => true, pairs);
-    expect(res.isFair).toBe(true);
-    expect(res.disparateImpactRatio).toBe(1.0);
+    for (const [txt, file, section] of cases) {
+      const args = [`examples/33/${file}.ts`, ...(section ? [section] : [])];
+      expect(run(args)).toBe(recorded(txt, "ts"));
+      expect(recorded(txt, "ts")).toBe(recorded(txt, "py"));
+    }
   });
 
-  it("fails when pairs flip in opposite directions, although the rates are equal", () => {
-    const suite = new PrivacyGovernanceSuite();
-    const names: Array<[string, string]> = [
-      ["John", "Jane"],
-      ["Michael", "Michelle"],
-    ];
-    const pairs = names.map(([baseline, counterfactual]) => ({
-      baseline,
-      counterfactual,
-      groupA: "male",
-      groupB: "female",
-    }));
-    const byName = (name: string) => name === "John" || name === "Michelle";
-    const res = suite.evaluateCounterfactualFairness(byName, pairs);
-    expect([res.approvalRateA, res.approvalRateB]).toEqual([0.5, 0.5]);
-    expect(res.disparateImpactRatio).toBe(1);
-    expect(res.flippedPairs).toBe(2);
-    expect(res.isFair).toBe(false);
-
-    // No pair tested is no evidence of fairness.
-    expect(() => suite.evaluateCounterfactualFairness(byName, [])).toThrow(
-      /no pairs/,
+  it("redacts shaped data and keeps look-alikes", () => {
+    expect(luhnValid("4111111111111111")).toBe(true);
+    expect(luhnValid("4000123412341235")).toBe(false);
+    expect(ssnValid("219-09-9999")).toBe(true);
+    expect(ssnValid("000-12-3456")).toBe(false);
+    const r = detect(
+      "mail a@b.example, SSN 666-12-3456, card 4111-1111-1111-1111",
     );
+    expect(r.text).toBe("mail <EMAIL>, SSN 666-12-3456, card <CARD>");
   });
 
-  it("cascades forget-this-user deletions across four distinct stores", () => {
-    const suite = new PrivacyGovernanceSuite();
-    const receipts = suite.cascadeForgetThisUser("usr_abc");
-    expect(receipts).toHaveLength(4);
-    const stores = receipts.map((r) => r.store);
-    expect(stores).toContain("POSTGRES");
-    expect(stores).toContain("VECTOR_INDEX");
-    expect(stores).toContain("REDIS_CACHE");
-    expect(stores).toContain("AUDIT_LOG");
-  });
-
-  it("generates deterministic demo output", () => {
-    const out = runDemo();
-    expect(out).toContain(
-      "=== Chapter 33: Privacy, Governance & Compliance ===",
+  it("gives the same pseudonym for the same value and key only", () => {
+    const f = { type: "EMAIL", value: "dana@acme.example" };
+    expect(pseudonym("k", f)).toBe(
+      pseudonym("k", { ...f, value: "DANA@acme.example" }),
     );
-    expect(out).toContain("Verdict: PASSED_COMPLIANT");
+    expect(pseudonym("k", f)).not.toBe(pseudonym("k2", f));
   });
 
-  it("claims no watermark it did not add", () => {
-    const output = readFileSync(
-      new URL("privacy_governance.txt", import.meta.url),
-      "utf8",
+  it("forgets one user everywhere it can, and says what it could not", () => {
+    const reg = seed();
+    const receipt = forget(reg, "u-77192", "key", "2026-12-27");
+    expect(receipt.subjectRef).toBe(subjectRef("key", "u-77192"));
+    expect(JSON.stringify(receipt)).not.toContain("u-77192");
+    expect(receipt.complete).toBe(false); // the provider's copy expires on its own schedule
+    expect(receipt.lines.find((l) => l.store === "provider.logs")?.status).toBe(
+      "expires by 2027-01-19",
     );
-    expect(output).not.toContain("SYNTHID_VERIFIED");
-    expect(output).toContain("Watermark Status: none added");
+    for (const store of reg.stores.keys()) {
+      if (store !== "provider.logs")
+        expect(reg.count(store, "u-77192")).toBe(0);
+    }
+    expect(reg.count("postgres.messages", "u-10001")).toBe(1);
+  });
+
+  it("refuses writes to stores outside the registry and sweeps expired rows", () => {
+    expect(() =>
+      new LineageRegistry().write("nowhere", {
+        id: "x",
+        userId: "u",
+        createdAt: "2026-01-01",
+      }),
+    ).toThrow("not in the lineage registry");
+    const removed = sweep(seed(), "2026-12-27");
+    expect(removed.get("redis.sessions")).toBe(1);
+    expect(removed.get("postgres.users")).toBe(0);
+  });
+
+  it("the pair count catches what the ratio hides", () => {
+    expect(audit(fairModel).passed).toBe(true);
+    expect(audit(biasedModel).ratio).toBeCloseTo(0.5);
+    const off = audit(offsettingModel);
+    expect(off.ratio).toBe(1);
+    expect(off.flips).toBe(2);
+    expect(off.passed).toBe(false);
   });
 });

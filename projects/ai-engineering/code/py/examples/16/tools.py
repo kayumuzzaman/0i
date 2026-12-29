@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 # code/py goes on the path so `shared.agents` imports by name when the
 # example is run directly instead of through pytest.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from openai.types.responses import Response, ResponseCreateParams
+if TYPE_CHECKING:  # types only: the example runs without the SDK installed
+    from openai.types.responses import Response, ResponseCreateParams
 
 from shared.agents import (
     AgentMessage,
@@ -50,7 +51,7 @@ class RecordedResponsesProvider:
         turn = len(self.calls) - 1
         if turn >= len(self._script):
             raise RuntimeError("Recorded provider script exhausted")
-        return cast(Response, RecordedResponse(list(self._script[turn])))
+        return cast("Response", RecordedResponse(list(self._script[turn])))
 
 
 # region demo
@@ -118,7 +119,7 @@ def run_example(provider: RecordedResponsesProvider | None = None) -> list[str]:
     ]
     first = provider.responses.create(
         cast(
-            ResponseCreateParams,
+            "ResponseCreateParams",
             {
                 "model": "recorded-fixture",
                 "input": to_responses_items(history),
@@ -147,7 +148,7 @@ def run_example(provider: RecordedResponsesProvider | None = None) -> list[str]:
 
     second = provider.responses.create(
         cast(
-            ResponseCreateParams,
+            "ResponseCreateParams",
             {
                 "model": "recorded-fixture",
                 "input": feedback,
