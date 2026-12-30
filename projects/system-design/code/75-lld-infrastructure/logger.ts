@@ -93,20 +93,25 @@ export class Logger {
 
 // ---- Filters
 export const redact = (keys: readonly string[]): Filter => (record) => {
-  const hidden = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(hidden); // a list of users holds passwords too
+  // `path` holds the objects from the top down to this one, so that a value inside itself ends there.
+  const hidden = (value: unknown, path: readonly unknown[]): unknown => {
     // A Date or an Error has no own entries to copy: rebuilding it would leave an empty object.
     if (value === null || typeof value !== "object" || value instanceof Date || value instanceof Error) return value;
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, keys.includes(k) ? "[redacted]" : hidden(v)]));
+    if (path.includes(value)) return "[circular]";
+    const inside = [...path, value];
+    if (Array.isArray(value)) return value.map((v) => hidden(v, inside)); // a list of users holds passwords too
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, keys.includes(k) ? "[redacted]" : hidden(v, inside)]));
   };
-  return { ...record, fields: hidden(record.fields) as Fields };
+  return { ...record, fields: hidden(record.fields, []) as Fields };
 };
 export const sample = (level: Level, keep: number, random: () => number): Filter => (record) =>
   record.level !== level || random() < keep ? record : null;
 
 // ---- Formats
-export const json: Format = (record) =>
-  JSON.stringify({ time: new Date(record.time).toISOString(), level: record.level, msg: record.msg, ...record.fields }, safe());
+export const json: Format = (record) => {
+  const own = { time: new Date(record.time).toISOString(), level: record.level, msg: record.msg };
+  return JSON.stringify({ ...own, ...record.fields, ...own }, safe()); // own twice: first in the line, and safe from a field called "level"
+};
 export const text: Format = (record) =>
   `${new Date(record.time).toISOString()} ${record.level.toUpperCase().padEnd(5)} ${record.msg}` +
   Object.entries(record.fields).map(([k, v]) => ` ${k}=${JSON.stringify(v, safe())}`).join("");
