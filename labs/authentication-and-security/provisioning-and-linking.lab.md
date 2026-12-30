@@ -300,19 +300,23 @@ see: deprovisioning
 Now be WorkSphere. `deactivate(db, idp, connId, scimId)` returns the HTTP status:
 
 - `404` when this connection has no user with that `scimId`. Nothing changes.
-- Suspend the membership in this connection's workspace (`active: false`). If the user has no membership in any other workspace, set the user to `'disabled'` as well.
+- Suspend the membership in this connection's workspace (`active: false`).
+- Set the user to `'disabled'` as well, but only if the connection manages the account: the user has no membership in any other workspace, and `linkedHow` is not `'confirmed_link'`. A confirmed link means that the person already had the account and connected it.
 - Remove all of the user's web sessions.
 - Revoke all refresh token families with `await idp.revokeFamilies(user)`. It throws when the identity provider cannot be reached. Then return `503`, so that Acme sends the request again. What the database can do must already be done.
 - Otherwise return `200`. The same request a second time is also `200`.
 
 ```ts setup
 class Db {
-  users: Record<string, 'active' | 'disabled'> = { u_42: 'active', u_302: 'active', u_88: 'active' };
+  users: Record<string, 'active' | 'disabled'> = { u_42: 'active', u_302: 'active', u_88: 'active', u_7: 'active' };
   connections: Record<string, string> = { 'acme-saml': 'w_acme', 'globex-oidc': 'w_globex' }; // connection to workspace
-  scim = [{ conn: 'acme-saml', id: '7d2a', user: 'u_42' }, { conn: 'acme-saml', id: '2819', user: 'u_302' }, { conn: 'globex-oidc', id: 'c05e', user: 'u_88' }];
+  scim = [
+    { conn: 'acme-saml', id: '7d2a', user: 'u_42', linkedHow: 'confirmed_link' }, { conn: 'acme-saml', id: '2819', user: 'u_302', linkedHow: 'scim' },
+    { conn: 'acme-saml', id: '51bb', user: 'u_7', linkedHow: 'confirmed_link' }, { conn: 'globex-oidc', id: 'c05e', user: 'u_88', linkedHow: 'jit' },
+  ];
   memberships = [
     { user: 'u_42', workspace: 'w_acme', active: true }, { user: 'u_42', workspace: 'w_studio', active: true },
-    { user: 'u_302', workspace: 'w_acme', active: true }, { user: 'u_88', workspace: 'w_globex', active: true },
+    { user: 'u_302', workspace: 'w_acme', active: true }, { user: 'u_88', workspace: 'w_globex', active: true }, { user: 'u_7', workspace: 'w_acme', active: true },
   ];
   sessions = [{ id: 's1', user: 'u_42' }, { id: 's2', user: 'u_42' }, { id: 's3', user: 'u_302' }, { id: 's4', user: 'u_88' }];
 }
@@ -338,7 +342,7 @@ async function deactivate(db: Db, idp: Idp, connId: string, scimId: string): Pro
 ```ts tests
 const world = () => ({ db: new Db(), idp: new Idp() });
 const active = (db: Db, user: string) => db.memberships.filter((m) => m.user === user && m.active).map((m) => m.workspace);
-test('Sam exists only at Acme: the whole user goes', async () => {
+test('Acme created Sam and he belongs nowhere else: the whole user goes', async () => {
   const { db, idp } = world();
   assert.equal(await deactivate(db, idp, 'acme-saml', '2819'), 200);
   assert.equal(db.users.u_302, 'disabled');
@@ -352,6 +356,12 @@ test('Dana also belongs to Studio North, and Acme has no say there', async () =>
   assert.deepEqual(active(db, 'u_42'), ['w_studio'], 'active memberships');
   assert.deepEqual(db.sessions.filter((s) => s.user === 'u_42'), [], 'web sessions: every one of them could open Acme until now');
   assert.deepEqual(idp.families.filter((f) => f.user === 'u_42'), [], 'refresh token families');
+});
+test('Priya made her own account and linked it to Acme later: she loses Acme, not her account', async () => {
+  const { db, idp } = world();
+  assert.equal(await deactivate(db, idp, 'acme-saml', '51bb'), 200);
+  assert.deepEqual(active(db, 'u_7'), [], 'active memberships');
+  assert.equal(db.users.u_7, 'active', 'Acme did not create this account, so Acme cannot switch it off');
 });
 test('the identity provider is down: Acme data is closed at once, and Acme is told to try again', async () => {
   const { db, idp } = world();
@@ -385,7 +395,7 @@ async function deactivate(db: Db, idp: Idp, connId: string, scimId: string): Pro
   const workspace = db.connections[connId];
   const mine = db.memberships.filter((m) => m.user === user);
   for (const m of mine) if (m.workspace === workspace) m.active = false;
-  if (mine.every((m) => m.workspace === workspace)) db.users[user] = 'disabled';
+  if (entry.linkedHow !== 'confirmed_link' && mine.every((m) => m.workspace === workspace)) db.users[user] = 'disabled';
   db.sessions = db.sessions.filter((s) => s.user !== user);
   try {
     await idp.revokeFamilies(user);
@@ -402,7 +412,7 @@ async function deactivate(db: Db, idp: Idp, connId: string, scimId: string): Pro
   if (!entry) return 404;
   const mine = db.memberships.filter((m) => m.user === entry.user);
   for (const m of mine) if (m.workspace === db.connections[connId]) m.active = false;
-  if (mine.every((m) => m.workspace === db.connections[connId])) db.users[entry.user] = 'disabled';
+  if (entry.linkedHow !== 'confirmed_link' && mine.every((m) => m.workspace === db.connections[connId])) db.users[entry.user] = 'disabled';
   db.sessions = db.sessions.filter((s) => s.user !== entry.user);
   await idp.revokeFamilies(entry.user).catch((e) => console.log('revocation failed', e.message));
   return 200;
@@ -416,8 +426,21 @@ async function deactivate(db: Db, idp: Idp, connId: string, scimId: string): Pro
   try { await idp.revokeFamilies(entry.user); } catch { return 503; }
   const mine = db.memberships.filter((m) => m.user === entry.user);
   for (const m of mine) if (m.workspace === db.connections[connId]) m.active = false;
+  if (entry.linkedHow !== 'confirmed_link' && mine.every((m) => m.workspace === db.connections[connId])) db.users[entry.user] = 'disabled';
+  db.sessions = db.sessions.filter((s) => s.user !== entry.user);
+  return 200;
+}
+```
+
+```ts wrong | Disables every account that has no other workspace, also the ones people made themselves
+async function deactivate(db: Db, idp: Idp, connId: string, scimId: string): Promise<number> {
+  const entry = db.scim.find((s) => s.conn === connId && s.id === scimId);
+  if (!entry) return 404;
+  const mine = db.memberships.filter((m) => m.user === entry.user);
+  for (const m of mine) if (m.workspace === db.connections[connId]) m.active = false;
   if (mine.every((m) => m.workspace === db.connections[connId])) db.users[entry.user] = 'disabled';
   db.sessions = db.sessions.filter((s) => s.user !== entry.user);
+  try { await idp.revokeFamilies(entry.user); } catch { return 503; }
   return 200;
 }
 ```

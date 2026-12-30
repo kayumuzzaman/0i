@@ -2,6 +2,8 @@
 // Run: node --test tests/cp5.test.ts   (WS_IMPL=work to test your copy)
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Browser, load, makeCtx, startApp } from './helpers.ts';
 import type { TestIdp } from '../solution/oidc/test-idp.ts';
 
@@ -209,4 +211,59 @@ test('a sign-in through Acme does not count as a recent WorkSphere sign-in', asy
   assert.deepEqual(session?.via, ['password', 'conn_acme'], 'the Acme sign-in joined the session');
   const r = await b.request(`${app.origin}/settings/email`, { form: { csrf: K.formToken(String(session?.csrfSecret)), email: 'eve@mallory.example' } });
   assert.equal(r.status, 401, 'changing the address needs a WorkSphere sign-in in the last 15 minutes');
+});
+
+test('a page’s forms may post to this site and to the configured providers only', async () => {
+  const { headers } = await new Browser().request(`${app.origin}/login`);
+  const policy = /form-action ([^;]*)/.exec(String(headers.get('content-security-policy')))?.[1];
+  assert.equal(policy, `'self' ${new URL(idp.issuer).origin}`, 'a bare http: or https: would let an injected form post anywhere');
+});
+
+test('an abandoned login is deleted when it expires and somebody starts another', async () => {
+  await new Browser().request(`${app.origin}/auth/start/conn_acme`);
+  env.clock.tick(C.TXN_TTL_MS);
+  await new Browser().request(`${app.origin}/auth/start/conn_acme`);
+  assert.equal((env.ctx.db.prepare('SELECT count(*) AS n FROM login_txns').get() as { n: number }).n, 1, 'only the new login is left');
+});
+
+test('a provider that answers with nonsense is a failed login, never a server error', async () => {
+  let token = '';
+  let keys = '';
+  const bad = createServer((req, res) => {
+    const base = `http://127.0.0.1:${(bad.address() as AddressInfo).port}`;
+    if (req.url === '/.well-known/openid-configuration') res.end(JSON.stringify({ issuer: base, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, jwks_uri: `${base}/jwks` }));
+    else res.end(req.url === '/jwks' ? keys : token);
+  });
+  await new Promise<void>((resolve) => bad.listen(0, '127.0.0.1', resolve));
+  try {
+    const conn = { ...C.getConnection(env.ctx, 'conn_acme') as import('../solution/oidc/client.ts').Connection, issuer: `http://127.0.0.1:${(bad.address() as AddressInfo).port}` };
+    const callback = async () => {
+      const { txnId, url } = await C.startLogin(env.ctx, conn, '/');
+      return C.handleCallback(env.ctx, conn, txnId, new URLSearchParams({ code: 'EXAMPLE-code', state: String(new URL(url).searchParams.get('state')) }));
+    };
+    const idToken = `${enc({ alg: 'ES256', kid: 'k9' })}.${enc(good)}.${Buffer.alloc(64, 1).toString('base64url')}`;
+    for (const [what, reply, jwks] of [
+      ['an HTML error page', '<h1>502 Bad Gateway</h1>', '{}'],
+      ['a bare null', 'null', '{}'],
+      ['an ID token that is not text', '{"id_token":7}', '{}'],
+      ['an ID token whose header is null', `{"id_token":"${enc(null)}.${enc(good)}.AAAA"}`, '{}'],
+      ['a key set that is not JSON', `{"id_token":"${idToken}"}`, 'moved'],
+      ['a key set without keys', `{"id_token":"${idToken}"}`, '{}'],
+      ['a key that is not a point on the curve', `{"id_token":"${idToken}"}`, '{"keys":[{"kty":"EC","crv":"P-256","x":"AAAA","y":"AAAA","kid":"k9"}]}'],
+    ]) {
+      token = reply; keys = jwks;
+      await assert.rejects(callback(), (err) => err instanceof C.LoginFailed, what);
+    }
+  } finally { bad.close(); }
+});
+
+test('a provider that cannot be reached gets a plain page at the start of the sign-in, not a server error', async () => {
+  const { ctx, cleanup } = await makeCtx();
+  ctx.db.prepare("UPDATE connections SET issuer = 'http://127.0.0.1:1' WHERE id = 'conn_acme'").run();
+  const own = await startApp(ctx);
+  try {
+    const r = await new Browser().request(`${own.origin}/auth/start/conn_acme`);
+    assert.equal(r.status, 502, r.body);
+    assert.match(r.body, /href="\/login"/, 'with a way back');
+  } finally { await own.close(); cleanup(); }
 });
