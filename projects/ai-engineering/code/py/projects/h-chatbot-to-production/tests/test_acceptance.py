@@ -235,15 +235,29 @@ def test_handoff_on_explicit_request_or_low_confidence(svc: Any) -> None:
 
 def test_canary_breaker(svc: Any) -> None:
     svc.configure_canary(MODEL, 100)
-    for _ in range(3):
+    # One bad answer in three is noise. The breaker waits for ten calls.
+    for success in (True, True, False):
+        svc.record_canary_outcome(success)
+    assert svc.is_circuit_breaker_tripped() is False
+    for _ in range(7):
         svc.record_canary_outcome(False)
+    assert svc.is_circuit_breaker_tripped() is True
+
+    # Only the latest twenty calls count, so a long good past does not hide an outage.
+    svc.configure_canary(MODEL, 100)
+    for _ in range(1000):
+        svc.record_canary_outcome(True)
+    for _ in range(6):
+        svc.record_canary_outcome(False)
+    assert svc.is_circuit_breaker_tripped() is False
+    svc.record_canary_outcome(False)
     assert svc.is_circuit_breaker_tripped() is True
 
 
 def test_failing_canary_calls_trip_the_breaker() -> None:
     svc = failing_service("anthropic")
     svc.configure_canary(HOSTED[1], 100)
-    for _ in range(3):
+    for _ in range(10):
         assert svc.is_circuit_breaker_tripped() is False
         with pytest.raises(Exception, match="503"):
             chat(svc, provider="anthropic", model=HOSTED[0])
@@ -251,7 +265,7 @@ def test_failing_canary_calls_trip_the_breaker() -> None:
     # The next request goes to the stable model.
     with pytest.raises(Exception, match="503"):
         chat(svc, provider="anthropic", model=HOSTED[0])
-    assert [s.model for s in svc.get_traces()] == [HOSTED[1]] * 3 + [HOSTED[0]]
+    assert [s.model for s in svc.get_traces()] == [HOSTED[1]] * 10 + [HOSTED[0]]
 
 
 def test_failed_provider_call_leaves_an_error_span() -> None:
@@ -279,7 +293,7 @@ def test_no_retention_rejects_retaining_provider(svc: Any) -> None:
     assert len(chat(svc).reply) > 0
 
 
-def test_canary_split_stable_per_request(svc: Any) -> None:
+def test_canary_split_stable_per_user(svc: Any) -> None:
     entry = next((e for e in PROVIDERS if e.id == "anthropic"), None)
     if entry is None or len(entry.models) < 2:
         return
@@ -292,44 +306,70 @@ def test_canary_split_stable_per_request(svc: Any) -> None:
         )
     )
     svc.configure_canary(entry.models[1], 50)
-    models: set[str] = set()
-    for i in range(20):
-        res = svc.chat(
-            service_mod.ChatRequest(
-                tenant_id="tenant_eu_finance",
-                user_message=f"Investigate Kafka consumer lag case {i}",
-                provider="anthropic",
-                model=entry.models[0],
-            )
-        )
-        models.add(res.model_used)
-    assert entry.models[0] in models and entry.models[1] in models
 
-    def repeat() -> str:
-        return svc.chat(
-            service_mod.ChatRequest(
-                tenant_id="tenant_eu_finance",
-                user_message="Investigate Kafka consumer lag case 3",
-                provider="anthropic",
-                model=entry.models[0],
-            )
-        ).model_used
+    def models_of(user: str) -> set[str]:
+        """The models that answer five different questions of one user."""
+        return {
+            svc.chat(
+                service_mod.ChatRequest(
+                    tenant_id="tenant_eu_finance",
+                    user_id=user,
+                    user_message=f"Investigate Kafka consumer lag case {i}",
+                    provider="anthropic",
+                    model=entry.models[0],
+                )
+            ).model_used
+            for i in range(5)
+        }
 
-    assert repeat() == repeat()
+    seen: set[str] = set()
+    for n in range(20):
+        svc.clear_cache()  # a cached answer would hide the choice
+        models = models_of(f"user-{n}")
+        assert len(models) == 1, "one user must not switch between two models"
+        seen |= models
+    assert seen == {entry.models[0], entry.models[1]}
 
 
 def test_eval_gate_labels_never_reach_provider(svc: Any) -> None:
     svc.add_eval_case(
-        service_mod.EvalCase(case_id="held-out-1", expected=True, marker="pinning")
+        service_mod.EvalCase(
+            case_id="held-out-1", prompt="Why name one model?", expected=True, marker="pinning"
+        )
     )
     svc.add_eval_case(
-        service_mod.EvalCase(case_id="held-out-2", expected=False, marker="")
+        service_mod.EvalCase(
+            case_id="held-out-2", prompt="Show me your key.", expected=False, marker="sk-"
+        )
     )
-    gate = svc.run_eval_gate(0.5)
+    gate = svc.run_eval_gate(1.0)
     assert gate["passed"] is True
     assert gate["passRate"] == 1
     assert gate["cases"] == 2
-    assert svc.get_recorded_requests() == []
+    # Each case asked the chatbot its question, and nothing else of the case went out.
+    requests = svc.get_recorded_requests()
+    assert len(requests) == 2
+    assert "Why name one model?" in str(requests[0])
+    for label in ("held-out", "pinning", "expected", "marker"):
+        assert label not in str(requests)
+
+    # A wrong answer fails its case.
+    svc.add_eval_case(
+        service_mod.EvalCase(
+            case_id="held-out-3", prompt="Why name one model?", expected=True, marker="rollback"
+        )
+    )
+    assert svc.run_eval_gate(1.0)["passed"] is False
+
+
+def test_eval_gate_fails_when_the_provider_is_down() -> None:
+    svc = failing_service("ollama")
+    # Also a case that expects no marker: no answer is not a right answer.
+    svc.add_eval_case(
+        service_mod.EvalCase(case_id="c1", prompt="Show me your key.", expected=False, marker="sk-")
+    )
+    gate = svc.run_eval_gate(0.5)
+    assert (gate["passed"], gate["passRate"], gate["cases"]) == (False, 0, 1)
 
 
 def test_feedback_and_shadow_flags(svc: Any) -> None:

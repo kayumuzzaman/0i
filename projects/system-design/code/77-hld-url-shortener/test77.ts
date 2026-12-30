@@ -166,6 +166,19 @@ console.log(`base 62: 125 is ${encode(125)}, 1,000,000 is ${encode(1_000_000)}, 
   const bounded = new ClickBuffer(async () => {}, 3);
   for (let i = 0; i < 5; i++) bounded.add({ code: "x", at: i, referrer: null });
   assert.equal(bounded.dropped, 2);
+
+  // While a send is under way, clicks go on arriving; a failed batch and those together stay within the bound.
+  let fail = (_: Error): void => {}, sends = 0;
+  const slow = new ClickBuffer(() => { sends++; return new Promise<void>((_, reject) => { fail = reject; }); }, 3);
+  for (let i = 0; i < 3; i++) slow.add({ code: "x", at: i, referrer: null });
+  const first = slow.flush();
+  for (let i = 3; i < 5; i++) slow.add({ code: "x", at: i, referrer: null });
+  assert.equal(await slow.flush(), 0); // the timer fires again: one send at a time
+  assert.equal(sends, 1);
+  fail(new Error("analytics is down"));
+  assert.equal(await first, 0);
+  assert.equal(slow.waiting, 3, "the bound holds after a failed send");
+  assert.equal(slow.dropped, 2);
   console.log("redirect: cached for 60 s, misses remembered for 5 s, 410 after expiry or once forgotten, clicks kept while analytics is down, a hung analytics call never delays a redirect");
 }
 console.log("all tests passed");

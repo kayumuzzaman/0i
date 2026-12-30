@@ -252,6 +252,14 @@ describe("Project C acceptance", () => {
       if (!document) throw new Error(`no document named ${id}`);
       expect(service.mayRead(reader, document)).toBe(true);
     }
+
+    // A list for a document that the reader may not read would tell them that it
+    // exists and what it is about. They get the answer for an unknown document.
+    for (const id of ["KES-DOC-034", "KES-DOC-999"])
+      await expect(service.recommend(id, reader, 3)).rejects.toMatchObject({
+        status: 404,
+        message: `no document named ${id}`,
+      });
   });
 
   it("test_the_gold_answer_never_reaches_the_model_input: the request body carries no reference answer", async () => {

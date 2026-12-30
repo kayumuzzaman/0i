@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sys
+import uuid
 from pathlib import Path
 from typing import Annotated, Any, Protocol, TypedDict
 
@@ -278,7 +279,9 @@ class MultiAgentSupervisor:
             .compile(checkpointer=self._checkpointer)
         )
 
-        tid = thread_id or f"workflow-{len(steps)}-{id(graph)}"
+        # Random, not id(graph): Python reuses an id once its object is gone, and a run on an
+        # old thread would merge that thread's results into its own.
+        tid = thread_id or f"workflow-{uuid.uuid4()}"
         final = graph.invoke(
             {
                 "steps": steps,

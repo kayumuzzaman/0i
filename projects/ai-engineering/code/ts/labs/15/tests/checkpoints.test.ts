@@ -236,6 +236,20 @@ describe("checkpoint 3: the access filter never leaks", () => {
     }
   });
 
+  it("gives forbidden documents no places among the candidates", () => {
+    // A filter that runs after the search gives fewer results for five candidates than for
+    // forty: forbidden documents took some of the five places.
+    for (const user of users()) {
+      const [few, many] = [5, 40].map((candidateCount) =>
+        retrieveForUser("Which platform service delivers webhooks?", user, {
+          candidateCount,
+          topK: 5,
+        }).map((candidate) => candidate.id),
+      );
+      expect(few, user.id).toEqual(many);
+    }
+  });
+
   it("does not even score a forbidden document", () => {
     // The filter runs *inside* the retrieval, so a forbidden document never
     // gets a score. This checks the shape of the rule directly: a candidate

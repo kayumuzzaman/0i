@@ -6,7 +6,7 @@
 #
 # Build and run it yourself, from code/py/examples/35:
 #   docker build -t kestrel-gateway-py:3.2.0 .
-#   docker run --rm -p 8080:8080 -e RELEASE_ID=bdfd0bd4628b kestrel-gateway-py:3.2.0
+#   docker run --rm -p 8080:8080 -e RELEASE_ID=aa71fbd80159 kestrel-gateway-py:3.2.0
 #   curl -i http://127.0.0.1:8080/readyz
 #
 # The service calls hosted models over HTTP, so the image needs Python and

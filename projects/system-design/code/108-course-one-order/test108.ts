@@ -5,7 +5,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { COPIED_FROM, TAP_AT_MS, deliveryCounter, deliveryOf, holdOf, keyNote, placedOrderOf, readOrderHeaders, rebuild, runOneOrder } from "./s28-one-order.ts";
+import { COPIED_FROM, READ_MODEL_TABLES, TAP_AT_MS, deliveryCounter, deliveryOf, holdOf, keyNote, placedOrderOf, readOrderHeaders, rebuild, runOneOrder } from "./s28-one-order.ts";
 import type { Walkthrough } from "./s28-one-order.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -238,9 +238,7 @@ console.log(`s28 last-stock race: order ${canceledRaceOrder.order} canceled; the
 
 function replayProjection(): DatabaseSync {
   const db = new DatabaseSync(":memory:");
-  db.exec(`CREATE TABLE order_summary (order_id TEXT PRIMARY KEY, customer TEXT NOT NULL, status TEXT NOT NULL,
-    total_cents INTEGER NOT NULL, item_count INTEGER NOT NULL, names TEXT NOT NULL, payment TEXT NOT NULL,
-    shipment TEXT NOT NULL, updated_at INTEGER NOT NULL)`);
+  db.exec(READ_MODEL_TABLES);
   return db;
 }
 console.log("s28 read-model replay: rebuild preserves the canceled race order's cleared payment state");
@@ -272,9 +270,43 @@ assert.ok(failed.steps.some((s) => s.component === "inventory" && s.pattern === 
 assert.equal(new Set(failed.logs.map((l) => l.correlationId)).size, 1);
 const compensations = failed.steps.filter((s) => s.pattern === "compensating step").map((s) => s.component);
 assert.deepEqual(compensations, ["payment", "shipping", "inventory", "orders"]);
+// The relay delivers at least once, so the authorization can arrive again after the hold was voided.
+const authorizedAgain = failed.projectionEvents.find((e) => e.type === "PaymentAuthorized")!;
+const redelivered = replayProjection();
+rebuild(redelivered, [...failed.projectionEvents, authorizedAgain]);
+assert.equal((redelivered.prepare("SELECT payment FROM order_summary").get() as { payment: string }).payment, "none",
+  "a second copy of PaymentAuthorized does not bring a voided hold back");
 console.log(`s28 capture-fails: order ${failed.order} ${failed.final.status}, payment ${failed.final.payment}, captures ${failed.facts.captures}, deliveries ${failed.facts.deliveries}`);
 const c = (component: string) => firstAt(failed, component, "compensating step");
 assert.deepEqual([c("payment"), c("shipping"), c("inventory"), c("orders")], [5251, 5341, 5451, 5550]);
 console.log(`s28 capture-fails timeline: hold voided ${c("payment")} ms, delivery canceled ${c("shipping")}, pair released ${c("inventory")}, order canceled ${c("orders")}`);
 console.log(`s28 capture-fails: compensations by ${compensations.join(", ")}; stock back to ${failed.facts.stockAfter}; last email ${failed.emails.at(-1)?.template}`);
+
+// --- whose order is it? The signed token says, not the body: Ana may not charge Bruno's card.
+const order = (customer: string) => JSON.stringify({ customer, items: [{ product: "p07", size: 42, quantity: 1 }] });
+const forged = await runOneOrder("ok", seed, { also: [{ atMs: 7_000, headers: {
+  authorization: "Bearer tok.c01.sig-c01", "x-customer": "c02", "idempotency-key": "k-forged", "x-order": order("c02"),
+} }] });
+assert.deepEqual(forged.alsoAnswers.map((a) => a.status), [403], "the token is c01's and the order says c02");
+assert.equal(forged.facts.orders, 1, "only Ana's own order exists");
+assert.ok(!forged.projectionEvents.some((e) => e.type === "OrderPlaced" && e.customer === "c02"));
+console.log(`s28 forged customer: Ana's token with an order for c02 gets ${forged.alsoAnswers[0]!.status}; orders ${forged.facts.orders}`);
+
+// --- a silent payment company at the capture: the breaker must see the attempt that got no answer
+const silent = await runOneOrder("ok", seed, { captureSilentUntilMs: 5_500 });
+assert.equal(silent.final.status, "confirmed");
+assert.equal(silent.facts.captures, 1, "the retry carries the same key, so the card is captured once");
+assert.equal(silent.facts.breakerOutcomes, 4, "two hold attempts, the capture without an answer and the one that worked");
+console.log(`s28 silent capture: order ${silent.final.status}, captures ${silent.facts.captures}, breaker outcomes ${silent.facts.breakerOutcomes}`);
+
+// --- every reply to the card hold is lost, and the customer tries again later with the same key. The
+// second try must be the same order, or the payment company refuses the key: it was used for another one.
+const again = { "idempotency-key": "k-again", "x-order": order("c01"), authorization: "Bearer tok.c01.sig-c01" };
+const lost = await runOneOrder("ok", seed, { holdRepliesLost: { key: "k-again", attempts: 3 },
+  also: [{ atMs: 7_000, headers: again }, { atMs: 20_000, headers: again }] });
+assert.deepEqual(lost.alsoAnswers.map((a) => a.status), [503, 200]);
+const second = JSON.parse(lost.alsoAnswers[1]!.body) as { status: string; order: string };
+assert.equal(second.status, "received");
+assert.deepEqual(lost.alsoCharges, [1], "one hold on the card, although it was asked for four times");
+console.log(`s28 lost holds: the first try gets ${lost.alsoAnswers[0]!.status}, the second makes ${second.order} with ${lost.alsoCharges[0]} hold`);
 console.log("ok");

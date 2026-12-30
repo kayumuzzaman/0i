@@ -39,8 +39,8 @@ export class MultimodalDocumentExtractor {
 
     for (const d of detections) {
       let val: string | number = d.rawValue.trim();
-      if (/^\$?\d+(\.\d{1,2})?$/.test(val)) {
-        val = parseFloat(val.replace("$", ""));
+      if (/^\$?(\d+|\d{1,3}(,\d{3})+)(\.\d{1,2})?$/.test(val)) {
+        val = parseFloat(val.replace(/[$,]/g, ""));
       }
 
       fields[d.key] = val;
@@ -69,9 +69,15 @@ export class MultimodalDocumentExtractor {
   }
 
   validateTotals(fields: Record<string, string | number>): boolean {
-    const subtotal = typeof fields.subtotal === "number" ? fields.subtotal : 0;
-    const tax = typeof fields.tax === "number" ? fields.tax : 0;
-    const total = typeof fields.total === "number" ? fields.total : 0;
+    const { subtotal, tax, total } = fields;
+    // A figure that is missing or was not read as an amount cannot be checked, so it fails.
+    if (
+      typeof subtotal !== "number" ||
+      typeof tax !== "number" ||
+      typeof total !== "number"
+    ) {
+      return false;
+    }
 
     return Math.abs(subtotal + tax - total) < 0.01;
   }

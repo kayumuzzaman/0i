@@ -61,6 +61,11 @@ def test_recorded_output_and_track_parity(
     assert _recorded(txt) == _recorded(txt, "ts")
 
 
+def test_the_groups_a_b_and_one_group_called_a_comma_b_have_their_own_keys() -> None:
+    key = _load("caching").answer_cache_key
+    assert key("x", "t", ["a", "b"], "m", "p") != key("x", "t", ["a,b"], "m", "p")
+
+
 def test_prices_and_caches() -> None:
     cost = _load("cost")
     u = cost.Usage(5000, 1500, 350)
@@ -98,3 +103,15 @@ def test_percentiles_retries_breaker_and_idempotency() -> None:
     mail = rel.EmailService()
     assert mail.send("x", "k") == mail.send("x", "k")
     assert mail.sent == 1
+
+
+def test_a_bad_request_goes_back_to_the_caller_and_leaves_the_breaker_closed() -> None:
+    rel = _load("reliability")
+    breaker = rel.CircuitBreaker(3, 1000)
+    primary = rel.ScriptedProvider("a", [rel.Outcome(400, 50)] * 5 + [rel.Outcome(200, 700)])
+    fallback = rel.ScriptedProvider("b", [rel.Outcome(200, 450)])
+    for t in range(5):
+        assert "400" in rel.serve(t, breaker, primary, fallback)
+    assert breaker.state == "CLOSED"
+    assert fallback.calls == 0
+    assert rel.serve(6, breaker, primary, fallback) == "a (700ms)"

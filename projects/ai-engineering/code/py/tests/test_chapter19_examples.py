@@ -29,3 +29,21 @@ def test_recorded_output_and_track_parity(name: str) -> None:
     assert expected == (
         ROOT.parent / "ts" / "examples" / "19" / f"{name}.txt"
     ).read_text(encoding="utf-8")
+
+
+def test_only_a_yes_pays_the_refund() -> None:
+    import asyncio
+    import runpy
+
+    mod = runpy.run_path(str(ROOT / "examples" / "19" / "minigraph.py"))
+
+    async def answer(value: object) -> int:
+        graph = mod["refund_graph"]()
+        before = mod["counts"]["refunds_issued"]
+        await graph.invoke({"issue": "KES-ISSUE-007", "amount": 480}, "t")
+        await graph.invoke({"resume": value}, "t")
+        return mod["counts"]["refunds_issued"] - before
+
+    for value in ("No", "reject", "", "yes, but only half", False):
+        assert asyncio.run(answer(value)) == 0, value
+    assert asyncio.run(answer("yes")) == 1

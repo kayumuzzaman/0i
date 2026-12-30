@@ -221,7 +221,7 @@ describe("Lab 35: multi-tenant deployment gateway & canary rollouts", () => {
     expect(res.response).not.toContain("Success");
   });
 
-  it("Checkpoint 1: a ZDR tenant never reaches a release without it", () => {
+  const zdrManager = () => {
     const mgr = new labMod.TenantPolicyManager();
     mgr.registerTenant({
       tenantId: "tenant-saas",
@@ -231,21 +231,57 @@ describe("Lab 35: multi-tenant deployment gateway & canary rollouts", () => {
       allowedRegions: ["us-east-1"],
       zeroDataRetention: true,
     });
+    return mgr;
+  };
+
+  it("Checkpoint 1: a ZDR tenant never reaches a release without it", () => {
+    const mgr = zdrManager();
     const provider = new labMod.ScriptedReleaseProvider({
-      Hello: output("CANDIDATE hello"),
+      Hello: output("hello"),
     });
-    const retaining = { ...candidate, zeroDataRetention: false };
     const gateway = new labMod.DeploymentGateway(
-      baseline,
-      retaining,
+      { ...baseline, zeroDataRetention: false },
+      { ...candidate, zeroDataRetention: false },
       mgr,
       config(100),
-      { [retaining.version]: provider },
+      { [baseline.version]: provider, [candidate.version]: provider },
     );
     const res = gateway.route(request("u1", "Hello"));
     expect(res.status).toBe("REJECTED_COMPLIANCE");
     expect(res.response).toContain("zero data retention");
     expect(provider.calls).toBe(0);
     expect(mgr.getTenant("tenant-saas")?.tokensConsumed).toBe(0);
+  });
+
+  it("Checkpoint 2: a tenant the canary may not serve stays on the baseline", () => {
+    const retaining = { ...candidate, zeroDataRetention: false };
+    const canary = new labMod.ScriptedReleaseProvider({
+      Hello: output("CANDIDATE hello"),
+    });
+    const providers = {
+      [baseline.version]: new labMod.ScriptedReleaseProvider({
+        Hello: output("BASELINE hello"),
+      }),
+      [retaining.version]: canary,
+    };
+    // The policy decides which releases may serve the tenant, before the canary or a flag chooses.
+    const cases: Record<string, boolean>[] = [
+      {},
+      { "force_candidate:u1": true },
+    ];
+    for (const flags of cases) {
+      const gateway = new labMod.DeploymentGateway(
+        baseline,
+        retaining,
+        zdrManager(),
+        config(100, flags),
+        providers,
+      );
+      const res = gateway.route(request("u1", "Hello"));
+      expect(res.status).toBe("OK");
+      expect(res.servedByVersion).toBe(baseline.version);
+      expect(res.flagApplied).toBeNull();
+    }
+    expect(canary.calls).toBe(0);
   });
 });

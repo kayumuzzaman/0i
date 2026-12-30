@@ -7,6 +7,7 @@ A tripwire is placed on urllib/socket to verify offline execution.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -425,6 +426,39 @@ def test_offline_mode_runs_without_network_or_keys():
     assert report is not None
     assert "KES-DOC-001" in report["sourcesUsed"]
     assert "KES-DOC-008" in report["sourcesUsed"]
+
+
+# Live mode is the solution's own extra: a starter has no provider for it.
+LIVE_PROVIDER: Any = getattr(provider_module, "LiveResearchProvider", None)
+
+
+@pytest.mark.skipif(LIVE_PROVIDER is None, reason="only the solution has live mode")
+def test_live_mode_reads_whole_documents_and_may_quote_them() -> None:
+    """A live model gets each document's full text, and a report may copy a sentence of it."""
+    prompts: list[str] = []
+    quoted: list[str] = []
+
+    class ScriptedModel:
+        def chat(self, messages: list[Any], options: Any = None) -> dict[str, str]:
+            prompt = messages[-1]["content"]
+            prompts.append(prompt)
+            kind = options["structuredOutput"]["name"]
+            if kind == "plan":
+                reply: dict[str, Any] = {"subqueries": ["Relay webhook delivery contract"], "strategy": "s"}
+            elif kind == "reflect":
+                reply = {"isComplete": True, "gaps": [], "followUpQueries": [], "critique": ""}
+            else:
+                quoted.extend(q for q in provider_module.authored_quotes() if q in prompt)
+                doc_id = re.findall(r"\[(KES-DOC-\d+)\]", prompt)[0]
+                section = {"title": "Delivery", "content": quoted[0], "citations": [doc_id]}
+                reply = {"title": "Report", "summary": "s", "sections": [section]}
+            return {"text": json.dumps(reply)}
+
+    agent = DeepResearchAgent(READER, provider=LIVE_PROVIDER(ScriptedModel()))
+    report = agent.run("How does Relay deliver webhooks?")
+    # The sentences that the recorded reports quote stand past the first 300 characters.
+    assert quoted
+    assert report["sections"][0]["content"] == quoted[0]
 
 
 def test_mutation_authored_quote_in_request_is_rejected() -> None:

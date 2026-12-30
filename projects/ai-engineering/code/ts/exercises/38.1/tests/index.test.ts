@@ -40,4 +40,14 @@ describe("Exercise 38.1: Dual Index Migration", () => {
     const resV2 = migrator.search([1, 0, 0]);
     expect(resV2[0]).toBe("doc-2");
   });
+
+  it("does not count a shadow document that the primary index no longer has", () => {
+    const migrator = new exMod.DualIndexMigrator();
+    migrator.insert("doc-1", [1, 0], [1, 0, 0]);
+    migrator.insert("doc-2", [0, 1]);
+    migrator.migrateBatch([{ docId: "deleted-doc", v2Vec: [0, 1, 0] }]);
+
+    expect(migrator.progress().shadowMigrated).toBe(1);
+    expect(() => migrator.promoteShadow()).toThrow(/Cannot promote shadow/);
+  });
 });

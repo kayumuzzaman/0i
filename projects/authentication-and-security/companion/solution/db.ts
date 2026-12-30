@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   idle_expires_at INTEGER NOT NULL,
   absolute_expires_at INTEGER NOT NULL,
   auth_time INTEGER NOT NULL,
+  local_auth_time INTEGER,                  -- the last sign-in to WorkSphere itself, NULL when there was none
   amr TEXT NOT NULL,                        -- JSON array
   via TEXT NOT NULL,                        -- JSON array: password | passkey | email-link | conn_<id>
   csrf_secret TEXT NOT NULL,
@@ -98,6 +99,9 @@ export function openDb(file = ':memory:'): DatabaseSync {
   const db = new DatabaseSync(file);
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
+  // A worksphere.db made before this column existed.
+  const columns = db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[];
+  if (!columns.some((c) => c.name === 'local_auth_time')) db.exec('ALTER TABLE sessions ADD COLUMN local_auth_time INTEGER');
   return db;
 }
 

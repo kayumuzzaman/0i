@@ -55,14 +55,18 @@ export interface GroundedAnswer {
 }
 
 export class LoreKnowledgeRetriever {
-  private readonly docs: KnowledgeDocument[] = [];
+  /**
+   * By tenant and id, so that posting a document again replaces it. A second copy would keep
+   * an old public version searchable after you restrict the document.
+   */
+  private readonly docs = new Map<string, KnowledgeDocument>();
 
   addDocument(doc: KnowledgeDocument): void {
-    this.docs.push({ ...doc });
+    this.docs.set(JSON.stringify([doc.tenantId, doc.id]), { ...doc });
   }
 
   all(): readonly KnowledgeDocument[] {
-    return this.docs;
+    return [...this.docs.values()];
   }
 
   retrieve(
@@ -73,7 +77,7 @@ export class LoreKnowledgeRetriever {
   ): RetrievalResult[] {
     const qWords: string[] = query.toLowerCase().match(/\w+/g) ?? [];
     const candidates: ScoredId[] = [];
-    for (const doc of this.docs) {
+    for (const doc of this.docs.values()) {
       if (doc.tenantId !== tenantId) continue;
       // A restricted document with no named group is a misconfiguration: fail closed.
       if (doc.confidentiality === "restricted" && !doc.requiredGroup) continue;
@@ -92,11 +96,8 @@ export class LoreKnowledgeRetriever {
     const allowed = applyAccessFilter(candidates, [...userGroups, "tenant"], {
       tenantId,
     });
-    const byId = new Map(
-      this.docs.filter((d) => d.tenantId === tenantId).map((d) => [d.id, d]),
-    );
     return allowed.slice(0, topK).flatMap((candidate) => {
-      const doc = byId.get(candidate.id);
+      const doc = this.docs.get(JSON.stringify([tenantId, candidate.id]));
       if (!doc) return [];
       return [
         {

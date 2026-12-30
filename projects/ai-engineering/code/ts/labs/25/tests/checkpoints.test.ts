@@ -71,5 +71,26 @@ describe("Lab 25: Multimodal Document Extractor", () => {
       total: 200,
     });
     expect(invalid).toBe(false);
+
+    // An amount can have a thousands separator.
+    const large = extractor.extract([
+      {
+        key: "subtotal",
+        rawValue: "$1,200.00",
+        score: 0.95,
+        bbox: [0, 0, 1, 1],
+      },
+      { key: "tax", rawValue: "$96.00", score: 0.95, bbox: [0, 0, 1, 1] },
+      { key: "total", rawValue: "$1,296.00", score: 0.95, bbox: [0, 0, 1, 1] },
+    ]);
+    expect(large.fields.total).toBe(1296);
+    expect(extractor.validateTotals(large.fields)).toBe(true);
+
+    // A figure that is missing or is not an amount is not a zero: the check fails.
+    expect(extractor.validateTotals({})).toBe(false);
+    expect(extractor.validateTotals({ subtotal: 100, total: 100 })).toBe(false);
+    expect(
+      extractor.validateTotals({ subtotal: 100, tax: "n/a", total: 100 }),
+    ).toBe(false);
   });
 });

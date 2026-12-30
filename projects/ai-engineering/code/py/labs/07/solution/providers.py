@@ -348,7 +348,10 @@ class GeminiTranslator:
             self.stop = str(data["interaction"]["status"])
             counts = obj(data["interaction"].get("usage"))
             self.usage["inputTokens"] = counts.get("total_input_tokens") or 0
-            self.usage["outputTokens"] = counts.get("total_output_tokens") or 0
+            # Thinking tokens are counted apart and billed as output.
+            self.usage["outputTokens"] = (counts.get("total_output_tokens") or 0) + (
+                counts.get("total_thought_tokens") or 0
+            )
             self.usage["cacheReadTokens"] = counts.get("total_cached_tokens") or 0
         elif kind == "error":
             error = obj(data.get("error"))

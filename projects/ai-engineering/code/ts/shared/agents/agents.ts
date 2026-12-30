@@ -185,6 +185,19 @@ export class ToolRegistry {
     } else {
       parsedArgs = call.arguments || {};
     }
+    // null, a number or a list is valid JSON too, but it holds no named arguments.
+    if (
+      typeof parsedArgs !== "object" ||
+      parsedArgs === null ||
+      Array.isArray(parsedArgs)
+    ) {
+      return {
+        callId: call.id,
+        name: call.name,
+        error: "Tool arguments must be a JSON object",
+        isError: true,
+      };
+    }
 
     const validation = validateArguments(tool.parameters, parsedArgs);
     if (!validation.valid) {
@@ -335,6 +348,14 @@ function text(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+/** A message's text. The API returns it in parts; an input message may be a plain string. */
+function messageText(content: unknown): string {
+  if (!Array.isArray(content)) return text(content) ?? "";
+  return content
+    .map((part) => text((part as { text?: unknown } | null)?.text) ?? "")
+    .join("");
+}
+
 /**
  * Convert provider-neutral messages to Responses input items.
  *
@@ -419,7 +440,7 @@ export function fromResponsesItems(
       } else if (item.type === "message") {
         flush();
         const role = text(item.role);
-        const body = text(item.content) ?? "";
+        const body = messageText(item.content);
         if (role === "assistant") {
           content = body;
         } else {

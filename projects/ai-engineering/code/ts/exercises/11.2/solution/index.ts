@@ -37,70 +37,26 @@ export type RecallResult = {
   agedOut: AgedOut[];
 };
 
-/** An ISO date, as the year, the month and the day. */
-function parseDate(value: string): {
-  year: number;
-  month: number;
-  day: number;
-} {
+/** An ISO date as UTC midnight, in milliseconds. */
+function parseDate(value: string): number {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  if (!match) {
+  const time = match ? Date.parse(`${value}T00:00:00Z`) : Number.NaN;
+  // Some engines read 2026-02-31 as 3 March, so check that the date survives.
+  if (
+    Number.isNaN(time) ||
+    !new Date(time).toISOString().startsWith(`${value}T`)
+  ) {
     throw new RangeError(`not an ISO date: ${value}`);
   }
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  if (month < 1 || month > 12 || day < 1 || day > 31) {
-    throw new RangeError(`not an ISO date: ${value}`);
-  }
-  return { year, month, day };
+  return time;
 }
 
 /**
- * The number of days between two ISO dates, ``later`` minus ``earlier``.
- *
- * The arithmetic is the one everybody writes by hand: count the days from the
- * start of the year, take the difference, and add one year for every leap year
- * in between.
+ * The number of days between two ISO dates, ``later`` minus ``earlier``: negative when
+ * ``later`` comes first. Both are UTC midnight, and every UTC day has the same length.
  */
 export function daysBetween(earlier: string, later: string): number {
-  const from = parseDate(earlier);
-  const to = parseDate(later);
-  const days = (year: number, month: number, day: number): number => {
-    const lengths = [
-      31,
-      isLeap(year) ? 29 : 28,
-      31,
-      30,
-      31,
-      30,
-      31,
-      31,
-      30,
-      31,
-      30,
-      31,
-    ];
-    let total = day - 1;
-    for (let index = 0; index < month - 1; index += 1) {
-      total += lengths[index] as number;
-    }
-    return total;
-  };
-  const yearDays = (year: number): number => (isLeap(year) ? 366 : 365);
-  let total =
-    days(to.year, to.month, to.day) - days(from.year, from.month, from.day);
-  for (let year = from.year; year < to.year; year += 1) {
-    total += yearDays(year);
-  }
-  return total;
-}
-
-/** Whether a year is a leap year in the Gregorian calendar. */
-function isLeap(year: number): boolean {
-  if (year % 4 !== 0) return false;
-  if (year % 100 !== 0) return true;
-  return year % 400 === 0;
+  return Math.round((parseDate(later) - parseDate(earlier)) / 86_400_000);
 }
 
 /** The words of a text: lowercased, without the characters that are not letters or digits. */

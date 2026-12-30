@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+from typing import Any
+
+import pytest
 
 from bookrun.target import load
 
@@ -82,6 +85,37 @@ def test_resumes_from_checkpoint() -> None:
     }
     assert res.checkpoint.tokens_processed == 1000
     assert math.isclose(res.checkpoint.total_cost_usd, 0.005)
+
+
+def test_saves_the_checkpoint_after_each_record_so_a_crash_loses_nothing() -> None:
+    records = [
+        ex_mod.BulkRecord(id=f"rec-{i}", prompt=f"Triage ticket {i}", tokens=100) for i in range(1, 4)
+    ]
+    saved: list[Any] = []
+
+    def crash(_seconds: float) -> None:
+        raise ConnectionError("the machine went away")
+
+    # rec-3 needs a retry, and the job dies in the wait before it.
+    with pytest.raises(ConnectionError):
+        ex_mod.BatchScheduler(0.00001, 2, 0.5, sleep=crash).process_batch(
+            records, {"rec-3": 1}, save_checkpoint=saved.append
+        )
+    assert [c.completed_ids for c in saved] == [["rec-1"], ["rec-1", "rec-2"]]
+
+    res = ex_mod.BatchScheduler(0.00001, 2, 0.5).process_batch(records, None, saved[-1])
+    assert [r.id for r in res.results] == ["rec-3"]
+    assert res.checkpoint.tokens_processed == 300
+
+
+def test_a_failed_record_that_succeeds_later_is_no_longer_failed() -> None:
+    records = [ex_mod.BulkRecord(id="rec-1", prompt="Triage ticket 1", tokens=100)]
+    scheduler = ex_mod.BatchScheduler(0.00001, 1, 0.5, sleep=no_sleep)
+    first = scheduler.process_batch(records, {"rec-1": 9})
+    assert first.checkpoint.failed_ids == ["rec-1"]
+    second = scheduler.process_batch(records, None, first.checkpoint)
+    assert second.checkpoint.completed_ids == ["rec-1"]
+    assert second.checkpoint.failed_ids == []
 
 
 def test_waits_before_each_retry_with_full_jitter() -> None:

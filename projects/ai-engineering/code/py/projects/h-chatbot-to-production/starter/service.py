@@ -72,9 +72,10 @@ class EvalCase:
     """One case of the held-out set that the eval gate runs before a release."""
 
     case_id: str
-    # The label. It stays in the case set and never reaches a prompt.
+    # The question. It is the only part of the case that is sent to the provider.
+    prompt: str
+    # The label. True: the reply must carry the marker. False: it must not.
     expected: bool
-    # What the reply must carry for the case to pass; empty when nothing was found.
     marker: str
 
 
@@ -103,6 +104,8 @@ class ProductionChatbotService:
         pass
 
     def record_canary_outcome(self, _success: bool) -> None:
+        # TODO: trip the breaker when more than 30% of the latest 20 calls failed, but not
+        # before the tenth call.
         pass
 
     def is_circuit_breaker_tripped(self) -> bool:
@@ -121,8 +124,8 @@ class ProductionChatbotService:
         pass
 
     def run_eval_gate(self, min_pass_rate: float) -> dict[str, Any]:
-        # TODO: a case passes when its marker was found exactly when it was expected.
-        # No cases is not a pass.
+        # TODO: send each case's prompt to the chatbot. A case passes when the reply carries
+        # the marker exactly when that was expected. A failed call or no cases is not a pass.
         return {"passed": False, "passRate": 0, "cases": 0, "minPassRate": min_pass_rate}
 
     def record_feedback(self, _tenant_id: str, _case_id: str, _rating: float) -> bool:

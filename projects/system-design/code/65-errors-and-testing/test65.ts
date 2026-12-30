@@ -16,6 +16,11 @@ const outcomes = [
   toHttp(await payForOrder("o3", async () => ({ status: "down" }))),
 ].map((r) => r.status);
 assert.deepEqual(outcomes, [200, 409, 404, 402, 503]);
+// Two clicks at once: the second must find the order taken while the first is still waiting for the bank.
+let charges = 0;
+const slow = async () => { charges += 1; await new Promise((r) => setTimeout(r, 5)); return { status: "ok" as const, reference: "ref-3" }; };
+const twoClicks = await Promise.all([payForOrder("o3", slow), payForOrder("o3", slow)]);
+assert.deepEqual([charges, ...twoClicks.map((r) => toHttp(r).status)], [1, 200, 409]);
 const declined = await payForOrder("o2", approve);
 assert.deepEqual(declined, { ok: false, error: { kind: "already-paid", orderId: "o2" } });
 // @ts-expect-error the value cannot be read until the result has been checked

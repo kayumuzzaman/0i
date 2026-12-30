@@ -31,6 +31,7 @@ export interface TurnResult {
   synthesizedSamples: number;
   audioDurationSec: number;
   latencyMs: number;
+  synthesisMs: number;
   rtf: number;
 }
 
@@ -95,8 +96,9 @@ export class RealtimeVoicePipeline {
     const responseText = responseChunks.join("");
     const synthesizedSamples = 32000;
     const audioDurationSec = 1.33;
-    const latencyMs = 240;
-    const rtf = Number((latencyMs / 1000 / audioDurationSec).toFixed(2));
+    const latencyMs = 240; // the wait before the first audio
+    const synthesisMs = 133; // the time to synthesise all of the audio
+    const rtf = Number((synthesisMs / 1000 / audioDurationSec).toFixed(2));
 
     this.audioBuffer = [];
     this.isSpeechActive = false;
@@ -108,6 +110,7 @@ export class RealtimeVoicePipeline {
       synthesizedSamples,
       audioDurationSec,
       latencyMs,
+      synthesisMs,
       rtf,
     };
   }

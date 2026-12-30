@@ -15,6 +15,7 @@ from shared.agents import (
     MockAgentProvider,
     ToolCall,
     ToolRegistry,
+    ToolResult,
 )
 
 
@@ -49,6 +50,8 @@ class GatedAgent:
             or "You are a helpful assistant with protected tool guards."
         )
 
+        # Protected calls of the current turn that nobody has been asked about yet.
+        self._waiting: list[ToolCall] = []
         self._state: GatedAgentState = {
             "status": "running",
             "messages": [{"role": "system", "content": self.system_prompt}],
@@ -84,15 +87,7 @@ class GatedAgent:
         self._state["status"] = "running"
 
         if decision.get("approved"):
-            obs = self.tools.execute(pending)
-            content = (
-                f"Tool Error: {obs.get('error')}"
-                if obs.get("isError")
-                else json.dumps(obs.get("result"))
-            )
-            self._state["messages"].append(
-                {"role": "tool", "content": content, "toolResult": obs}
-            )
+            self._add_result(self.tools.execute(pending))
         else:
             reason = decision.get("reason", "")
             reason_msg = f": {reason}" if reason else ""
@@ -114,44 +109,42 @@ class GatedAgent:
 
         return self._step_loop()
 
+    def _add_result(self, obs: ToolResult) -> None:
+        content = (
+            f"Tool Error: {obs.get('error')}"
+            if obs.get("isError")
+            else json.dumps(obs.get("result"))
+        )
+        self._state["messages"].append(
+            {"role": "tool", "content": content, "toolResult": obs}
+        )
+
     def _step_loop(self) -> GatedAgentState:
-        while self._state["step"] < self.max_steps:
+        while True:
+            # One turn can hold several protected calls: ask about each of them before the
+            # model speaks again, because it needs a result for every call it made.
+            if self._waiting:
+                self._state["status"] = "paused_for_approval"
+                self._state["pendingApproval"] = self._waiting.pop(0)
+                return self.get_state()
+            if self._state["step"] >= self.max_steps:
+                break
+
             self._state["step"] += 1
             response = self.provider.generate_next(self._state["messages"])
+            self._state["messages"].append(response)
 
-            tool_calls = response.get("toolCalls")
-            if tool_calls and len(tool_calls) > 0:
-                self._state["messages"].append(response)
-
-                # Check for protected tools
-                protected_call: ToolCall | None = None
-                for call in tool_calls:
-                    if call["name"] in self.protected_tools:
-                        protected_call = call
-                        break
-
-                if protected_call is not None:
-                    self._state["status"] = "paused_for_approval"
-                    self._state["pendingApproval"] = protected_call
-                    return self.get_state()
-
-                # All safe -> execute
-                observations = self.tools.execute_parallel(tool_calls)
-                for obs in observations:
-                    content = (
-                        f"Tool Error: {obs.get('error')}"
-                        if obs.get("isError")
-                        else json.dumps(obs.get("result"))
-                    )
-                    self._state["messages"].append(
-                        {"role": "tool", "content": content, "toolResult": obs}
-                    )
-            else:
-                final_answer = response.get("content", "")
-                self._state["messages"].append(response)
-                self._state["finalAnswer"] = final_answer
+            tool_calls = response.get("toolCalls") or []
+            if not tool_calls:
+                # Final answer reached
+                self._state["finalAnswer"] = response.get("content", "")
                 self._state["status"] = "completed"
                 return self.get_state()
+
+            self._waiting = [c for c in tool_calls if c["name"] in self.protected_tools]
+            safe = [c for c in tool_calls if c["name"] not in self.protected_tools]
+            for obs in self.tools.execute_parallel(safe):
+                self._add_result(obs)
 
         if self._state["status"] != "completed":
             self._state["status"] = "budget_exceeded"

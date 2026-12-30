@@ -35,4 +35,14 @@ describe("Exercise 23.3: Domain Allowlist Validator", () => {
       false,
     );
   });
+
+  it("rejects a host that a browser would read in another way", () => {
+    // A browser reads "\\" as "/", so it opens the first of these at evil.example.
+    for (const url of [
+      "https://evil.example\\.kestrel.internal/x",
+      "https://evil.example%2f.kestrel.internal/x",
+    ]) {
+      expect(exMod.isAllowedUrl(url, ["kestrel.internal"]), url).toBe(false);
+    }
+  });
 });

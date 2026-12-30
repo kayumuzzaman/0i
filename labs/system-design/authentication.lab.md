@@ -201,6 +201,14 @@ test('reusing a retired token kills the newest one too', () => {
   assert.equal(t.refresh(r1), null);
   assert.equal(t.refresh(r2), null, 'whoever holds the newest token may be the thief');
 });
+test('an old copy is caught however many refreshes later', () => {
+  const t = new Tokens();
+  const r1 = t.signIn();
+  const r2 = t.refresh(r1) as string;
+  const r3 = t.refresh(r2) as string;
+  assert.equal(t.refresh(r1), null, 'the first token of the family, two refreshes ago');
+  assert.equal(t.refresh(r3), null, 'reusing it must end the family too');
+});
 test('another sign-in is not affected', () => {
   const t = new Tokens();
   const phone = t.signIn();
@@ -247,6 +255,20 @@ class Tokens {
   refresh(token: string): string | null {
     if (!this.live.delete(token)) return null;
     return this.signIn();
+  }
+}
+```
+
+```ts wrong | Remembers only the token it retired last
+class Tokens {
+  private families = new Map<string, { live: string; last: string }>();
+  signIn(): string { const id = newId(); this.families.set(id, { live: id, last: '' }); return id; }
+  refresh(token: string): string | null {
+    for (const [key, f] of this.families) {
+      if (f.last === token) { this.families.delete(key); return null; }
+      if (f.live === token) { f.last = token; f.live = newId(); return f.live; }
+    }
+    return null;
   }
 }
 ```

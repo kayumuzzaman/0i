@@ -260,6 +260,13 @@
       els.relatedList.appendChild(none);
       return;
     }
+    var read = documentById(documentId);
+    if (!read || !allows(user, read.tenantId, read.accessGroups)) {
+      var denied = document.createElement("li");
+      denied.textContent = "This reader may not read this document. The service answers 404, as it does for an unknown document.";
+      els.relatedList.appendChild(denied);
+      return;
+    }
     row.related.forEach(function (article) {
       var entry = documentById(article.documentId);
       if (!entry) return;

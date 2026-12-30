@@ -82,6 +82,17 @@ export class BatchedInferenceScheduler {
     return undefined;
   }
 
+  private completeIfDone(req: ActiveRequest, currentTime: number): boolean {
+    if (req.tokensGenerated < req.request.maxNewTokens) return false;
+    req.phase = "COMPLETED";
+    req.completionTimestamp = currentTime;
+
+    // Free physical blocks back to pool
+    this.freeBlocks.push(...req.allocatedBlocks);
+    req.allocatedBlocks = [];
+    return true;
+  }
+
   step(currentTime: number): IterationResult {
     if (this.firstStepTime === 0) this.firstStepTime = currentTime;
     this.lastStepTime = currentTime;
@@ -96,8 +107,10 @@ export class BatchedInferenceScheduler {
     for (const req of decodeRequests) {
       if (tokenBudget < 1) break;
 
-      const currentTotalTokens = req.request.promptTokens + req.tokensGenerated;
-      const neededBlocks = Math.ceil((currentTotalTokens + 1) / this.blockSize);
+      // The step reads the newest token, so the cache holds the prompt and every
+      // token generated so far.
+      const cachedTokens = req.request.promptTokens + req.tokensGenerated;
+      const neededBlocks = Math.ceil(cachedTokens / this.blockSize);
       if (neededBlocks > req.allocatedBlocks.length) {
         const block = this.freeBlocks.shift();
         if (block === undefined) {
@@ -112,20 +125,10 @@ export class BatchedInferenceScheduler {
       this.totalTokensProcessed += 1;
       scheduledDecodes.push(req.request.id);
 
-      if (req.tokensGenerated >= req.request.maxNewTokens) {
-        req.phase = "COMPLETED";
-        req.completionTimestamp = currentTime;
+      if (this.completeIfDone(req, currentTime)) {
         completedThisStep.push(req.request.id);
-
-        // Free physical blocks back to pool
-        this.freeBlocks.push(...req.allocatedBlocks);
-        req.allocatedBlocks = [];
       }
     }
-
-    // Move completed requests from queue to completed list
-    this.completed.push(...this.queue.filter((r) => r.phase === "COMPLETED"));
-    this.queue = this.queue.filter((r) => r.phase !== "COMPLETED");
 
     // 2. Schedule prefill for waiting requests
     const waitingRequests = this.queue.filter((r) => r.phase === "WAITING");
@@ -145,11 +148,20 @@ export class BatchedInferenceScheduler {
           req.allocatedBlocks.push(block);
         }
 
+        // The prefill gives the first of the new tokens.
         req.phase = "DECODE";
+        req.tokensGenerated = 1;
         req.firstTokenTimestamp = currentTime;
         scheduledPrefills.push(req.request.id);
+        if (this.completeIfDone(req, currentTime)) {
+          completedThisStep.push(req.request.id);
+        }
       }
     }
+
+    // Move completed requests from queue to completed list
+    this.completed.push(...this.queue.filter((r) => r.phase === "COMPLETED"));
+    this.queue = this.queue.filter((r) => r.phase !== "COMPLETED");
 
     return {
       scheduledPrefills,
@@ -163,9 +175,9 @@ export class BatchedInferenceScheduler {
       const ttft =
         (r.firstTokenTimestamp ?? r.request.arrivalTimestamp) -
         r.request.arrivalTimestamp;
-      // The first token comes out of the prefill, and tokensGenerated counts the
-      // decode steps after it. So there is one gap for each decode step.
-      const gaps = r.tokensGenerated;
+      // The first token comes out of the prefill and each decode step gives one more,
+      // so N tokens have N - 1 gaps between them.
+      const gaps = r.tokensGenerated - 1;
       let tpot = 0;
       if (gaps > 0 && r.completionTimestamp && r.firstTokenTimestamp) {
         tpot = (r.completionTimestamp - r.firstTokenTimestamp) / gaps;
@@ -192,8 +204,10 @@ export class BatchedInferenceScheduler {
 
     const meanTtft =
       finished.reduce((sum, r) => sum + r.ttft, 0) / finished.length;
+    // A request with one token has no gap, so it has no TPOT to count.
+    const tpots = finished.map((r) => r.tpot).filter((tpot) => tpot > 0);
     const meanTpot =
-      finished.reduce((sum, r) => sum + r.tpot, 0) / finished.length;
+      tpots.reduce((sum, tpot) => sum + tpot, 0) / Math.max(1, tpots.length);
     const elapsedSec = Math.max(
       (this.lastStepTime - this.firstStepTime) / 1000,
       0.001,

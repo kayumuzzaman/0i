@@ -71,4 +71,12 @@ for (const r of o.runs) {
 const [open, closed, local, breaker] = o.runs;
 assert.ok(open!.abusiveDuring > 900 && closed!.normalServedDuring === 0 && local!.abusiveDuring <= 101 && local!.normalServedDuring > 0.99);
 assert.ok(breaker!.waitedDuring < 0.1 && local!.waitedDuring > 0.99);
+// The same outage with the 50 gateways of step 1. Each share is then 2 a second, so an uneven second refuses more.
+const fifty = X.outage(["local share"], 50).runs[0]!;
+console.log(`store down, local share, 50 servers: normal client served ${pct(fifty.normalServedDuring)}, abusive client ${f1(fifty.abusiveDuring)}/s`);
+assert.ok(fifty.normalServedDuring > 0.85 && fifty.normalServedDuring < 0.95);
+// A small limit split over many gateways is less than one request each. The share must still hold a whole token.
+const small = X.outage(["local share"], 50, 10).runs[0]!;
+console.log(`store down, local share of a limit of 10, 50 servers: normal client served ${pct(small.normalServedDuring)}, abusive client ${f1(small.abusiveDuring)}/s`);
+assert.ok(small.normalServedDuring > 0.5 && small.abusiveDuring < 11); // with a share of 0.2 of a token, nobody would be served
 console.log("all tests passed");

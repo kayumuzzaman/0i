@@ -25,7 +25,7 @@ export interface ServiceConfig {
   provider: string;
   modelId: string;
   promptVersion: string;
-  temperature: number;
+  temperature: number | null; // null: not sent, because many current models refuse it
   maxTokens: number;
   timeoutMs: number;
   apiKey: string; // the secret: used, never printed
@@ -84,7 +84,10 @@ export function loadConfig(env: Env): [ServiceConfig | null, string[]] {
       `PROMPT_VERSION must look like v1.2.3, not '${promptVersion}'`,
     );
   }
-  const temperature = num(env, "LLM_TEMPERATURE", problems);
+  // Optional: leave it out for a model that refuses the setting (Chapter 5).
+  const temperature = env.LLM_TEMPERATURE
+    ? num(env, "LLM_TEMPERATURE", problems)
+    : null;
   if (temperature !== null && !(temperature >= 0 && temperature <= 1)) {
     problems.push(
       `LLM_TEMPERATURE must be between 0 and 1, not ${temperature}`,
@@ -107,12 +110,7 @@ export function loadConfig(env: Env): [ServiceConfig | null, string[]] {
   if ((provider === "anthropic" || provider === "openai") && apiKey === "") {
     problems.push("LLM_API_KEY is missing (needed for a hosted provider)");
   }
-  if (
-    problems.length > 0 ||
-    temperature === null ||
-    maxTokens === null ||
-    timeout === null
-  ) {
+  if (problems.length > 0 || maxTokens === null || timeout === null) {
     return [null, problems];
   }
   return [
@@ -142,7 +140,6 @@ function main(): void {
     LLM_PROVIDER: "anthropic",
     LLM_MODEL_ID: "claude-sonnet-5-5",
     PROMPT_VERSION: "v3.2.0",
-    LLM_TEMPERATURE: "0.2",
     LLM_MAX_TOKENS: "1024",
     LLM_TIMEOUT_MS: "30000",
     LLM_API_KEY: "sk-ant-EXAMPLE0000fakekey",
@@ -177,7 +174,6 @@ function main(): void {
     LLM_PROVIDER: "anthropic",
     LLM_MODEL_ID: "claude-sonnet-latest",
     PROMPT_VERSION: "3.2",
-    LLM_TEMPERATURE: "0.2",
     LLM_MAX_TOKENS: "1024.5",
     LLM_TIMEOUT_MS: "300",
   });

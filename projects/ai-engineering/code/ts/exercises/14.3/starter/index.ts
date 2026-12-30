@@ -124,6 +124,10 @@ export const DEFAULT_MIN_SCORE = 0.3;
 /** How many documents the retrieval keeps. */
 export const DEFAULT_K = 3;
 
+/** The answer when no attempt found documents that are good enough. */
+export const NO_ANSWER =
+  "I could not find documents that answer this question.";
+
 const GENERATION_FILE = new URL(
   "../../../../../assets/data/chapter14-generation.js",
   import.meta.url,

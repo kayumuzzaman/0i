@@ -1,7 +1,7 @@
 // The ways a gateway server can decide whether to let a request through, with the counts kept
 // in its own memory, in a shared store, or in both.
 import type { Algorithm } from "./algorithms.ts";
-import { fixedWindow } from "./algorithms.ts";
+import { fixedWindow, tokenBucket } from "./algorithms.ts";
 import type { Sim } from "./sim.ts";
 import type { CounterStore } from "./store.ts";
 
@@ -55,6 +55,13 @@ export class AtomicScript<S> implements Limiter {
       (allowed) => done({ allowed, ms: this.sim.now - started, by: "store" }),
     );
   }
+}
+
+// One server's share of a limit per second. A share below one request a second still holds one whole token, which
+// comes back more slowly; a bucket smaller than a token would refuse everything.
+export function shareOf(limit: number, servers: number) {
+  const share = limit / servers;
+  return share >= 1 ? tokenBucket(share, 1000) : tokenBucket(1, 1000 / share);
 }
 
 // 3. Local only: each of n servers enforces its share of the limit, and nothing is shared.

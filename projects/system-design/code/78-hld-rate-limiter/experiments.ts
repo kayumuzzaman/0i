@@ -1,6 +1,6 @@
 // The simulations behind the chapter's numbers. Every one is seeded, so it prints the same result on every run.
 import { tokenBucket } from "./algorithms.ts";
-import { AtomicScript, Guarded, LocalShare, ReadThenWrite, SyncedWindow, atomicWindow } from "./limiters.ts";
+import { AtomicScript, Guarded, LocalShare, ReadThenWrite, SyncedWindow, atomicWindow, shareOf } from "./limiters.ts";
 import type { Limiter, Policy } from "./limiters.ts";
 import { Rng } from "./rng.ts";
 import { Sim, poisson } from "./sim.ts";
@@ -95,7 +95,7 @@ export function outage(policies: Policy[] = ["fail open", "fail closed", "local 
     const store = new CounterStore(sim, new Rng(42));
     const algorithm = tokenBucket(limit, 1000);
     const fleet: Limiter[] = Array.from({ length: servers }, () =>
-      new Guarded(sim, new AtomicScript(sim, store, algorithm), new LocalShare(sim, tokenBucket(limit / servers, 1000)), policy, timeoutMs,
+      new Guarded(sim, new AtomicScript(sim, store, algorithm), new LocalShare(sim, shareOf(limit, servers)), policy, timeoutMs,
         breaker ? { failures: 5, openMs: 1000 } : null));
     const seconds = 50;
     const normal = Array.from({ length: seconds }, tally), abusive = Array.from({ length: seconds }, tally);

@@ -14,11 +14,12 @@ Finish the two functions. The store gives you what you need:
 
 - `store.linked(connId, subject)` and `store.addLink(connId, subject, userId)`
 - `store.byEmail(email)`, which ignores upper and lower case, and `store.create(email, workspace)`, which makes a user with the role `member` and returns it. Both work with a `User`, and you may set `user.email`.
+- `store.elsewhere(userId, workspace)`, which is true when the account also belongs to another workspace
 
 `signIn(store, conn, who)` follows these steps in order:
 
 1. The domain of `who.email` must be one of `conn.domains`, compared whole and in lower case. Otherwise return `{ kind: 'refused' }`.
-2. If this connection and subject are linked, set the user's email to the asserted one and return `{ kind: 'in', user: id }`.
+2. If this connection and subject are linked, return `{ kind: 'in', user: id }`. Set the user's email to the asserted one first, but only when the account belongs to no other workspace. Password-reset links go to that address, so Acme must not be able to move it for an account that Studio North uses too.
 3. If a local account has this address, return `{ kind: 'confirm', user: id }` and write nothing.
 4. Otherwise create a user in `conn.workspace`, link it, and return `{ kind: 'in', user: id }`.
 
@@ -35,6 +36,8 @@ class Store {
   links = new Map<string, string>();
   members: string[] = [];
   lookups = 0; // how often somebody searched by email
+  invited = new Map([['u_42', 'w_studio_north']]); // who was a member somewhere before
+  elsewhere(user: string, workspace: string) { return (this.invited.get(user) ?? workspace) !== workspace; }
   linked(conn: string, subject: string) { const id = this.links.get(JSON.stringify([conn, subject])); return this.users.find((u) => u.id === id); }
   addLink(conn: string, subject: string, user: string) { this.links.set(JSON.stringify([conn, subject]), user); }
   byEmail(email: string) { this.lookups += 1; return this.users.find((u) => u.email.toLowerCase() === email.toLowerCase()); }
@@ -99,6 +102,12 @@ test('a renamed employee keeps her account, and the next owner of her address ge
   assert.equal(hire.kind, 'in', 'nobody uses this address any more');
   assert.notEqual(hire.kind === 'in' && hire.user, jane.kind === 'in' && jane.user, 'the new hire landed in Jane\'s account');
 });
+test('Acme cannot move the address of an account that Studio North uses too', () => {
+  const store = new Store();
+  store.addLink(acme.id, 'acme-7f3a91', 'u_42'); // Dana linked this from her settings
+  assert.deepEqual(signIn(store, acme, { subject: 'acme-7f3a91', email: 'mailbox-of-eve@acme.example' }), { kind: 'in', user: 'u_42' });
+  assert.equal(store.users.find((u) => u.id === 'u_42')?.email, 'dana@studio-north.example', 'the next password-reset link for Dana would go to an address that Acme chose');
+});
 test('the second factor without the password is not enough', () => {
   const store = new Store();
   assert.deepEqual(confirm(store, acme, priya, { user: 'u_7', password: false, totp: true }), { kind: 'refused' });
@@ -113,7 +122,7 @@ function signIn(store: Store, conn: Connection, who: Identity): Result {
   if (!conn.domains.includes(domainOf(who.email))) return { kind: 'refused' };
   const known = store.linked(conn.id, who.subject);
   if (known) {
-    known.email = who.email;
+    if (!store.elsewhere(known.id, conn.workspace)) known.email = who.email;
     return { kind: 'in', user: known.id };
   }
   const local = store.byEmail(who.email);
@@ -136,7 +145,7 @@ const domainOf = (email: string) => email.slice(email.lastIndexOf('@') + 1).toLo
 function signIn(store: Store, conn: Connection, who: Identity): Result {
   if (!conn.domains.includes(domainOf(who.email))) return { kind: 'refused' };
   const known = store.linked(conn.id, who.subject);
-  if (known) { known.email = who.email; return { kind: 'in', user: known.id }; }
+  if (known) { if (!store.elsewhere(known.id, conn.workspace)) known.email = who.email; return { kind: 'in', user: known.id }; }
   const local = store.byEmail(who.email);
   if (local) return { kind: 'confirm', user: local.id };
   const user = store.create(who.email, conn.workspace);
@@ -145,6 +154,26 @@ function signIn(store: Store, conn: Connection, who: Identity): Result {
 }
 function confirm(store: Store, conn: Connection, who: Identity, proof: Proof): Result {
   if (!conn.domains.includes(domainOf(who.email)) || !proof.password || !proof.totp) return { kind: 'refused' };
+  store.addLink(conn.id, who.subject, proof.user);
+  return { kind: 'in', user: proof.user };
+}
+```
+
+```ts wrong | Lets a customer's sign-in move the address of a shared account
+const domainOf = (email: string) => email.slice(email.lastIndexOf('@') + 1).toLowerCase();
+function signIn(store: Store, conn: Connection, who: Identity): Result {
+  if (!conn.domains.includes(domainOf(who.email))) return { kind: 'refused' };
+  const known = store.linked(conn.id, who.subject);
+  if (known) { known.email = who.email; return { kind: 'in', user: known.id }; }
+  const local = store.byEmail(who.email);
+  if (local) return { kind: 'confirm', user: local.id };
+  const user = store.create(who.email, conn.workspace);
+  store.addLink(conn.id, who.subject, user.id);
+  return { kind: 'in', user: user.id };
+}
+function confirm(store: Store, conn: Connection, who: Identity, proof: Proof): Result {
+  const asked = signIn(store, conn, who);
+  if (asked.kind !== 'confirm' || asked.user !== proof.user || !proof.password || !proof.totp) return { kind: 'refused' };
   store.addLink(conn.id, who.subject, proof.user);
   return { kind: 'in', user: proof.user };
 }

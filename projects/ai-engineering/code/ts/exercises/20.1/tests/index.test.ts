@@ -23,4 +23,9 @@ describe("Exercise 20.1: Worker Agent Router", () => {
       "reviewer",
     );
   });
+
+  it("looks for the coder words first", () => {
+    expect(exMod.routeTask("Review the code of the gateway")).toBe("coder");
+    expect(exMod.routeTask("Check the fix for issue 12")).toBe("coder");
+  });
 });

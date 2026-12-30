@@ -70,7 +70,10 @@ def test_chat_returns_joined_text_and_pinned_model() -> None:
     assert result["model"] == "claude-opus-5-5"
     assert result["responseId"] == "msg_EXAMPLE01"
     assert make("openai", RecordedTransport("openai")).chat(ASK)["model"] == "gpt-6.2-astra"
-    assert make("gemini", RecordedTransport("gemini")).chat(ASK)["model"] == "gemini-4-hydrogen"
+    gemini = make("gemini", RecordedTransport("gemini")).chat(ASK)
+    assert gemini["model"] == "gemini-4-hydrogen"
+    # Gemini reports 18 answer tokens and 31 thinking tokens apart, and bills both as output.
+    assert gemini["usage"]["outputTokens"] == 49
 
 
 def test_each_request_uses_its_url_auth_and_system_field() -> None:

@@ -146,4 +146,13 @@ describe("Chapter 18: the agent loop over the Provider contract", () => {
       runAgent(forgetful as never, s.question, s.budget, () => {}),
     ).rejects.toThrow(/unrecorded request/);
   });
+
+  it("turns arguments that are not an object into an observation", async () => {
+    const { runTool } = await import("./loop.ts");
+    for (const args of ["null", "5", "[]", '"issue_id"']) {
+      const result = runTool("incident_for_issue", args);
+      expect(result.ok, args).toBe(false);
+      expect(result.text).toContain("JSON object");
+    }
+  });
 });

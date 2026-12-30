@@ -64,10 +64,12 @@ class BatchScheduler:
         records: list[BulkRecord],
         simulate_errors: dict[str, int] | None = None,
         existing_checkpoint: BatchCheckpoint | None = None,
+        save_checkpoint: Callable[[BatchCheckpoint], None] | None = None,
     ) -> BatchExecutionResult:
         # TODO: Process records with retries, skip completed records from checkpoint,
         # track cost. Before retry n (from 0) call
         # self.sleep(self.random_fn() * min(max_delay_ms, base_delay_ms * 2**n) / 1000).
+        # After each record, pass the checkpoint so far to save_checkpoint.
         return BatchExecutionResult(
             results=[],
             checkpoint=BatchCheckpoint(

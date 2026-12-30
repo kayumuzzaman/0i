@@ -16,19 +16,19 @@ def test_checkpoint_1_dynamically_schedules_continuous_batching_iterations() -> 
     scheduler.add_request({
         "id": "req_a",
         "promptTokens": 32,
-        "maxNewTokens": 2,
+        "maxNewTokens": 3,
         "arrivalTimestamp": 0,
     })
     scheduler.add_request({
         "id": "req_b",
         "promptTokens": 16,
-        "maxNewTokens": 1,
+        "maxNewTokens": 2,
         "arrivalTimestamp": 0,
     })
     scheduler.add_request({
         "id": "req_c",
         "promptTokens": 48,
-        "maxNewTokens": 2,
+        "maxNewTokens": 3,
         "arrivalTimestamp": 0,
     })
 
@@ -61,13 +61,13 @@ def test_checkpoint_2_manages_paged_attention_logical_to_physical_block_tables()
     scheduler.add_request({
         "id": "req_1",
         "promptTokens": 32,
-        "maxNewTokens": 2,
+        "maxNewTokens": 3,
         "arrivalTimestamp": 0,
     })
     scheduler.add_request({
         "id": "req_2",
         "promptTokens": 16,
-        "maxNewTokens": 1,
+        "maxNewTokens": 2,
         "arrivalTimestamp": 0,
     })
 
@@ -92,13 +92,13 @@ def test_checkpoint_3_tracks_ttft_tpot_and_throughput_metrics() -> None:
     scheduler.add_request({
         "id": "req_alpha",
         "promptTokens": 16,
-        "maxNewTokens": 3,
+        "maxNewTokens": 4,
         "arrivalTimestamp": 0,
     })
     scheduler.add_request({
         "id": "req_beta",
         "promptTokens": 16,
-        "maxNewTokens": 2,
+        "maxNewTokens": 3,
         "arrivalTimestamp": 10,
     })
 
@@ -123,6 +123,32 @@ def test_checkpoint_3_tracks_ttft_tpot_and_throughput_metrics() -> None:
     assert metrics["meanTtft"] == 15
     assert metrics["meanTpot"] == 10
     assert metrics["throughput"] > 0
+
+
+def test_checkpoint_3_counts_the_prefill_token() -> None:
+    scheduler = lab_mod.BatchedInferenceScheduler(16, 64, 128)
+    for name, tokens in (("one", 1), ("two", 2)):
+        scheduler.add_request(
+            {"id": name, "promptTokens": 16, "maxNewTokens": tokens, "arrivalTimestamp": 0}
+        )
+
+    # The prefill gives each request its first token, and "one" needs no more.
+    first = scheduler.step(20)
+    assert first["scheduledPrefills"] == ["one", "two"]
+    assert first["completed"] == ["one"]
+    assert scheduler.get_request_phase("one") == "COMPLETED"
+    assert scheduler.get_free_block_count() == 63
+
+    second = scheduler.step(30)
+    assert second["scheduledDecodes"] == ["two"]
+    assert second["completed"] == ["two"]
+
+    # One token has no gap between tokens, so only "two" counts in the mean TPOT.
+    assert scheduler.get_completed_requests() == [
+        {"id": "one", "ttft": 20, "tpot": 0},
+        {"id": "two", "ttft": 20, "tpot": 10},
+    ]
+    assert scheduler.get_engine_metrics()["meanTpot"] == 10
 
 
 def test_checkpoint_4_loopback_inference_server_computes_metrics() -> None:

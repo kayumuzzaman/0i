@@ -218,31 +218,36 @@ export async function GET(req: NextRequest) {
 import * as client from 'openid-client';
 import { cookies } from 'next/headers';
 import { NextResponse, type NextRequest } from 'next/server';
-import { oidcConfig } from '@/lib/oidc';
+import { oidcConfig, REDIRECT_URI } from '@/lib/oidc';
 import { createSession, loginTxns, userFor } from '@/lib/session';
 
 export async function GET(req: NextRequest) {
   const jar = await cookies();
   const txn = await loginTxns.take(jar.get('__Host-ws_txn')?.value);   // ✓ deleted as it is read
   jar.delete('__Host-ws_txn');
-  if (!txn) return NextResponse.redirect(new URL('/auth/failed', req.url), 303);
-  const tokens = await client.authorizationCodeGrant(await oidcConfig(), new URL(req.url), {
+  // ✓ The registered address, not req.url: behind a proxy req.url can name the internal host, and the exchange would fail.
+  const callback = new URL(REDIRECT_URI);
+  callback.search = req.nextUrl.search;
+  const failed = new URL('/auth/failed', REDIRECT_URI);
+  if (!txn) return NextResponse.redirect(failed, 303);
+  const tokens = await client.authorizationCodeGrant(await oidcConfig(), callback, {
     pkceCodeVerifier: txn.verifier,                                // ✓ PKCE
     expectedState: txn.state,                                      // ✓ this browser started it
     expectedNonce: txn.nonce,                                      // ✓ this ID token belongs to this login
   });
   const claims = tokens.claims()!;                                 // validated ID token claims
   const user = await userFor(claims.iss, claims.sub);              // ✓ (iss, sub), never email
-  if (!user) return NextResponse.redirect(new URL('/auth/failed', req.url), 303);   // no linked, active account
+  if (!user) return NextResponse.redirect(failed, 303);            // no linked, active account
   if (typeof claims.auth_time !== 'number')                        // ✓ fail closed: step-up needs the real time
-    return NextResponse.redirect(new URL('/auth/failed', req.url), 303);
+    return NextResponse.redirect(failed, 303);
   const { id } = await createSession(user.id, {
     amr: (claims.amr as string[] | undefined) ?? [],
+    via: (claims.via as string[] | undefined) ?? [],               // ✓ password, passkey or a customer's connection (Chapter 20)
     authTime: claims.auth_time * 1000,                             // when the user last authenticated at the provider
     tokens,                                                        // stored sealed, server-side
   });
   jar.set('__Host-ws_sid', id, { httpOnly: true, secure: true, sameSite: 'lax', path: '/' });   // no maxAge: the server decides
-  return NextResponse.redirect(new URL(txn.returnTo, req.url), 303);
+  return NextResponse.redirect(new URL(txn.returnTo, REDIRECT_URI), 303);
 }
 </pre>
 <p>The library’s <code>AuthorizationCodeGrantChecks</code> documents each check: <code>expectedNonce</code> “must match exactly” and, when undefined, the expectation is that there is no <code>nonce</code> in the ID token; <code>expectedState</code> likewise; <code>maxAge</code> checks <code>auth_time</code> and is required when <code>max_age</code> was sent; <code>idTokenExpected</code> asserts that an ID token came back. The callback refuses an ID token without <code>auth_time</code> rather than putting “now” in its place: OIDC Core makes the claim optional unless <code>max_age</code> is sent or the claim is requested as essential, and a session whose sign-in time is unknown, or invented, could pass WorkSphere’s step-up rules on top of a days-old login at the provider. Register the client with <code>require_auth_time</code>, or send <code>max_age</code>, so that the provider always includes it. <code>PrivateKeyJwt</code> gives WorkSphere’s <code>private_key_jwt</code> client authentication, and <code>buildEndSessionUrl</code> builds an RP-initiated logout URL when the provider supports it.</p>
@@ -302,26 +307,26 @@ function seal(value: unknown): string {
   return [iv, cipher.getAuthTag(), data].map((part) =&gt; part.toString('base64url')).join('.');
 }
 
-export async function createSession(userId: string, opts: { amr: string[]; authTime: number; tokens: unknown }): Promise&lt;{ id: string }&gt; {
+export async function createSession(userId: string, opts: { amr: string[]; via: string[]; authTime: number; tokens: unknown }): Promise&lt;{ id: string }&gt; {
   const id = randomToken();
   const now = Date.now();
   await pool.query(
-    `INSERT INTO sessions (id_hash, user_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at, auth_time, amr, tokens)
-     VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8)`,
+    `INSERT INTO sessions (id_hash, user_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at, auth_time, amr, via, tokens)
+     VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8, $9)`,
     [sha256hex(id), userId, new Date(now), new Date(now + IDLE_MS), new Date(now + ABSOLUTE_MS),
-     new Date(opts.authTime), JSON.stringify(opts.amr), seal(opts.tokens)]);
+     new Date(opts.authTime), JSON.stringify(opts.amr), JSON.stringify(opts.via), seal(opts.tokens)]);
   return { id };                                                  // the raw identifier goes in the cookie only
 }
 
 // The check on every request, called by verifySession(): revoked, idle, absolute and account status in one query.
-export async function findSession(rawId: string | undefined): Promise&lt;{ userId: string; authTime: Date; amr: string[] } | null&gt; {
+export async function findSession(rawId: string | undefined): Promise&lt;{ userId: string; authTime: Date; amr: string[]; via: string[] } | null&gt; {
   if (!rawId || rawId.length &gt; 64) return null;
-  const { rows } = await pool.query&lt;{ user_id: string; auth_time: Date; amr: string[] }&gt;(
+  const { rows } = await pool.query&lt;{ user_id: string; auth_time: Date; amr: string[]; via: string[] }&gt;(
     `UPDATE sessions s SET last_seen_at = now(), idle_expires_at = LEAST(now() + interval '7 days', s.absolute_expires_at)
      FROM users u WHERE u.id = s.user_id AND s.id_hash = $1 AND s.revoked_at IS NULL
        AND now() &lt; s.idle_expires_at AND now() &lt; s.absolute_expires_at AND u.status = 'active'
-     RETURNING s.user_id, s.auth_time, s.amr`, [sha256hex(rawId)]);
-  return rows[0] ? { userId: rows[0].user_id, authTime: rows[0].auth_time, amr: rows[0].amr } : null;
+     RETURNING s.user_id, s.auth_time, s.amr, s.via`, [sha256hex(rawId)]);
+  return rows[0] ? { userId: rows[0].user_id, authTime: rows[0].auth_time, amr: rows[0].amr, via: rows[0].via } : null;
 }
 </pre>
 <pre data-lang="ts" data-kind="illustrative" data-title="lib/dal.ts with openid-client: the check near the data (not run)" data-file="lib/dal.ts" data-app="openid-client">
@@ -336,6 +341,14 @@ export const verifySession = cache(async () => {
   if (!session) redirect('/auth/login');                                          // a fresh login through WorkSphere
   return session;
 });
+
+// Chapter 20's rule, asked for every workspace a page or action touches, next to the membership check.
+// false: a member, but this session has not signed in the way this workspace accepts. Send them to do that.
+export function admits(session: { via: string[] }, ws: { connectionId?: string; ssoRequired: boolean }): boolean {
+  const ownIdp = ws.connectionId !== undefined &amp;&amp; session.via.includes(ws.connectionId);
+  const local = session.via.includes('password') || session.via.includes('passkey');
+  return ws.ssoRequired ? ownIdp : ownIdp || local;                 // ✓ another customer's connection never counts
+}
 </pre>
 <div class="note"><p><span class="label">Do it for real.</span> The protocol half of this option is checkpoint 5 of the companion project, written without a library so that each check is visible, against a test OpenID Provider that can be told to misbehave; the session half is checkpoint 2. Port them, or compare a library’s behavior with theirs. From <code>projects/authentication-and-security/companion</code> in the <a href="https://github.com/kayumuzzaman/0i/tree/main/projects/authentication-and-security/companion">book’s repository</a>, run <code>node scripts/checkpoint.ts start 5</code>, then <code>WS_IMPL=work node --test tests/cp5.test.ts</code>.</p></div>
 
@@ -368,6 +381,7 @@ Browser -> Next.js app : GET /callback @ GET /callback || The handler checks sta
 <tr><th>Idle and absolute timeouts</th><td>One sliding <code>maxAge</code>; absolute cap is yours</td><td><code>expiresIn</code> with <code>updateAge</code>; absolute cap is yours</td><td>Both, from ADR-002</td></tr>
 <tr><th>OIDC callback checks</th><td>Configurable <code>checks</code>; default <code>["pkce"]</code></td><td>PKCE on by default in the generic OAuth plugin; test the rest</td><td>Each check named in your call: state, nonce, PKCE, <code>max_age</code></td></tr>
 <tr><th>CSRF on its own endpoints</th><td>Double-submit token on sign-in and sign-out</td><td>Origin check, Fetch Metadata for first login, <code>SameSite=Lax</code></td><td>Yours to write; Server Actions get Next.js’s Origin check</td></tr>
+<tr><th>Which sign-in it came through (<x-ref to="enterprise-sso"></x-ref>)</th><td>Copy the provider’s <code>via</code> claim in your callbacks; the check per workspace is yours</td><td>An extra session field; the check is yours</td><td>The <code>via</code> column and <code>admits()</code></td></tr>
 <tr><th>Provider tokens</th><td>Accounts table with an adapter; never copy into the session callback</td><td>Its database</td><td>Your sealed column</td></tr>
 <tr><th>What you own</th><td>Configuration and the gaps above</td><td>Configuration and the gaps above; plugin behavior to test</td><td>The session layer and its tests</td></tr>
 </tbody></table>

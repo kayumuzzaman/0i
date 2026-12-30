@@ -169,7 +169,8 @@ export interface FeedbackEvent {
   resolved: boolean;
   escalated: boolean;
   /** The user's own words: the only thing that becomes an eval input. */
-  comment: string;
+  ticket: string; // what the user asked at first
+  comment: string; // what the user said about the answer
   timestampMs: number;
 }
 
@@ -232,7 +233,7 @@ export class FeedbackStore {
       caseId: `eval_${event.eventId}`,
       sourceEventId: event.eventId,
       userId: event.userId,
-      input: event.comment,
+      input: event.ticket,
       expectedResolved: event.resolved && !event.escalated && event.rating >= 4,
     }));
 

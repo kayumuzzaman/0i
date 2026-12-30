@@ -69,7 +69,9 @@ export interface TraceSpan {
 
 export interface EvalCase {
   caseId: string;
-  /** A label from the held-out set; never sent to the provider. */
+  /** The question. It is the only part of the case that is sent to the provider. */
+  prompt: string;
+  /** The label. True: the reply must carry the marker. False: it must not. */
   expected: boolean;
   marker: string;
 }
@@ -80,6 +82,12 @@ export interface ShadowComparison {
   shadowTokens: number;
   sameText: boolean;
 }
+
+// The breaker looks at the latest calls only, and waits for enough of them: one bad
+// answer in three is noise, and a long good past must not hide an outage.
+const CANARY_WINDOW = 20;
+const CANARY_MIN_CALLS = 10;
+const CANARY_MAX_ERROR_RATE = 0.3;
 
 const offers = (provider: string, model: string): boolean =>
   PROVIDERS.some((e) => e.id === provider && e.models.includes(model));
@@ -127,8 +135,7 @@ export class ProductionChatbotService {
 
   private canaryModel: string | null = null;
   private canarySplitPercentage = 0;
-  private canaryErrorCount = 0;
-  private canaryTotalRequests = 0;
+  private canaryOutcomes: boolean[] = [];
   private circuitBreakerTripped = false;
   private shadow: { enabled: boolean; model: string } | null = null;
   private isReady = true;
@@ -173,22 +180,18 @@ export class ProductionChatbotService {
     requireKnownModel(canaryModel);
     this.canaryModel = canaryModel;
     this.canarySplitPercentage = splitPercentage;
-    this.canaryErrorCount = 0;
-    this.canaryTotalRequests = 0;
+    this.canaryOutcomes = [];
     this.circuitBreakerTripped = false;
   }
 
   recordCanaryOutcome(success: boolean): void {
-    this.canaryTotalRequests++;
-    if (!success) {
-      this.canaryErrorCount++;
-      if (
-        this.canaryTotalRequests >= 3 &&
-        this.canaryErrorCount / this.canaryTotalRequests > 0.3
-      ) {
-        this.circuitBreakerTripped = true;
-      }
-    }
+    this.canaryOutcomes = [...this.canaryOutcomes, success].slice(
+      -CANARY_WINDOW,
+    );
+    const calls = this.canaryOutcomes.length;
+    const errors = this.canaryOutcomes.filter((ok) => !ok).length;
+    if (calls >= CANARY_MIN_CALLS && errors / calls > CANARY_MAX_ERROR_RATE)
+      this.circuitBreakerTripped = true;
   }
 
   isCircuitBreakerTripped(): boolean {
@@ -214,18 +217,40 @@ export class ProductionChatbotService {
     this.evalCases.push({ ...testCase });
   }
 
-  runEvalGate(minPassRate: number): {
+  /** Ask the chatbot each case's question and compare the replies with the labels. */
+  async runEvalGate(
+    minPassRate: number,
+    provider = "ollama",
+    model = PROVIDERS.find((entry) => entry.id === provider)?.models[0] ?? "",
+  ): Promise<{
     passed: boolean;
     passRate: number;
     cases: number;
     minPassRate: number;
-  } {
+  }> {
     if (this.evalCases.length === 0)
       return { passed: false, passRate: 0, cases: 0, minPassRate };
-    const pairs = this.evalCases.map((testCase) => ({
-      predicted: testCase.marker.length > 0 ? "pass" : "fail",
-      actual: testCase.expected ? "pass" : "fail",
-    }));
+    const pairs: { predicted: string; actual: string }[] = [];
+    for (const testCase of this.evalCases) {
+      let predicted = "error"; // no answer is not a right answer
+      try {
+        const { text } = await this.callUpstream(
+          new ChatService({ connections: this.connections }),
+          testCase.prompt,
+          provider,
+          model,
+        );
+        predicted = text.toLowerCase().includes(testCase.marker.toLowerCase())
+          ? "found"
+          : "missing";
+      } catch {
+        // The case stays an error.
+      }
+      pairs.push({
+        predicted,
+        actual: testCase.expected ? "found" : "missing",
+      });
+    }
     const passRate = accuracy(pairs);
     return {
       passed: passRate >= minPassRate,
@@ -539,7 +564,10 @@ export class ProductionChatbotService {
     return this.respond(span, completion.text);
   }
 
-  /** The canary model for this request, or null. A hash, so a repeat is routed the same way. */
+  /**
+   * The canary model for this request, or null. The choice is a hash of the user, so one
+   * user never switches between two models. A request with no user goes by its text.
+   */
   private routeToCanary(req: ChatRequest, sanitized: string): string | null {
     if (
       !this.canaryModel ||
@@ -548,7 +576,7 @@ export class ProductionChatbotService {
     )
       return null;
     let hash = 2166136261;
-    for (const char of `${req.tenantId}:${req.userId ?? "anon"}:${sanitized}`)
+    for (const char of `${req.tenantId}:${req.userId || sanitized}`)
       hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
     return (hash >>> 0) % 100 < this.canarySplitPercentage
       ? this.canaryModel

@@ -31,10 +31,10 @@ export async function signUp(ctx: Ctx, emailInput: string, password: string): Pr
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || email.length > 254) return { ok: false, problem: 'enter an email address' };
   const problem = policyProblem(password, [email.split('@')[0], 'worksphere']);
   if (problem) return { ok: false, problem };
+  const hash = await hashPassword(password);                                 // ✓ before the lookup, so both cases take as long
   const existing = findUserByEmail(ctx, email);
   if (existing) return { ok: true, created: false, userId: existing.id };   // ✓ never overwrite an existing password
   const id = newId('u');
-  const hash = await hashPassword(password);
   ctx.db.prepare('INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)').run(id, email, hash, ctx.clock.now());
   return { ok: true, created: true, userId: id };
 }

@@ -14,6 +14,7 @@ import json
 import re
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -93,9 +94,20 @@ class TraceSpan:
 
 @dataclass
 class EvalCase:
+    """A question for the chatbot. Only ``prompt`` is sent to the provider."""
+
     case_id: str
+    prompt: str
+    # True: the reply must carry the marker. False: the reply must not carry it.
     expected: bool
     marker: str
+
+
+# The breaker looks at the latest calls only, and waits for enough of them: one bad
+# answer in three is noise, and a long good past must not hide an outage.
+CANARY_WINDOW = 20
+CANARY_MIN_CALLS = 10
+CANARY_MAX_ERROR_RATE = 0.3
 
 
 def _offers(provider: str, model: str) -> bool:
@@ -153,8 +165,7 @@ class ProductionChatbotService:
         self.flags: dict[str, bool] = {}
         self.canary_model: str | None = None
         self.canary_split_percentage = 0
-        self.canary_error_count = 0
-        self.canary_total_requests = 0
+        self.canary_outcomes: deque[bool] = deque(maxlen=CANARY_WINDOW)
         self.circuit_breaker_tripped = False
         self.shadow: dict[str, Any] | None = None
         self.is_ready = True
@@ -180,19 +191,17 @@ class ProductionChatbotService:
         _require_known_model(canary_model)
         self.canary_model = canary_model
         self.canary_split_percentage = split_percentage
-        self.canary_error_count = 0
-        self.canary_total_requests = 0
+        self.canary_outcomes.clear()
         self.circuit_breaker_tripped = False
 
     def record_canary_outcome(self, success: bool) -> None:
-        self.canary_total_requests += 1
-        if not success:
-            self.canary_error_count += 1
-            if (
-                self.canary_total_requests >= 3
-                and self.canary_error_count / self.canary_total_requests > 0.3
-            ):
-                self.circuit_breaker_tripped = True
+        self.canary_outcomes.append(success)
+        calls = len(self.canary_outcomes)
+        if (
+            calls >= CANARY_MIN_CALLS
+            and self.canary_outcomes.count(False) / calls > CANARY_MAX_ERROR_RATE
+        ):
+            self.circuit_breaker_tripped = True
 
     def is_circuit_breaker_tripped(self) -> bool:
         return self.circuit_breaker_tripped
@@ -211,7 +220,10 @@ class ProductionChatbotService:
     def add_eval_case(self, case: EvalCase) -> None:
         self.eval_cases.append(case)
 
-    def run_eval_gate(self, min_pass_rate: float) -> dict[str, Any]:
+    def run_eval_gate(
+        self, min_pass_rate: float, provider: str = "ollama", model: str | None = None
+    ) -> dict[str, Any]:
+        """Ask the chatbot each case's question and compare the replies with the labels."""
         if not self.eval_cases:
             return {
                 "passed": False,
@@ -219,13 +231,19 @@ class ProductionChatbotService:
                 "cases": 0,
                 "minPassRate": min_pass_rate,
             }
-        pairs = [
-            {
-                "predicted": "pass" if case.marker else "fail",
-                "actual": "pass" if case.expected else "fail",
-            }
-            for case in self.eval_cases
-        ]
+        model = model or next(e for e in PROVIDERS if e.id == provider).models[0]
+        pairs: list[dict[str, str]] = []
+        for case in self.eval_cases:
+            try:
+                reply = self._call_upstream(
+                    ChatService(connections=self.connections), case.prompt, provider, model
+                )["text"]
+                observed = "found" if case.marker.lower() in reply.lower() else "missing"
+            except Exception:  # noqa: BLE001
+                observed = "error"  # no answer is not a right answer
+            pairs.append(
+                {"predicted": observed, "actual": "found" if case.expected else "missing"}
+            )
         rate = accuracy(pairs)
         return {
             "passed": rate >= min_pass_rate,
@@ -498,7 +516,8 @@ class ProductionChatbotService:
         return self._respond(span, completion["text"])
 
     def _route_to_canary(self, req: ChatRequest, sanitized: str) -> str | None:
-        """The canary model for this request, or None. A hash, so a repeat is routed the same way."""
+        """The canary model for this request, or None. The choice is a hash of the user, so one
+        user never switches between two models. A request with no user goes by its text."""
         if (
             not self.canary_model
             or self.circuit_breaker_tripped
@@ -506,7 +525,7 @@ class ProductionChatbotService:
         ):
             return None
         hash_value = 2166136261
-        for char in f"{req.tenant_id}:{req.user_id or 'anon'}:{sanitized}":
+        for char in f"{req.tenant_id}:{req.user_id or sanitized}":
             hash_value ^= ord(char)
             hash_value = (hash_value * 16777619) & 0xFFFFFFFF
         if hash_value % 100 < self.canary_split_percentage:

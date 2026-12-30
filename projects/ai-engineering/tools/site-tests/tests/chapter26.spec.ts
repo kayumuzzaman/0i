@@ -82,6 +82,9 @@ test("the playground lets reader simulate voice turn, inspect waterfall, and tri
   await btnSimulateTurn.click();
   await expect(statusPanel).toContainText("Voice Turn Completed");
   await expect(statusPanel).toContainText("Real-Time Factor");
+  await expect(waterfall).toContainText(
+    "RTF: 0.10 (133ms to make 1330ms of audio",
+  );
   await expect(waterfall).toContainText("1. VAD Detection");
   await expect(waterfall).toContainText("2. STT Transcription");
   await expect(waterfall).toContainText("3. LLM First Token (TTFT)");

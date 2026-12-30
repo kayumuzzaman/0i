@@ -22,7 +22,10 @@ export class LoginFailed extends Error {}
 
 // ---------------------------------------------------------------- discovery and keys
 
-interface Metadata { issuer: string; authorization_endpoint: string; token_endpoint: string; jwks_uri: string }
+interface Metadata {
+  issuer: string; authorization_endpoint: string; token_endpoint: string; jwks_uri: string;
+  authorization_response_iss_parameter_supported?: boolean;
+}
 const metadataCache = new Map<string, Metadata>();
 const jwksCache = new Map<string, Jwk[]>();
 
@@ -127,12 +130,13 @@ export async function handleCallback(ctx: Ctx, conn: Connection, txnId: string |
   if (!txn || txn.connection_id !== conn.id) throw new LoginFailed('no pending login for this connection');
   const state = query.get('state');
   if (!state || !sameText(state, txn.state)) throw new LoginFailed('state');                      // ✓ this browser started it
+  const meta = await discover(conn.issuer);
   const iss = query.get('iss');
-  if (iss !== null && iss !== conn.issuer) throw new LoginFailed('iss parameter (mix-up)');       // ✓ RFC 9207
+  const missing = iss === null && meta.authorization_response_iss_parameter_supported === true;   // it always sends one
+  if (missing || (iss !== null && iss !== conn.issuer)) throw new LoginFailed('iss parameter (mix-up)'); // ✓ RFC 9207
   if (query.get('error')) throw new LoginFailed(`provider error: ${query.get('error')}`);
   const code = query.get('code');
   if (!code) throw new LoginFailed('no code');
-  const meta = await discover(conn.issuer);
   const res = await fetch(meta.token_endpoint, {
     method: 'POST',
     headers: {

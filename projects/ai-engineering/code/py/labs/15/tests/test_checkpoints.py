@@ -244,6 +244,21 @@ def test_never_returns_a_document_the_user_may_not_read() -> None:
             assert mayRead(user, document) is True
 
 
+def test_forbidden_documents_take_no_places_among_the_candidates() -> None:
+    # A filter that runs after the search gives fewer results for five candidates than for
+    # forty: forbidden documents took some of the five places.
+    for user in users():
+        few, many = (
+            retrieveForUser(
+                "Which platform service delivers webhooks?",
+                user,
+                {"candidateCount": count, "topK": 5},
+            )
+            for count in (5, 40)
+        )
+        assert [c["id"] for c in few] == [c["id"] for c in many], user["id"]
+
+
 def test_does_not_even_score_a_forbidden_document() -> None:
     # The filter runs *inside* the retrieval, so a forbidden document never
     # gets a score. This checks the shape of the rule directly: a candidate

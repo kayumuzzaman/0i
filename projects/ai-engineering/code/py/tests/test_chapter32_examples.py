@@ -85,8 +85,23 @@ def test_output_handling_and_url_guard() -> None:
     text, removed = mod.sanitise_markdown(
         "a ![x](https://evil.example/p?d=1) [b](http://kestrel.example/)"
     )
-    assert text == "a [image removed] b"
+    assert text == "a (image removed) b"
     assert len(removed) == 2
+    for sneaky in (
+        "![x]( https://evil.example/p?d=1)",
+        "![x][r]\n\n[r]: https://evil.example/p?d=1",
+        "![a[b]](https://evil.example/p?d=1)",
+        "![x](https://evil.example/p)(https://evil.example/p?d=1)",
+        "<img src=https://evil.example/p?d=1>",
+        "<iframe src='https://evil.example/p?d=1'></iframe>",
+        "<https://evil.example/p?d=1>",
+        "[<img src=https://evil.example/p>](https://kestrel.example/)",
+        "[x](https://[evil)",
+    ):
+        text, _ = mod.sanitise_markdown(sneaky)
+        # Nothing is left that a renderer could load or link to.
+        rest = text.replace("](https://kestrel.example/)", "")
+        assert not any(sign in rest for sign in ("](", "][", "]:", "![", "<")), text
     for url in (
         "http://2852039166/",
         "http://0xA9FEA9FE/",

@@ -340,21 +340,23 @@ Rotation ends the refreshes. The access token that was issued at 14:01 is still 
 
 - An ordinary route returns `200` and never touches the list.
 - A high-risk route uses the copy in memory while it is less than 60 seconds old. Otherwise it loads a new one.
-- When loading fails, go on with the old copy as long as it is at most 330 seconds old. With an older copy, or with none, return `503`.
+- `load()` returns the list and `heartbeat`, the time of the provider's last message. The provider sends one every 30 seconds, also when nobody was revoked. **The age of a copy counts from that heartbeat**, not from the moment you read the database.
+- When loading fails, go on with the old copy. Whether loading worked or not, return `503` when the copy you have is more than 330 seconds old, or when you have none.
 - Return `401` when the subject is listed and the token was issued in the second of the revocation or before it. A token that was issued later is fine.
 
 ```ts setup
 interface Token { sub: string; iat: number }
 type Revoked = Map<string, number>;
+interface Feed { revoked: Revoked; heartbeat: number }
 const AT = (clock: string) => { const [h, m, s = 0] = clock.split(':').map(Number); return h * 3600 + m * 60 + s; };
 ```
 
 ```ts starter
 class Gate {
-  constructor(private load: () => Promise<Revoked>) {}
+  constructor(private load: () => Promise<Feed>) {}
 
   async check(token: Token, highRisk: boolean, now: number): Promise<200 | 401 | 503> {
-    const revoked = await this.load().catch(() => new Map() as Revoked); // no list, no problem?
+    const { revoked } = await this.load().catch(() => ({ revoked: new Map() as Revoked })); // no list, no problem?
     return revoked.has(token.sub) ? 401 : 200;
   }
 }
@@ -362,68 +364,92 @@ class Gate {
 
 ```ts tests
 function world() {
-  const w = { list: new Map() as Revoked, down: false, loads: 0 };
-  const gate = new Gate(async () => { w.loads += 1; if (w.down) throw new Error('database unreachable'); return new Map(w.list); });
-  return { w, gate };
+  const w = { list: new Map() as Revoked, down: false, silent: false, heartbeat: 0, loads: 0 };
+  const gate = new Gate(async () => { w.loads += 1; if (w.down) throw new Error('database unreachable'); return { revoked: new Map(w.list), heartbeat: w.heartbeat }; });
+  const check = (token: Token, highRisk: boolean, now: number) => { if (!w.silent) w.heartbeat = now; return gate.check(token, highRisk, now); };
+  return { w, check };
 }
 const omars: Token = { sub: 'u_88', iat: AT('14:01') };
 test('the export stops within 60 seconds of the disablement', async () => {
-  const { w, gate } = world();
-  assert.equal(await gate.check(omars, true, AT('14:01:30')), 200, 'before anything happened');
+  const { w, check } = world();
+  assert.equal(await check(omars, true, AT('14:01:30')), 200, 'before anything happened');
   w.list.set('u_88', AT('14:02'));
-  assert.equal(await gate.check(omars, true, AT('14:02:30')), 401, 'the copy in memory is 60 seconds old, so it must be loaded again');
+  assert.equal(await check(omars, true, AT('14:02:30')), 401, 'the copy in memory is 60 seconds old, so it must be loaded again');
 });
 test('one load a minute, however busy the route is', async () => {
-  const { w, gate } = world();
-  for (let s = 0; s < 120; s += 1) await gate.check({ sub: 'u_42', iat: AT('14:00') }, true, AT('14:02') + s);
+  const { w, check } = world();
+  for (let s = 0; s < 120; s += 1) await check({ sub: 'u_42', iat: AT('14:00') }, true, AT('14:02') + s);
   assert.equal(w.loads, 2, 'loads in two minutes');
 });
 test('ordinary routes do not depend on the list', async () => {
-  const { w, gate } = world();
+  const { w, check } = world();
   w.list.set('u_88', AT('14:02'));
   w.down = true;
-  assert.equal(await gate.check(omars, false, AT('14:03')), 200, 'ordinary reads wait for the token to expire, by decision');
+  assert.equal(await check(omars, false, AT('14:03')), 200, 'ordinary reads wait for the token to expire, by decision');
   assert.equal(w.loads, 0, 'loads for an ordinary route');
 });
 test('Omar is enabled again and signs in: his new token works', async () => {
-  const { w, gate } = world();
+  const { w, check } = world();
   w.list.set('u_88', AT('14:02'));
-  assert.equal(await gate.check({ sub: 'u_88', iat: AT('14:04') }, true, AT('14:04:10')), 200, 'issued after the revocation');
-  assert.equal(await gate.check({ sub: 'u_88', iat: AT('14:02') }, true, AT('14:04:10')), 401, 'issued in the same second: treat it as older');
+  assert.equal(await check({ sub: 'u_88', iat: AT('14:04') }, true, AT('14:04:10')), 200, 'issued after the revocation');
+  assert.equal(await check({ sub: 'u_88', iat: AT('14:02') }, true, AT('14:04:10')), 401, 'issued in the same second: treat it as older');
 });
 test('the database is away for a while: the last good copy still counts', async () => {
-  const { w, gate } = world();
+  const { w, check } = world();
   w.list.set('u_88', AT('14:02'));
-  await gate.check(omars, true, AT('14:02:10'));
+  await check(omars, true, AT('14:02:10'));
   w.down = true;
-  assert.equal(await gate.check(omars, true, AT('14:04')), 401, 'the old copy already names him');
-  assert.equal(await gate.check({ sub: 'u_42', iat: AT('14:00') }, true, AT('14:04')), 200, 'and everybody else can work');
-  assert.equal(await gate.check({ sub: 'u_42', iat: AT('14:07') }, true, AT('14:02:10') + 330), 200, 'a copy of exactly 330 seconds');
-  assert.equal(await gate.check({ sub: 'u_42', iat: AT('14:07') }, true, AT('14:02:10') + 331), 503, 'older than any token it could protect against: refuse');
+  assert.equal(await check(omars, true, AT('14:04')), 401, 'the old copy already names him');
+  assert.equal(await check({ sub: 'u_42', iat: AT('14:00') }, true, AT('14:04')), 200, 'and everybody else can work');
+  assert.equal(await check({ sub: 'u_42', iat: AT('14:07') }, true, AT('14:02:10') + 330), 200, 'a copy of exactly 330 seconds');
+  assert.equal(await check({ sub: 'u_42', iat: AT('14:07') }, true, AT('14:02:10') + 331), 503, 'older than any token it could protect against: refuse');
 });
 test('an API instance that never had a list does not guess', async () => {
-  const { w, gate } = world();
+  const { w, check } = world();
   w.down = true;
-  assert.equal(await gate.check(omars, true, AT('14:03')), 503);
+  assert.equal(await check(omars, true, AT('14:03')), 503);
+});
+test('the provider goes silent while our own database still answers', async () => {
+  const { w, check } = world();
+  const danas: Token = { sub: 'u_42', iat: AT('14:07') };
+  assert.equal(await check(danas, true, AT('14:02')), 200);
+  w.silent = true; // no heartbeat after 14:02: whoever was revoked since then is not in our table
+  assert.equal(await check(danas, true, AT('14:07:30')), 200, 'the last heartbeat is exactly 330 seconds old');
+  assert.equal(await check(danas, true, AT('14:07:31')), 503, 'reading our own table again does not make its content newer');
 });
 ```
 
 ```ts solution
 class Gate {
-  private revoked: Revoked = new Map();
+  private feed: Feed = { revoked: new Map(), heartbeat: -Infinity };
   private loadedAt = -Infinity;
 
-  constructor(private load: () => Promise<Revoked>) {}
+  constructor(private load: () => Promise<Feed>) {}
 
   async check(token: Token, highRisk: boolean, now: number): Promise<200 | 401 | 503> {
     if (!highRisk) return 200;
     if (now - this.loadedAt >= 60) {
       try {
-        this.revoked = await this.load();
+        this.feed = await this.load();
         this.loadedAt = now;
-      } catch {
-        if (now - this.loadedAt > 330) return 503;
-      }
+      } catch { /* keep the last copy; its age is checked below */ }
+    }
+    if (now - this.feed.heartbeat > 330) return 503;
+    const at = this.feed.revoked.get(token.sub);
+    return at !== undefined && token.iat <= at ? 401 : 200;
+  }
+}
+```
+
+```ts wrong | Measures the age from its own read of the database
+class Gate {
+  private revoked: Revoked = new Map();
+  private loadedAt = -Infinity;
+  constructor(private load: () => Promise<Feed>) {}
+  async check(token: Token, highRisk: boolean, now: number): Promise<200 | 401 | 503> {
+    if (!highRisk) return 200;
+    if (now - this.loadedAt >= 60) {
+      try { this.revoked = (await this.load()).revoked; this.loadedAt = now; } catch { if (now - this.loadedAt > 330) return 503; }
     }
     const at = this.revoked.get(token.sub);
     return at !== undefined && token.iat <= at ? 401 : 200;
@@ -433,13 +459,14 @@ class Gate {
 
 ```ts wrong | Treats a list that cannot be loaded as an empty one
 class Gate {
-  private revoked: Revoked = new Map();
+  private feed: Feed = { revoked: new Map(), heartbeat: -Infinity };
   private loadedAt = -Infinity;
-  constructor(private load: () => Promise<Revoked>) {}
+  constructor(private load: () => Promise<Feed>) {}
   async check(token: Token, highRisk: boolean, now: number): Promise<200 | 401 | 503> {
     if (!highRisk) return 200;
-    if (now - this.loadedAt >= 60) { this.revoked = await this.load().catch(() => new Map() as Revoked); this.loadedAt = now; }
-    const at = this.revoked.get(token.sub);
+    if (now - this.loadedAt >= 60) { this.feed = await this.load().catch(() => ({ revoked: new Map() as Revoked, heartbeat: now })); this.loadedAt = now; }
+    if (now - this.feed.heartbeat > 330) return 503;
+    const at = this.feed.revoked.get(token.sub);
     return at !== undefined && token.iat <= at ? 401 : 200;
   }
 }
@@ -447,21 +474,22 @@ class Gate {
 
 ```ts wrong | Refuses a listed person even with a token from after the revocation
 class Gate {
-  private revoked: Revoked = new Map();
+  private feed: Feed = { revoked: new Map(), heartbeat: -Infinity };
   private loadedAt = -Infinity;
-  constructor(private load: () => Promise<Revoked>) {}
+  constructor(private load: () => Promise<Feed>) {}
   async check(token: Token, highRisk: boolean, now: number): Promise<200 | 401 | 503> {
     if (!highRisk) return 200;
     if (now - this.loadedAt >= 60) {
-      try { this.revoked = await this.load(); this.loadedAt = now; } catch { if (now - this.loadedAt > 330) return 503; }
+      try { this.feed = await this.load(); this.loadedAt = now; } catch { /* keep the last copy */ }
     }
-    return this.revoked.has(token.sub) ? 401 : 200;
+    if (now - this.feed.heartbeat > 330) return 503;
+    return this.feed.revoked.has(token.sub) ? 401 : 200;
   }
 }
 ```
 
-hint: Two fields are enough: the last good copy and the time it was loaded. Change both only when loading works.
-hint: `-Infinity` as the first load time makes "never loaded" the same case as "much too old".
+hint: Keep two things: the last good copy with its heartbeat, and the time you loaded it. The second one only decides when to load again.
+hint: `-Infinity` as the first heartbeat makes "never loaded" the same case as "much too old".
 why: 330 seconds is not a round number by accident. It is one token lifetime plus the clock tolerance. Up to that age, a stale list protects at least as well as doing nothing, and after it the route can no longer say anything about anyone.
 
 ## text | settings | Choose settings for a promise

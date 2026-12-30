@@ -67,7 +67,7 @@ def test_the_conditional_edge_sends_a_good_retrieval_to_generate_and_a_bad_one_b
     not_enough = {**filled, **grade_node(filled, 0.9)}
     assert grade_edge(not_enough, 2) == "retrieve"
 
-    # With no attempts left, the graph stops retrying and generates anyway.
+    # With no attempts left, the graph stops retrying, and generate says that it gave up.
     spent = {**not_enough, "attempts": 2}
     assert grade_edge(spent, 2) == "generate"
 
@@ -96,8 +96,15 @@ def test_the_graph_retries_and_the_loop_is_bounded() -> None:
     ]
     assert state["attempts"] == 2
     assert state["enough"] is False
-    # The graph always finishes: it never loops forever.
-    assert len(state["answer"]) > 0
+    # It ends in an honest failure: no answer built from documents that were not good enough.
+    assert state["answer"] == target.NO_ANSWER
+    assert state["trace"][-1]["detail"] == "gave up after 2 attempts"
+
+
+def test_the_graph_can_use_every_attempt_it_was_given() -> None:
+    state = run_graph(QUESTION, min_score=0.9, max_attempts=5)
+    assert state["attempts"] == 5
+    assert state["answer"] == target.NO_ANSWER
 
 
 def test_one_attempt_means_one_retrieval() -> None:

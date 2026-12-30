@@ -94,6 +94,8 @@ export interface Walkthrough {
     breakerOutcomes: number;
   };
   doneAtMs: number; // when the order reached its final status
+  alsoAnswers: GatewayResponse[]; // to RunOptions.also, in order
+  alsoCharges: number[]; // card holds of each order those requests made
 }
 
 type Service = "inventory" | "shipping" | "payment" | "orders";
@@ -120,19 +122,27 @@ const DB_MS = 5;
 const ORDER_TABLES = `
   CREATE TABLE order_lines (order_id TEXT NOT NULL, product TEXT NOT NULL, size INTEGER NOT NULL,
     quantity INTEGER NOT NULL, unit_cents INTEGER NOT NULL);
+  CREATE TABLE order_ids (key TEXT PRIMARY KEY, order_id TEXT NOT NULL);`;
+
+// voided_holds remembers which holds are gone, so that a late or repeated PaymentAuthorized cannot
+// bring one back.
+export const READ_MODEL_TABLES = `
+  CREATE TABLE voided_holds (order_id TEXT PRIMARY KEY);
   CREATE TABLE order_summary (order_id TEXT PRIMARY KEY, customer TEXT NOT NULL, status TEXT NOT NULL,
     total_cents INTEGER NOT NULL, item_count INTEGER NOT NULL, names TEXT NOT NULL, payment TEXT NOT NULL,
     shipment TEXT NOT NULL, updated_at INTEGER NOT NULL);`; // order_summary as in s27-cqrs.ts
 
 export function projectReadModel(db: DatabaseSync, e: ShopEvent): void {
+  if (e.type === "PaymentAuthorized" && db.prepare("SELECT 1 FROM voided_holds WHERE order_id = ?").get(e.order) !== undefined) return;
   projectCqrsReadModel(db, e);
   if (e.type === "PaymentVoided" || e.type === "PaymentFailed") {
+    db.prepare("INSERT OR IGNORE INTO voided_holds VALUES (?)").run(e.order);
     db.prepare("UPDATE order_summary SET payment = 'none', updated_at = ? WHERE order_id = ?").run(e.at, e.order);
   }
 }
 
 export function rebuild(db: DatabaseSync, events: ShopEvent[]): number {
-  db.exec("DELETE FROM order_summary");
+  db.exec("DELETE FROM order_summary; DELETE FROM voided_holds");
   for (const e of events) projectReadModel(db, e);
   return (db.prepare("SELECT COUNT(*) AS n FROM order_summary").get() as { n: number }).n;
 }
@@ -237,7 +247,15 @@ export function readOrderHeaders(headers: Record<string, string | undefined>):
 
 // relayEveryMs: how often each service's relay polls its outbox. The run the chapter quotes uses the
 // default; test108.ts also runs the order with a relay ten times as fast, and races two checkouts.
-export interface RunOptions { relayEveryMs?: number; raceForLastUnit?: boolean }
+// The other options are for the tests too: more requests to POST /orders, a payment company that does
+// not answer a capture before some moment, and card holds under one key whose replies are all lost.
+export interface RunOptions {
+  relayEveryMs?: number;
+  raceForLastUnit?: boolean;
+  also?: { atMs: number; headers: Record<string, string> }[];
+  captureSilentUntilMs?: number;
+  holdRepliesLost?: { key: string; attempts: number };
+}
 
 export async function runOneOrder(scenario: Scenario, seed: number, options: RunOptions = {}): Promise<Walkthrough> {
   const relayEveryMs = options.relayEveryMs ?? RELAY_EVERY_MS;
@@ -260,7 +278,7 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
   const email = new EmailSender(sim);
   const recommendations = new RecommendationService(sim, { latencyMs: 20, unavailable: 1 }); // down all day
   const broker = new Broker(sim);
-  const ordersDb = serviceDb(ORDER_TABLES);
+  const ordersDb = serviceDb(ORDER_TABLES + READ_MODEL_TABLES);
   const inventoryDb = serviceDb(`
     CREATE TABLE holds (order_id TEXT PRIMARY KEY, product TEXT NOT NULL, size INTEGER NOT NULL, quantity INTEGER NOT NULL);
     CREATE TABLE releases (order_id TEXT PRIMARY KEY);`); // the tables releaseStockOnce (s25) expects
@@ -330,12 +348,14 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
         note("gateway", "correlation ID", `The app sent ${id} in x-correlation-id. The request reaches the order service with that header, and every service logs it.`);
       }
     }
-    return gateway({ ...req, headers: { ...req.headers, "x-correlation-id": id } });
+    // x-customer is the customer the token names. It overwrites whatever the client sent under that name.
+    return gateway({ ...req, headers: { ...req.headers, "x-correlation-id": id, "x-customer": who } });
   };
 
   // --- the card hold: its own bulkhead, a breaker, and a 2 s timeout with jittered retries
   const paymentSlots = new Pool(sim, PAYMENT_SLOTS);
   const holdBreaker = new CircuitBreaker();
+  let lostHoldReplies = 0;
   const holdCard = async (id: CorrelationId, order: OrderId, customer: CustomerId, amountCents: number, key: IdempotencyKey): Promise<PaymentResult> => {
     const release = await paymentSlots.acquire();
     note("orders", "bulkhead", `The card hold takes 1 of the ${PAYMENT_SLOTS} slots kept for payment calls, so a slow payment company cannot take the threads other pages need.`);
@@ -364,7 +384,8 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
           startedAt = sim.now();
           payments.link = { latencyMs: VIDEO_NUMBERS.normalPaymentMs, lostReply: 1 }; // the hold is made; its reply is lost
         } else {
-          payments.link = { latencyMs: VIDEO_NUMBERS.normalPaymentMs };
+          const lost = options.holdRepliesLost?.key === key && ++lostHoldReplies < options.holdRepliesLost.attempts;
+          payments.link = { latencyMs: VIDEO_NUMBERS.normalPaymentMs, ...(lost ? { lostReply: 1 } : {}) };
           note("orders", "retry with backoff and jitter", `Attempt ${attempt} follows a random wait of ${sim.now() - timedOutAt} ms and sends the same key, ${key}:authorize.`);
         }
         log("orders", `card hold, attempt ${attempt}`, id);
@@ -380,6 +401,15 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
 
   // --- the order service: the key, the core's rules, the hold, then one local transaction
   let orderSeq = 0;
+  // One key is one order, also when the first try failed half way: the card hold it may have made carries
+  // this order's id, and the payment company refuses the same key for another one.
+  const orderIdFor = (key: IdempotencyKey): OrderId => {
+    const saved = ordersDb.prepare("SELECT order_id FROM order_ids WHERE key = ?").get(key) as { order_id: string } | undefined;
+    if (saved !== undefined) return orderId(saved.order_id);
+    const made = orderId(`o-${String(++orderSeq).padStart(4, "0")}`);
+    ordersDb.prepare("INSERT INTO order_ids VALUES (?, ?)").run(key, made);
+    return made;
+  };
   const inventoryLink: Link = { latencyMs: 15 };
   const remote = <T>(fn: () => T): Promise<T> => withTimeout(sim, call(sim, inventoryLink, fn), VIDEO_NUMBERS.timeoutMs);
   const checkout = (id: CorrelationId, key: IdempotencyKey): PlaceOrder => ({
@@ -399,7 +429,7 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
           release: () => Promise.reject(new Error("the saga releases stock by event, not by this call")),
         },
         clock: () => sim.now(),
-        newOrderId: () => orderId(`o-${String(++orderSeq).padStart(4, "0")}`),
+        newOrderId: () => orderIdFor(key),
       });
       const result = await core.placeOrder(req, ctx);
       const { order, lines } = staged;
@@ -430,6 +460,8 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
     const read = readOrderHeaders(req.headers);
     if ("error" in read) return json(400, { error: read.error });
     const { id, key, body } = read;
+    // The token says who orders and whose card pays. The customer in the body is only a claim.
+    if (req.headers["x-customer"] !== body.customer) return json(403, { error: "an order is placed by the customer who signed in" });
     log("orders", "order request received", id);
     const seen = ordersDb.prepare("SELECT status FROM idem_keys WHERE key = ?").get(key) as { status: string } | undefined;
     if (seen !== undefined) {
@@ -628,7 +660,14 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
       const hold = holdOf(paymentsDb, e.order);
       const payment = paymentId(hold.payment_id);
       try {
-        await withRetry(sim, () => captureBreaker.call(sim, () => payments.capture(payment, idempotencyKey(`${e.order}:capture`))));
+        // The same order as the card hold: retry, then breaker, then timeout. With the timeout outside
+        // the breaker, a payment company that never answers would never count as a failure.
+        await withRetry(sim, () => captureBreaker.call(sim, () => {
+          if (options.captureSilentUntilMs !== undefined) {
+            payments.link = { latencyMs: VIDEO_NUMBERS.normalPaymentMs, lostReply: sim.now() < options.captureSilentUntilMs ? 1 : 0 };
+          }
+          return withTimeout(sim, payments.capture(payment, idempotencyKey(`${e.order}:capture`)), VIDEO_NUMBERS.timeoutMs);
+        }));
       } catch (error) {
         if (!(error instanceof HttpError) || error.status !== 402) throw error; // anything else: redelivered later
         await withTimeout(sim, payments.voidAuthorization(payment, idempotencyKey(`${e.order}:void`)), VIDEO_NUMBERS.timeoutMs);
@@ -794,6 +833,14 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
     });
   }
 
+  const alsoAnswers: GatewayResponse[] = [];
+  for (const [i, extra] of (options.also ?? []).entries()) {
+    sim.at(extra.atMs, async () => {
+      alsoAnswers[i] = await edge({ method: "POST", path: "/orders", headers: { "x-correlation-id": `cid-also-${i + 1}`, ...extra.headers } })
+        .catch(() => json(503, { error: "try again later" }));
+    });
+  }
+
   let final: MyOrdersRow | undefined;
   sim.at(MY_ORDERS_AT_MS, () => {
     final = myOrdersReadModel(ordersDb, ANA).find((r) => placed?.status === "received" && r.order === placed.order);
@@ -855,5 +902,10 @@ export async function runOneOrder(scenario: Scenario, seed: number, options: Run
       breakerOutcomes: holdBreaker.outcomes.length + captureBreaker.outcomes.length,
     },
     doneAtMs: settledAt,
+    alsoAnswers,
+    alsoCharges: alsoAnswers.flatMap((a) => {
+      const body = JSON.parse(a.body) as { status?: string; order?: OrderId };
+      return body.status === "received" && body.order !== undefined ? [payments.charges(body.order)] : [];
+    }),
   };
 }

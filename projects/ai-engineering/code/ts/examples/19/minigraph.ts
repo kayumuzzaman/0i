@@ -372,7 +372,9 @@ export function refundGraph(): CompiledGraph {
       };
     })
     .addNode("refund", (s) => {
-      if (s.decision === "no") return { log: ["refund: not issued"] };
+      // Only a clear yes pays: "No", "reject" and a missing answer do not.
+      if (s.decision !== "yes" && s.decision !== "auto")
+        return { log: ["refund: not issued"] };
       refundsIssued += 1; // the side effect lives after the interrupt, in its own node
       return { log: [`refund: issued $${s.amount}`] };
     })

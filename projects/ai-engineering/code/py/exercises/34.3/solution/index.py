@@ -69,11 +69,13 @@ class BatchScheduler:
         records: list[BulkRecord],
         simulate_errors: dict[str, int] | None = None,
         existing_checkpoint: BatchCheckpoint | None = None,
+        save_checkpoint: Callable[[BatchCheckpoint], None] | None = None,
     ) -> BatchExecutionResult:
-        completed_set = set(
+        # A dict keeps the ids in the order in which they finished.
+        completed = dict.fromkeys(
             existing_checkpoint.completed_ids if existing_checkpoint else []
         )
-        failed_set = set(
+        failed = dict.fromkeys(
             existing_checkpoint.failed_ids if existing_checkpoint else []
         )
         total_cost = (
@@ -83,10 +85,18 @@ class BatchScheduler:
             existing_checkpoint.tokens_processed if existing_checkpoint else 0
         )
 
+        def checkpoint() -> BatchCheckpoint:
+            return BatchCheckpoint(
+                completed_ids=list(completed),
+                failed_ids=list(failed),
+                total_cost_usd=total_cost,
+                tokens_processed=tokens_processed,
+            )
+
         results: list[BatchResultItem] = []
 
         for rec in records:
-            if rec.id in completed_set:
+            if rec.id in completed:
                 continue
 
             retries = 0
@@ -107,7 +117,8 @@ class BatchScheduler:
             )
 
             if succeeded:
-                completed_set.add(rec.id)
+                completed[rec.id] = None
+                failed.pop(rec.id, None)  # it may have failed in an earlier run
                 total_cost += effective_cost
                 tokens_processed += rec.tokens
                 results.append(
@@ -120,7 +131,7 @@ class BatchScheduler:
                     )
                 )
             else:
-                failed_set.add(rec.id)
+                failed[rec.id] = None
                 results.append(
                     BatchResultItem(
                         id=rec.id,
@@ -131,12 +142,8 @@ class BatchScheduler:
                     )
                 )
 
-        return BatchExecutionResult(
-            results=results,
-            checkpoint=BatchCheckpoint(
-                completed_ids=list(completed_set),
-                failed_ids=list(failed_set),
-                total_cost_usd=total_cost,
-                tokens_processed=tokens_processed,
-            ),
-        )
+            # Save now, not at the end: a crash then costs at most the record in hand.
+            if save_checkpoint:
+                save_checkpoint(checkpoint())
+
+        return BatchExecutionResult(results=results, checkpoint=checkpoint())

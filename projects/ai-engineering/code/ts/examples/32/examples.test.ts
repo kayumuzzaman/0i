@@ -74,8 +74,26 @@ describe("Chapter 32 examples", () => {
     const { text, removed } = sanitiseMarkdown(
       "a ![x](https://evil.example/p?d=1) [b](http://kestrel.example/)",
     );
-    expect(text).toBe("a [image removed] b");
+    expect(text).toBe("a (image removed) b");
     expect(removed).toHaveLength(2);
+    for (const sneaky of [
+      "![x]( https://evil.example/p?d=1)",
+      "![x][r]\n\n[r]: https://evil.example/p?d=1",
+      "![a[b]](https://evil.example/p?d=1)",
+      "![x](https://evil.example/p)(https://evil.example/p?d=1)",
+      "<img src=https://evil.example/p?d=1>",
+      "<iframe src='https://evil.example/p?d=1'></iframe>",
+      "<https://evil.example/p?d=1>",
+      "[<img src=https://evil.example/p>](https://kestrel.example/)",
+      "[x](https://[evil)",
+    ]) {
+      // Nothing is left that a renderer could load or link to.
+      const rest = sanitiseMarkdown(sneaky).text.replace(
+        "](https://kestrel.example/)",
+        "",
+      );
+      expect(rest).not.toMatch(/\]\(|\]\[|\]:|!\[|</);
+    }
   });
 
   it("asks before a session gets all three properties", () => {

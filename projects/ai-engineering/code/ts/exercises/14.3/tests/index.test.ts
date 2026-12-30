@@ -65,7 +65,7 @@ it("the conditional edge sends a good retrieval to generate and a bad one back t
   } as typeof state;
   expect(target.gradeEdge(notEnough, 2)).toBe("retrieve");
 
-  // With no attempts left, the graph stops retrying and generates anyway.
+  // With no attempts left, the graph stops retrying, and generate says that it gave up.
   const spent = { ...notEnough, attempts: 2 } as typeof state;
   expect(target.gradeEdge(spent, 2)).toBe("generate");
 });
@@ -94,8 +94,15 @@ it("the graph retries when the retrieval is not good enough, and the loop is bou
   ]);
   expect(state.attempts).toBe(2);
   expect(state.enough).toBe(false);
-  // The graph always finishes: it never loops forever.
-  expect(state.answer.length).toBeGreaterThan(0);
+  // It ends in an honest failure: no answer built from documents that were not good enough.
+  expect(state.answer).toBe(target.NO_ANSWER);
+  expect(state.trace.at(-1)?.detail).toBe("gave up after 2 attempts");
+});
+
+it("the graph can use every attempt it was given", async () => {
+  const state = target.runGraph(QUESTION, { minScore: 0.9, maxAttempts: 5 });
+  expect(state.attempts).toBe(5);
+  expect(state.answer).toBe(target.NO_ANSWER);
 });
 
 it("one attempt means one retrieval", async () => {

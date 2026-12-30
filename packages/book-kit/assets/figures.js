@@ -490,6 +490,7 @@
     marks.forEach(function (el, i) {
       el.setAttribute('tabindex', i === 0 ? '0' : '-1');
       el.addEventListener('keydown', function (e) {
+        if (e.ctrlKey || e.metaKey || e.altKey) return; // the browser's own shortcuts
         var to = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? i + 1
           : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? i - 1
           : e.key === 'Home' ? 0 : e.key === 'End' ? marks.length - 1 : null;

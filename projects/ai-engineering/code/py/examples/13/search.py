@@ -111,7 +111,8 @@ kept = search_index(
     query,
     40,
     lambda entry: (
-        (entry.get("tenantId") is None or entry.get("tenantId") == TENANT)
+        # A document with no tenant belongs to nobody, so it is not kept either.
+        entry.get("tenantId") == TENANT
         and any(group in GROUPS for group in (entry.get("accessGroups") or []))
     ),
 )

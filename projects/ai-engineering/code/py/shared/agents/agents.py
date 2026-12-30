@@ -178,9 +178,20 @@ class ToolRegistry:
         if isinstance(raw_args, str):
             try:
                 decoded: object = json.loads(raw_args)
-                if isinstance(decoded, dict):
-                    decoded_dict = cast(dict[str, object], decoded)
-                    parsed_args = {str(k): v for k, v in decoded_dict.items()}
+                # null, a number or a list is valid JSON too, but it holds no named arguments.
+                if not isinstance(decoded, dict):
+                    return (
+                        None,
+                        None,
+                        {
+                            "callId": call["id"],
+                            "name": call["name"],
+                            "error": "Tool arguments must be a JSON object",
+                            "isError": True,
+                        },
+                    )
+                decoded_dict = cast(dict[str, object], decoded)
+                parsed_args = {str(k): v for k, v in decoded_dict.items()}
             except Exception as err:  # noqa: BLE001
                 return (
                     None,
@@ -413,6 +424,20 @@ def to_responses_items(messages: list[AgentMessage]) -> list[ResponsesItem]:
     return items
 
 
+def _message_text(content: object) -> str:
+    """A message's text. The API returns it in parts; an input message may be a plain string."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    texts = [
+        cast(dict[str, object], part).get("text")
+        for part in cast(list[object], content)
+        if isinstance(part, dict)
+    ]
+    return "".join(text for text in texts if isinstance(text, str))
+
+
 def from_responses_items(items: list[ResponsesItem]) -> list[AgentMessage]:
     """Convert Responses output items back to provider-neutral messages.
 
@@ -472,14 +497,14 @@ def from_responses_items(items: list[ResponsesItem]) -> list[AgentMessage]:
         elif kind == "message":
             flush()
             role = item.get("role")
-            body = item.get("content", "")
+            body = _message_text(item.get("content"))
             if role == "assistant":
-                content = body if isinstance(body, str) else ""
+                content = body
             else:
                 messages.append(
                     {
                         "role": "system" if role == "system" else "user",
-                        "content": body if isinstance(body, str) else "",
+                        "content": body,
                     }
                 )
         else:

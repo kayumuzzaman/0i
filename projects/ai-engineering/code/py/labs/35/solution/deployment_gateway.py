@@ -298,6 +298,13 @@ class DeploymentGateway:
         compliance = self.tenant_manager.validate_data_compliance(
             req.tenant_id, req.target_region, selected.zero_data_retention
         )
+        if not compliance.compliant and selected is self.candidate:
+            # The policy bars the candidate for this tenant. The baseline may still serve it.
+            selected = self.baseline
+            flag_applied = None
+            compliance = self.tenant_manager.validate_data_compliance(
+                req.tenant_id, req.target_region, selected.zero_data_retention
+            )
         if not compliance.compliant:
             return DeploymentResponse(
                 request_id=req.request_id,

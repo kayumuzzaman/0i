@@ -332,7 +332,11 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           // Already gone.
         }
         child.kill("SIGKILL");
+        // `close` waits until nobody holds the pipes, and a process that left the group still
+        // may. So give the last output a moment, and return without it after that.
+        setTimeout(() => finish(null), 100).unref();
       };
+      let finish: (code: number | null) => void = () => {};
 
       const collect = (stream: "stdout" | "stderr", chunk: Buffer): void => {
         const text = chunk.toString("utf-8");
@@ -374,8 +378,11 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
             durationMs: Date.now() - started,
           });
         });
-        child.on("close", (code: number | null) => {
+        finish = (code: number | null) => {
           clearTimeout(timer);
+          child.stdin?.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
           let exitCode = code ?? 1;
           let note = "";
           if (killed) {
@@ -391,7 +398,8 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
             stderr: stderr + note,
             durationMs: Date.now() - started,
           });
-        });
+        };
+        child.on("close", finish);
       });
     },
 

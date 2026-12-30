@@ -54,11 +54,19 @@ export class BatchScheduler {
     records: BulkRecord[],
     simulateErrors?: Record<string, number>, // id -> count of transient errors before success
     existingCheckpoint?: BatchCheckpoint,
+    saveCheckpoint?: (checkpoint: BatchCheckpoint) => void | Promise<void>,
   ): Promise<{ results: BatchResultItem[]; checkpoint: BatchCheckpoint }> {
     const completedSet = new Set(existingCheckpoint?.completedIds || []);
     const failedSet = new Set(existingCheckpoint?.failedIds || []);
     let totalCost = existingCheckpoint?.totalCostUsd || 0;
     let tokensProcessed = existingCheckpoint?.tokensProcessed || 0;
+
+    const checkpoint = (): BatchCheckpoint => ({
+      completedIds: Array.from(completedSet),
+      failedIds: Array.from(failedSet),
+      totalCostUsd: totalCost,
+      tokensProcessed,
+    });
 
     const results: BatchResultItem[] = [];
 
@@ -86,6 +94,7 @@ export class BatchScheduler {
 
       if (succeeded) {
         completedSet.add(rec.id);
+        failedSet.delete(rec.id); // it may have failed in an earlier run
         totalCost += effectiveCost;
         tokensProcessed += rec.tokens;
         results.push({
@@ -105,16 +114,11 @@ export class BatchScheduler {
           status: "FAILED",
         });
       }
+
+      // Save now, not at the end: a crash then costs at most the record in hand.
+      await saveCheckpoint?.(checkpoint());
     }
 
-    return {
-      results,
-      checkpoint: {
-        completedIds: Array.from(completedSet),
-        failedIds: Array.from(failedSet),
-        totalCostUsd: totalCost,
-        tokensProcessed,
-      },
-    };
+    return { results, checkpoint: checkpoint() };
   }
 }

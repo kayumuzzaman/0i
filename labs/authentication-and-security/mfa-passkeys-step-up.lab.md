@@ -353,6 +353,76 @@ hint: The header is `WWW-Authenticate: DPoP name="value", name="value"`.
 hint: You need `error`, `acr_values` and `max_age`. Fifteen minutes is 900 seconds.
 why: With this header the app can start an authorization request with `acr_values=phr&max_age=900`, then retry. A bare 403 leaves Priya with an error and no way forward.
 
+## code | returned | Check who came back
+see: stepup-code
+
+Dana's session asked for a step-up. The web app sent her to the identity provider with `max_age=900` and `acr_values=phr`, and an ID token comes back. Its signature, issuer, audience and nonce are already checked. Write `finishStepUp(session, claims, now, newId)`:
+
+1. Return `null`, and change nothing, unless `claims.sub` is the person the session belongs to. Somebody else may have signed in at the identity provider on this computer.
+2. Return `null` as well unless `acr` is `phr`, `amr` includes `mfa` and `auth_time` is at most 900 seconds before `now`. What you asked for is not what you got until you have checked it.
+3. Otherwise return the session with the new `id`, `acr`, `amr` and `authTime`.
+
+```ts setup
+interface Session { id: string; sub: string; acr: string; amr: string[]; authTime: number }
+interface Claims { sub: string; acr?: string; amr?: string[]; auth_time?: number }
+```
+
+```ts starter
+function finishStepUp(session: Session, claims: Claims, now: number, newId: string): Session | null {
+  return { ...session, id: newId, acr: 'phr', amr: ['pop', 'mfa'], authTime: now }; // "the provider sent her back, so it worked"
+}
+```
+
+```ts tests
+const NOW = 1_793_272_260;
+const danas = (): Session => ({ id: 's1', sub: 'u_42', acr: 'urn:worksphere:acr:pwd', amr: ['pwd'], authTime: NOW - 40_000 });
+const good: Claims = { sub: 'u_42', acr: 'phr', amr: ['pop', 'mfa'], auth_time: NOW - 20 };
+
+test('Dana comes back with a fresh passkey sign-in', () => {
+  assert.deepEqual(finishStepUp(danas(), good, NOW, 's2'), { id: 's2', sub: 'u_42', acr: 'phr', amr: ['pop', 'mfa'], authTime: NOW - 20 });
+});
+test('Priya\'s passkey does not step up Dana\'s session', () => {
+  const session = danas();
+  assert.equal(finishStepUp(session, { ...good, sub: 'u_7' }, NOW, 's2'), null, 'the browser at the provider was signed in as somebody else');
+  assert.deepEqual(session, danas(), 'and the session stays as it was');
+});
+test('the provider may answer with less than you asked for', () => {
+  assert.equal(finishStepUp(danas(), { ...good, acr: 'urn:worksphere:acr:pwd' }, NOW, 's2'), null, 'acr_values is a request');
+  assert.equal(finishStepUp(danas(), { ...good, amr: ['pop'] }, NOW, 's2'), null, 'no user verification');
+  assert.equal(finishStepUp(danas(), { ...good, auth_time: NOW - 901 }, NOW, 's2'), null, 'an old sign-in');
+  assert.equal(finishStepUp(danas(), { ...good, auth_time: undefined }, NOW, 's2'), null, 'no auth_time says nothing about when');
+});
+```
+
+```ts solution
+function finishStepUp(session: Session, claims: Claims, now: number, newId: string): Session | null {
+  if (claims.sub !== session.sub) return null;
+  if (claims.acr !== 'phr' || !claims.amr?.includes('mfa')) return null;
+  if (claims.auth_time === undefined || now - claims.auth_time > 900) return null;
+  return { ...session, id: newId, acr: claims.acr, amr: claims.amr, authTime: claims.auth_time };
+}
+```
+
+```ts wrong | Accepts whoever signed in at the provider
+function finishStepUp(session: Session, claims: Claims, now: number, newId: string): Session | null {
+  if (claims.acr !== 'phr' || !claims.amr?.includes('mfa')) return null;
+  if (claims.auth_time === undefined || now - claims.auth_time > 900) return null;
+  return { ...session, id: newId, acr: claims.acr, amr: claims.amr, authTime: claims.auth_time };
+}
+```
+
+```ts wrong | Replaces the person in the session with the one who came back
+function finishStepUp(session: Session, claims: Claims, now: number, newId: string): Session | null {
+  if (claims.acr !== 'phr' || !claims.amr?.includes('mfa')) return null;
+  if (claims.auth_time === undefined || now - claims.auth_time > 900) return null;
+  return { ...session, id: newId, sub: claims.sub, acr: claims.acr, amr: claims.amr, authTime: claims.auth_time };
+}
+```
+
+hint: Compare `sub` before anything else. A perfect sign-in by the wrong person is still the wrong person.
+hint: `auth_time` can be missing. Treat that as "not recent".
+why: The step-up answers "is this the same person, here, now?". Without the comparison it only answers "did somebody sign in?", and whoever sits at a shared computer can approve Dana's export with their own passkey.
+
 ## code | enroll | Close the enrollment back door
 see: recovery
 

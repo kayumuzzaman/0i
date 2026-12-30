@@ -18,6 +18,7 @@ class TurnResult(TypedDict):
     synthesizedSamples: int
     audioDurationSec: float
     latencyMs: int
+    synthesisMs: int
     rtf: float
 
 
@@ -60,6 +61,7 @@ class RealtimeVoicePipeline:
             "synthesizedSamples": 0,
             "audioDurationSec": 0.0,
             "latencyMs": 0,
+            "synthesisMs": 0,
             "rtf": 0.0,
         }
 

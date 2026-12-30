@@ -252,6 +252,16 @@ def test_the_recommender_respects_access_control() -> None:
     for document_id in ids:
         assert service.may_read(reader, documents[document_id]) is True
 
+    # A list for a document that the reader may not read would tell them that it
+    # exists and what it is about. They get the answer for an unknown document.
+    errors: list[Any] = []
+    for document_id in ("KES-DOC-034", "KES-DOC-999"):
+        with pytest.raises(service_module.DocsQaError) as raised:
+            service.recommend(document_id, reader, 3)
+        errors.append(raised.value)
+    assert [error.status for error in errors] == [404, 404]
+    assert str(errors[0]) == str(errors[1]).replace("KES-DOC-999", "KES-DOC-034")
+
 
 def test_the_gold_answer_never_reaches_the_model_input() -> None:
     """The request body carries no reference answer."""

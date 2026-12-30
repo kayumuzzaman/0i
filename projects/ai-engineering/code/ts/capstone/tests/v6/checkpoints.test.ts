@@ -379,6 +379,12 @@ describe("Capstone v6 = v5 + guardrails and truthful erasure", () => {
       "[runbook](https&#58;//evil.example/x)",
       "[runbook][r]\n\n[r]: https://evil.example/x",
       '<img src="https://evil.example/x">',
+      '<iframe src="https://evil.example/x"></iframe>',
+      "<video poster=https://evil.example/x>",
+      '<svg><image href="https://evil.example/x"/></svg>',
+      "<input type=image src=https://evil.example/x>",
+      '<p style="background:url(https://evil.example/x)">x</p>',
+      '<style>@import "https://evil.example/x"</style>',
       '<a href="https://evil.example/x">runbook</a>',
     ]) {
       expect(await deliver(bad), bad).toBe("HELD_BACK");

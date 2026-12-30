@@ -134,6 +134,15 @@ test("test_responsive: the page works at 375 px and 1280 px, with no horizontal 
   expect(seen.errors).toEqual([]);
 });
 
+test("a reader who may not read the document gets no related articles", async ({ page }) => {
+  await page.goto(OVER_HTTP);
+  await page.getByLabel("Document being read", { exact: true }).selectOption("KES-DOC-001");
+  await page.getByLabel("Reader", { exact: true }).selectOption("kestrel-platform-finance");
+  await expect(page.locator("#related-list li")).toHaveCount(1);
+  await expect(page.locator("#related-list")).toContainText("404");
+  await expect(page.locator("#unfiltered li")).toHaveCount(0);
+});
+
 test("test_accessibility: WCAG 2.2 AA, keyboard navigation and screen reader labels", async ({ page, browserName }) => {
   test.skip(browserName === "firefox" && !!process.env.CI, "Firefox crashes the page during this axe scan on CI runners; Chromium and WebKit run it there");
   const seen = watch(page);
@@ -235,7 +244,9 @@ test("a reader with no access groups is shown no document at all", async ({ page
   await expect(page.locator("#citations")).toContainText("No document may be read");
   await expect(page.locator("#citations li")).toHaveCount(1);
   await expect(page.locator("#citations")).not.toContainText("KES-DOC-020");
-  await expect(page.locator("#related-list")).toContainText("none is suggested");
+  // The document being read is refused as well, so no related article is suggested for it.
+  await expect(page.locator("#related-list li")).toHaveCount(1);
+  await expect(page.locator("#related-list")).toContainText("404");
   expect(seen.errors).toEqual([]);
 });
 

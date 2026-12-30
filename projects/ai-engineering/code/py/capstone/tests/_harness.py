@@ -110,7 +110,7 @@ def prepare(
     if setup:
         setup(service)
     app = mod.create_app(service)
-    return Prepared(service, app, TestClient(app), token, request, key, session)
+    return Prepared(service, app, TestClient(app, base_url="http://localhost"), token, request, key, session)
 
 
 def session_for(

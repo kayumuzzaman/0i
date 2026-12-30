@@ -38,8 +38,8 @@ for (const name of NAMES) {
 
 test("the release id ignores the key rotation and changes with the prompt", () => {
   const out = run(["examples/35/config_check.ts"]);
-  expect(out).toContain("release id: bdfd0bd4628b (same release)");
-  expect(out).toContain("release id: 71f04237a58a");
+  expect(out).toContain("release id: aa71fbd80159 (same release)");
+  expect(out).toContain("release id: dd94e14161af");
   expect(out).not.toContain("sk-ant-EXAMPLE0000fakekey");
   expect(out).not.toContain("sk-proj-EXAMPLE9999leaked");
 });
@@ -70,4 +70,20 @@ test("a status-code monitor never sees an HTTP 200 regression", () => {
   const out = run(["examples/35/regression_monitor.ts"]);
   expect(out).toContain("page (1h/5m > 14.4)        fired at day 1 06:28");
   expect(out.split("-- HTTP errors only")[1]).not.toContain("fired at");
+});
+
+test("after the cooldown the breaker lets one probe through", async () => {
+  const { Breaker } = await import("./outage_fallback.ts");
+  const breaker = new Breaker(1, 30);
+  breaker.failure(0);
+  expect([1, 2, 3, 4].map(() => breaker.allow(31))).toEqual([
+    true,
+    false,
+    false,
+    false,
+  ]);
+  breaker.failure(32);
+  expect([1, 2].map(() => breaker.allow(63))).toEqual([true, false]);
+  breaker.success(64);
+  expect([1, 2].map(() => breaker.allow(65))).toEqual([true, true]);
 });

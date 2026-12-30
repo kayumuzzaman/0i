@@ -161,4 +161,30 @@ describe("Capstone v1 = v0 + access-filtered RAG", () => {
       .map((r) => r.docId);
     expect(ids).toEqual(["doc_strong"]);
   });
+
+  it("replaces a document that is posted again", () => {
+    const retriever = new v1.LoreKnowledgeRetriever();
+    const post = (tenantId: string, content: string, requiredGroup?: string) =>
+      retriever.addDocument({
+        id: "d1",
+        tenantId,
+        title: content,
+        content,
+        confidentiality: requiredGroup ? "restricted" : "public",
+        ...(requiredGroup ? { requiredGroup } : {}),
+      });
+    post("another-tenant", "restart notes of a neighbour");
+    post(TENANT, "restart notes");
+    post(TENANT, "secret restart plan", "hr");
+
+    // The old public copy is gone, and nothing of the restricted one shows.
+    expect(retriever.retrieve("restart notes", TENANT, ["sre"])).toEqual([]);
+    expect(
+      retriever.retrieve("restart notes", TENANT, ["hr"]).map((r) => r.title),
+    ).toEqual(["secret restart plan"]);
+    // The same id in another tenant is another document.
+    expect(
+      retriever.retrieve("restart notes", "another-tenant", []),
+    ).toHaveLength(1);
+  });
 });

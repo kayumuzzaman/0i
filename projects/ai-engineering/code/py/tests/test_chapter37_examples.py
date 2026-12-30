@@ -56,3 +56,40 @@ def test_retried_event_is_dropped_and_click_is_checked() -> None:
 
     assert ca.on_interaction(click("U2", "deny"), {"U2"}) == {"approvalId": "appr_9", "decision": "denied", "by": "U2"}
     assert ca.on_interaction(click("U3", "approve"), {"U2"})["decision"] == "refused: not an approver"
+
+
+def test_two_quick_approvals_issue_one_refund() -> None:
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    mod = _load("stream_server")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), mod.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        for n in range(40):
+            turn_id = f"race-{n}"
+            mod.start_turn(turn_id)
+            together = threading.Barrier(2)
+            statuses: list[int] = []
+
+            def approve(turn_id: str = turn_id, together: threading.Barrier = together, statuses: list[int] = statuses) -> None:
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+                together.wait()
+                conn.request("POST", f"/turns/{turn_id}/approvals/appr_1", body='{"approved":true,"note":""}')
+                statuses.append(conn.getresponse().status)
+                conn.close()
+
+            pair = [threading.Thread(target=approve) for _ in range(2)]
+            for thread in pair:
+                thread.start()
+            for thread in pair:
+                thread.join(timeout=10)
+            turn = mod.TURNS[turn_id]
+            with turn.changed:
+                assert turn.changed.wait_for(lambda turn=turn: turn.done, timeout=10)
+            refunds = [e for e in turn.events if e.get("toolCallId") == "call_2" and e["type"] == "tool-output-available"]
+            assert len(refunds) == 1, f"turn {n}"
+            assert sorted(statuses) == [204, 404]
+    finally:
+        server.shutdown()

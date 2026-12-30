@@ -80,3 +80,18 @@ it("the hand-built graph runtime matches its recording and the Python track", as
   expect((await main()).join("\n")).toBe(ts);
   expect(py).toBe(ts);
 });
+
+it("pays the refund on a yes only", async () => {
+  const graph = await import("./minigraph.ts");
+  const answer = async (resume: unknown) => {
+    const refunds = graph.refundGraph();
+    const before = graph.refundsIssued;
+    await refunds.invoke({ issue: "KES-ISSUE-007", amount: 480 }, "t");
+    await refunds.invoke({ resume }, "t");
+    return graph.refundsIssued - before;
+  };
+  for (const no of ["No", "reject", "", "yes, but only half", false]) {
+    expect(await answer(no), String(no)).toBe(0);
+  }
+  expect(await answer("yes")).toBe(1);
+});

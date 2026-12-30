@@ -77,6 +77,52 @@ describe("Exercise 34.3: Resumable Bulk Batch Job Scheduler", () => {
     expect(checkpoint.totalCostUsd).toBeCloseTo(0.005);
   });
 
+  it("saves the checkpoint after each record, so a crash loses nothing", async () => {
+    const batch = records.slice(0, 3);
+    const saved: Array<{ completedIds: string[] }> = [];
+    const crashing = new exMod.BatchScheduler(0.00001, 2, 0.5, {
+      sleep: async () => {
+        throw new Error("the machine went away");
+      },
+    });
+    // rec-3 needs a retry, and the job dies in the wait before it.
+    await expect(
+      crashing.processBatch(batch, { "rec-3": 1 }, undefined, async (c) => {
+        saved.push(c);
+      }),
+    ).rejects.toThrow("the machine went away");
+    expect(saved.map((c) => c.completedIds)).toEqual([
+      ["rec-1"],
+      ["rec-1", "rec-2"],
+    ]);
+
+    const scheduler = new exMod.BatchScheduler(0.00001, 2, 0.5);
+    const last = saved.at(-1) as Parameters<typeof scheduler.processBatch>[2];
+    const { results, checkpoint } = await scheduler.processBatch(
+      batch,
+      undefined,
+      last,
+    );
+    expect(results.map((r) => r.id)).toEqual(["rec-3"]);
+    expect(checkpoint.completedIds).toHaveLength(3);
+  });
+
+  it("a failed record that succeeds later is no longer failed", async () => {
+    const scheduler = new exMod.BatchScheduler(0.00001, 1, 0.5, {
+      sleep: async () => {},
+    });
+    const one = records.slice(0, 1);
+    const first = await scheduler.processBatch(one, { "rec-1": 9 });
+    expect(first.checkpoint.failedIds).toEqual(["rec-1"]);
+    const second = await scheduler.processBatch(
+      one,
+      undefined,
+      first.checkpoint,
+    );
+    expect(second.checkpoint.completedIds).toEqual(["rec-1"]);
+    expect(second.checkpoint.failedIds).toEqual([]);
+  });
+
   it("waits before each retry: exponential backoff with full jitter", async () => {
     const waits: number[] = [];
     const scheduler = new exMod.BatchScheduler(0.00001, 3, 0.5, {

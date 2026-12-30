@@ -10,6 +10,7 @@ const J = await load<typeof import('../solution/oidc/jwt.ts')>('oidc/jwt.ts');
 const IDP = await load<typeof import('../solution/oidc/test-idp.ts')>('oidc/test-idp.ts');
 const W = await load<typeof import('../solution/workspaces.ts')>('workspaces.ts');
 const S = await load<typeof import('../solution/sessions.ts')>('sessions.ts');
+const K = await load<typeof import('../solution/csrf.ts')>('csrf.ts');
 
 // ---------------------------------------------------------------- verifyIdToken on its own
 const key = J.generateSigningKey('k1');
@@ -148,6 +149,7 @@ for (const [tamper, why] of [
   ['wrong-key', 'a token signed by another key under the published kid'],
   ['alg-none', 'an unsigned token'],
   ['wrong-iss-param', 'a callback whose iss parameter names another provider (mix-up)'],
+  ['no-iss-param', 'a callback without iss from a provider that says it always sends one'],
 ] as const) {
   test(`the callback refuses ${why}`, async () => {
     idp.tamper = tamper;
@@ -171,7 +173,7 @@ test('a callback with another transaction’s state is refused', async () => {
   assert.equal(r.status, 400, 'a code injected from another browser’s login');
 });
 
-test('the token endpoint refuses a reused code and a wrong verifier', async () => {
+test('the token endpoint refuses a wrong verifier without using up the code, and refuses a second use', async () => {
   const b = new Browser();
   const { authorize, callback } = await toCallback(b, 'acme-7f3a91');
   const code = String(new URL(callback).searchParams.get('code'));
@@ -180,8 +182,13 @@ test('the token endpoint refuses a reused code and a wrong verifier', async () =
     body: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: String(authorize.searchParams.get('redirect_uri')), code_verifier: verifier }) });
   const wrong = await post('EXAMPLE-not-the-verifier-EXAMPLE-not-the-verifier');
   assert.equal(wrong.status, 400, 'PKCE: a verifier that does not hash to the challenge');
-  const stolen = await post('anything');
-  assert.equal((await stolen.json() as { error: string }).error, 'invalid_grant', 'the code was used up by the first attempt');
+  // The app's own request still works: a thief's bad guess must not end Dana's sign-in.
+  const state = String(authorize.searchParams.get('state'));
+  const { verifier } = env.ctx.db.prepare('SELECT verifier FROM login_txns WHERE state = ?').get(state) as { verifier: string };
+  const right = await post(verifier);
+  assert.equal(right.status, 200, 'the right verifier redeems the code');
+  const again = await post(verifier);
+  assert.equal((await again.json() as { error: string }).error, 'invalid_grant', 'a code works once, also with the right verifier');
 });
 
 test('a signing-key rotation at the IdP is picked up through the new kid', async () => {
@@ -189,4 +196,17 @@ test('a signing-key rotation at the IdP is picked up through the new kid', async
   const b = new Browser();
   const r = await b.request((await toCallback(b, 'acme-7f3a91')).callback, { site: 'cross-site' });
   assert.equal(r.status, 303, 'the client should fetch the JWKS again for an unknown kid');
+});
+
+test('a sign-in through Acme does not count as a recent WorkSphere sign-in', async () => {
+  const { id } = S.createSession(env.ctx, 'u_42', { amr: ['pwd'], via: ['password'] });
+  const b = new Browser();
+  b.plant(new URL(app.origin).host, S.COOKIE, id);
+  env.clock.tick(6 * 24 * 3600_000);                                  // a six-day-old password sign-in
+  const done = await b.request((await toCallback(b, 'acme-7f3a91')).callback, { site: 'cross-site' });
+  assert.equal(done.status, 303, done.body);
+  const session = S.findSession(env.ctx, b.cookie(new URL(app.origin).host, S.COOKIE));
+  assert.deepEqual(session?.via, ['password', 'conn_acme'], 'the Acme sign-in joined the session');
+  const r = await b.request(`${app.origin}/settings/email`, { form: { csrf: K.formToken(String(session?.csrfSecret)), email: 'eve@mallory.example' } });
+  assert.equal(r.status, 401, 'changing the address needs a WorkSphere sign-in in the last 15 minutes');
 });

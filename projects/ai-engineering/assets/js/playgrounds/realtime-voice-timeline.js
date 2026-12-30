@@ -30,7 +30,7 @@
       ttfaMs: 160,
       audioDurationMs: 1330,
       turnLatencyMs: 720,
-      rtf: 0.54,
+      synthesisMs: 266,
     },
     fullduplex: {
       name: "Turn-Taking S2S (OpenAI Realtime / Gemini Live)",
@@ -40,7 +40,7 @@
       ttfaMs: 70,
       audioDurationMs: 1330,
       turnLatencyMs: 240,
-      rtf: 0.18,
+      synthesisMs: 133,
     },
     local: {
       name: "On-Device Local Stack (Silero VAD + Whisper.cpp + Llama 3 + Kokoro)",
@@ -50,9 +50,14 @@
       ttfaMs: 120,
       audioDurationMs: 1330,
       turnLatencyMs: 500,
-      rtf: 0.38,
+      synthesisMs: 532,
     },
   };
+
+  // Real-time factor: the time to synthesise the audio over the length of that audio.
+  for (const profile of Object.values(PROFILES)) {
+    profile.rtf = (profile.synthesisMs / profile.audioDurationMs).toFixed(2);
+  }
 
   function renderInitialState() {
     statusPanel.innerHTML =
@@ -123,7 +128,7 @@
         </div>
         <div class="waterfall-summary">
           <span><strong>Total Turn Latency:</strong> ${profile.turnLatencyMs}ms</span>
-          <span><strong>RTF:</strong> ${profile.rtf} (&lt; 1.0 = faster than realtime)</span>
+          <span><strong>RTF:</strong> ${profile.rtf} (${profile.synthesisMs}ms to make ${profile.audioDurationMs}ms of audio; &lt; 1.0 = faster than realtime)</span>
         </div>
       </div>
     `;

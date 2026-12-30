@@ -67,18 +67,35 @@ export function stuckSagas(nowMs: number, olderThanMs: number): string[] {
     .map(([id]) => id);
 }
 
-// A compensation is a new step. The releases table gives it an idempotency key: applying it twice
-// releases the pair once, which is what a retry after a lost reply needs.
-export function releaseStockOnce(db: DatabaseSync, order: string): boolean {
-  if (db.prepare("SELECT 1 FROM releases WHERE order_id = ?").get(order) !== undefined) return false;
-  const hold = db.prepare("SELECT product, size, quantity FROM holds WHERE order_id = ?").get(order) as
-    { product: string; size: number; quantity: number } | undefined;
-  if (hold !== undefined) {
-    db.prepare("UPDATE stock SET reserved = reserved - ? WHERE product = ? AND size = ?")
-      .run(hold.quantity, hold.product, hold.size);
+// All of fn's writes, or none of them. A savepoint starts a transaction, and inside one that is
+// already open (step 28 calls releaseStockOnce from its consumer's transaction) it nests.
+function atomically<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec("SAVEPOINT step");
+  try {
+    const result = fn();
+    db.exec("RELEASE step");
+    return result;
+  } catch (e) {
+    db.exec("ROLLBACK TO step; RELEASE step");
+    throw e;
   }
-  db.prepare("INSERT INTO releases VALUES (?)").run(order);
-  return true;
+}
+
+// A compensation is a new step. The releases table gives it an idempotency key: applying it twice
+// releases the pair once, which is what a retry after a lost reply needs. The key and the stock
+// change commit together, so a crash between them cannot make the retry release a second pair.
+export function releaseStockOnce(db: DatabaseSync, order: string): boolean {
+  return atomically(db, () => {
+    if (db.prepare("SELECT 1 FROM releases WHERE order_id = ?").get(order) !== undefined) return false;
+    db.prepare("INSERT INTO releases VALUES (?)").run(order);
+    const hold = db.prepare("SELECT product, size, quantity FROM holds WHERE order_id = ?").get(order) as
+      { product: string; size: number; quantity: number } | undefined;
+    if (hold !== undefined) {
+      db.prepare("UPDATE stock SET reserved = reserved - ? WHERE product = ? AND size = ?")
+        .run(hold.quantity, hold.product, hold.size);
+    }
+    return true;
+  });
 }
 
 export function runSaga(scenario: SagaScenario, opts: SagaOptions = {}): SagaResult {
@@ -96,8 +113,10 @@ export function runSaga(scenario: SagaScenario, opts: SagaOptions = {}): SagaRes
   db.payments.prepare("INSERT INTO payments VALUES (?, ?, ?, ?)").run("pay-saga-1", order, "authorized", 7500);
 
   // 2. inventory reserves the pair in its own database.
-  db.inventory.prepare("UPDATE stock SET reserved = reserved + 1 WHERE product = 'p03' AND size = 42").run();
-  db.inventory.prepare("INSERT INTO holds VALUES (?, ?, ?, ?)").run(order, "p03", 42, 1);
+  atomically(db.inventory, () => {
+    db.inventory.prepare("UPDATE stock SET reserved = reserved + 1 WHERE product = 'p03' AND size = 42").run();
+    db.inventory.prepare("INSERT INTO holds VALUES (?, ?, ?, ?)").run(order, "p03", 42, 1);
+  });
   db.orders.prepare("UPDATE orders SET current_step = ? WHERE id = ?").run("book-delivery", order);
   progressSaga(order, "book-delivery", at(5));
   history.push("reserve");

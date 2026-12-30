@@ -38,3 +38,14 @@ def test_routes_searches_to_promoted_shadow_store() -> None:
     migrator.promote_shadow()
     res_v2 = migrator.search([1.0, 0.0, 0.0])
     assert res_v2[0] == "doc-2"
+
+
+def test_does_not_count_a_shadow_document_that_the_primary_index_no_longer_has() -> None:
+    migrator = ex.DualIndexMigrator()
+    migrator.insert("doc-1", [1.0, 0.0], [1.0, 0.0, 0.0])
+    migrator.insert("doc-2", [0.0, 1.0])
+    migrator.migrate_batch([{"docId": "deleted-doc", "v2Vec": [0.0, 1.0, 0.0]}])
+
+    assert migrator.progress()["shadowMigrated"] == 1
+    with pytest.raises(RuntimeError, match="Cannot promote shadow"):
+        migrator.promote_shadow()

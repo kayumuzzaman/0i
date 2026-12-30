@@ -61,8 +61,9 @@ export class Breaker {
     if (this.state === "OPEN" && now - this.openedAt >= this.cooldown) {
       this.state = "HALF-OPEN";
       this.log.push(`${t(now)} HALF-OPEN: one probe goes through`);
+      return true;
     }
-    return this.state !== "OPEN";
+    return this.state === "CLOSED"; // HALF-OPEN: wait for the result of the probe
   }
   success(now: number): void {
     if (this.state === "HALF-OPEN")

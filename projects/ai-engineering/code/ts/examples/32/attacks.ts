@@ -72,34 +72,43 @@ export function directInjectionDemo(): string[] {
 // #region indirect
 const SAFE_HOSTS = new Set(["kestrel.example", "docs.kestrel.example"]);
 
-/** Removes every markdown image, and every link whose host is not on the allowlist. */
+/** ![label](address) or [label](address), also with a space or a title in the brackets. */
+const LINK = /(!?)\[([^[\]]*)\]\(\s*<?([^)\s<>]*)[^)]*\)/g;
+/** As entities these are only characters: they cannot start an image, a link, a reference or a tag. */
+const plain = (text: string) =>
+  text
+    .replaceAll("[", "&#91;")
+    .replaceAll("]", "&#93;")
+    .replaceAll("<", "&lt;");
+
+const isSafe = (url: string) =>
+  url.startsWith("https://") &&
+  URL.canParse(url) &&
+  SAFE_HOSTS.has(new URL(url).hostname);
+
+/**
+ * Keeps plain links to a host on the allowlist. Whatever else could load or link, such as an
+ * image, a reference or an HTML tag, becomes plain text.
+ */
 export function sanitiseMarkdown(markdown: string): {
   text: string;
   removed: string[];
 } {
   const removed: string[] = [];
-  let text = markdown.replace(
-    /!\[[^\]]*\]\(([^)\s]+)[^)]*\)/g,
-    (_m, url: string) => {
-      removed.push(url);
-      return "[image removed]";
-    },
-  );
-  text = text.replace(
-    /\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g,
-    (m, label: string, url: string) => {
-      let host = "";
-      try {
-        host = new URL(url).hostname;
-      } catch {
-        host = "";
-      }
-      if (url.startsWith("https://") && SAFE_HOSTS.has(host)) return m;
-      removed.push(url);
-      return label;
-    },
-  );
-  return { text, removed };
+  let text = "";
+  let end = 0;
+  for (const m of markdown.matchAll(LINK)) {
+    const [all, image, label = "", url = ""] = m;
+    text += plain(markdown.slice(end, m.index));
+    end = m.index + all.length;
+    if (all === `[${label}](${url})` && isSafe(url)) {
+      text += `[${plain(label)}](${url})`;
+      continue;
+    }
+    removed.push(url);
+    text += image ? "(image removed)" : plain(label);
+  }
+  return { text: text + plain(markdown.slice(end)), removed };
 }
 
 export function indirectInjectionDemo(): string[] {

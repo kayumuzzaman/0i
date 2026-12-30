@@ -369,6 +369,32 @@ describe("Capstone v3 = v2 + MCP over Streamable HTTP", () => {
     expect((await post("http://localhost")).status).toBe(200);
   });
 
+  it("refuses a rebound host name", async () => {
+    // In a DNS rebinding attack the attacker's name points at your server, so the page's
+    // Origin and the request's Host are the same wrong name.
+    const prepared = await setup();
+    const call = () =>
+      prepared.app.request("http://evil.example/mcp", {
+        method: "POST",
+        headers: {
+          ...authHeader(prepared.mcpToken),
+          "Content-Type": "application/json",
+          "MCP-Protocol-Version": v3.MCP_PROTOCOL_VERSION,
+          "Mcp-Method": "tools/list",
+          Origin: "http://evil.example",
+        },
+        body: JSON.stringify(rpc("tools/list")),
+      });
+    expect((await call()).status).toBe(403);
+    const metadata = await prepared.app.request(
+      "http://evil.example/.well-known/oauth-authorization-server",
+    );
+    expect(metadata.status).toBe(403);
+    // A name you set yourself is yours.
+    (prepared.service.state.publicHosts as Set<string>).add("evil.example");
+    expect((await call()).status).toBe(200);
+  });
+
   it("reports tool execution failures as isError results", async () => {
     const prepared = await setup();
     const mcp = prepared.service.state.mcp as V3Module.LoreMcpServer;

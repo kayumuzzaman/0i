@@ -73,13 +73,15 @@ def looks_injected(text: str) -> bool:
 ALLOWED_HOSTS = {"runbooks.kestrel.example"}
 
 
+PLAIN_LINK = re.compile(r"!?\[[^\[\]]*\]\((https://[^\s()<>\[\]\\]+)\)")
+
+
 def unsafe_link(answer: str) -> bool:
-    """An inline image or link to a host that is not allowed can carry data out."""
-    for m in re.finditer(r"!?\[[^\]]*\]\((https://[^\s)]+)\)", answer):
-        if urlparse(m.group(1)).hostname not in ALLOWED_HOSTS:
-            return True
-    # other ways to write a link count as unsafe
-    return re.search(r"<img|<a\s|\]\[", answer, re.IGNORECASE) is not None
+    """An image or a link to a host that is not allowed can carry data out."""
+    # Take the plain links to an allowed host away. Any other sign of a link or of HTML that
+    # is still there, however it is written, counts as unsafe.
+    rest = PLAIN_LINK.sub(lambda m: "" if urlparse(m[1]).hostname in ALLOWED_HOSTS else m[0], answer)
+    return re.search(r"!\[|\]\s*[(\[:]|<[a-z/!]", rest, re.IGNORECASE) is not None
 
 
 # endregion holdback

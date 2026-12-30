@@ -229,6 +229,17 @@ import type { FanOutServices } from "./s27-cqrs.ts";
   assert.equal(releases, 1);
   console.log(`s25 compensation twice: reserved pairs ${before} before, ${reserved()} after; releases recorded ${releases}`);
 
+  // a crash between the two writes must leave neither, or the retry would free another order's pair
+  dbs.inventory.exec("UPDATE stock SET reserved = 2 WHERE product = 'p03'");
+  dbs.inventory.prepare("INSERT INTO holds VALUES ('o-y', 'p03', 42, 1)").run();
+  dbs.inventory.exec("CREATE TRIGGER crash BEFORE INSERT ON releases BEGIN SELECT RAISE(ABORT, 'crash'); END");
+  assert.throws(() => releaseStockOnce(dbs.inventory, "o-y"), /crash/);
+  assert.equal(reserved(), 2, "the crash undoes the stock change too");
+  dbs.inventory.exec("DROP TRIGGER crash");
+  assert.equal(releaseStockOnce(dbs.inventory, "o-y"), true);
+  assert.equal(reserved(), 1, "the retry frees one pair, not two");
+  console.log(`s25 crash inside the compensation: reserved pairs 2 before, ${reserved()} after the retry`);
+
   // the status names the current step, and a saga with no progress is alertable
   const minute = 60 * 1000;
   startSaga("s-stuck", "book-delivery", 0);

@@ -77,8 +77,18 @@ test("the playground lets reader route canary traffic and trip circuit breaker",
   await expect(panel).toContainText("TRAFFIC DISPATCH SUCCESSFUL");
   await expect(panel).toContainText("Primary (v3.1):");
 
+  // A quota that the next queries do not fit stops them before the provider.
+  await root.locator("#canary-tenant-quota").fill("4700");
+  await btnDispatch.click();
+  await expect(panel).toContainText("8 of 10 refused with 429");
+  await expect(panel).toContainText("4700 / 4700");
+  await btnDispatch.click();
+  await expect(panel).toContainText("10 of 10 refused with 429");
+  await expect(panel).toContainText("4700 / 4700");
+
   // Inject errors to trip circuit breaker
   await btnInject.click();
+  await expect(panel).toContainText("2 more consecutive failures");
   await btnInject.click();
   await btnInject.click();
   await expect(panel).toContainText("CIRCUIT BREAKER TRIPPED");

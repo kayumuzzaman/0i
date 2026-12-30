@@ -243,3 +243,28 @@ def test_isolate_example_matches_recording_and_typescript():
     if result.stdout.startswith("Not run here"):
         pytest.skip(result.stdout.strip())
     assert result.stdout == recorded
+
+
+def test_the_time_limit_holds_while_input_is_written_and_when_a_child_leaves_the_group():
+    sandbox = create_sandbox(SandboxOptions(timeout_ms=300, allowed_commands=["python3"]))
+    try:
+        # A program that never reads fills the pipe, so a plain write would wait for it.
+        never_reads = sandbox.run(["python3", "-c", "import time; time.sleep(6)"], "x" * 300_000)
+        assert never_reads.exit_code == 124
+        assert never_reads.duration_ms < 2000
+        # A grandchild in its own session survives the kill and keeps the output pipe open.
+        leaves = "import subprocess, time; subprocess.Popen(['python3', '-c', 'import time; time.sleep(4)'], start_new_session=True); time.sleep(6)"
+        left = sandbox.run(["python3", "-c", leaves])
+        assert left.exit_code == 124
+        assert left.duration_ms < 2000
+    finally:
+        sandbox.close()
+
+
+def test_input_larger_than_the_pipe_arrives_whole():
+    box = create_sandbox()
+    try:
+        count = box.run(["python3", "-c", "import sys; print(len(sys.stdin.read()))"], "é" * 200_000)
+        assert count.stdout.strip() == "200000"
+    finally:
+        box.close()

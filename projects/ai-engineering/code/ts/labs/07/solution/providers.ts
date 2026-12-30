@@ -434,7 +434,9 @@ export function geminiTranslator(model: string, dropped: string[]): Translator {
         stop = data.interaction.status;
         const u = data.interaction.usage ?? {};
         usage.inputTokens = u.total_input_tokens ?? 0;
-        usage.outputTokens = u.total_output_tokens ?? 0;
+        // Thinking tokens are counted apart and billed as output.
+        usage.outputTokens =
+          (u.total_output_tokens ?? 0) + (u.total_thought_tokens ?? 0);
         usage.cacheReadTokens = u.total_cached_tokens ?? 0;
       } else if (type === "error") {
         throw new ProviderError(

@@ -71,7 +71,9 @@ const INLINE_LINK = /!?\[[^[\]]*\]\((https:\/\/[^\s()<>\\]+)(?:\s+"[^"]*")?\)/g;
 /** A link target. Without one of these four signs it is code, such as `list[0](x)`. */
 const TARGET = String.raw`\s*<?[^\s)]*[:/\\&]`;
 const OTHER_LINK = new RegExp(
-  String.raw`!\[|\]\(${TARGET}|^ {0,3}\[(?!\^)[^\]]+\]:${TARGET}|<(?:img|a)\b`,
+  String.raw`!\[|\]\(${TARGET}|^ {0,3}\[(?!\^)[^\]]+\]:${TARGET}` +
+    // HTML loads or links through an attribute (src, href, poster, style) or a style sheet.
+    String.raw`|<[a-z][\w:-]*[\s/][^<>]*=|<(?:style|script)\b`,
   "im",
 );
 

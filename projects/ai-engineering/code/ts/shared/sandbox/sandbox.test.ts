@@ -211,4 +211,25 @@ describe("shared process sandbox (TS)", () => {
     });
     expect(box.readFile("alias/data.txt")).toBe("inside");
   });
+
+  it("keeps the time limit while input is written and when a child leaves the group", async () => {
+    const box = sandbox({ timeoutMs: 300, allowedCommands: ["node"] });
+    // A program that never reads its input.
+    const neverReads = await box.run(
+      { argv: ["node", "-e", "setTimeout(() => {}, 6000)"] },
+      "x".repeat(300_000),
+    );
+    expect(neverReads.exitCode).toBe(124);
+    expect(neverReads.durationMs).toBeLessThan(2000);
+    // A grandchild in its own session survives the kill and keeps the output pipe open.
+    const left = await box.run({
+      argv: [
+        "node",
+        "-e",
+        `require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 4000)"], { detached: true, stdio: "inherit" }); setTimeout(() => {}, 6000)`,
+      ],
+    });
+    expect(left.exitCode).toBe(124);
+    expect(left.durationMs).toBeLessThan(2000);
+  });
 });

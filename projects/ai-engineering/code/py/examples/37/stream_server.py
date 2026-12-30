@@ -61,8 +61,17 @@ def start_turn(turn_id: str) -> None:
     turn.waiting = "appr_1"  # nothing more happens until a person answers
 
 
+def take_approval(turn: Turn, approval_id: str) -> bool:
+    """True for one request only. The server has a thread per request, so the check and the
+    clearing are one step under the lock; as two steps, two quick clicks would refund twice."""
+    with turn.changed:
+        if turn.waiting != approval_id:
+            return False
+        turn.waiting = None
+        return True
+
+
 def resume(turn: Turn, approved: bool, note: str) -> None:
-    turn.waiting = None
     turn.push({"type": "tool-approval-response", "approvalId": "appr_1", "approved": approved, "reason": note})
     if approved:
         turn.push({"type": "tool-output-available", "toolCallId": "call_2", "output": {"refund": "rf_77", "amount": "1,284.48"}})
@@ -95,10 +104,13 @@ class Handler(BaseHTTPRequestHandler):
             turn_id = f"turn_{len(TURNS) + 1}"
             start_turn(turn_id)
             self._reply(202, dumps({"turnId": turn_id}))
-        elif approve and approve.group(1) in TURNS and TURNS[approve.group(1)].waiting == approve.group(2):
-            answer = json.loads(body)
-            self._reply(204)
-            resume(TURNS[approve.group(1)], answer["approved"], answer["note"])
+        elif approve and approve.group(1) in TURNS:
+            turn, answer = TURNS[approve.group(1)], json.loads(body)
+            if take_approval(turn, approve.group(2)):
+                self._reply(204)
+                resume(turn, answer["approved"], answer["note"])
+            else:
+                self._reply(404, '{"error":"not_found"}')
         else:
             self._reply(404, '{"error":"not_found"}')
 

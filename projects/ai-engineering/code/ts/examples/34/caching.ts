@@ -21,7 +21,7 @@ export function answerCacheKey(q: {
   const parts = [
     normalised,
     q.tenant,
-    [...q.groups].sort().join(","),
+    [...q.groups].sort(), // the list itself: joined, ["a","b"] and ["a,b"] would be one key
     q.model,
     q.promptVersion,
   ];

@@ -84,7 +84,7 @@ def self_test() -> None:
     print(get(port, "/healthz"))
     print(get(port, "/readyz"))
     print("-- 2. the config loaded (release id from config_check)")
-    STATE.release_id = "bdfd0bd4628b"
+    STATE.release_id = "aa71fbd80159"
     print(get(port, "/readyz"))
     print("-- 3. the platform asks the process to stop: drain first")
     STATE.draining = True

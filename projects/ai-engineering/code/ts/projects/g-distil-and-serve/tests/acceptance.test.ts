@@ -114,6 +114,27 @@ describe("Project G Acceptance Tests: Distilling and Serving", () => {
     expect(service.blockManager.allocatedBlocksCount).toBe(0);
   });
 
+  it("test_continuous_batching_concurrency: a tight pool evicts the youngest request and refuses one that can never fit", () => {
+    // Two requests that each need the whole pool of 3 blocks before they end.
+    const service = new serviceMod.DistilAndServeService({
+      totalBlocks: 3,
+      blockSize: 4,
+    });
+    service.addRequest({ id: "older", prompt: [1], maxTokens: 11 });
+    service.addRequest({ id: "younger", prompt: [2], maxTokens: 11 });
+    const results = service.processAll();
+    // The younger request gives its blocks back, so the older one always moves on.
+    expect(results.map((r) => r.id)).toEqual(["older", "younger"]);
+    expect(results.map((r) => r.tokensGenerated)).toEqual([11, 11]);
+    expect(service.blockManager.allocatedBlocksCount).toBe(0);
+
+    // A request that does not fit in the whole pool would wait for ever, so it is refused.
+    expect(() =>
+      service.addRequest({ id: "too-big", prompt: [1], maxTokens: 12 }),
+    ).toThrow("3 blocks");
+    expect(service.processAll()).toHaveLength(2);
+  });
+
   it("test_tracks_ttft_and_throughput: validates TTFT under 50ms and computes tokens/sec throughput", () => {
     const service = new serviceMod.DistilAndServeService();
 

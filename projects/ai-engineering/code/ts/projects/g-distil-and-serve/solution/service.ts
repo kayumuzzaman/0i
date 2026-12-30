@@ -419,6 +419,15 @@ export class DistilAndServeService {
   }
 
   addRequest(request: InferenceRequest): void {
+    const totalTokens =
+      encodePrompt(request.prompt, this.vocabSize).length + request.maxTokens;
+    const pool = this.blockManager.totalBlocks;
+    // A request larger than the whole pool would wait for ever.
+    if (totalTokens > pool * this.blockManager.blockSize) {
+      throw new Error(
+        `${request.id} needs ${totalTokens} tokens of the ${pool} blocks`,
+      );
+    }
     this.waitingQueue.push({
       ...request,
       arrivalTime: request.arrivalTime ?? performance.now(),
@@ -466,32 +475,28 @@ export class DistilAndServeService {
 
     const stillRunning: ActiveRequest[] = [];
 
-    // 2. Decode iteration across all admitted requests
-    for (const req of this.runningQueue) {
+    // 2. Decode iteration across all admitted requests, the oldest first
+    const pending = [...this.runningQueue];
+    for (let req = pending.shift(); req; req = pending.shift()) {
       // Check if current token length requires an additional block
       const totalTokens =
         req.promptTokens.length + req.generatedTokens.length + 1;
       let blockOk = this.blockManager.appendToken(req.id, totalTokens);
-      if (!blockOk) {
-        // Preempt the newest running request if possible to prevent deadlock
-        if (stillRunning.length > 0) {
-          const victim = stillRunning.pop();
-          if (victim) {
-            this.blockManager.freeRequest(victim.id);
-            this.waitingQueue.unshift({
-              id: victim.id,
-              prompt: victim.prompt,
-              maxTokens: victim.maxTokens,
-              arrivalTime: victim.arrivalTime,
-            });
-            blockOk = this.blockManager.appendToken(req.id, totalTokens);
-          }
-        }
-        if (!blockOk) {
-          stillRunning.push(req);
-          continue;
-        }
+      while (!blockOk) {
+        // Evict the youngest request, so the oldest always moves on. When this one
+        // is the youngest, it goes back to the queue itself.
+        const victim: ActiveRequest = pending.pop() ?? req;
+        this.blockManager.freeRequest(victim.id);
+        this.waitingQueue.unshift({
+          id: victim.id,
+          prompt: victim.prompt,
+          maxTokens: victim.maxTokens,
+          arrivalTime: victim.arrivalTime,
+        });
+        if (victim === req) break;
+        blockOk = this.blockManager.appendToken(req.id, totalTokens);
       }
+      if (!blockOk) continue;
 
       // Autoregressive student token generation
       const seq = [...req.promptTokens, ...req.generatedTokens];
@@ -540,8 +545,8 @@ export class DistilAndServeService {
   }
 
   processAll(): InferenceResult[] {
-    let safetyCounter = 1000;
-    while (this.step() && safetyCounter-- > 0) {
+    // The oldest request moves on in every step, so the loop ends.
+    while (this.step()) {
       // iterate until empty
     }
     return this.completedRequests;

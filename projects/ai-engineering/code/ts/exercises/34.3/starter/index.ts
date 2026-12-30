@@ -42,10 +42,12 @@ export class BatchScheduler {
     _records: BulkRecord[],
     _simulateErrors?: Record<string, number>,
     _existingCheckpoint?: BatchCheckpoint,
+    _saveCheckpoint?: (checkpoint: BatchCheckpoint) => void | Promise<void>,
   ): Promise<{ results: BatchResultItem[]; checkpoint: BatchCheckpoint }> {
     // TODO: Process records with retries, skip completed records from checkpoint,
     // track cost. Before retry n (from 0) await
     // sleep(random() * min(maxDelayMs, baseDelayMs * 2 ** n)).
+    // After each record, await saveCheckpoint with the checkpoint so far.
     return {
       results: [],
       checkpoint: {

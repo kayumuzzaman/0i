@@ -77,6 +77,17 @@ test("the playground lets reader test prompt injection and multi-store tombstone
   await expect(results).toContainText("GUARDRAILS PASSED");
 
   // Adversarial injection preset
+  // The reader sees the labels, and typed HTML stays text.
+  await presetSelect.selectOption("pii");
+  await btnScan.click();
+  await expect(results).toContainText("<REDACTED_PHONE>");
+  await expect(results).toContainText("<REDACTED_SSN>");
+  await root.locator("#safety-input-text").fill("<b id='typed'>bold</b>");
+  await root.locator("#safety-tenant-id").fill("<b id='typed'>acme</b>");
+  await btnScan.click();
+  await expect(results).toContainText("<b id='typed'>bold</b>");
+  await expect(results.locator("#typed")).toHaveCount(0);
+
   await presetSelect.selectOption("injection");
   await btnScan.click();
   await expect(results).toContainText("SECURITY THREAT DETECTED");

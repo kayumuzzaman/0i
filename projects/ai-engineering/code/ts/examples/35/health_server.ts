@@ -76,7 +76,7 @@ async function selfTest(): Promise<void> {
   console.log(await get(port, "/healthz"));
   console.log(await get(port, "/readyz"));
   console.log("-- 2. the config loaded (release id from config_check)");
-  state.releaseId = "bdfd0bd4628b";
+  state.releaseId = "aa71fbd80159";
   console.log(await get(port, "/readyz"));
   console.log("-- 3. the platform asks the process to stop: drain first");
   state.draining = true;

@@ -115,7 +115,7 @@ export const RECENT_AUTH_MS = 5 * 60_000;   // adding or removing an authenticat
 /** A passkey is a way to sign in to every workspace, so the rule for sign-in methods (checkpoint 4) applies to it. */
 function requireOwnRecentSignIn(ctx: Ctx, session: Session): void {
   if (!mayChangeSignInMethods(session)) throw new WebAuthnError('sign in to WorkSphere itself first');   // ✓ a customer's identity provider cannot leave a key behind
-  if (ctx.clock.now() - session.authTime > RECENT_AUTH_MS) throw new WebAuthnError('sign in again before changing passkeys');
+  if (ctx.clock.now() - (session.localAuthTime ?? 0) > RECENT_AUTH_MS) throw new WebAuthnError('sign in again before changing passkeys');
 }
 
 function takeChallenge(ctx: Ctx, key: string, purpose: string): { challenge: string; user_id: string | null } | null {

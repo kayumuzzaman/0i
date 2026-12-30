@@ -21,6 +21,7 @@ export interface TurnResult {
   synthesizedSamples: number;
   audioDurationSec: number;
   latencyMs: number;
+  synthesisMs: number;
   rtf: number;
 }
 
@@ -64,6 +65,7 @@ export class RealtimeVoicePipeline {
       synthesizedSamples: 0,
       audioDurationSec: 0,
       latencyMs: 0,
+      synthesisMs: 0,
       rtf: 0,
     };
   }

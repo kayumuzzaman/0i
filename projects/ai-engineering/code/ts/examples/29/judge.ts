@@ -408,6 +408,9 @@ export async function main(): Promise<number> {
     `corrected pass rate if TNR is at its lower bound: ${pct(correctedPassRate(observed, tpr, tnrLow))}`,
   );
   console.log(
+    `corrected pass rate if TPR is at its lower bound: ${pct(correctedPassRate(observed, tprLow, tnr))}`,
+  );
+  console.log(
     "twelve labels cannot pin the judge down: label more before you trust the correction",
   );
   return 0;

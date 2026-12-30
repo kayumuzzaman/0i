@@ -62,7 +62,7 @@ export class BatchedInferenceScheduler {
 
   getCompletedRequests(): Array<{ id: string; ttft: number; tpot: number }> {
     // Checkpoint 3: Return completed request performance records.
-    // The prefill gives the first token, so n decode steps make n gaps for TPOT.
+    // The prefill gives the first of the new tokens, so N new tokens have N - 1 gaps for TPOT.
     return [];
   }
 

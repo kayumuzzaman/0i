@@ -189,7 +189,8 @@ class FeedbackEvent:
     rating: int
     resolved: bool
     escalated: bool
-    comment: str
+    ticket: str  # what the user asked at first
+    comment: str  # what the user said about the answer
     timestamp_ms: int
 
 
@@ -243,7 +244,7 @@ class FeedbackStore:
                 case_id=f"eval_{e.event_id}",
                 source_event_id=e.event_id,
                 user_id=e.user_id,
-                input=e.comment,
+                input=e.ticket,
                 expected_resolved=e.resolved and not e.escalated and e.rating >= 4,
             )
             for e in self._events

@@ -54,6 +54,10 @@ PAIRS.push({ label: '--ink on --callout', foreground: 'ink', background: 'callou
 PAIRS.push({ label: '--ink on --tag-mint (brand mark)', foreground: 'ink', background: 'tag-mint' });
 // Figure roles carry meaning, so each colour must be visible as a stroke on
 // the stage and each -ink label readable on its own tint and on the stage.
+// The label on a moving message stands on the filled role colour (book.css, .packet).
+for (const background of [...FIG_ROLES.map((role) => `fig-${role}`), 'soft']) {
+  PAIRS.push({ label: `--on-fig on --${background} (moving message)`, foreground: 'on-fig', background });
+}
 for (const role of FIG_ROLES) {
   for (const background of ['paper-2', 'paper']) {
     PAIRS.push({

@@ -62,6 +62,15 @@ test('sign-up stores a hash, and a second sign-up for the same address changes n
   cleanup();
 });
 
+test('sign-up takes as long for a known address as for a new one', async () => {
+  const { ctx } = await makeCtx();
+  const time = async (email: string) => { const t = performance.now(); await acc.signUp(ctx, email, PASS); return performance.now() - t; };
+  const fresh = await time('dana@studio-north.example');
+  const known = await time('dana@studio-north.example');
+  // The page is the same for both, so the time must not tell them apart either. Hashing is nearly all of it.
+  assert.ok(known > fresh / 3, `new address ${fresh.toFixed(0)} ms, known address ${known.toFixed(0)} ms`);
+});
+
 test('login: right password, wrong password and unknown email', async () => {
   const { ctx, cleanup } = await makeCtx();
   await acc.signUp(ctx, 'dana@studio-north.example', PASS);

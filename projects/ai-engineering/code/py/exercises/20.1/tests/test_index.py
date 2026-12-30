@@ -20,3 +20,8 @@ def test_routes_code_and_implementation_tasks_to_coder() -> None:
 def test_routes_verification_tasks_to_reviewer() -> None:
     assert ex.route_task("Review pull request #42") == "reviewer"
     assert ex.route_task("Verify compliance with EU AI Act") == "reviewer"
+
+
+def test_looks_for_the_coder_words_first() -> None:
+    assert ex.route_task("Review the code of the gateway") == "coder"
+    assert ex.route_task("Check the fix for issue 12") == "coder"

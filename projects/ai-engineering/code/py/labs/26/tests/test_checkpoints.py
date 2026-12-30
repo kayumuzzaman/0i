@@ -40,7 +40,9 @@ def test_checkpoint_2_executes_turn_pipeline_and_tracks_latency() -> None:
     assert turn["synthesizedSamples"] == 32000
     assert turn["audioDurationSec"] == 1.33
     assert turn["latencyMs"] == 240
-    assert turn["rtf"] == 0.18
+    # The real-time factor is the synthesis time over the audio it made, not the turn latency.
+    assert turn["synthesisMs"] == 133
+    assert turn["rtf"] == 0.1
     assert len(pipeline.audioBuffer) == 0
 
 

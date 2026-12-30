@@ -50,7 +50,8 @@ export class GatedAgent {
   }
 
   async run(_task: string): Promise<GatedAgentState> {
-    // TODO: Implement run logic with pause check on protected tools
+    // TODO: Implement run logic with pause check on protected tools. A turn can hold several
+    // calls: run the safe ones, and stop once for each protected one.
     throw new Error("TODO: implement GatedAgent.run");
   }
 

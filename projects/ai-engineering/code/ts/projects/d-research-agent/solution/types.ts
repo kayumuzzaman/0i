@@ -23,6 +23,8 @@ export interface EvidenceItem {
   docId: string;
   title: string;
   snippet: string;
+  /** The whole document. A live model reads this; the recorded one needs only the id. */
+  text?: string;
   query: string;
 }
 

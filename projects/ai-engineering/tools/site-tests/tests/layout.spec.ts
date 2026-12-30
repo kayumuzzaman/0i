@@ -41,6 +41,18 @@ test.describe("narrow screens", () => {
     }
   });
 
+  // Until the web fonts arrive, the text is drawn in the wider "JetBrains Mono Fallback"
+  // (shared/fonts.css). The longest chip in the book is on this page; its bold font is not preloaded.
+  test("a long chip does not widen the page while its font loads", async ({ page }) => {
+    await page.route("**/jetbrains-mono-latin-700-normal.woff2", (route) => route.abort());
+    await page.goto("projects/i-fine-tune.html");
+    const { scrollWidth, innerWidth } = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+    expect(scrollWidth).toBeLessThanOrEqual(innerWidth);
+  });
+
   test("bar and open drawer controls are >= 44px on phone chrome pages", async ({ page }) => {
     for (const path of ["index.html", STUB, "map.html", "run-the-code.html"]) {
       await page.goto(path);

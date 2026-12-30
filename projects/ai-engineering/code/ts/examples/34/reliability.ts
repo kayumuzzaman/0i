@@ -135,9 +135,12 @@ export function serve(
 ): string {
   if (breaker.allow(now)) {
     const o = primary.call();
-    if (o.status < 400) {
+    if (!retryable(o.status)) {
+      // Success, or a mistake in the request itself: either way the provider answered.
       breaker.success();
-      return `${primary.name} (${o.latencyMs}ms)`;
+      return o.status < 400
+        ? `${primary.name} (${o.latencyMs}ms)`
+        : `${primary.name} refused the request with ${o.status}: the caller must fix it`;
     }
     // The failure is known only when the call ends.
     breaker.failure(now + o.latencyMs);

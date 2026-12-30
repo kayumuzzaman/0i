@@ -113,4 +113,34 @@ describe("Exercise 16.1: Parallel tool execution handling", () => {
     expect(results[0]?.result).toBe("echo:hello");
     expect(results[1]?.result).toBe("echo:world");
   });
+
+  it("runs the calls at the same time", async () => {
+    // Each call waits until all three have started, so calls run one by one never get through.
+    let started = 0;
+    let open: () => void = () => {};
+    const all = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const registry = new ToolRegistry().register({
+      name: "meet",
+      description: "Waits for the others",
+      parameters: { type: "object" },
+      execute: async () => {
+        started += 1;
+        if (started === 3) open();
+        const late = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("alone")), 1000),
+        );
+        await Promise.race([all, late]);
+        return "met";
+      },
+    });
+    const calls: ToolCall[] = ["c1", "c2", "c3"].map((id) => ({
+      id,
+      name: "meet",
+      arguments: {},
+    }));
+    const results = await ex.executeParallelWithIsolation(registry, calls);
+    expect(results.map((r) => r.result)).toEqual(["met", "met", "met"]);
+  });
 });
