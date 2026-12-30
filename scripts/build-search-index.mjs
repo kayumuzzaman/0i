@@ -733,3 +733,9 @@ for (const b of BOOKS) {
 console.log(`  ${'MERGED'.padEnd(28)}      ${String(all.length).padStart(5)}  ${String(sizes.merged.raw).padStart(9)} / ${String(sizes.merged.gzip).padStart(8)}`);
 console.log(`  first useful (gzip)                         ${sizes.firstUseful.gzip}`);
 if (urlCheck.failed) process.exitCode = 1;
+// A preview shows what a chapter is about, not the labels above its title.
+const labelled = groups['ai-engineering'].filter((r) => r.kind === 'chapter' && /^(?:AI Engineering \/|Chapter \d+ of \d+)/.test(r.snippet));
+if (labelled.length) {
+  console.error(`${labelled.length} chapter preview(s) start with the breadcrumb, such as ${labelled[0].url}: has its class changed (PAGE_LABEL)?`);
+  process.exitCode = 1;
+}

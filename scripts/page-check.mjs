@@ -360,6 +360,14 @@ async function checkShell(browser) {
     if (!(await tab.locator('#zi-drawer a').count())) fail(where, 'the menu has no links');
     await tab.keyboard.press('Escape');
     await tab.locator('#zi-drawer').waitFor({ state: 'hidden', timeout: 5000 });
+    // Search over an open menu closes the menu, so that Tab and Escape belong to one of them only.
+    await tab.locator('[data-zi-drawer-open]').first().click();
+    await tab.locator('#zi-drawer').waitFor({ state: 'visible', timeout: 5000 });
+    await tab.keyboard.press('Control+k');
+    await tab.locator('#zis-q').waitFor({ state: 'visible', timeout: 15000 });
+    if (await tab.locator('#zi-drawer').isVisible()) fail(where, 'the menu stays open under the search');
+    await tab.keyboard.press('Escape');
+    await tab.locator('#zis-q').waitFor({ state: 'hidden', timeout: 5000 });
 
     // The box opens once its styles are there, and the other books load only when somebody asks
     // for all of them. Two-letter acronyms are ordinary searches.
