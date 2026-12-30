@@ -162,7 +162,10 @@ function typeCheck(tsc, jobs) {
   const r = spawnSync(tsc, ['-p', dir, '--pretty', 'false'], { encoding: 'utf8' });
   fs.rmSync(dir, { recursive: true, force: true });
   if (r.error) return [`could not run ${tsc}: ${r.error.message}`];
-  return String(r.stdout).split('\n').filter((l) => /error TS/.test(l)).map((l) => l.replace(/^.*?(t\d+\.ts)\((\d+),\d+\)/, (_m, f, n) => `${names.get(f)} (line ${n} of setup + solution + tests)`));
+  const found = String(r.stdout).split('\n').filter((l) => /error TS/.test(l));
+  // Without a type error the compiler ends with 0. Any other end means that it did not check the labs.
+  if (r.status !== 0 && !found.length) return [`${tsc} stopped without a result (${r.signal || `exit ${r.status}`}): ${`${r.stderr}${r.stdout}`.trim().slice(0, 400)}`];
+  return found.map((l) => l.replace(/^.*?(t\d+\.ts)\((\d+),\d+\)/, (_m, f, n) => `${names.get(f)} (line ${n} of setup + solution + tests)`));
 }
 
 async function main() {
