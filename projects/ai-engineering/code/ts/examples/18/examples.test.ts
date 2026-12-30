@@ -147,6 +147,39 @@ describe("Chapter 18: the agent loop over the Provider contract", () => {
     ).rejects.toThrow(/unrecorded request/);
   });
 
+  it("lets the model retry a call that failed, but not one that was answered", async () => {
+    const { RecordedProvider, runAgent } = await import("./loop.ts");
+    const turn = (issue: string) => ({
+      check: () => null,
+      text: "",
+      calls: [["incident_for_issue", `{"issue_id":"${issue}"}`]] as [
+        string,
+        string,
+      ][],
+      tokens: [10, 10] as [number, number],
+    });
+    const budget = { maxSteps: 5, maxTokens: 1000, maxErrors: 2 };
+    // This issue has no incident, so the call fails each time. The error limit
+    // ends the run, not the guard for answered calls.
+    const failing = new RecordedProvider([turn("KES-X"), turn("KES-X")]);
+    const failed = await runAgent(failing, "Q", budget, () => {});
+    expect(failed.stop).toBe("too_many_errors");
+    expect(failed.steps).toBe(2);
+    const answered = new RecordedProvider([
+      turn("KES-ISSUE-003"),
+      turn("KES-ISSUE-003"),
+    ]);
+    const repeated = await runAgent(answered, "Q", budget, () => {});
+    expect(repeated.stop).toBe("repeated_call");
+  });
+
+  it("sorts the keys of objects inside a list too", async () => {
+    const { canonical } = await import("./loop.ts");
+    expect(canonical('{"b":[{"y":1,"x":[{"d":1,"c":2}]}],"a":null}')).toBe(
+      '{"a":null,"b":[{"x":[{"c":2,"d":1}],"y":1}]}',
+    );
+  });
+
   it("turns arguments that are not an object into an observation", async () => {
     const { runTool } = await import("./loop.ts");
     for (const args of ["null", "5", "[]", '"issue_id"']) {

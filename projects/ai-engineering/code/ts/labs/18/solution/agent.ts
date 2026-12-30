@@ -78,8 +78,7 @@ export interface AgentOptions {
   detectCycles?: boolean;
 }
 
-interface BudgetState {
-  usage: BudgetUsage;
+interface BudgetLimits {
   maxTokens: number;
   maxCost: number;
   inputPrice: number;
@@ -97,10 +96,14 @@ function canonical(value: unknown): string {
 }
 
 function signature(call: ToolCall): string {
-  const args =
-    typeof call.arguments === "string"
-      ? JSON.parse(call.arguments)
-      : call.arguments;
+  let args: unknown = call.arguments;
+  if (typeof args === "string") {
+    try {
+      args = JSON.parse(args);
+    } catch {
+      // Not JSON: compare the raw text. The registry reports the error.
+    }
+  }
   return `${call.name}:${canonical(args)}`;
 }
 
@@ -139,7 +142,7 @@ export class ReActAgent {
   readonly systemPrompt: string;
   readonly maxSteps: number;
   readonly detectCycles: boolean;
-  private readonly budget: BudgetState;
+  private readonly limits: BudgetLimits;
 
   constructor(options: AgentOptions) {
     this.tools = options.tools;
@@ -152,20 +155,11 @@ export class ReActAgent {
         "reflect on what it means in your thinking before the next action or final answer.";
     this.maxSteps = options.maxSteps ?? 5;
     this.detectCycles = options.detectCycles ?? false;
-    this.budget = {
+    this.limits = {
       maxTokens: options.maxTokens ?? 100_000,
       maxCost: options.maxCost ?? 10,
       inputPrice: 3 / 1_000_000,
       outputPrice: 15 / 1_000_000,
-      usage: {
-        steps: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        totalTokens: 0,
-        totalCost: 0,
-        isExceeded: false,
-        exceededReason: null,
-      },
     };
   }
 
@@ -218,7 +212,17 @@ export class ReActAgent {
     let finalAnswer = "";
     let cycle: RunResult["cycle"];
     let currentStep = 0;
-    const budget = this.budget;
+    const limits = this.limits;
+    // A fresh count for every run: one agent can answer many tasks.
+    const usage: BudgetUsage = {
+      steps: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      totalCost: 0,
+      isExceeded: false,
+      exceededReason: null,
+    };
 
     while (currentStep < this.maxSteps) {
       currentStep += 1;
@@ -226,22 +230,18 @@ export class ReActAgent {
         await this.nextResponse(messages);
 
       // Budget accounting runs on every step, with recorded provider usage.
-      budget.usage.steps = currentStep;
-      budget.usage.inputTokens += inputTokens;
-      budget.usage.outputTokens += outputTokens;
-      budget.usage.totalTokens += inputTokens + outputTokens;
-      budget.usage.totalCost +=
-        inputTokens * budget.inputPrice + outputTokens * budget.outputPrice;
-      if (!budget.usage.isExceeded) {
-        if (currentStep >= this.maxSteps) {
-          budget.usage.exceededReason = `maximum steps (${this.maxSteps}) exceeded`;
-        } else if (budget.usage.totalTokens >= budget.maxTokens) {
-          budget.usage.exceededReason = `Token limit reached: ${budget.usage.totalTokens} >= ${budget.maxTokens}`;
-        } else if (budget.usage.totalCost >= budget.maxCost) {
-          budget.usage.exceededReason = `Cost limit reached: $${budget.usage.totalCost.toFixed(4)}`;
-        }
-        budget.usage.isExceeded = budget.usage.exceededReason !== null;
+      usage.steps = currentStep;
+      usage.inputTokens += inputTokens;
+      usage.outputTokens += outputTokens;
+      usage.totalTokens += inputTokens + outputTokens;
+      usage.totalCost +=
+        inputTokens * limits.inputPrice + outputTokens * limits.outputPrice;
+      if (usage.totalTokens >= limits.maxTokens) {
+        usage.exceededReason = `Token limit reached: ${usage.totalTokens} >= ${limits.maxTokens}`;
+      } else if (usage.totalCost >= limits.maxCost) {
+        usage.exceededReason = `Cost limit reached: $${usage.totalCost.toFixed(4)}`;
       }
+      usage.isExceeded = usage.exceededReason !== null;
 
       // Reflections are the recorded reasoning, not the final answer text.
       const thought =
@@ -259,6 +259,12 @@ export class ReActAgent {
           : undefined;
 
       if (calls) {
+        // Stop before the tools run: no model call will read their results.
+        if (usage.isExceeded) {
+          status = "budget_exceeded";
+          finalAnswer = `Execution stopped: ${usage.exceededReason}.`;
+          break;
+        }
         let detected: ReturnType<CycleDetector["record"]>;
         if (this.detectCycles) {
           for (const call of calls) {
@@ -295,11 +301,6 @@ export class ReActAgent {
           toolCalls: calls,
           observations,
         });
-        if (budget.usage.isExceeded) {
-          status = "budget_exceeded";
-          finalAnswer = `Execution stopped: ${budget.usage.exceededReason}.`;
-          break;
-        }
       } else {
         finalAnswer = response.content;
         messages.push(response);
@@ -317,6 +318,8 @@ export class ReActAgent {
 
     if (status === "running") {
       status = "budget_exceeded";
+      usage.isExceeded = true;
+      usage.exceededReason = `maximum steps (${this.maxSteps}) exceeded`;
       finalAnswer = `Execution stopped: maximum steps (${this.maxSteps}) exceeded without reaching a final answer.`;
     }
 
@@ -328,7 +331,7 @@ export class ReActAgent {
       messages,
       plan,
       reflections,
-      budget: { ...budget.usage },
+      budget: usage,
       ...(cycle ? { cycle } : {}),
     };
   }

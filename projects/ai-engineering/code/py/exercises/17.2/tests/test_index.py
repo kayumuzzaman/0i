@@ -12,9 +12,7 @@ target = load("index")
 def test_grades_from_recorded_rubric_item() -> None:
     provider = target.create_recorded_rubric_provider()
     evaluation = target.evaluate_postmortem(target.FLAWED_DRAFT, 16, provider)
-    recorded = target.RECORDED_EVALUATIONS.get(target.FLAWED_DRAFT)
-    if recorded is None:  # starter scaffold has no recorded items yet
-        return
+    recorded = target.RECORDED_EVALUATIONS[target.FLAWED_DRAFT]
     expected_total = sum(recorded["scores"].values())
     assert f"evaluate:{target.FLAWED_DRAFT}" in provider.calls
     assert evaluation["scores"] == recorded["scores"]
@@ -49,6 +47,24 @@ def test_halts_when_max_iterations_exhausted() -> None:
     assert run["iterations"] == 2
     assert len(run["history"]) == 2
     assert run["finalDraft"] == target.NEUTRAL_REF_1
+
+
+def test_keeps_the_best_draft_at_the_cap_not_the_last_one() -> None:
+    def at(score: int) -> dict[str, object]:
+        names = ("accuracy", "completeness", "clarity", "actionability")
+        return {
+            "scores": dict.fromkeys(names, score),
+            "feedback": ["Clarity: try again."],
+        }
+
+    provider = target.create_recorded_rubric_provider(
+        {"first": at(2), "better": at(3), "worse": at(1)},
+        {"first": "better", "better": "worse"},
+    )
+    run = target.run_optimization_loop("first", 16, 3, provider)
+    assert run["converged"] is False
+    assert [h["draft"] for h in run["history"]] == ["first", "better", "worse"]
+    assert run["finalDraft"] == "better"
 
 
 def test_passes_immediately_for_recorded_quality_draft() -> None:

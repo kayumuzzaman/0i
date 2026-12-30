@@ -92,6 +92,38 @@ test("workflows match their recording and the Python track", async () => {
   expect(py).toBe(ts);
 });
 
+const GOAL = "KES-INCIDENT-004";
+
+test("the step check refuses a plan before any of its steps runs", async () => {
+  const { KeyedModel, orchestrate } = await import("./workflows.ts");
+  for (const bad of ["refund KES-ISSUE-004", "incident", "toString x"]) {
+    const model = new KeyedModel({
+      [`planner:${GOAL}`]: JSON.stringify([`incident ${GOAL}`, bad, "draft"]),
+      [`replanner:${GOAL}`]: '["draft"]',
+      [`draft:${GOAL}`]: "Handoff.",
+    });
+    const log: string[] = [];
+    expect(await orchestrate(model, GOAL, (s) => log.push(s))).toBe("Handoff.");
+    expect(log).toEqual([
+      `plan 1: incident ${GOAL} | ${bad} | draft`,
+      `  refused "${bad}" does not name a worker and one id`,
+      "plan 2: draft",
+    ]);
+  }
+});
+
+test("the planner is not asked again after the last allowed plan", async () => {
+  const { KeyedModel, orchestrate } = await import("./workflows.ts");
+  const model = new KeyedModel({
+    [`planner:${GOAL}`]: '["owner KES-ISSUE-004","draft"]',
+    [`replanner:${GOAL}`]: '["owner KES-ISSUE-004","draft"]',
+  });
+  expect(await orchestrate(model, GOAL, () => {})).toBe(
+    "stopped: no plan reached the draft step",
+  );
+  expect(model.calls).toBe(2);
+});
+
 test("the Tree of Thoughts search matches its recording and the Python track", async () => {
   const { main } = await import("./tot.ts");
   const ts = readFileSync(

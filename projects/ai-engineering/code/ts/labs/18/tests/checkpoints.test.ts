@@ -319,5 +319,45 @@ describe("Lab 18: recorded provider, budgets and cycle detection", () => {
     expect(result.status).toBe("budget_exceeded");
     expect(result.budget.totalTokens).toBeGreaterThanOrEqual(400);
     expect(result.budget.exceededReason).toContain("Token limit reached");
+    // The second reply passes the limit, so its tools never run.
+    expect(result.totalSteps).toBe(2);
+    expect(result.messages.filter((m) => m.role === "tool")).toHaveLength(1);
+  });
+
+  it("starts every run with a fresh budget", async () => {
+    const twice = [...reactScript, ...reactScript];
+    const agent = new ReActAgent({
+      tools: new ToolRegistry().register(diskTool),
+      provider: new RecordedResponsesProvider(twice),
+      recordedTools: [diskTool as ToolDefinition],
+      maxSteps: 5,
+      maxTokens: 1000,
+    });
+    const first = await agent.run("Check /data");
+    const second = await agent.run("Check /data");
+    expect(second.status).toBe("completed");
+    expect(second.budget).toEqual(first.budget);
+  });
+
+  it("survives arguments that are not valid JSON with cycle detection on", async () => {
+    const provider = new MockAgentProvider([
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          { id: "c1", name: "get_disk_usage", arguments: '{"partition":' },
+        ],
+      },
+      { role: "assistant", content: "I could not read the disk." },
+    ]);
+    const agent = new ReActAgent({
+      tools: new ToolRegistry().register(diskTool),
+      provider,
+      maxSteps: 5,
+      detectCycles: true,
+    });
+    const result = await agent.run("Check /data");
+    expect(result.status).toBe("completed");
+    expect(result.steps[0]?.observations?.[0]?.isError).toBe(true);
   });
 });

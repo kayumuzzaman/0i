@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import json
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal, TypedDict, cast
 
 Role = Literal["system", "user", "assistant", "tool"]
@@ -286,8 +287,15 @@ class ToolRegistry:
             }
 
     def execute_parallel(self, calls: list[ToolCall]) -> list[ToolResult]:
-        """Safely execute multiple tool calls in parallel."""
-        return [self.execute(call) for call in calls]
+        """Safely execute multiple tool calls in parallel, one thread for each call.
+
+        The results come back in the order of the calls. ``execute`` never raises,
+        so one failure cannot lose the other results.
+        """
+        if len(calls) < 2:
+            return [self.execute(call) for call in calls]
+        with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+            return list(pool.map(self.execute, calls))
 
     async def execute_parallel_async(
         self, calls: list[ToolCall]

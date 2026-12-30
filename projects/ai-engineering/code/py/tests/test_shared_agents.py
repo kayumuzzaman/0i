@@ -1,6 +1,7 @@
 """Unit tests for shared agent and tool execution layer (Python track)."""
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -143,6 +144,36 @@ def test_tool_registry_unknown_tool():
     res = registry.execute(call)
     assert res.get("isError") is True
     assert 'Tool "missing" not found' in (res.get("error") or "")
+
+
+def test_execute_parallel_runs_the_calls_at_the_same_time() -> None:
+    # Each call waits for the other one. Run one after another, both would fail.
+    both_started = threading.Barrier(2, timeout=5)
+
+    def meet(name: str) -> str:
+        both_started.wait()
+        return name
+
+    registry = ToolRegistry()
+    registry.register(
+        {
+            "name": "meet",
+            "description": "Wait until the other call has started",
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            },
+            "execute": meet,
+        }
+    )
+    results = registry.execute_parallel(
+        [
+            {"id": "c1", "name": "meet", "arguments": {"name": "first"}},
+            {"id": "c2", "name": "meet", "arguments": {"name": "second"}},
+        ]
+    )
+    assert [r.get("result") for r in results] == ["first", "second"]
 
 
 def test_tool_registry_parallel():

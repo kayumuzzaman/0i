@@ -12,7 +12,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, TypedDict
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
@@ -86,7 +86,10 @@ def _canonical(value: Any) -> str:
 def _signature(call: ToolCall) -> str:
     args = call["arguments"]
     if isinstance(args, str):
-        args = json.loads(args)
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            pass  # Not JSON: compare the raw text. The registry reports the error.
     return f"{call['name']}:{_canonical(args)}"
 
 
@@ -138,15 +141,6 @@ class ReActAgent:
         self.detect_cycles = detect_cycles
         self._max_tokens = max_tokens
         self._max_cost = max_cost
-        self._budget: BudgetUsage = {
-            "steps": 0,
-            "inputTokens": 0,
-            "outputTokens": 0,
-            "totalTokens": 0,
-            "totalCost": 0.0,
-            "isExceeded": False,
-            "exceededReason": None,
-        }
 
     def _is_responses_provider(self) -> bool:
         responses = getattr(self.provider, "responses", None)
@@ -182,7 +176,16 @@ class ReActAgent:
         final_answer = ""
         cycle: dict[str, Any] | None = None
         current_step = 0
-        budget = self._budget
+        # A fresh count for every run: one agent can answer many tasks.
+        budget: BudgetUsage = {
+            "steps": 0,
+            "inputTokens": 0,
+            "outputTokens": 0,
+            "totalTokens": 0,
+            "totalCost": 0.0,
+            "isExceeded": False,
+            "exceededReason": None,
+        }
 
         while current_step < self.max_steps:
             current_step += 1
@@ -195,20 +198,13 @@ class ReActAgent:
             budget["totalCost"] += (
                 input_tokens * 3 / 1_000_000 + output_tokens * 15 / 1_000_000
             )
-            if not budget["isExceeded"]:
-                if current_step >= self.max_steps:
-                    budget["exceededReason"] = (
-                        f"maximum steps ({self.max_steps}) exceeded"
-                    )
-                elif budget["totalTokens"] >= self._max_tokens:
-                    budget["exceededReason"] = (
-                        f"Token limit reached: {budget['totalTokens']} >= {self._max_tokens}"
-                    )
-                elif budget["totalCost"] >= self._max_cost:
-                    budget["exceededReason"] = (
-                        f"Cost limit reached: ${budget['totalCost']:.4f}"
-                    )
-                budget["isExceeded"] = budget["exceededReason"] is not None
+            if budget["totalTokens"] >= self._max_tokens:
+                budget["exceededReason"] = (
+                    f"Token limit reached: {budget['totalTokens']} >= {self._max_tokens}"
+                )
+            elif budget["totalCost"] >= self._max_cost:
+                budget["exceededReason"] = f"Cost limit reached: ${budget['totalCost']:.4f}"
+            budget["isExceeded"] = budget["exceededReason"] is not None
 
             thought = (
                 recorded.reasoning_text(response.get("reasoningItems", []))
@@ -226,6 +222,11 @@ class ReActAgent:
 
             calls = response.get("toolCalls") or None
             if calls:
+                # Stop before the tools run: no model call will read their results.
+                if budget["isExceeded"]:
+                    status = "budget_exceeded"
+                    final_answer = f"Execution stopped: {budget['exceededReason']}."
+                    break
                 detected: dict[str, Any] | None = None
                 if self.detect_cycles:
                     for call in calls:
@@ -265,10 +266,6 @@ class ReActAgent:
                         "observations": observations,
                     }
                 )
-                if budget["isExceeded"]:
-                    status = "budget_exceeded"
-                    final_answer = f"Execution stopped: {budget['exceededReason']}."
-                    break
             else:
                 final_answer = response.get("content", "")
                 messages.append(response)
@@ -286,6 +283,8 @@ class ReActAgent:
 
         if status == "running":
             status = "budget_exceeded"
+            budget["isExceeded"] = True
+            budget["exceededReason"] = f"maximum steps ({self.max_steps}) exceeded"
             final_answer = (
                 f"Execution stopped: maximum steps ({self.max_steps}) exceeded "
                 "without reaching a final answer."
@@ -299,7 +298,7 @@ class ReActAgent:
             "messages": messages,
             "plan": plan,
             "reflections": reflections,
-            "budget": cast(BudgetUsage, dict(budget)),
+            "budget": budget,
         }
         if cycle:
             result["cycle"] = cycle

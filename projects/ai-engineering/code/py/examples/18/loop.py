@@ -174,7 +174,7 @@ def run_agent(provider: Any, question: str, budget: Budget, log: Callable[[str],
         "tools": [{k: t[k] for k in ("name", "description", "parameters")} for t in TOOLS],
         "maxTokens": 400,
     }
-    seen: dict[str, int] = {}  # call fingerprint -> step it was first made
+    seen: dict[str, int] = {}  # call fingerprint -> step it was answered
     observations: list[str] = []
     tokens = errors = 0
 
@@ -204,10 +204,10 @@ def run_agent(provider: Any, question: str, budget: Budget, log: Callable[[str],
             if key in seen:
                 log(f"  repeated: {key} was already answered at step {seen[key]}")
                 return finish("repeated_call", step, partial("I was repeating a call I had already made."))
-            seen[key] = step
             ok, text = run_tool(call["name"], call["arguments"])
             log(f"  {call['id']} {call['name']} {call['arguments']} -> {text}")
             if ok:
+                seen[key] = step  # a failed call may be tried again
                 observations.append(f"{call['name']} {call['arguments']}: {text}")
             else:
                 errors += 1

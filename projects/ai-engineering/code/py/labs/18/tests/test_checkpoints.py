@@ -315,3 +315,45 @@ def test_real_token_budget() -> None:
     assert result["status"] == "budget_exceeded"
     assert result["budget"]["totalTokens"] >= 400
     assert "Token limit reached" in result["budget"]["exceededReason"]
+    # The second reply passes the limit, so its tools never run.
+    assert result["totalSteps"] == 2
+    assert len([m for m in result["messages"] if m["role"] == "tool"]) == 1
+
+
+def test_every_run_starts_with_a_fresh_budget() -> None:
+    disk = _disk_tool()
+    agent = ReActAgent(
+        tools=ToolRegistry().register(disk),
+        provider=recorded.RecordedResponsesProvider(recorded.react_script * 2),
+        recorded_tools=[disk],
+        max_steps=5,
+        max_tokens=1000,
+    )
+    first = agent.run("Check /data")
+    second = agent.run("Check /data")
+    assert second["status"] == "completed"
+    assert second["budget"] == first["budget"]
+
+
+def test_survives_arguments_that_are_not_valid_json_with_cycle_detection_on() -> None:
+    provider = MockAgentProvider(
+        [
+            {
+                "role": "assistant",
+                "content": "",
+                "toolCalls": [
+                    {"id": "c1", "name": "get_disk_usage", "arguments": '{"partition":'}
+                ],
+            },
+            {"role": "assistant", "content": "I could not read the disk."},
+        ]
+    )
+    agent = ReActAgent(
+        tools=ToolRegistry().register(_disk_tool()),
+        provider=provider,
+        max_steps=5,
+        detect_cycles=True,
+    )
+    result = agent.run("Check /data")
+    assert result["status"] == "completed"
+    assert result["steps"][0]["observations"][0]["isError"] is True

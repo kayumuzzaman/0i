@@ -154,24 +154,29 @@ it("Checkpoint 6: checkpointer state survives recompilation", async () => {
   expect(last.values.status).toBe("completed");
 });
 
-/** MUTATION: resuming without an interrupt has no effect on recorded turns. */
-it("MUTATION: a resumed decision that is not boolean rejects the sensitive tool", async () => {
-  const checkpointer = new agentMod.MemorySaver();
-  const provider = new MockAgentProvider([
-    ...agentMod.SCRIPTED_RESPONSES.sensitiveApproval.slice(0, 1),
-    { role: "assistant", content: "The action was cancelled." },
-  ]);
-  const graph = agentMod.buildLabAgent(provider, checkpointer);
-  await graph.invoke(
-    initial("Create an incident ticket."),
-    threadConfig("mutation-thread"),
-  );
-  const resumed = await agentMod.resumeWithApproval(
-    graph,
-    "mutation-thread",
-    false,
-  );
-  expect(
-    resumed.messages.some((m) => m.content.includes("KES-TICKET-8821")),
-  ).toBe(false);
-});
+/** MUTATION: only the boolean true approves. Text such as "yes" does not. */
+it.each([false, "yes", "true", "approved", 1])(
+  "MUTATION: a resumed decision of %j rejects the sensitive tool",
+  async (decision) => {
+    const checkpointer = new agentMod.MemorySaver();
+    const provider = new MockAgentProvider([
+      ...agentMod.SCRIPTED_RESPONSES.sensitiveApproval.slice(0, 1),
+      { role: "assistant", content: "The action was cancelled." },
+    ]);
+    const graph = agentMod.buildLabAgent(provider, checkpointer);
+    await graph.invoke(
+      initial("Create an incident ticket."),
+      threadConfig("mutation-thread"),
+    );
+    const resumed = await agentMod.resumeWithApproval(
+      graph,
+      "mutation-thread",
+      // A reply from outside is not typed: it can hold anything.
+      decision as boolean,
+    );
+    expect(
+      resumed.messages.some((m) => m.content.includes("KES-TICKET-8821")),
+    ).toBe(false);
+    expect(resumed.status).toBe("completed");
+  },
+);

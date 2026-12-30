@@ -255,6 +255,7 @@ def run_optimization_loop(
 ) -> OptimizationRun:
     provider = provider or create_recorded_rubric_provider()
     current = initial_draft
+    best_draft, best_score = initial_draft, 0
     history: list[IterationRecord] = []
     converged = False
     for i in range(1, max_iterations + 1):
@@ -271,10 +272,13 @@ def run_optimization_loop(
         if evaluation["passed"]:
             converged = True
             break
+        # A rewrite can be worse. On a tie, keep the newer draft.
+        if evaluation["totalScore"] >= best_score:
+            best_draft, best_score = current, evaluation["totalScore"]
         if i < max_iterations:
             current = refine_postmortem(current, evaluation["feedback"], provider)
     return {
-        "finalDraft": current,
+        "finalDraft": current if converged else best_draft,
         "converged": converged,
         "iterations": len(history),
         "history": history,

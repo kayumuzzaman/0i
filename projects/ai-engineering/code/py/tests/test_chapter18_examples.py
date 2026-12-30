@@ -119,3 +119,39 @@ def test_arguments_that_are_not_an_object_become_an_observation() -> None:
         ok, text = run_tool("incident_for_issue", args)
         assert not ok, args
         assert "JSON object" in text
+
+
+def load_loop() -> Any:
+    spec = importlib.util.spec_from_file_location("ch18_loop", EXAMPLE_DIR / "loop.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["ch18_loop"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_a_failed_call_may_be_retried_but_an_answered_one_may_not() -> None:
+    loop = load_loop()
+
+    def accept(_messages: list[dict[str, str]]) -> None:
+        return None
+
+    def turn(issue: str) -> Any:
+        call = ("incident_for_issue", f'{{"issue_id":"{issue}"}}')
+        return loop.Turn(accept, "", [call], (10, 10))
+
+    log: list[str] = []
+    budget = loop.Budget(max_steps=5, max_tokens=1000, max_errors=2)
+    # This issue has no incident, so the call fails each time. The error limit
+    # ends the run, not the guard for answered calls.
+    failing = loop.RecordedProvider([turn("KES-X"), turn("KES-X")])
+    failed = loop.run_agent(failing, "Q", budget, log.append)
+    assert (failed.stop, failed.steps) == ("too_many_errors", 2)
+    answered = loop.RecordedProvider([turn("KES-ISSUE-003"), turn("KES-ISSUE-003")])
+    repeated = loop.run_agent(answered, "Q", budget, log.append)
+    assert repeated.stop == "repeated_call"
+
+
+def test_canonical_sorts_the_keys_of_objects_inside_a_list_too() -> None:
+    text = '{"b":[{"y":1,"x":[{"d":1,"c":2}]}],"a":null}'
+    assert load_loop().canonical(text) == '{"a":null,"b":[{"x":[{"c":2,"d":1}],"y":1}]}'

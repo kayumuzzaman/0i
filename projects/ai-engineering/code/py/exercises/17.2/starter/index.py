@@ -4,7 +4,8 @@
 
 TODO: implement ``evaluate_postmortem``, ``refine_postmortem`` and
 ``run_optimization_loop`` using ``RecordedRubricProvider``. No keyword scan may
-grade or rewrite a draft.
+grade or rewrite a draft. At the cap, ``finalDraft`` is the draft with the
+highest total score, and the newer one on a tie.
 """
 
 from __future__ import annotations

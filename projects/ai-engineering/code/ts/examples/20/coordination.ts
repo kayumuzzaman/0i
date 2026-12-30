@@ -41,7 +41,7 @@ const INVOICE_ROWS = Array.from({ length: 12 }, (_, i) => {
 }).join("\n");
 const LEDGER_LINES = Array.from({ length: 9 }, (_, i) => {
   const n = i + 1;
-  return `write K-${pad(n)} accepted once; ${n === 9 ? "2 retries deduplicated" : "no retries"}`;
+  return `write K-${pad(n)} accepted once; ${n === 9 ? "3 retries deduplicated" : "no retries"}`;
 }).join("\n");
 const DOC_024 =
   "Platform usage invoice rules. A billable write is one accepted operation. " +
@@ -54,7 +54,7 @@ const SCRIPTED: Record<string, string> = {
   billing:
     "Invoice has 12 rows but 9 unique operation IDs; rows 10 to 12 repeat OP-09. KES-DOC-024 bills unique accepted operations.",
   platform:
-    "Ledger accepted 9 writes; key K-09 had 2 retries that dedupe dropped. Billing 12 would charge the retries.",
+    "Ledger accepted 9 writes; key K-09 had 3 retries that dedupe dropped. Billing 12 would charge the retries.",
   reviewer:
     "Approved: the finding cites KES-DOC-024 and the ledger and answers the question asked.",
 };

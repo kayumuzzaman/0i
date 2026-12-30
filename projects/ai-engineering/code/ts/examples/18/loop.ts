@@ -185,16 +185,14 @@ export interface RunResult {
 }
 
 /** Canonical JSON: the same call written with keys in another order has one fingerprint. */
-function canonical(text: string): string {
+export function canonical(text: string): string {
   try {
-    const sortKeys = (v: unknown): unknown =>
-      v && typeof v === "object" && !Array.isArray(v)
-        ? Object.fromEntries(
-            Object.keys(v)
-              .sort()
-              .map((k) => [k, sortKeys((v as Record<string, unknown>)[k])]),
-          )
-        : v;
+    const sortKeys = (v: unknown): unknown => {
+      if (Array.isArray(v)) return v.map(sortKeys);
+      if (v === null || typeof v !== "object") return v;
+      const entries = Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1));
+      return Object.fromEntries(entries.map(([k, x]) => [k, sortKeys(x)]));
+    };
     return JSON.stringify(sortKeys(JSON.parse(text)));
   } catch {
     return text;
@@ -219,7 +217,7 @@ export async function runAgent(
     })),
     maxTokens: 400,
   };
-  const seen = new Map<string, number>(); // call fingerprint -> step it was first made
+  const seen = new Map<string, number>(); // call fingerprint -> step it was answered
   const observations: string[] = [];
   let tokens = 0;
   let errors = 0;
@@ -272,12 +270,12 @@ export async function runAgent(
           partial("I was repeating a call I had already made."),
         );
       }
-      seen.set(key, step);
       const result = runTool(call.name, call.arguments);
       log(`  ${call.id} ${call.name} ${call.arguments} -> ${result.text}`);
-      if (result.ok)
+      if (result.ok) {
+        seen.set(key, step); // a failed call may be tried again
         observations.push(`${call.name} ${call.arguments}: ${result.text}`);
-      else errors += 1;
+      } else errors += 1;
       messages.push({
         role: "user",
         content: `Observation for ${call.id} (${call.name}): ${result.text}`,

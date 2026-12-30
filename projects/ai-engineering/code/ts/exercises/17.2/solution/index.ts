@@ -207,6 +207,7 @@ export async function runOptimizationLoop(
   provider: RecordedRubricProvider = createRecordedRubricProvider(),
 ): Promise<OptimizationRun> {
   let currentDraft = initialDraft;
+  let best = { draft: initialDraft, totalScore: 0 };
   const history: IterationRecord[] = [];
   let converged = false;
 
@@ -227,6 +228,9 @@ export async function runOptimizationLoop(
       converged = true;
       break;
     }
+    // A rewrite can be worse. On a tie, keep the newer draft.
+    if (evaluation.totalScore >= best.totalScore)
+      best = { draft: currentDraft, totalScore: evaluation.totalScore };
     if (i < maxIterations) {
       currentDraft = await refinePostmortem(
         currentDraft,
@@ -236,7 +240,7 @@ export async function runOptimizationLoop(
     }
   }
   return {
-    finalDraft: currentDraft,
+    finalDraft: converged ? currentDraft : best.draft,
     converged,
     iterations: history.length,
     history,
