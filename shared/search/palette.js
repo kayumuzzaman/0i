@@ -194,15 +194,20 @@
   }
   function tokensOf(q) {
     state.matchAny = /\b(?:vs|versus)\b/i.test(q);
-    const out = [];
+    const out = [], common = [];
     for (const raw of normalize(q).split(' ').filter(Boolean)) {
       const word = raw.replace(/^\p{P}+|\p{P}+$/gu, '');
-      if (!word || STOPWORDS.has(word)) continue;
+      if (!word) continue;
+      if (STOPWORDS.has(word)) {
+        if (state.acronyms.has(word)) common.push(word);
+        continue;
+      }
       // Short tokens are noise except known acronyms from the index.
       if (word.length < 3 && !state.acronyms.has(word)) continue;
       out.push(word);
     }
-    return out;
+    // "UP" on its own is the passkey flag, not the word.
+    return out.length ? out : common;
   }
   function highlight(raw, tokens) {
     const plain = String(raw ?? '');
