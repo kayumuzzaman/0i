@@ -55,7 +55,7 @@ def test_the_evidence_coverage_does_move_with_the_chunk_size() -> None:
     assert reports[0]["evidenceCoverage"] == pytest.approx(0.25, abs=1e-9)
     assert reports[1]["evidenceCoverage"] == pytest.approx(0.25, abs=1e-9)
     # A 120-character chunk holds only the first lines of the document, and
-    # two of the three answers fall outside them: 2 of 12.
+    # one of the three answers falls outside them: 2 of 12.
     assert reports[2]["evidenceCoverage"] == pytest.approx(
         0.16666666666666666, abs=1e-9
     )

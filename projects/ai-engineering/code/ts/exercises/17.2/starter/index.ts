@@ -6,7 +6,8 @@
  *    criteria and apply the pass policy.
  * 2. `refinePostmortem` — return the recorded rewrite for the draft.
  * 3. `runOptimizationLoop` — iterate until the recorded evaluation passes or
- *    maxIterations is reached.
+ *    maxIterations is reached. At the cap, `finalDraft` is the draft with the
+ *    highest total score, and the newer one on a tie.
  */
 
 import { MockAgentProvider } from "../../../shared/agents/index.ts";

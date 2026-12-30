@@ -9,18 +9,20 @@
  *
  * YOUR CHANGE: implement `VersionedRegistry`.
  * - `register(id, parts)` returns the version record for that content.
- *   Registering content that is already registered under that id returns the
- *   existing version, unchanged.
+ *   Registering the latest content of that id again returns the existing
+ *   version, unchanged.
  * - Registering different content under an id that has no versions yet creates
  *   version 1.
- * - Registering different content under an id that already has versions creates
- *   the next version number and keeps the earlier ones.
+ * - Registering content that differs from the latest version of an id creates
+ *   the next version number and keeps the earlier ones. That holds for older
+ *   content too: going back to it is a new version.
  * - `registerVersion(id, version, parts)` pins a version number explicitly. It
  *   refuses with an `Error` whose message is exactly
  *   "version 2 of triage already holds different content" when that version
  *   number is taken by different content, and with an `Error` whose message is
  *   exactly "version 2 of triage does not exist yet" when the version number is
- *   above the highest one registered.
+ *   above the next free one. The next free number is allowed and adds that
+ *   version.
  *   Registering the *same* content under the same version number is allowed and
  *   returns that version.
  * - `live(id)` reports which versions are live: the ids and version numbers
@@ -49,7 +51,7 @@ export class VersionedRegistry {
    *
    * Refuses with an `Error` when that version number is taken by different
    * content ("version N of ID already holds different content") or is above the
-   * highest one registered ("version N of ID does not exist yet").
+   * next free number ("version N of ID does not exist yet").
    */
   registerVersion(_id: string, _version: number, _parts: PromptParts): Version {
     throw new Error("not implemented yet");

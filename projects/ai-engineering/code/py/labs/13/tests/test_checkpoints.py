@@ -197,8 +197,16 @@ class TestCheckpoint4PgvectorAgreesWithInProcessSearch:
 
         index = solution.build_corpus_index()
 
+        # The dataset marks one document as not retrievable. The in-process
+        # search skips it, so it must not reach the table: a SQL search would
+        # return it.
+        quarantined = [d["id"] for d in DOCUMENTS if not d["defaultRetrievable"]]
+        assert quarantined == ["KES-DOC-025"]
+
         rows: list[str] = []
         for document in DOCUMENTS:
+            if not document["defaultRetrievable"]:
+                continue
             rows.append(
                 ", ".join(
                     [
@@ -220,6 +228,13 @@ class TestCheckpoint4PgvectorAgreesWithInProcessSearch:
         )
         assert inserted["code"] == 0
         assert "ERROR" not in inserted["stderr"]
+        # A table from an earlier run may still hold it.
+        removed = run_psql(
+            "DELETE FROM kestrel_ch13_documents "
+            f"WHERE id IN ({', '.join(psql_escape_literal(i) for i in quarantined)});"
+        )
+        assert removed["code"] == 0
+        assert "ERROR" not in removed["stderr"]
 
         for question in QUERIES:
             query = embed(question["text"])

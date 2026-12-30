@@ -566,6 +566,6 @@ class Retriever {
 ```
 
 hint: Write the rule as one method that takes the reader and a document id, looks in `acl`, and returns `false` when there is no entry.
-hint: Move the filter to the very start, before `score`. That alone closes three of the leaks.
+hint: Move the filter to the very start, before `score`. That alone closes two of the leaks, the scoring and the trace.
 hint: The simplest safe cache is no cache. If you keep one, the key needs the reader's tenant and groups, and every hit must be checked against `acl` again.
 why: The cache is the leak that survives code review, because the filter next to it is correct. Anything that remembers a result needs the same care: an answer cache, a list of suggested questions, a trace that the whole team can open.

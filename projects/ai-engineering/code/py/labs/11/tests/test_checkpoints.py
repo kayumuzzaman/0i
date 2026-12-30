@@ -171,8 +171,8 @@ def test_tries_the_sources_by_priority_and_in_the_given_order_when_asked() -> No
 
 def test_reports_a_required_source_that_does_not_fit_and_says_it_was_required() -> None:
     # The question is the one source the packer must never drop. Here it is
-    # 8 tokens and the system section is 31, so a budget of 37 leaves room
-    # for the question and nothing else.
+    # 8 tokens and the system section is 31, so a budget of 37 leaves 6
+    # tokens: not enough for the question. A budget of 39 is just enough.
     required: dict[str, Any] = {
         "id": "question",
         "origin": "user",
@@ -216,6 +216,11 @@ def test_removes_the_memory_from_the_list_the_recall_and_the_file(
     assert store.recall("sam", "fridays")["memories"] == []
     assert store.recall("sam", "fridays")["agedOut"] == []
     assert "Deploys on Fridays." not in Path(path).read_text(encoding="utf-8")
+
+    # A fresh store over the same file does not know the fact either.
+    fresh = MemoryStore({"path": path, "now": fixed_now})
+    assert [m["id"] for m in fresh.list("sam")] == [keep["id"]]
+    assert fresh.recall("sam", "fridays")["memories"] == []
 
 
 def test_will_not_forget_another_users_fact() -> None:

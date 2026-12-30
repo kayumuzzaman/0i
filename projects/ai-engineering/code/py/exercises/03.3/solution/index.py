@@ -26,7 +26,16 @@ FORMS: list[tuple[list[str], Manager]] = [
     (["uv", "pip", "install"], "uv"),
     (["uv", "add"], "uv"),
 ]
-VALUE_OPTIONS = {"-r", "--requirement", "-e", "--editable", "-c", "--constraint"}
+VALUE_OPTIONS = {
+    "-r",
+    "--requirement",
+    "--requirements",
+    "-e",
+    "--editable",
+    "-c",
+    "--constraint",
+    "--constraints",
+}
 
 
 def _is_python(manager: Manager) -> bool:
@@ -37,7 +46,21 @@ def _is_spec(word: str, manager: Manager) -> bool:
     return (
         "://" in word
         or re.match(r"^(?:\.|/|~|git\+|file:|github:)", word) is not None
-        or (not _is_python(manager) and not word.startswith("@") and "/" in word)
+        # An npm version never holds a ":", so react@npm:other is not "react".
+        or (
+            not _is_python(manager)
+            and (":" in word or (not word.startswith("@") and "/" in word))
+        )
+    )
+
+
+def _is_value_option(word: str, manager: Manager) -> bool:
+    """True for an option whose value this check would have to read as well."""
+    return (
+        word in VALUE_OPTIONS
+        or re.match(r"^--(?:requirements?|editable|constraints?)=", word) is not None
+        # pip and uv also take the value with no space: -rrequirements.txt
+        or (_is_python(manager) and re.match(r"^-[rec].", word) is not None)
     )
 
 
@@ -66,7 +89,7 @@ def check_install(command: str, locked: Iterable[str]) -> InstallCheck:
     known = {package_name(n, manager) for n in locked}
     requested: list[str] = []
     for word in words[len(prefix):]:
-        if word in VALUE_OPTIONS or re.match(r"^--(?:requirement|editable|constraint)=", word):
+        if _is_value_option(word, manager):
             raise ValueError(f"unsupported option: {word}")
         if word.startswith("-"):
             continue

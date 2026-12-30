@@ -23,10 +23,12 @@ const FORMS: [string[], Manager][] = [
 const VALUE_OPTIONS = new Set([
   "-r",
   "--requirement",
+  "--requirements",
   "-e",
   "--editable",
   "-c",
   "--constraint",
+  "--constraints",
 ]);
 
 const isPython = (m: Manager) => m === "pip" || m === "uv";
@@ -35,7 +37,19 @@ function isSpec(word: string, manager: Manager): boolean {
   return (
     word.includes("://") ||
     /^(?:\.|\/|~|git\+|file:|github:)/.test(word) ||
-    (!isPython(manager) && !word.startsWith("@") && word.includes("/"))
+    // An npm version never holds a ":", so react@npm:other is not "react".
+    (!isPython(manager) &&
+      (word.includes(":") || (!word.startsWith("@") && word.includes("/"))))
+  );
+}
+
+/** True for an option whose value this check would have to read as well. */
+function isValueOption(word: string, manager: Manager): boolean {
+  return (
+    VALUE_OPTIONS.has(word) ||
+    /^--(?:requirements?|editable|constraints?)=/.test(word) ||
+    // pip and uv also take the value with no space: -rrequirements.txt
+    (isPython(manager) && /^-[rec]./.test(word))
   );
 }
 
@@ -65,10 +79,7 @@ export function checkInstall(
   const known = new Set([...locked].map((n) => packageName(n, manager)));
   const requested: string[] = [];
   for (const word of words.slice(prefix.length)) {
-    if (
-      VALUE_OPTIONS.has(word) ||
-      /^--(?:requirement|editable|constraint)=/.test(word)
-    )
+    if (isValueOption(word, manager))
       throw new Error(`unsupported option: ${word}`);
     if (word.startsWith("-")) continue;
     const name = packageName(word, manager);

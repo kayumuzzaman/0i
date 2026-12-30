@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from bookrun.target import load
 from shared.agents import MockAgentProvider
 from shared.graph import graph_history, thread_config
@@ -110,7 +112,9 @@ def test_checkpoint_6_checkpointer_state_survives_recompilation() -> None:
     assert history[-1].values["status"] == "completed"
 
 
-def test_mutation_rejection_never_produces_a_ticket() -> None:
+@pytest.mark.parametrize("decision", [False, "yes", "true", "approved", 1])
+def test_mutation_a_decision_that_is_not_the_boolean_true_rejects(decision: Any) -> None:
+    # Only the boolean True approves. Text such as "yes" does not.
     checkpointer = agent_mod.MemorySaver()
     provider = MockAgentProvider(
         [
@@ -120,5 +124,6 @@ def test_mutation_rejection_never_produces_a_ticket() -> None:
     )
     graph = agent_mod.build_lab_agent(provider, checkpointer)
     graph.invoke(initial("Create an incident ticket."), config=thread_config("mutation-thread"))
-    resumed = agent_mod.resume_with_approval(graph, "mutation-thread", False)
+    resumed = agent_mod.resume_with_approval(graph, "mutation-thread", decision)
     assert not any("KES-TICKET-8821" in m["content"] for m in resumed["messages"])
+    assert resumed["status"] == "completed"
