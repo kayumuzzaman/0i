@@ -600,7 +600,7 @@
     }
     els.status.textContent = state.stepsLoaded
       ? (state.scope === 'book' ? 'Browse · all steps loaded' : 'Browse · all books loaded')
-      : (BOOK_ID ? 'Browse · current book loaded' : 'Browse · all five books');
+      : (BOOK_ID ? 'Browse · current book loaded' : 'Browse · the shelf');
     return out.join('');
   }
 

@@ -121,9 +121,10 @@ const SHORT = {
 
 Add a quick link in the `QUICK_LINKS` list with `books: ['example-book']`, add the id
 to the no-current-book load order (near `BOOK_ID` in `loadAll`), and change the
-three "five books" strings — the file comment on line 2, `<h2 id="zis-title">`
-on line 712 and the placeholder on line 836 — to "six books" when the shelf
-reaches six. `BOOK_IDS` is also used to fetch step files on line 399, so the new
+three "five books" strings — the first line of the file comment,
+`<h2 id="zis-title">` in `inject()` and the placeholder in `start()` — to "six
+books" when the shelf reaches six. `loadAll()` also fetches the step files of
+every id in `BOOK_IDS`, so the new
 book's `<id>-steps.json` must exist in `public/search-index/`.
 
 ## 5. Accent and contrast — `shared/tokens.css`, `scripts/contrast.mjs`
@@ -198,11 +199,7 @@ The AI header and drawer are generated; never edit the `<!-- sync:header -->`
 region in the pages themselves.
 
 ```py
-_PROJECTS = (("ai-engineering", "AI Engineering", "43 chapters · 8 projects"),
-             ("system-design", "System Design", "108 chapters"),
-             ("sql-and-nosql", "SQL and NoSQL", "17 chapters"),
-             ("authentication-and-security", "Behind the Login", "40 chapters"),
-             ("url-to-pixels", "URL to Pixels", "24 stages"),
+_PROJECTS = (...,   # the five rows that are there now
              ("example-book", "Example Book", "1 chapter"))
 ```
 
@@ -254,7 +251,7 @@ are from the integrated `nav4` tree.
 | `projects/ai-engineering/tools/site-tests/tests/behaviour.spec.ts:47` | ``expect(hrefs, `${path}: five books`).toHaveLength(5);`` | Change the message to `${path}: six books` and `toHaveLength(5)` to `toHaveLength(6)`. The same loop resolves every drawer href under `public/`, so the new book's `index.html` must have been built first. |
 | `projects/ai-engineering/tools/site-tests/tests/layout.spec.ts:63–74` | Test name `"the site drawer has five books and focus handling"` and `await expect(drawer.locator(".zi-drawer-books a[data-book]")).toHaveCount(5);` | Change the test name to "six books" and the drawer count to 6. Leave `await expect(drawer.locator(".zi-booklinks a")).toHaveCount(7);` unchanged — AI's own "This book" list is not growing. |
 | `projects/ai-engineering/tools/tests/test_pagecheck.py:112,115–116` | `assert len(hrefs) == 5` and the comment "the other four escape into sibling slugs" | Change to `assert len(hrefs) == 6` and "the other five escape into sibling slugs". The loop below already accepts any sibling-project href, so no further edit. |
-| `projects/system-design/tools/check.py:276–280,288` | `'the drawer has five book links on every page'` with `all(len(hrefs) == 5 …)`; `'the five book rows show counts only, not kind words'` with `metas == ['43 chapters · 8 projects', '108 chapters', '17 chapters', '40 chapters', '24 stages']`; regex `r'Paths\|Search all five books\|Switch theme\|Notes and highlights'` | Change both labels to "six", `len(hrefs) == 6`, append `'1 chapter'` to `metas` **in the same order as the drawer rows**, and change the regex to `Search all six books`. |
+| `projects/system-design/tools/check.py:276–280,288` | `'the drawer has five book links on every page'` with `all(len(hrefs) == 5 …)`; `'the five book rows show counts only, not kind words'` with a list of the five counts, `metas == [...]`; regex `r'Paths\|Search all five books\|Switch theme\|Notes and highlights'` | Change both labels to "six", `len(hrefs) == 6`, append `'1 chapter'` to `metas` **in the same order as the drawer rows**, and change the regex to `Search all six books`. |
 | `projects/system-design/tools/check.py:494–496` | `'phone: the drawer has five books and the book-local links'` with `await pg.locator('#zi-drawer .zi-drawer-books a').count() == 5` | Change the label to "six books" and the drawer count to 6. Leave `await pg.locator('#zi-drawer .zi-booklinks a').count() == 5` unchanged — System Design's "This book" list is not growing. |
 
 **Re-grep used to find these** (run after the edits, from the repo root; the

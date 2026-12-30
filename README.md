@@ -27,12 +27,17 @@ SQL and NoSQL was formerly titled *Rows and Documents*.
 
 ## Deployment
 
-`.github/workflows/zero-index.yml` is the only workflow GitHub runs. It builds the
-site on every push and pull request, and deploys to GitHub Pages on pushes to
-`main`. The AI Engineering checks run only when `projects/ai-engineering/**`
-changes (or on a manual `workflow_dispatch`). When `LABS_PUSH_TOKEN` is set, the
-workflow also mirrors `projects/ai-engineering` to
-`kayumuzzaman/ai-engineering-labs`.
+GitHub runs two workflows from `.github/workflows/`:
+
+- `zero-index.yml` builds and checks the site on every pull request and every push
+  to `main`, and deploys to GitHub Pages after a push to `main` when all its checks
+  pass. On a pull request, the AI Engineering jobs run only when something they test
+  has changed. When `LABS_PUSH_TOKEN` is set, a push to `main` that passes the AI
+  Engineering jobs also mirrors `projects/ai-engineering` to
+  `kayumuzzaman/ai-engineering-labs`.
+- `run-untested.yml` runs the book code that needs a database, a container, a small
+  local model or a retraining. It starts on pull requests that change such code and
+  every Monday, and it never stops a deploy.
 
 Chapter 3's `agent-review.yml` remains under `projects/ai-engineering/.github/`
 as lab material; GitHub does not run nested workflows.

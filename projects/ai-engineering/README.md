@@ -26,7 +26,7 @@ Run `make check sync test` before every commit. Python tooling lives in `tools/`
 
 ## Layout
 
-`index.html`, `map.html`, `run-the-code.html` and `capstone.html` are the top-level pages; `chapters/`, `parts/`, `appendix/` and `projects/` hold the book. `assets/css/`, `assets/js/` and `assets/js/playgrounds/` hold the styles, reader JS and playgrounds; `data/` holds the book metadata and facts; `code/ts` and `code/py` hold the lab solutions; `tools/` holds the Python book kit and tests; `docs/` holds the specs and review notes. These folders are not moved by the site redesign, and nothing under `code/` or `tools/` is renamed.
+`index.html`, `map.html`, `run-the-code.html` and `capstone.html` are the top-level pages; `chapters/`, `parts/`, `appendix/` and `projects/` hold the book. `assets/css/`, `assets/js/` and `assets/js/playgrounds/` hold the styles, reader JS and playgrounds; `data/` holds the book metadata and facts; `code/ts` and `code/py` hold the lab solutions; `tools/` holds the Python book kit and tests; `docs/code-check/` holds the inventory of the book's code blocks and the results of running them. These folders are not moved by the site redesign, and nothing under `code/` or `tools/` is renamed.
 
 ## Writing guide
 
