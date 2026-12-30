@@ -13,6 +13,7 @@ import {
   type AppOptions,
   createApp as createV4App,
   createService as createV4Service,
+  jsonBody,
   type LoreService,
   requireScope,
   type ServiceOptions,
@@ -224,14 +225,14 @@ export function createApp(
     service: options.service,
     extend(app, svc) {
       app.post("/evals/run", requireScope(svc, "evals:read"), async (c) => {
-        const body = await c.req.json<{
+        const body = await jsonBody<{
           retrieved?: string[][];
           relevant?: string[][];
           k?: number;
           claims?: string[];
           context?: string;
           trials?: boolean[][];
-        }>();
+        }>(c);
         const suite = evalSuiteOf(svc);
         return c.json({
           recallAtK: suite.recallAtK(
@@ -253,6 +254,9 @@ export function createApp(
           .split(",")
           .filter(Boolean)
           .map(Number);
+        if (![baseline, ...recent].every(Number.isFinite)) {
+          return c.json({ error: "baseline and recent must be numbers" }, 400);
+        }
         return c.json(telemetryOf(svc).drift(baseline, recent));
       });
 

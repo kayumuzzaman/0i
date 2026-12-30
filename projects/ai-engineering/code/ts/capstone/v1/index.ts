@@ -14,6 +14,7 @@ import {
   type ChatContextInput,
   createApp as createV0App,
   createService as createV0Service,
+  jsonBody,
   type LoreService,
   requireScope,
   type ServiceOptions,
@@ -54,6 +55,10 @@ export interface GroundedAnswer {
   citations: GroundedCitation[];
 }
 
+/** Letters of every language: a plain \w is ASCII only here, and would split "café". */
+const wordsOf = (text: string): string[] =>
+  text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
+
 export class LoreKnowledgeRetriever {
   /**
    * By tenant and id, so that posting a document again replaces it. A second copy would keep
@@ -75,13 +80,13 @@ export class LoreKnowledgeRetriever {
     userGroups: string[],
     topK = 3,
   ): RetrievalResult[] {
-    const qWords: string[] = query.toLowerCase().match(/\w+/g) ?? [];
+    const qWords = wordsOf(query);
     const candidates: ScoredId[] = [];
     for (const doc of this.docs.values()) {
       if (doc.tenantId !== tenantId) continue;
       // A restricted document with no named group is a misconfiguration: fail closed.
       if (doc.confidentiality === "restricted" && !doc.requiredGroup) continue;
-      const dWords: string[] = doc.content.toLowerCase().match(/\w+/g) ?? [];
+      const dWords = wordsOf(doc.content);
       const matches = qWords.filter((w) => dWords.includes(w)).length;
       if (matches === 0) continue;
       candidates.push({
@@ -160,7 +165,7 @@ export function createApp(options: AppOptions): ReturnType<typeof createV0App> {
     extend(app, svc) {
       app.post("/documents", requireScope(svc, "docs:write"), async (c) => {
         const session = c.get("session");
-        const doc = await c.req.json<KnowledgeDocument>();
+        const doc = (await jsonBody<KnowledgeDocument>(c)) as KnowledgeDocument;
         if (!doc.id || !doc.tenantId || !doc.content) {
           return c.json(
             { error: "id, tenantId and content are required" },

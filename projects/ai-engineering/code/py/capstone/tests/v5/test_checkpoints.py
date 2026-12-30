@@ -119,3 +119,11 @@ def test_drift_and_scope_denial() -> None:
     ).json()
     assert body["hasDrift"] is True
     assert abs(body["driftPercentage"] - 0.25) < 1e-9
+
+
+def test_a_bad_number_in_the_drift_address_is_a_400() -> None:
+    prepared = prepare(v5, prompt="x", tokens=["y"])
+    for query in ("recent=abc", "recent=0.5,nan", "baseline=0.8&recent=0.6,inf", "baseline=x"):
+        res = prepared.client.get(f"/evals/drift?{query}", headers=auth(prepared.token))
+        assert res.status_code == 400, query
+        assert "numbers" in res.json()["error"]

@@ -18,6 +18,7 @@ import {
   createService as createV6Service,
   HeldBackError,
   hardenedOf,
+  jsonBody,
   type LoreService,
   type LoreSession,
   ownerKey,
@@ -241,7 +242,9 @@ export class LoreOperatingCore {
     const candidateAvg = mean(candidate);
     const delta = candidateAvg - baselineAvg;
     return {
-      canPromote: delta >= minDelta,
+      // No scores is no evidence, whatever the two averages say.
+      canPromote:
+        baseline.length > 0 && candidate.length > 0 && delta >= minDelta,
       baselineAvg: Number(baselineAvg.toFixed(4)),
       candidateAvg: Number(candidateAvg.toFixed(4)),
       delta: Number(delta.toFixed(4)),
@@ -381,7 +384,7 @@ export function createApp(
     service: options.service,
     extend(app, svc) {
       app.post("/ops/tenant", requireScope(svc, "ops:admin"), async (c) => {
-        const config = await c.req.json<Partial<TenantQuotaConfig>>();
+        const config = await jsonBody<Partial<TenantQuotaConfig>>(c);
         if (!isTenantConfig(config))
           return c.json({ error: "incomplete tenant configuration" }, 400);
         opsOf(svc).configureTenant(config);
@@ -389,7 +392,7 @@ export function createApp(
       });
 
       app.post("/ops/usage", requireScope(svc, "ops:read"), async (c) => {
-        const body = await c.req.json<{ tenantId?: string; tokens?: number }>();
+        const body = await jsonBody<{ tenantId?: string; tokens?: number }>(c);
         const session = c.get("session");
         const tenantId = body.tenantId ?? session.tenantId;
         try {
@@ -405,16 +408,19 @@ export function createApp(
             400,
           );
         }
+        // With 0 tokens a caller only looks. Adding some uses up the tenant's quota.
+        if (tokens > 0 && !session.scopes.includes("ops:admin"))
+          return c.json({ error: "Missing required scope: ops:admin" }, 403);
         if (!opsOf(svc).tenantConfigs.has(tenantId))
           return c.json({ error: `Unknown tenant: ${tenantId}` }, 404);
         return c.json(opsOf(svc).recordUsage(tenantId, tokens));
       });
 
       app.post("/ops/route", requireScope(svc, "ops:read"), async (c) => {
-        const body = await c.req.json<{
+        const body = await jsonBody<{
           tenantId?: string;
           provider?: string;
-        }>();
+        }>(c);
         const session = c.get("session");
         const tenantId = body.tenantId ?? session.tenantId;
         try {
@@ -468,7 +474,7 @@ export function createApp(
       );
 
       app.post("/ops/canary", requireScope(svc, "ops:admin"), async (c) => {
-        const config = await c.req.json<Partial<CanaryConfig>>();
+        const config = await jsonBody<Partial<CanaryConfig>>(c);
         if (!isCanaryConfig(config))
           return c.json({ error: "incomplete canary configuration" }, 400);
         opsOf(svc).configureCanary(config);
@@ -479,17 +485,17 @@ export function createApp(
         "/ops/canary/result",
         requireScope(svc, "ops:admin"),
         async (c) => {
-          const body = await c.req.json<{ success?: boolean }>();
+          const body = await jsonBody<{ success?: boolean }>(c);
           return c.json(opsOf(svc).recordCanaryResult(body.success === true));
         },
       );
 
       app.post("/ops/migrate", requireScope(svc, "ops:admin"), async (c) => {
-        const body = await c.req.json<{
+        const body = await jsonBody<{
           baseline?: number[];
           candidate?: number[];
           minDelta?: number;
-        }>();
+        }>(c);
         return c.json(
           opsOf(svc).evaluateMigrationGate(
             body.baseline ?? [],
@@ -500,13 +506,13 @@ export function createApp(
       });
 
       app.post("/ops/slo", requireScope(svc, "ops:read"), async (c) => {
-        const body = await c.req.json<{
+        const body = await jsonBody<{
           latencies?: number[];
           errors?: number;
           total?: number;
           p95TargetMs?: number;
           maxErrorRate?: number;
-        }>();
+        }>(c);
         return c.json(
           opsOf(svc).evaluateSloCompliance(
             body.latencies ?? [],
@@ -519,14 +525,14 @@ export function createApp(
       });
 
       app.post("/ops/flag", requireScope(svc, "ops:admin"), async (c) => {
-        const body = await c.req.json<{ name?: string; enabled?: boolean }>();
+        const body = await jsonBody<{ name?: string; enabled?: boolean }>(c);
         if (!body.name) return c.json({ error: "name is required" }, 400);
         opsOf(svc).setFlag(body.name, body.enabled === true);
         return c.json({ name: body.name, enabled: opsOf(svc).flag(body.name) });
       });
 
       app.post("/ops/feedback", requireScope(svc, "ops:read"), async (c) => {
-        const body = await c.req.json<{ caseId?: string; rating?: number }>();
+        const body = await jsonBody<{ caseId?: string; rating?: number }>(c);
         if (!body.caseId || typeof body.rating !== "number") {
           return c.json({ error: "caseId and rating are required" }, 400);
         }
@@ -543,7 +549,7 @@ export function createApp(
       });
 
       app.post("/ops/shadow", requireScope(svc, "ops:admin"), async (c) => {
-        const body = await c.req.json<{ enabled?: boolean; model?: string }>();
+        const body = await jsonBody<{ enabled?: boolean; model?: string }>(c);
         opsOf(svc).shadow = {
           enabled: body.enabled === true,
           model: body.model ?? "shadow-candidate",

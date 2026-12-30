@@ -187,4 +187,22 @@ describe("Capstone v1 = v0 + access-filtered RAG", () => {
       retriever.retrieve("restart notes", "another-tenant", []),
     ).toHaveLength(1);
   });
+
+  it("reads an accented word as one word", () => {
+    const retriever = new v1.LoreKnowledgeRetriever();
+    // Split at the accent, "café" would be "caf" and match the first document.
+    for (const [id, content] of [
+      ["a", "caf opening"],
+      ["b", "café opening hours"],
+    ])
+      retriever.addDocument({
+        id,
+        tenantId: TENANT,
+        title: id,
+        content,
+        confidentiality: "public",
+      });
+    const found = retriever.retrieve("café", TENANT, []);
+    expect(found.map((r) => [r.docId, r.score])).toEqual([["b", 1]]);
+  });
 });

@@ -36,6 +36,18 @@ describe("Exercise 38.2: JWT Auth & Team Tenant Isolation Filter", () => {
     const expired = filter.decodeAndValidate(token, "security", now + 4000);
     expect(expired.valid).toBe(false);
     expect(expired.error).toContain("Token expired");
+
+    // A token that never says when it ends is refused too.
+    for (const exp of [undefined, 0, null, "never"]) {
+      const endless = filter.signClaims({
+        userId: "u-dev-1",
+        teamId: "security",
+        exp,
+      } as never);
+      expect(filter.decodeAndValidate(endless, "security", now).valid).toBe(
+        false,
+      );
+    }
   });
 
   it("builds parameterized SQL predicate with tenant isolation", () => {

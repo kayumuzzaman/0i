@@ -190,4 +190,37 @@ describe("Capstone v0: HTTP, scoped auth, SSE replay and provider seam", () => {
       v0.ProviderFixtureMissingError,
     );
   });
+
+  it("refuses a strange header or body instead of crashing", async () => {
+    const { app, service, token } = await prepare(v0 as never, {
+      prompt: "status",
+      tokens: ["ok"],
+    });
+    for (const credential of ["lore.a.é", "lore.é.a"])
+      expect(service.auth.verifySessionToken(credential, NOW)).toBeNull();
+    for (const body of ["null", "[]", '"text"', "{not json", ""]) {
+      const res = await app.request("/chat", {
+        method: "POST",
+        headers: { ...authHeader(token), "Content-Type": "application/json" },
+        body,
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({
+        error: "prompt must be a non-empty string",
+      });
+    }
+  });
+
+  it("keeps an empty scope list empty", () => {
+    const auth = new v0.LoreAuthManager("test-secret");
+    const token = auth.createSessionToken(
+      { userId: USER, tenantId: TENANT, accessGroups: [], scopes: [] },
+      3600,
+      NOW,
+    );
+    expect(auth.verifySessionToken(token, NOW)).toMatchObject({
+      scopes: [],
+      accessGroups: [],
+    });
+  });
 });

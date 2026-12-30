@@ -282,7 +282,8 @@ class LoreOperatingCore:
 
         base, cand = mean(baseline), mean(candidate)
         return {
-            "canPromote": cand - base >= min_delta,
+            # No scores is no evidence, whatever the two averages say.
+            "canPromote": bool(baseline and candidate) and cand - base >= min_delta,
             "baselineAvg": round(base, 4),
             "candidateAvg": round(cand, 4),
             "delta": round(cand - base, 4),
@@ -434,7 +435,7 @@ def create_app(
         @app.post("/ops/usage")
         async def usage(request: Request):
             body = await _json(request)
-            _session, tenant, denied = scoped_session(request, body)
+            session, tenant, denied = scoped_session(request, body)
             if denied:
                 return denied
             tokens = body.get("tokens", 0)
@@ -443,6 +444,9 @@ def create_app(
                 return JSONResponse(
                     {"error": "tokens must be a whole number, 0 or more"}, 400
                 )
+            # With 0 tokens a caller only looks. Adding some uses up the tenant's quota.
+            if tokens and "ops:admin" not in session.scopes:
+                return _deny(AccessDeniedError(403, "Missing required scope: ops:admin"))
             if tenant not in ops_of(svc).tenant_configs:
                 return JSONResponse({"error": f"Unknown tenant: {tenant}"}, 404)
             return ops_of(svc).record_usage(tenant, tokens)

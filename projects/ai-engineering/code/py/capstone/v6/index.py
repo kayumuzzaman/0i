@@ -100,6 +100,17 @@ V6_CAPABILITIES = [
     "privacy.verified-erasure",
 ]
 STORE_NAMES = ("POSTGRES", "VECTOR_INDEX", "REDIS_CACHE", "REPLAY_BUFFER")
+# Where else a user's text may be. Each needs its own rule: delete, expire or keep.
+NOT_CHECKED = (
+    "PENDING_APPROVALS",
+    "TOOL_RESULTS",
+    "AMBIENT_DIGESTS",
+    "TRACES",
+    "LOGS",
+    "EVAL_SETS",
+    "BACKUPS",
+)
+CACHE_TTL_SECONDS = 3600
 
 # An inline Markdown image or link with a plain https URL: `[text](url "title")`.
 INLINE_LINK = re.compile(
@@ -136,6 +147,8 @@ class DeletionAuditReceipt:
     remaining_copies: dict[str, int]
     tombstones: dict[str, str]
     verified_zero_copies: bool
+    # Places that may still hold something of this user: "verified" is not "everything".
+    not_checked: list[str]
     timestamp_ms: int
 
     def as_json(self) -> dict[str, Any]:
@@ -146,6 +159,7 @@ class DeletionAuditReceipt:
             "remainingCopies": self.remaining_copies,
             "tombstones": self.tombstones,
             "verifiedZeroCopies": self.verified_zero_copies,
+            "notChecked": self.not_checked,
             "timestampMs": self.timestamp_ms,
         }
 
@@ -157,22 +171,28 @@ def groups_of(session: UserSession) -> list[str]:
 class ScopedCache:
     """App answers and gateway calls are separate stores with exact per-user ownership.
 
-    An owner is an `owner_key(tenant_id, user_id)`: a user id alone is not unique.
+    An owner is an `owner_key(tenant_id, user_id)`: a user id alone is not unique. An entry
+    lives for CACHE_TTL_SECONDS.
     """
 
-    def __init__(self, prefix: str) -> None:
+    def __init__(self, prefix: str, clock: Callable[[], int]) -> None:
         self.prefix = prefix
-        self.entries: dict[str, str] = {}
+        self.clock = clock
+        self.entries: dict[str, tuple[str, int]] = {}  # the value and when it expires
         self.owners: dict[str, set[str]] = {}
 
     def key(self, *parts: Any) -> str:
         return f"{self.prefix}:{json.dumps(parts)}"
 
     def get(self, key: str) -> str | None:
-        return self.entries.get(key)
+        value, expires_at = self.entries.get(key, (None, 0))
+        if value is not None and self.clock() >= expires_at:
+            del self.entries[key]
+            return None
+        return value
 
     def set(self, key: str, value: str, owner: str) -> None:
-        self.entries[key] = value
+        self.entries[key] = (value, self.clock() + CACHE_TTL_SECONDS)
         self.owners.setdefault(owner, set()).add(key)
 
     def delete_owner(self, owner: str) -> int:
@@ -184,15 +204,24 @@ class ScopedCache:
                 removed += 1
         return removed
 
+    def delete_tenant(self, tenant_id: str) -> None:
+        for owner in list(self.owners):
+            if json.loads(owner)[0] == tenant_id:
+                self.delete_owner(owner)
+
     def copies_of(self, owner: str) -> int:
         return sum(1 for key in self.owners.get(owner, set()) if key in self.entries)
 
 
 class LoreHardenedCore:
-    def __init__(self, stream: LoreStreamingChat) -> None:
+    def __init__(
+        self,
+        stream: LoreStreamingChat,
+        clock: Callable[[], int] = lambda: int(time.time()),
+    ) -> None:
         self._stream = stream
-        self.app_cache = ScopedCache("app")
-        self.gateway_cache = ScopedCache("gw")
+        self.app_cache = ScopedCache("app", clock)
+        self.gateway_cache = ScopedCache("gw", clock)
         # Keyed by owner_key, like the ownerId of a chunk and the owners of both caches.
         self.postgres_users: dict[str, dict[str, str]] = {}
         self.vector_chunks: dict[str, dict[str, str]] = {}
@@ -356,6 +385,7 @@ class LoreHardenedCore:
             remaining,
             tombstones,
             all(count == 0 for count in remaining.values()),
+            list(NOT_CHECKED),
             now_ms,
         )
         self.receipts.append(receipt)
@@ -370,8 +400,19 @@ def create_service(**options: Any) -> LoreService:
     service = _P.create_service(**options)
     service.capabilities.extend(V6_CAPABILITIES)
     service.scopes.append("privacy:admin")
-    core = LoreHardenedCore(service.stream)
+    core = LoreHardenedCore(service.stream, service.now)
     service.state["hardened"] = core
+
+    # A new, changed or restricted document can change any answer of its tenant. The gateway
+    # cache holds no answer that used documents.
+    retriever = retriever_of(service)
+    store_document = retriever.add_document
+
+    def add_document(doc: KnowledgeDocument) -> None:
+        store_document(doc)
+        core.app_cache.delete_tenant(doc.tenant_id)
+
+    retriever.add_document = add_document
 
     # v0 builds the request from the guarded prompt, so its key matches what is sent.
     def guard_input(input: ChatContextInput) -> str:

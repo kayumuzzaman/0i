@@ -23,6 +23,7 @@ export interface CachedDeliveryResult {
 
 /** An inline Markdown image with a plain https URL: `![alt](url "title")`. */
 const INLINE_IMAGE = /!\[[^[\]]*\]\((https:\/\/[^\s()<>\\]+)(?:\s+"[^"]*")?\)/g;
+const HTML_ATTRIBUTE = /<[a-z][\w:-]*[\s/][^<>]*=|<(?:style|script)\b/i;
 
 export class LoreGuardrailPipeline {
   private cache = new Map<string, string>();
@@ -31,15 +32,15 @@ export class LoreGuardrailPipeline {
 
   /**
    * A client fetches an image as soon as it renders, so its URL can carry data
-   * out. Only inline images on allowed hosts pass; any other image syntax
-   * (another host, reference style, raw HTML) counts as unsafe.
+   * out. Only inline images on allowed hosts pass; any other Markdown image,
+   * and any HTML tag with an attribute (src, poster, style), counts as unsafe.
    */
   private hasUnsafeImage(answer: string): boolean {
     const rest = answer.replace(INLINE_IMAGE, (image, url: string) => {
       const host = URL.canParse(url) ? new URL(url).hostname : "";
       return this.allowedImageHosts.includes(host) ? "" : image;
     });
-    return rest.includes("![") || /<img\b/i.test(rest);
+    return rest.includes("![") || HTML_ATTRIBUTE.test(rest);
   }
 
   scrubPii(input: string): PiiScrubResult {

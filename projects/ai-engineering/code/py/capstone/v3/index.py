@@ -3,8 +3,9 @@
 
 The MCP revision is stateless: each request carries its protocol version in params._meta
 and in the MCP-Protocol-Version header, and the two must be equal. Authorisation failures
-are HTTP statuses (401 invalid token, 403 insufficient scope), not JSON-RPC errors. Not
-checked here: the Mcp-Method and Mcp-Name headers, which the same revision also requires.
+are HTTP statuses (401 invalid token, 403 insufficient scope), not JSON-RPC errors. The
+Mcp-Method header (and Mcp-Name for tools/call) must mirror the body too, so that a proxy
+that routes on headers sees what the server will run.
 """
 
 from __future__ import annotations
@@ -181,7 +182,10 @@ class McpOAuthService:
 def decode_mcp_header(value: str | None) -> str | None:
     """A header value may be `=?base64?...?=` when the plain text is not header-safe."""
     if value and value.startswith("=?base64?") and value.endswith("?="):
-        return base64.b64decode(value[len("=?base64?") : -2]).decode("utf-8")
+        try:
+            return base64.b64decode(value[len("=?base64?") : -2]).decode("utf-8")
+        except ValueError:
+            return value  # not base64 after all, so it will not match the body
     return value
 
 
@@ -341,7 +345,7 @@ def mcp_of(service: LoreService) -> LoreMcpServer:
 def create_service(**options: Any) -> LoreService:
     service = _P.create_service(**options)
     service.capabilities.extend(V3_CAPABILITIES)
-    service.scopes.extend(["tools:read", "tools:execute", "mcp:register"])
+    service.scopes.extend(["tools:read", "tools:execute"])
     # The names this service answers MCP requests under. Add your own when you deploy it.
     service.state["public_hosts"] = {"localhost", "127.0.0.1", "::1"}
     oauth = McpOAuthService(lambda: service.now())
@@ -464,7 +468,7 @@ def create_app(
                     "invalid_request",
                     "the body must be application/x-www-form-urlencoded",
                 )
-            raw = (await request.body()).decode("utf-8")
+            raw = (await request.body()).decode("utf-8", errors="replace")
             form = {key: values[0] for key, values in parse_qs(raw).items()}
             client_id = form.get("client_id", "")
             client_secret = form.get("client_secret")

@@ -159,3 +159,22 @@ def test_missing_fixture_fails_at_the_typed_seam() -> None:
 
     with pytest.raises(v0.ProviderFixtureMissingError):
         v0.RecordedProvider().complete(request)
+
+
+def test_a_strange_header_or_body_is_refused_not_a_crash() -> None:
+    prepared = prepare(v0, prompt="status", tokens=["ok"])
+    for credential in ("lore.a.é", "lore.é.a"):
+        assert prepared.service.auth.verify_session_token(credential, NOW) is None
+        headers = {b"Authorization": f"Bearer {credential}".encode()}
+        assert prepared.client.post("/chat", headers=headers).status_code == 401
+    for body in ("null", "[]", '"text"', "{not json", ""):
+        res = prepared.client.post("/chat", headers=auth(prepared.token), content=body)
+        assert (res.status_code, res.json()) == (400, {"error": "prompt must be a non-empty string"})
+
+
+def test_an_empty_scope_list_stays_empty() -> None:
+    manager = v0.LoreAuthManager("test-secret")
+    token = manager.create_session_token(USER, TENANT, access_groups=[], scopes=[], now_seconds=NOW)
+    session = manager.verify_session_token(token, NOW)
+    assert session is not None
+    assert (session.scopes, session.access_groups) == ([], [])
