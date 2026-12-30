@@ -1386,6 +1386,8 @@ for (const ch of written.filter((c) => c.figList)) {
   for (const f of ch.figList || []) {
     const kind = want[f.id] || (f.steps ? 'play' : f.tips ? 'values' : 'still');
     const done = kind === 'play' ? f.steps : kind === 'values' ? f.tips : true;
+    // Only a book that has a plan must name every figure in it.
+    if (fs.existsSync(planFile) && !want[f.id]) unplanned.push(`${ch.slug}#${f.id}`);
     tally[kind][1] += 1;
     if (done) tally[kind][0] += 1; else pending.push(`${ch.slug}#${f.id} (${kind})`);
     rows.push(`| ${f.label.replace('Figure ', '')} | \`${f.id}\` | ${f.title} | ${kind} | ${kind === 'still' ? '' : done ? 'done' : 'to do'} |`);

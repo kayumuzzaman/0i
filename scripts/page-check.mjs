@@ -8,7 +8,7 @@
 // page that scrolls sideways at the phone width. Then it uses what the page offers:
 //   - SQL and NoSQL "Write it yourself" questions: a listed wrong query is rejected and the
 //     book's answer is accepted, in the page's own PostgreSQL;
-//   - multiple-choice questions: the right option says it is right;
+//   - multiple-choice questions, every one: the right option says it is right, a wrong one does not;
 //   - figures with a player: Next moves to another step;
 //   - System Design "Decide first" blocks and hidden follow-up answers: closed at first,
 //     open when pressed;
@@ -187,6 +187,25 @@ async function checkMcq(tab, where, tag) {
   const cls = await fb.getAttribute('class');
   if (!/\bok\b/.test(cls || '')) fail(where, 'the right option is marked wrong');
   await shot(q, `${tag}-mcq.png`);
+  // The first question is pressed as a reader does it. The others are pressed in the page itself: first a
+  // wrong option, then Try again, then the right one.
+  const wrong = await qs.evaluateAll((all) => all.slice(1).flatMap((el, i) => {
+    const say = (what) => [`multiple-choice question ${i + 2} (${el.getAttribute('data-qid') || 'no id'}): ${what}`];
+    const answer = el.getAttribute('data-answer');
+    const options = [...el.querySelectorAll('.mcq-opts > li[data-key]')];
+    const good = options.find((li) => li.getAttribute('data-key') === answer)?.querySelector('button');
+    const bad = options.find((li) => li.getAttribute('data-key') !== answer)?.querySelector('button');
+    if (!good || !bad) return say('has no option buttons');
+    const feedback = () => { const f = el.querySelector('.mcq-fb'); return f && !f.hidden ? f.className.split(/\s+/) : []; };
+    bad.click();
+    if (!feedback().includes('no')) return say('a wrong option is not marked wrong');
+    const again = [...el.querySelectorAll('button')].find((b) => /try again/i.test(b.textContent));
+    if (!again) return say('has no Try again button');
+    again.click();
+    good.click();
+    return feedback().includes('ok') ? [] : say('the right option is marked wrong');
+  }));
+  for (const what of wrong) fail(where, what);
 }
 
 async function checkPlayers(tab, where, tag) {
@@ -341,6 +360,14 @@ async function checkShell(browser) {
     if (!(await tab.locator('#zi-drawer a').count())) fail(where, 'the menu has no links');
     await tab.keyboard.press('Escape');
     await tab.locator('#zi-drawer').waitFor({ state: 'hidden', timeout: 5000 });
+    // Search over an open menu closes the menu, so that Tab and Escape belong to one of them only.
+    await tab.locator('[data-zi-drawer-open]').first().click();
+    await tab.locator('#zi-drawer').waitFor({ state: 'visible', timeout: 5000 });
+    await tab.keyboard.press('Control+k');
+    await tab.locator('#zis-q').waitFor({ state: 'visible', timeout: 15000 });
+    if (await tab.locator('#zi-drawer').isVisible()) fail(where, 'the menu stays open under the search');
+    await tab.keyboard.press('Escape');
+    await tab.locator('#zis-q').waitFor({ state: 'hidden', timeout: 5000 });
 
     // The box opens once its styles are there, and the other books load only when somebody asks
     // for all of them. Two-letter acronyms are ordinary searches.
@@ -476,6 +503,9 @@ async function main() {
   if (!fs.existsSync(PUBLIC)) throw new Error('public/ does not exist; run node scripts/build-site.mjs first');
   const list = pages().filter((p) => FILTER === '--list' || p.file.includes(FILTER));
   if (FILTER === '--list') { for (const p of list) console.log(p.file, p.drills ? 'drills' : p.lab ? 'lab' : ''); return; }
+  const companion = !FILTER || 'companion'.includes(FILTER);
+  const shell = !FILTER || 'shell'.includes(FILTER);
+  if (!list.length && !companion && !shell) throw new Error(`no page matches "${FILTER}"; --list shows the pages`);
   for (const p of list) if (!fs.existsSync(path.join(PUBLIC, p.file))) fail(p.file, 'missing from public/');
   fs.rmSync(OUT, { recursive: true, force: true });
   fs.mkdirSync(OUT, { recursive: true });
@@ -495,8 +525,8 @@ async function main() {
       }
       console.log(`page-check: ${entry.file} done${last.decide ? `, ${last.decide} decide-first` : ''}${last.followups ? `, ${last.followups} follow-up answers` : ''}${last.bare ? `, ${last.bare} problem-only tasks` : ''}`);
     }
-    if (!FILTER || 'companion'.includes(FILTER)) await checkPasskeys(browser);
-    if (!FILTER || 'shell'.includes(FILTER)) await checkShell(browser);
+    if (companion) await checkPasskeys(browser);
+    if (shell) await checkShell(browser);
   } finally {
     await browser.close();
     await new Promise((resolve) => server.close(resolve));

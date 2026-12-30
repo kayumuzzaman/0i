@@ -1,6 +1,8 @@
 /* Runnable SQL. Every <div class="code sqlrun"> already shows the result the book got when it ran
    the query at build time. This script adds Run and Edit: the query then runs in a real PostgreSQL
    compiled to WebAssembly (assets/vendor/pglite), inside this page, on the Jhuri sample data.
+   The database lives in a Web Worker (sqlbox-worker.js), so a query that never ends is stopped after
+   LIMIT seconds and does not freeze the page.
    Nothing is sent anywhere. With scripts off, or in a browser that cannot run it, the page still
    shows the book's own results.
 
@@ -121,72 +123,76 @@
   var all = Array.prototype.slice.call(doc.querySelectorAll('.code.sqlrun'));
   if (!all.length) return;
   var here = doc.currentScript && doc.currentScript.src ? doc.currentScript.src.replace(/[^/]*$/, '') : 'assets/';
-  var can = typeof WebAssembly === 'object' && typeof DecompressionStream === 'function' && /^https?:$/.test(location.protocol);
+  var can = typeof WebAssembly === 'object' && typeof Worker === 'function' && typeof DecompressionStream === 'function' && /^https?:$/.test(location.protocol);
   var WRITES = /\b(insert|update|delete|merge|create|alter|drop|truncate|begin|commit|rollback|set|setval|nextval|grant|revoke|analyze|vacuum|refresh|copy|call|lock|savepoint|release|prepare|execute|reindex|cluster|comment)\b/i;
   var NUMERIC = { 20: 1, 21: 1, 23: 1, 26: 1, 700: 1, 701: 1, 1700: 1 };
   var MAX_ROWS = 100;
+  var LIMIT = 20; // seconds for one run
 
   function make(tag, cls, text) { var e = doc.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
   function plural(n, word) { return n.toLocaleString('en-US') + ' ' + word + (n === 1 ? '' : 's'); }
   function noComments(sql) { return sql.replace(/--[^\n]*/g, ''); }
 
   // ------------------------------------------------------------ the engine
-  var partsPromise = null;
-  function part(name) {
-    return fetch(here + 'vendor/pglite/' + name).then(function (r) {
-      if (!r.ok) throw new Error('could not load ' + name + ' (' + r.status + ')');
-      return r.arrayBuffer();
-    }).then(function (buf) {
-      var b = new Uint8Array(buf, 0, 2);
-      if (b[0] !== 0x1f || b[1] !== 0x8b) return buf;            // the server already unpacked it
-      return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
-    });
-  }
   function text(path) {
     return fetch(here + path).then(function (r) { if (!r.ok) throw new Error('could not load ' + path); return r.text(); });
   }
-  function parts() {
-    if (!partsPromise) {
-      partsPromise = Promise.all([import(here + 'vendor/pglite/index.js'), part('pglite.wasm.gz'), part('initdb.wasm.gz'), part('pglite.data.gz')]).then(function (p) {
-        return Promise.all([WebAssembly.compile(p[1]), WebAssembly.compile(p[2])]).then(function (m) {
-          return { PGlite: p[0].PGlite, wasm: m[0], initdb: m[1], data: p[3] };
-        });
-      });
-      partsPromise.catch(function () { partsPromise = null; });
-    }
-    return partsPromise;
-  }
   var seeds = {};
-  function seed(name) { return seeds[name] || (seeds[name] = text('data/' + name + '.sql')); }
+  function seed(name) {
+    if (!seeds[name]) { seeds[name] = text('data/' + name + '.sql'); seeds[name].catch(function () { delete seeds[name]; }); }
+    return seeds[name];
+  }
 
   // One database per data-run name on this page. log: which changing blocks have run since the data was
   // seeded (their index in the group), or 'x' for a change the reader wrote.
+  // link: the worker. pg: the same worker once its database is ready.
   var engines = {};
-  function engine(db) { return engines[db] || (engines[db] = { db: db, pg: null, raw: null, log: [], queue: Promise.resolve() }); }
-  function open(en) {
-    return parts().then(function (p) {
-      return Promise.all([seed('shop'), en.db === 'big' ? seed('big') : '']).then(function (sql) {
-        return p.PGlite.create({ pgliteWasmModule: p.wasm, initdbWasmModule: p.initdb, fsBundle: new Blob([p.data]) }).then(function (pg) {
-          return pg.exec(sql[0]).then(function () { return sql[1] ? pg.exec(sql[1]) : null; }).then(function () {
-            return pg.query('SELECT oid FROM pg_type');
-          }).then(function (types) {
-            var raw = {};
-            types.rows.forEach(function (r) { raw[r.oid] = function (x) { return x; }; });   // values as PostgreSQL prints them
-            en.pg = pg; en.raw = raw; en.log = [];
-          });
-        });
+  function engine(db) { return engines[db] || (engines[db] = { db: db, link: null, pg: null, log: [], queue: Promise.resolve() }); }
+  function connect(en) {
+    var w = new Worker(here + 'sqlbox-worker.js', { type: 'module' });
+    var waiting = {}, count = 0;
+    function end(err) {                                            // the next run starts a new worker
+      w.terminate();
+      en.link = en.pg = null; en.log = [];
+      Object.keys(waiting).forEach(function (id) { clearTimeout(waiting[id].timer); waiting[id].no(err); });
+      waiting = {};
+    }
+    function call(message, limited) {
+      return new Promise(function (yes, no) {
+        message.id = count += 1;
+        waiting[message.id] = { yes: yes, no: no, timer: limited ? setTimeout(function () {
+          var err = new Error('Stopped after ' + LIMIT + ' seconds. Look for a recursive query that keeps finding the same rows, or a join without its condition. PostgreSQL starts afresh at your next run.');
+          err.stopped = true;
+          end(err);
+        }, LIMIT * 1000) : 0 };
+        w.postMessage(message);
       });
+    }
+    w.onmessage = function (e) {
+      var job = waiting[e.data.id];
+      if (!job) return;
+      delete waiting[e.data.id];
+      clearTimeout(job.timer);
+      if (!e.data.error) { job.yes(e.data.result); return; }
+      var err = new Error(e.data.error.message); err.detail = e.data.error.detail; err.hint = e.data.error.hint;
+      job.no(err);
+    };
+    w.onerror = function (e) { end(new Error(e.message || 'the worker could not start')); };
+    return {
+      open: function (list) { return call({ op: 'open', seeds: list }); },
+      exec: function (sql) { return call({ op: 'exec', sql: sql }, true); }
+    };
+  }
+  function open(en) {
+    return Promise.all([seed('shop'), en.db === 'big' ? seed('big') : '']).then(function (sql) {
+      var link = en.link || (en.link = connect(en));
+      return link.open(sql.filter(Boolean)).then(function () { en.pg = link; en.log = []; });
     });
   }
-  function reseed(en) {
-    var old = en.pg;
-    en.pg = null;
-    return (old ? old.close().catch(function () {}) : Promise.resolve()).then(function () { return open(en); });
-  }
+  function reseed(en) { en.pg = null; return open(en); }
   function exec(en, sql) {
-    var t0 = performance.now();
-    return en.pg.exec(sql, { rowMode: 'array', parsers: en.raw }).then(function (list) {
-      var ms = performance.now() - t0;
+    return en.pg.exec(sql).then(function (done) {
+      var list = done.list, ms = done.ms;
       var last = null;
       for (var i = list.length - 1; i >= 0; i -= 1) if (list[i].fields && list[i].fields.length) { last = list[i]; break; }
       if (!last) {
@@ -205,8 +211,9 @@
         })
       };
     }, function (err) {
+      if (!en.pg) return { kind: 'error', message: err.message, stopped: true };
       var msg = 'ERROR: ' + err.message + (err.detail ? '\nDETAIL: ' + err.detail : '') + (err.hint ? '\nHINT: ' + err.hint : '');
-      return en.pg.exec('ROLLBACK').catch(function () {}).then(function () { return { kind: 'error', message: msg, ms: performance.now() - t0 }; });
+      return en.pg.exec('ROLLBACK').catch(function () {}).then(function () { return { kind: 'error', message: msg }; });
     });
   }
 
@@ -340,6 +347,7 @@
       if (edited ? WRITES.test(noComments(sql)) : b.writes) en.log.push(edited ? 'x' : b.index);
       show(b, res, true);
       b.runBtn.disabled = false;
+      if (res.stopped) { setNote(b, 'PostgreSQL was stopped. Your next run starts on the sample data as it was at first.', true); return; }
       setNote(b, (wasReset ? '<b>The sample data was reset</b> so this shows what the book shows. ' : '') +
         (edited ? 'Your edited query ran on the data as it is now.' : 'Ran in your browser on PostgreSQL 18. Nothing leaves this page.') +
         (res.kind === 'rows' && res.rows.length > MAX_ROWS ? ' Only the first ' + MAX_ROWS + ' rows are shown.' : ''));
@@ -404,14 +412,14 @@
         return pg.exec('ROLLBACK').catch(function () {}).then(function () {
           return pg.exec('DISCARD ALL').catch(function () {});
         }).then(function () {
-          return pg.query("SELECT nspname FROM pg_namespace WHERE nspname NOT LIKE 'pg\\_%' AND nspname NOT IN ('public', 'information_schema')");
+          return pg.exec("SELECT nspname FROM pg_namespace WHERE nspname NOT LIKE 'pg\\_%' AND nspname NOT IN ('public', 'information_schema')");
         }).then(function (others) {
-          return others.rows.reduce(function (p, r) { return p.then(function () { return pg.exec('DROP SCHEMA "' + r.nspname + '" CASCADE'); }); }, Promise.resolve());
+          return others.list[0].rows.reduce(function (p, r) { return p.then(function () { return pg.exec('DROP SCHEMA "' + r[0] + '" CASCADE'); }); }, Promise.resolve());
         }).then(function () {
           return pg.exec('DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;');
         }).then(function () { return seed('shop'); }).then(function (sql) { return pg.exec(sql); });
       },
-      exec: function (sql) { return exec(en, sql); }
+      exec: function (sql) { return exec(en, sql).then(function (res) { if (res.stopped) { var err = new Error(res.message); err.stopped = true; throw err; } return res; }); }
     };
     return (en.pg ? Promise.resolve() : open(en)).then(function () { return db; });
   }
@@ -483,7 +491,7 @@
       }, function (err) {
         check.disabled = false;
         note.className = 'run-note warn';
-        note.textContent = 'The check could not run (' + String(err && err.message || err) + ').';
+        note.textContent = err && err.stopped ? err.message : 'The check could not run (' + String(err && err.message || err) + ').';
       });
     }
     check.addEventListener('click', go);

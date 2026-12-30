@@ -4,7 +4,7 @@
 
 Source and build for a multi-page HTML e-book on high-level and low-level system design. Zero dependencies, no frameworks, no external requests.
 
-Search palette (Ctrl K or /), glossary, a saved reading position (the footer and the home page's continue card take you back to where you stopped), an "On this page" reading timeline, step-by-step playable figures, charts with values, calculators, highlights and notes (kept in the reader's browser only), self-check questions, dark-first and light themes, and a phone layout with bottom reading bar.
+Search palette (Ctrl K or /), glossary, a saved reading position (the footer and the home page's continue card take you back to where you stopped), an "On this page" reading timeline, step-by-step playable figures, charts with values, calculators, self-check questions, dark-first and light themes, and a phone layout with bottom reading bar.
 
 ## Read it
 
@@ -37,7 +37,7 @@ src/outline.json      parts and chapters in order (the table of contents)
 src/chapters/<slug>.html  one HTML fragment per chapter
 src/pages/            about page + clickable system-map SVG
 src/assets/           calculators.js (this book only), book-extra.css (ditto), fonts
-                      book.css / book.js / figures.js / notes.js come from the shared kit
+                      book.css / book.js / figures.js come from the shared kit
 FIGURES.md            generated figure-status report (written by the build, git-ignored)
 figures.plan.json     per-figure kind: play, values, or still
 tools/                browser checks, drawing sync, figure/prose helpers

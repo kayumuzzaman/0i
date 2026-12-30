@@ -25,19 +25,26 @@ const loadStrip = () => (stripModule ||= import('./vendor/strip-types.js'));
 let queue = Promise.resolve();
 const inTurn = (run) => { const mine = queue.then(run); queue = mine.catch(() => {}); return mine; };
 
-let worker = null;
-const runInWorker = (job) => inTurn(() => new Promise((resolve, reject) => {
-  worker ||= new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-  const w = worker;
-  const stop = (fn) => { clearTimeout(timer); w.onmessage = null; w.onerror = null; fn(); };
+// The worker's two files are fetched once and kept. So the time limit never counts the download, and
+// every check gets a new worker: a timer that one check leaves behind cannot reach the next one.
+let workerFile = null;
+const loadWorker = () => (workerFile ||= Promise.all(['./harness.js', './worker.js'].map(async (file) => {
+  const res = await fetch(new URL(file, import.meta.url));
+  if (!res.ok) throw new Error(`${file.slice(2)} did not load (${res.status})`);
+  return res.text();
+})).then((files) => URL.createObjectURL(new Blob([files.join('\n')], { type: 'text/javascript' })))
+  .catch((e) => { workerFile = null; throw e; })); // the next check tries again
+
+const runInWorker = (job) => inTurn(async () => { const file = await loadWorker(); return new Promise((resolve, reject) => {
+  const w = new Worker(file, { type: 'module' });
+  const stop = (fn) => { clearTimeout(timer); w.terminate(); fn(); };
   const timer = setTimeout(() => stop(() => {
-    w.terminate(); worker = null;
     resolve({ ok: false, logs: [], results: [], line: null, error: `Stopped after ${TIME_LIMIT / 1000} seconds. Look for a loop that never ends or a promise that never settles.` });
   }), TIME_LIMIT);
   w.onmessage = (e) => stop(() => resolve(e.data));
-  w.onerror = (e) => stop(() => { w.terminate(); worker = null; reject(new Error(e.message || 'the worker could not start')); });
+  w.onerror = (e) => stop(() => reject(new Error(e.message || 'the worker could not start')));
   w.postMessage(job);
-}));
+}); });
 
 async function checkCode(task, text) {
   const { stripTypes } = await loadStrip();
@@ -184,6 +191,10 @@ async function editorTask(task, ui) {
   }
 }
 
+// A saved draft that cannot be read counts as no draft: the task then starts from its beginning.
+function readDraft(id, empty) {
+  try { const v = JSON.parse(drafts[id]); return v && typeof v === 'object' && Array.isArray(v) === Array.isArray(empty) ? v : empty; } catch { return empty; }
+}
 const parseNumber = (s) => { const t = String(s).trim().replace(/[,_\s]/g, '').replace(/−/g, '-'); return /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(t) ? Number(t) : NaN; };
 function verdict(ui, ok, text, notes) {
   ui.out.replaceChildren(make('p', `lab-verdict ${ok ? 'is-ok' : 'is-no'}`, text));
@@ -192,7 +203,7 @@ function verdict(ui, ok, text, notes) {
 
 function numberTask(task, ui) {
   const form = make('div', 'lab-fields');
-  const saved = JSON.parse(drafts[task.id] || '[]');
+  const saved = readDraft(task.id, []);
   const inputs = task.fields.map((f, i) => {
     const label = make('label', 'lab-field'); label.append(make('span', '', f.label));
     const box = make('span', 'lab-input'); const input = make('input'); input.inputMode = 'decimal'; input.autocomplete = 'off'; input.value = saved[i] || '';
@@ -227,9 +238,8 @@ function shuffled(list, key) {
 const code = (el, text) => { String(text).split(/(`[^`]+`)/).forEach((p) => { if (/^`.+`$/.test(p)) el.append(make('code', '', p.slice(1, -1))); else if (p) el.append(p); }); return el; };
 
 function orderTask(task, ui) {
-  let now;
-  try { now = JSON.parse(drafts[task.id]); } catch { now = null; }
-  if (!Array.isArray(now) || [...now].sort().join('\n') !== [...task.steps].sort().join('\n')) now = shuffled(task.steps, LAB_ID + task.id);
+  let now = readDraft(task.id, []);
+  if ([...now].sort().join('\n') !== [...task.steps].sort().join('\n')) now = shuffled(task.steps, LAB_ID + task.id);
   const list = make('ol', 'lab-order');
   function draw(focus) {
     list.replaceChildren(...now.map((text, i) => {
@@ -251,7 +261,7 @@ function orderTask(task, ui) {
 }
 
 function sortTask(task, ui) {
-  const saved = JSON.parse(drafts[task.id] || '{}');
+  const saved = readDraft(task.id, {});
   const items = shuffled(task.items, LAB_ID + task.id); const buckets = [...task.buckets].sort();
   const box = make('div', 'lab-sort');
   const picks = items.map((item, i) => {

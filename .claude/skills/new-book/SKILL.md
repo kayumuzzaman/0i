@@ -91,24 +91,26 @@ identically.
 Real markup from `scripts/fixtures/shell.html` (chapter page) — everything
 lives in the single `#zi-drawer`, in this order: fixed head, the five books,
 the separator, the book heading row, "This book", Contents, and the position
-strip on chapter pages:
+strip on chapter pages. `N` stands for the counts on the home page's cards, which
+`build-site.mjs` takes from the books themselves; `check-site.mjs` fails when a drawer
+shows another number:
 
 ```html
 <nav class="zi-drawer" id="zi-drawer" aria-label="Site menu" hidden>
   <div class="zi-drawer-head"><span class="zi-drawer-title">Menu</span><button class="zi-iconbtn" type="button" aria-label="Close menu" data-zi-drawer-close><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 4l12 12M16 4 4 16"/></svg></button></div>
   <p class="zi-drawer-label">Five books</p>
   <ul class="zi-drawer-books">
-    <li><a href="index.html" data-book="ai-engineering" aria-current="page"><span class="zi-mark" aria-hidden="true">0i</span><span><b>AI Engineering</b><small>43 chapters</small></span></a></li>
-    <li><a href="../system-design/index.html" data-book="system-design"><span class="zi-mark" aria-hidden="true">0i</span><span><b>System Design</b><small>108 chapters</small></span></a></li>
-    <li><a href="../sql-and-nosql/index.html" data-book="sql-and-nosql"><span class="zi-mark" aria-hidden="true">0i</span><span><b>SQL and NoSQL</b><small>17 chapters</small></span></a></li>
-    <li><a href="../authentication-and-security/index.html" data-book="authentication-and-security"><span class="zi-mark" aria-hidden="true">0i</span><span><b>Behind the Login</b><small>40 chapters</small></span></a></li>
+    <li><a href="index.html" data-book="ai-engineering" aria-current="page"><span class="zi-mark" aria-hidden="true">0i</span><span><b>AI Engineering</b><small>N chapters · N projects</small></span></a></li>
+    <li><a href="../system-design/index.html" data-book="system-design"><span class="zi-mark" aria-hidden="true">0i</span><span><b>System Design</b><small>N chapters</small></span></a></li>
+    <li><a href="../sql-and-nosql/index.html" data-book="sql-and-nosql"><span class="zi-mark" aria-hidden="true">0i</span><span><b>SQL and NoSQL</b><small>N chapters</small></span></a></li>
+    <li><a href="../authentication-and-security/index.html" data-book="authentication-and-security"><span class="zi-mark" aria-hidden="true">0i</span><span><b>Behind the Login</b><small>N chapters</small></span></a></li>
     <li><a href="../url-to-pixels/index.html" data-book="url-to-pixels"><span class="zi-mark" aria-hidden="true">0i</span><span><b>URL to Pixels</b><small>24 stages</small></span></a></li>
   </ul>
   <hr class="zi-menu-sep" aria-hidden="true">
   <div class="zi-side-head">
     <span class="zi-side-mark" aria-hidden="true">0i</span>
     <b class="zi-side-name">AI Engineering</b>
-    <span class="zi-side-count">43 chapters</span>
+    <span class="zi-side-count">N chapters</span>
   </div>
   <nav class="zi-booklinks" aria-label="This book"><p class="zi-booklinks-label">This book</p><ul>
     <li><a href="index.html"><span class="zi-booklinks-ico" data-ico="overview" aria-hidden="true"></span><span>Overview</span></a></li>
@@ -442,7 +444,7 @@ lines of each output in the DONE file.
 | A11y | `node scripts/a11y.mjs` | axe-core: no serious/critical violation at 1280 and 390 in both themes. |
 | Anchors | `node scripts/anchors.mjs` | In-page links land below the sticky bar. |
 | Contrast | `node scripts/contrast.mjs` | Palette and new accent meet WCAG AA in light and dark. |
-| Offline | `node scripts/offline.mjs` | No request leaves `127.0.0.1`. |
+| Offline | `node scripts/offline.mjs` | No request leaves `127.0.0.1`, every file loads and no page reports an error. |
 | Steps | `node scripts/count-steps.mjs .baseline/html public` | No playable figure lost a step or caption. |
 | Figure scale | `node scripts/figure-scale.mjs <refDir> <newDir>` | Every figure fits the 46rem text column (edges equal to prose), its SVG labels are ≥12px at 1280 or Enlarge is available, and there is no 390px sideways scroll. |
 | Text | `node scripts/snapshot.mjs <before>` then `node scripts/snapshot.mjs <after>` then `node scripts/compare-html.mjs <before> <after>` | Every removed string is intentional and listed with a reason on the removal allow list. |
