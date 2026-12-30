@@ -256,3 +256,14 @@ test('a provider that answers with nonsense is a failed login, never a server er
     }
   } finally { bad.close(); }
 });
+
+test('a provider that cannot be reached gets a plain page at the start of the sign-in, not a server error', async () => {
+  const { ctx, cleanup } = await makeCtx();
+  ctx.db.prepare("UPDATE connections SET issuer = 'http://127.0.0.1:1' WHERE id = 'conn_acme'").run();
+  const own = await startApp(ctx);
+  try {
+    const r = await new Browser().request(`${own.origin}/auth/start/conn_acme`);
+    assert.equal(r.status, 502, r.body);
+    assert.match(r.body, /href="\/login"/, 'with a way back');
+  } finally { await own.close(); cleanup(); }
+});
