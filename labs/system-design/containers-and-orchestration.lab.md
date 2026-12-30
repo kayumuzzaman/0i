@@ -184,7 +184,7 @@ This Deployment has five mistakes from the chapter. The `/healthz` path reports 
 - never let the service use memory it did not reserve
 - a slow database must not restart pods
 - pods get no traffic until they can serve it
-- a pod being removed keeps serving for a few seconds
+- a pod being removed keeps serving for a few seconds. This pause counts toward the 30 seconds after which Kubernetes kills the pod
 
 ```yaml starter
 containers:
@@ -233,7 +233,10 @@ test('a readiness probe keeps traffic away until the pod can serve', () => {
   assert.match(block('readinessProbe'), /path:\s*\/ready/);
 });
 test('a preStop pause covers the time load balancers take to catch up', () => {
-  assert.match(block('preStop'), /sleep\D*[1-9]/, 'add lifecycle.preStop that sleeps for a few seconds');
+  const pause = Number(/sleep\D*(\d+)/.exec(block('preStop'))?.[1] ?? 0);
+  assert.ok(pause > 0, 'add lifecycle.preStop that sleeps for a few seconds');
+  const grace = Number(/terminationGracePeriodSeconds:\s*(\d+)/.exec(answer)?.[1] ?? 30);
+  assert.ok(pause < grace, `the pod is killed after ${grace} seconds, and a pause of ${pause} leaves no time to finish requests`);
 });
 ```
 
@@ -311,6 +314,25 @@ containers:
     lifecycle:
       preStop:
         sleep: { seconds: 0 }
+```
+
+```yaml wrong | Pauses for longer than the pod is allowed to live
+containers:
+  - name: feed
+    image: registry.example/photos/feed:2026-10-10.3
+    resources:
+      requests:
+        memory: 512Mi
+      limits:
+        memory: 512Mi
+    readinessProbe:
+      httpGet: { path: /ready, port: 8080 }
+    livenessProbe:
+      httpGet: { path: /healthz, port: 8080 }
+    lifecycle:
+      preStop:
+        exec:
+          command: ["sleep", "60"]
 ```
 
 hint: Readiness controls traffic. Liveness controls restarts.

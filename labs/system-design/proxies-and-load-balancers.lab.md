@@ -388,7 +388,6 @@ const all = (list: Directive[], name: string) => list.filter((d) => d.name === n
 
 ```nginx starter
 upstream photo_api {
-    ip_hash;
     server 10.0.1.11:8080 max_fails=0;
     server 10.0.1.12:8080 max_fails=0;
     server 10.0.1.13:8080 backup;

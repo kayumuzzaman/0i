@@ -261,7 +261,7 @@ A server handles 100 requests per second here and needs 3 minutes to start. Once
 
 `s` holds `requests` (per second, right now), `ready` and `starting` (numbers of servers), `minute`, and `event`: a spike that somebody announced, as `{ at, requests }` with the minute it begins, or `null`. Return the total you want, ready and starting together. Whatever you return below the current total is removed at once.
 
-The targets, checked over a simulated day: no dropped requests, no more than 1.9 times as many servers as the load strictly needs, no nervous adding and removing (at most 12 changes in ten hours of steady load), and the television advertisement at 20:00 survived.
+The targets, checked over a simulated day: no dropped requests, no more than 1.9 times as many servers as the load strictly needs (1.95 on the day of the television advertisement), no nervous adding and removing (at most 12 changes in ten hours of steady load), and that advertisement, at 20:00, survived.
 
 ```ts setup
 const PER_SERVER = 100;

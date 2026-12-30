@@ -166,7 +166,7 @@ why: A guardrail written as a forbid stays in force whatever permits are added l
 ## code | relations | Walk the relationships
 see: rebac
 
-Write `check(tuples, user, relation, object)`. A fact's subject is a user, or `object#relation`, meaning everyone who has that relation to that object. One rule: a `viewer` of an object is also its `owner`, or a `viewer` of any `parent` of it. The data may contain cycles.
+Write `check(tuples, user, relation, object)`. A fact's subject is a user, or `object#relation`, meaning everyone who has that relation to that object. One rule: the `owner` of an object is also a `viewer` of it, and so is every `viewer` of any `parent` of it. The data may contain cycles.
 
 ```ts setup
 type Tuple = { object: string; relation: string; subject: string };
@@ -190,6 +190,11 @@ test('the owner is a viewer', () => {
 test('Chi gets there through the album and the group', () => {
   assert.ok(check(facts, 'user:chi', 'viewer', 'photo:871'));
   assert.ok(!check(facts, 'user:chi', 'owner', 'photo:871'));
+});
+test('the owner of the album sees the photos in it', () => {
+  const owned = [...facts, t('album:lisbon', 'owner', 'user:dana')];
+  assert.ok(check(owned, 'user:dana', 'viewer', 'photo:871'), 'an owner of the album is a viewer of it, and its viewers see its photos');
+  assert.ok(!check(owned, 'user:dana', 'owner', 'photo:871'), 'owning the album does not make you the owner of the photo');
 });
 test('Ben has no path', () => {
   assert.ok(!check(facts, 'user:ben', 'viewer', 'photo:871'));
@@ -237,6 +242,24 @@ function check(tuples: Tuple[], user: string, relation: string, object: string):
     const [group, groupRelation] = t.subject.split('#');
     return t.subject === user || (!!groupRelation && check(tuples, user, groupRelation, group));
   });
+}
+```
+
+```ts wrong | Forgets that the owner of a parent is one of its viewers
+function check(tuples: Tuple[], user: string, relation: string, object: string): boolean {
+  const seen = new Set<string>();
+  const walk = (o: string, r: string): boolean => {
+    if (seen.has(`${o}#${r}`)) return false;
+    seen.add(`${o}#${r}`);
+    return tuples.filter((x) => x.object === o).some((t) => {
+      if (t.relation === r) {
+        const [group, groupRelation] = t.subject.split('#');
+        if (t.subject === user || (!!groupRelation && walk(group, groupRelation))) return true;
+      }
+      return r === 'viewer' && t.relation === 'parent' && walk(t.subject, 'viewer');
+    });
+  };
+  return walk(object, relation) || (relation === 'viewer' && walk(object, 'owner'));
 }
 ```
 

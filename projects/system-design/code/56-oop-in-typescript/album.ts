@@ -17,6 +17,7 @@ export class Album {
   }
 
   add(photo: Photo): void {
+    if (this.photos.has(photo.id)) return; // already in the album: nothing to add
     if (this.photos.size >= this.limit) throw new Error(`an album holds at most ${this.limit} photos`);
     this.photos.set(photo.id, photo);
     this.coverId ??= photo.id; // rule: an album with photos always has a cover

@@ -200,6 +200,11 @@ test('another provider with the same subject and address is another person', () 
 test('a token from a sign-in this browser did not start is refused', () => {
   assert.equal(signIn([{ ...ben }], token, 'n2'), null);
 });
+test('a refused sign-in leaves nothing behind', () => {
+  const accounts: Account[] = [];
+  assert.equal(signIn(accounts, token, 'n2'), null);
+  assert.equal(accounts.length, 0, 'an account was created for a token that was refused');
+});
 test('signing in twice creates one account', () => {
   const accounts: Account[] = [];
   assert.equal(signIn(accounts, token, 'n1'), signIn(accounts, token, 'n1'));
@@ -230,6 +235,17 @@ function signIn(accounts: Account[], token: IdToken, expectedNonce: string): str
   const account = { id: newId(), iss: token.iss, sub: token.sub, email: token.email };
   accounts.push(account);
   return account.id;
+}
+```
+
+```ts wrong | Creates the account first and checks the nonce afterwards
+function signIn(accounts: Account[], token: IdToken, expectedNonce: string): string | null {
+  let account = accounts.find((a) => a.iss === token.iss && a.sub === token.sub);
+  if (!account) {
+    account = { id: newId(), iss: token.iss, sub: token.sub, email: token.email };
+    accounts.push(account);
+  }
+  return token.nonce === expectedNonce ? account.id : null;
 }
 ```
 
