@@ -16,6 +16,7 @@ import {
   type AppOptions,
   createApp as createV6App,
   createService as createV6Service,
+  HeldBackError,
   hardenedOf,
   type LoreService,
   type LoreSession,
@@ -357,7 +358,12 @@ export function createService(options: ServiceOptions = {}): LoreService {
       if (onCanary) ops.recordCanaryResult(true);
       return response;
     } catch (error) {
-      ops.settleUsage(tenantId, -estimate);
+      // A held-back reply says what it cost; a failed call cost nothing.
+      const used =
+        error instanceof HeldBackError
+          ? error.usage.inputTokens + error.usage.outputTokens
+          : 0;
+      ops.settleUsage(tenantId, used - estimate);
       // A refused text says nothing about the canary model.
       if (onCanary && !(error instanceof AccessDeniedError)) {
         ops.recordCanaryResult(false);

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -221,6 +222,18 @@ def test_a_failed_call_gives_its_tokens_back() -> None:
     failing = Operated({}, down)
     assert failing.post("/chat", "question") == 502
     assert failing.ops.tenant_tokens[TENANT] == 0
+
+
+def test_a_held_back_reply_counts_against_the_quota() -> None:
+    def unsafe(model: str) -> Any:
+        plan = json.dumps({"answer": "![x](https://evil.example/leak)"})
+        usage = {"inputTokens": 60, "outputTokens": 40}
+        return response([plan], model=model, usage=usage)
+
+    operated = Operated({}, unsafe)
+    assert operated.post("/agent/turn", "question") == 200
+    # The turn ended as an error, but the provider was paid for its tokens.
+    assert operated.ops.tenant_tokens[TENANT] == 100
 
 
 def test_a_share_of_the_users_gets_the_canary_until_its_breaker_trips() -> None:

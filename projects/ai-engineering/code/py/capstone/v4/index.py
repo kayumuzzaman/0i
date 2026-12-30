@@ -19,7 +19,6 @@ from shared.retrieval import ScoredId, apply_access_filter
 from shared.sandbox import (
     DENIED_EXIT_CODE,
     TIMEOUT_EXIT_CODE,
-    Sandbox,
     SandboxOptions,
     create_sandbox,
 )
@@ -39,6 +38,7 @@ ProviderResponse = _P.ProviderResponse
 RecordedProvider = _P.RecordedProvider
 ProviderFixtureMissingError = _P.ProviderFixtureMissingError
 AccessDeniedError = _P.AccessDeniedError
+HeldBackError = _P.HeldBackError
 JSONResponseError = _P.JSONResponseError
 ChatContextInput = _P.ChatContextInput
 ChatContext = _P.ChatContext
@@ -93,26 +93,32 @@ class SandboxExecutionResult:
 
 
 class LoreSandboxExecutor:
-    """Policy wrapper: the shared sandbox is the boundary, not this class."""
+    """Policy wrapper: the shared sandbox is the boundary, not this class.
 
-    def __init__(self, timeout_ms: int = 1000, sandbox: Sandbox | None = None) -> None:
-        self.sandbox = sandbox or create_sandbox(
-            SandboxOptions(
-                timeout_ms=timeout_ms,
-                allowed_commands=[
-                    "echo",
-                    "cat",
-                    "printf",
-                    "node",
-                    "python3",
-                    "true",
-                    "false",
-                ],
-            )
+    Every run gets a sandbox of its own, closed when the run ends. One sandbox for the
+    whole service would keep one user's files for the next user of any tenant.
+    """
+
+    def __init__(self, timeout_ms: int = 1000) -> None:
+        self.options = SandboxOptions(
+            timeout_ms=timeout_ms,
+            allowed_commands=[
+                "echo",
+                "cat",
+                "printf",
+                "node",
+                "python3",
+                "true",
+                "false",
+            ],
         )
 
     def execute(self, argv: list[str], input: str = "") -> SandboxExecutionResult:
-        result = self.sandbox.run(argv, input)
+        sandbox = create_sandbox(self.options)
+        try:
+            result = sandbox.run(argv, input)
+        finally:
+            sandbox.close()
         error = None
         if result.exit_code == DENIED_EXIT_CODE:
             error = "Command denied by the process sandbox"
@@ -125,11 +131,8 @@ class LoreSandboxExecutor:
             exit_code=result.exit_code,
             error=error,
             execution_time_ms=result.duration_ms,
-            enforcement=self.sandbox.enforcement,
+            enforcement=sandbox.enforcement,
         )
-
-    def close(self) -> None:
-        self.sandbox.close()
 
 
 @dataclass
@@ -348,7 +351,7 @@ def create_app(
                     "durationSeconds": transcript.duration_seconds,
                     "confidence": transcript.confidence,
                 }
-            except AccessDeniedError:
+            except (AccessDeniedError, HeldBackError):
                 raise
             except ValueError:  # not base64, or empty
                 return JSONResponse({"error": "audioBase64 is required"}, 400)
@@ -387,7 +390,7 @@ def create_app(
                 digest = ambient_of(svc).run_ambient_digest(
                     tenant, events, key, session.access_groups
                 )
-            except AccessDeniedError:
+            except (AccessDeniedError, HeldBackError):
                 raise
             except Exception:  # noqa: BLE001
                 return JSONResponse({"error": "upstream provider unavailable"}, 502)

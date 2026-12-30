@@ -1,9 +1,19 @@
+# pyright: reportMissingImports=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 """Project H Starter: Taking the Chatbot to Production."""
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
+
+# Project A's reference service, imported rather than copied.
+_A = Path(__file__).resolve().parents[2] / "a-chatbot" / "solution"
+if str(_A) not in sys.path:
+    sys.path.insert(0, str(_A))
+
+from registry import RecordedConnections
 
 
 @dataclass
@@ -57,10 +67,21 @@ class TraceSpan:
     attributes: dict[str, str | int | float | bool]
 
 
+@dataclass
+class EvalCase:
+    """One case of the held-out set that the eval gate runs before a release."""
+
+    case_id: str
+    # The label. It stays in the case set and never reaches a prompt.
+    expected: bool
+    # What the reply must carry for the case to pass; empty when nothing was found.
+    marker: str
+
+
 class ProductionChatbotService:
     def __init__(self, connections: Any = None) -> None:
         """The tests pass Project A connections that fail; None: replay the recordings."""
-        self.connections = connections
+        self.connections = connections or RecordedConnections()
 
     def set_tenant_policy(self, _policy: TenantPolicy) -> None:
         pass
@@ -70,6 +91,10 @@ class ProductionChatbotService:
 
     def get_traces(self) -> list[TraceSpan]:
         return []
+
+    def get_recorded_requests(self) -> list[dict[str, Any]]:
+        """Every request that reached a provider, from the connections' own log. Given."""
+        return list(self.connections.log)
 
     def clear_cache(self) -> None:
         pass
@@ -91,6 +116,38 @@ class ProductionChatbotService:
 
     def readiness_check(self) -> dict[str, bool | str]:
         return {"ready": False}
+
+    def add_eval_case(self, _case: EvalCase) -> None:
+        pass
+
+    def run_eval_gate(self, min_pass_rate: float) -> dict[str, Any]:
+        # TODO: a case passes when its marker was found exactly when it was expected.
+        # No cases is not a pass.
+        return {"passed": False, "passRate": 0, "cases": 0, "minPassRate": min_pass_rate}
+
+    def record_feedback(self, _tenant_id: str, _case_id: str, _rating: float) -> bool:
+        # TODO: True when the case id was kept, False when it was replaced by a pseudonym
+        # because the tenant allows no retention.
+        return False
+
+    def get_feedback(self) -> list[dict[str, Any]]:
+        """The feedback so far, with the keys tenantId, caseId and rating."""
+        return []
+
+    def configure_shadow(self, _enabled: bool, _model: str) -> None:
+        # TODO: refuse a model that no provider offers. While the flag "shadow" is on, this
+        # model answers each request too, and the two answers are compared.
+        pass
+
+    def get_shadow_comparisons(self) -> list[dict[str, Any]]:
+        """One entry per compared request: traceId, primaryTokens, shadowTokens, sameText."""
+        return []
+
+    def set_flag(self, _name: str, _enabled: bool = False) -> None:
+        pass
+
+    def flag(self, _name: str) -> bool:
+        return False
 
     def chat(self, _req: ChatRequest) -> ChatResponse:
         # TODO: gateway policies, quotas, prompt injection checks, PII redaction, caching

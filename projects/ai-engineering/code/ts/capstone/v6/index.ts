@@ -2,9 +2,9 @@
  * Lore Capstone v6 = v5 + guardrails and verifiable erasure.
  *
  * Every provider call (chat, agent plan, digest, media) passes the same guard, which
- * refuses an injected text and redacts personal data. An answer is held back until it
- * passes as well, both caches are keyed by tenant and access groups, and an erasure
- * receipt is computed by re-querying the four stores it names. A store that refuses
+ * refuses an injected text and redacts personal data. What the model writes is held back
+ * until it passes as well, both caches are keyed by tenant, access groups and model, and
+ * an erasure receipt is computed by re-querying the four stores it names. A store that refuses
  * deletion is reported as still holding a copy; receipts never claim more than the
  * re-query proves.
  */
@@ -15,6 +15,7 @@ import {
   type ChatContextInput,
   createApp as createV5App,
   createService as createV5Service,
+  HeldBackError,
   type LoreService,
   type LoreSession,
   type LoreStreamingChat,
@@ -211,6 +212,59 @@ export class LoreHardenedCore {
     return OTHER_LINK.test(rest);
   }
 
+  /** Why a text that the model wrote must not leave the service, or undefined. */
+  violationOf(text: string): string | undefined {
+    if (this.detectPromptInjection(text).isInjection)
+      return "generated answer failed output guardrails";
+    if (this.hasUnsafeLink(text))
+      return "generated answer links to a host that is not allowed";
+    return undefined;
+  }
+
+  /**
+   * The guard behind a provider call: hold an unsafe reply back, redact the rest.
+   *
+   * A step of the agent is JSON, and JSON can write "[" as "\\u005b". So its strings are
+   * checked as the loop will read them, not as they were written.
+   */
+  guardReply(response: ProviderResponse): ProviderResponse {
+    const cleanText = (text: string): string => {
+      const violation = this.violationOf(text);
+      if (violation) throw new HeldBackError(violation, response.usage);
+      return this.redactPii(text).sanitized;
+    };
+    const clean = (value: unknown): unknown => {
+      if (typeof value === "string") return cleanText(value);
+      if (Array.isArray(value)) return value.map(clean);
+      if (value === null || typeof value !== "object") return value;
+      return Object.fromEntries(
+        Object.entries(value).map(([key, item]) => [
+          cleanText(key),
+          clean(item),
+        ]),
+      );
+    };
+
+    const text = response.tokens.join("");
+    const start = text.indexOf("{");
+    const end = text.lastIndexOf("}") + 1;
+    let step: unknown;
+    try {
+      step = JSON.parse(text.slice(start, end));
+    } catch {
+      return { ...response, tokens: [cleanText(text)] };
+    }
+    // A model may write a sentence before or after its JSON.
+    return {
+      ...response,
+      tokens: [
+        cleanText(text.slice(0, start)),
+        JSON.stringify(clean(step)),
+        cleanText(text.slice(end)),
+      ],
+    };
+  }
+
   /** Copies of one user's data that the stores hold right now. */
   copiesOf(owner: string): Record<StoreName, number> {
     return {
@@ -294,6 +348,7 @@ export function createService(options: ServiceOptions = {}): LoreService {
     core.appCache.key(
       input.tenantId,
       groupsOf(input.session),
+      input.model,
       input.prompt.trim().toLowerCase(),
     );
 
@@ -316,19 +371,8 @@ export function createService(options: ServiceOptions = {}): LoreService {
     response: ProviderResponse,
   ): Promise<PreparedAnswer> => {
     const { sanitized } = core.redactPii(response.tokens.join(""));
-    if (core.detectPromptInjection(sanitized).isInjection) {
-      return {
-        tokens: [],
-        violation: "generated answer failed output guardrails",
-      };
-    }
-    if (core.hasUnsafeLink(sanitized)) {
-      return {
-        tokens: [],
-        violation: "generated answer links to a host that is not allowed",
-      };
-    }
-    return { tokens: [sanitized] };
+    const violation = core.violationOf(sanitized);
+    return violation ? { tokens: [], violation } : { tokens: [sanitized] };
   };
 
   const complete = service.complete.bind(service);
@@ -340,11 +384,13 @@ export function createService(options: ServiceOptions = {}): LoreService {
         m.role === "system" ? m : { ...m, content: core.guardText(m.content) },
       ),
     };
+    // `prepareAnswer` guards a chat answer, so that its stream can say why it stopped.
+    // Every other reply (an agent's step, a digest, a transcript) is guarded here.
+    if (request.purpose !== "chat")
+      return core.guardReply(await complete(guarded, caller));
     // Only chat answers without retrieved documents are reused, and only for a user with
     // the same groups who sends the same text to the same model.
-    if (!caller || request.purpose !== "chat" || request.contextual) {
-      return complete(guarded, caller);
-    }
+    if (!caller || request.contextual) return complete(guarded, caller);
     const key = core.gatewayCache.key(
       request.tenantId,
       groupsOf(caller),

@@ -144,12 +144,15 @@ class ChatContextInput:
     prompt: str
     tenant_id: str
     session: UserSession
+    model: str = "lore-local"
 
 
 @dataclass
 class ChatContext:
     context: str | None = None
     citations: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
+    # True when a part of the context is for this user only: such an answer is not cached.
+    personal: bool = False
 
 
 class LoreService:

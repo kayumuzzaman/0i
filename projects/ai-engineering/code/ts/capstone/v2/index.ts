@@ -628,6 +628,7 @@ export function createService(options: ServiceOptions = {}): LoreService {
         ? `${base.context ?? ""}\n${extra.join("\n")}`
         : base.context,
       citations: base.citations,
+      personal: extra.length > 0,
     };
   };
   return service;

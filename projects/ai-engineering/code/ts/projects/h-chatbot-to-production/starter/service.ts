@@ -50,6 +50,23 @@ export interface TraceSpan {
   attributes: Record<string, string | number | boolean>;
 }
 
+/** One case of the held-out set that the eval gate runs before a release. */
+export interface EvalCase {
+  caseId: string;
+  /** The label. It stays in the case set and never reaches a prompt. */
+  expected: boolean;
+  /** What the reply must carry for the case to pass; empty when nothing was found. */
+  marker: string;
+}
+
+/** The primary and the shadow model's answers to one request, compared. */
+export interface ShadowComparison {
+  traceId: string;
+  primaryTokens: number;
+  shadowTokens: number;
+  sameText: boolean;
+}
+
 export class ProductionChatbotService {
   /** The tests pass connections that fail; the default replays the recordings. */
   constructor(protected readonly connections = recordedConnections()) {}
@@ -64,6 +81,11 @@ export class ProductionChatbotService {
 
   getTraces(): TraceSpan[] {
     return [];
+  }
+
+  /** Every request that reached a provider, from the connections' own log. Given. */
+  getRecordedRequests() {
+    return [...this.connections.log];
   }
 
   clearCache(): void {}
@@ -84,6 +106,44 @@ export class ProductionChatbotService {
 
   readinessCheck(): { ready: boolean; reason?: string } {
     return { ready: false };
+  }
+
+  addEvalCase(_testCase: EvalCase): void {}
+
+  runEvalGate(minPassRate: number): {
+    passed: boolean;
+    passRate: number;
+    cases: number;
+    minPassRate: number;
+  } {
+    // TODO: a case passes when its marker was found exactly when it was expected.
+    // No cases is not a pass.
+    return { passed: false, passRate: 0, cases: 0, minPassRate };
+  }
+
+  recordFeedback(_tenantId: string, _caseId: string, _rating: number): boolean {
+    // TODO: true when the case id was kept, false when it was replaced by a pseudonym
+    // because the tenant allows no retention.
+    return false;
+  }
+
+  getFeedback(): Array<{ tenantId: string; caseId: string; rating: number }> {
+    return [];
+  }
+
+  configureShadow(_enabled: boolean, _model: string): void {
+    // TODO: refuse a model that no provider offers. While the flag "shadow" is on, this
+    // model answers each request too, and the two answers are compared.
+  }
+
+  getShadowComparisons(): ShadowComparison[] {
+    return [];
+  }
+
+  setFlag(_name: string, _enabled: boolean): void {}
+
+  flag(_name: string): boolean {
+    return false;
   }
 
   async chat(_req: ChatRequest): Promise<ChatResponse> {

@@ -52,7 +52,57 @@ export interface RecordedEscalation {
   reason: string;
 }
 
-export const RECORDED_ROUTES: Readonly<Record<string, RecordedRoute>> = {};
+/** The recorded model replies, given: the tests read them from this file, so leave them as they are. */
+export const RECORDED_ROUTES: Readonly<Record<string, RecordedRoute>> = {
+  Q1: {
+    route: "billing",
+    confidence: 0.92,
+    handler: "billing_handler",
+    matches: 2,
+  },
+  Q2: {
+    route: "security",
+    confidence: 0.88,
+    handler: "security_handler",
+    matches: 2,
+  },
+  Q3: {
+    route: "billing",
+    confidence: 0.31,
+    handler: "billing_handler",
+    matches: 1,
+  },
+  Q4: {
+    route: "infrastructure",
+    confidence: 0.81,
+    handler: "infrastructure_handler",
+    matches: 1,
+  },
+  B1: {
+    route: "billing",
+    confidence: 0.91,
+    handler: "billing_handler",
+    matches: 2,
+  },
+  B2: {
+    route: "security",
+    confidence: 0.89,
+    handler: "security_handler",
+    matches: 2,
+  },
+  B3: {
+    route: "infrastructure",
+    confidence: 0.84,
+    handler: "infrastructure_handler",
+    matches: 2,
+  },
+  B4: {
+    route: "billing",
+    confidence: 0.2,
+    handler: "billing_handler",
+    matches: 0,
+  },
+};
 
 export const RECORDED_ESCALATION: Readonly<RecordedEscalation> = {
   handler: "human_triage_queue",

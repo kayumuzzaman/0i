@@ -154,11 +154,14 @@ export interface ChatContextInput {
   prompt: string;
   tenantId: string;
   session: LoreSession;
+  model?: string;
 }
 
 export interface ChatContext {
   context?: string;
   citations: Array<{ marker: string; docId: string; title: string }>;
+  /** True when a part of the context is for this user only: such an answer is not cached. */
+  personal?: boolean;
 }
 
 export interface ServiceOptions {

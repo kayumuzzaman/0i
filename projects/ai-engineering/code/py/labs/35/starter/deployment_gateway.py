@@ -73,9 +73,37 @@ class ProviderOutput:
     latency_ms: int
 
 
+class ProviderError(Exception):
+    """A release provider call failed or had no recorded output."""
+
+
 class ReleaseProvider:
+    """The typed provider seam behind each release: ScriptedReleaseProvider fills it in."""
+
     def generate(self, prompt: str) -> ProviderOutput:
         raise NotImplementedError
+
+
+class ScriptedReleaseProvider(ReleaseProvider):
+    """Recorded release behaviour keyed by prompt, with scripted failures. Given."""
+
+    def __init__(
+        self,
+        responses: dict[str, ProviderOutput],
+        failure_calls: list[int] | None = None,
+    ) -> None:
+        self.responses = responses
+        self.failure_calls = set(failure_calls or [])
+        self.calls = 0
+
+    def generate(self, prompt: str) -> ProviderOutput:
+        self.calls += 1
+        if self.calls in self.failure_calls:
+            raise ProviderError(f"release provider outage on call {self.calls}")
+        recorded = self.responses.get(prompt)
+        if recorded is None:
+            raise ProviderError(f"no recorded output for prompt: {prompt}")
+        return recorded
 
 
 @dataclass

@@ -32,7 +32,10 @@ class EphemeralCredential:
     expires_at: int
 
 
-INCIDENT_CSV = "id,minutes\n"
+# The incident data, given: write it to the sandbox as incidents.csv.
+INCIDENT_CSV = "id,minutes\n" + "\n".join(
+    f"{i},{5 * i}" for i in range(1, 11)
+) + "\n"
 
 
 def is_read_only_script(_script: str) -> bool:

@@ -97,7 +97,136 @@ export class RecordedPatternProvider {
   }
 }
 
-export const PATTERN_FIXTURES: Readonly<Record<string, AgentMessage>> = {};
+/** The recorded model replies, given: the tests read them from this file, so leave them as they are. */
+const IMPROVED_DRAFT =
+  "The incident happened because of a systemic configuration gap in deployment.\n" +
+  "Timeline: 2026-11-21 14:00 UTC - Alerts; 14:25 UTC - Mitigated.\n" +
+  "Impact: 4.2% of API requests experienced elevated latency.\n" +
+  "Action Items: Add automated failover tests and improve alerts.";
+const PERFECT_DRAFT =
+  "Timeline: 2026-11-21 10:00 UTC - Alerts. Impact: 50 customers affected. " +
+  "Action items: Patch cluster. Postmortem was blameless.";
+const FLAWED_DRAFT =
+  "The incident happened because of careless developer made a stupid mistake in deployment.";
+export const PATTERN_FIXTURES: Readonly<Record<string, AgentMessage>> = {
+  "extract:KES-INC-101": {
+    role: "assistant",
+    content: JSON.stringify({ service: "auth-service", severity: "SEV1" }),
+  },
+  "plan:auth-service:SEV1": {
+    role: "assistant",
+    content: JSON.stringify({
+      immediateAction: "Drain affected pods and verify token signing keys.",
+      escalationTeam: "Security & Identity",
+      estimatedTtrMinutes: 15,
+    }),
+  },
+  "extract:KES-INC-102": {
+    role: "assistant",
+    content: JSON.stringify({ service: "billing-db", severity: "SEV2" }),
+  },
+  "plan:billing-db:SEV2": {
+    role: "assistant",
+    content: JSON.stringify({
+      immediateAction:
+        "Terminate long-running lock queries and scale read replicas.",
+      escalationTeam: "Database Reliability",
+      estimatedTtrMinutes: 60,
+    }),
+  },
+  "route:TCK-001": {
+    role: "assistant",
+    content: JSON.stringify({ category: "billing" }),
+  },
+  "route:TCK-002": {
+    role: "assistant",
+    content: JSON.stringify({ category: "access" }),
+  },
+  "route:TCK-003": {
+    role: "assistant",
+    content: JSON.stringify({ category: "technical" }),
+  },
+  "analyze:api-gateway": {
+    role: "assistant",
+    content: JSON.stringify({
+      errorCount: 0,
+      anomalyDetected: false,
+      summary:
+        "Service api-gateway healthy. 2 lines checked with no critical errors.",
+    }),
+  },
+  "analyze:auth-service": {
+    role: "assistant",
+    content: JSON.stringify({
+      errorCount: 0,
+      anomalyDetected: false,
+      summary:
+        "Service auth-service healthy. 2 lines checked with no critical errors.",
+    }),
+  },
+  "analyze:billing-db": {
+    role: "assistant",
+    content: JSON.stringify({
+      errorCount: 3,
+      anomalyDetected: true,
+      summary:
+        "Service billing-db showed 3 anomalies/errors across 3 inspected log records.",
+    }),
+  },
+  "synthesize:billing-db:3": {
+    role: "assistant",
+    content: JSON.stringify({
+      primarySuspectService: "billing-db",
+      rootCauseHypothesis:
+        "Root cause originated in billing-db with 3 detected fault signatures.",
+    }),
+  },
+  [`evaluate:${FLAWED_DRAFT}`]: {
+    role: "assistant",
+    content: JSON.stringify({
+      score: 25,
+      passed: false,
+      hasTimeline: false,
+      hasCustomerImpact: false,
+      hasActionItems: false,
+      hasNoBlameLanguage: false,
+      feedback: [
+        "Missing explicit incident timeline with UTC timestamps.",
+        "Missing clear customer impact statement.",
+        "Missing preventative action items or next steps.",
+        "Contains blame-oriented language.",
+      ],
+    }),
+  },
+  [`optimize:${FLAWED_DRAFT}`]: {
+    role: "assistant",
+    content: JSON.stringify({ draft: IMPROVED_DRAFT }),
+  },
+  [`evaluate:${IMPROVED_DRAFT}`]: {
+    role: "assistant",
+    content: JSON.stringify({
+      score: 100,
+      passed: true,
+      hasTimeline: true,
+      hasCustomerImpact: true,
+      hasActionItems: true,
+      hasNoBlameLanguage: true,
+      feedback: [],
+    }),
+  },
+  [`evaluate:${PERFECT_DRAFT}`]: {
+    role: "assistant",
+    content: JSON.stringify({
+      score: 100,
+      passed: true,
+      hasTimeline: true,
+      hasCustomerImpact: true,
+      hasActionItems: true,
+      hasNoBlameLanguage: true,
+      feedback: [],
+    }),
+  },
+};
 
 export function createRecordedProvider(
   fixtures: Readonly<Record<string, AgentMessage>> = PATTERN_FIXTURES,

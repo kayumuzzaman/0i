@@ -32,6 +32,7 @@ ProviderResponse = _P.ProviderResponse
 RecordedProvider = _P.RecordedProvider
 ProviderFixtureMissingError = _P.ProviderFixtureMissingError
 AccessDeniedError = _P.AccessDeniedError
+HeldBackError = _P.HeldBackError
 JSONResponseError = _P.JSONResponseError
 ChatContextInput = _P.ChatContextInput
 ChatContext = _P.ChatContext

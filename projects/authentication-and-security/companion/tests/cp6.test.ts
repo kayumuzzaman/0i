@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { load, makeCtx } from './helpers.ts';
+import { Browser, hidden, load, makeCtx, startApp } from './helpers.ts';
 import { create, get } from './soft-authenticator.ts';
 
 const WA = await load<typeof import('../solution/webauthn/webauthn.ts')>('webauthn/webauthn.ts');
@@ -91,7 +91,7 @@ test('the vector’s signature also verifies with WebCrypto, an independent impl
 test('ceremonies with the database: recent sign-in, single-use challenges, and a cloned device-bound key refused', async () => {
   const { ctx, clock, cleanup } = await makeCtx();
   ctx.origin = 'https://id.worksphere.example';
-  ctx.db.prepare("INSERT INTO users (id, email, created_at) VALUES ('u_42', 'dana@studio-north.example', 0)").run();
+  ctx.db.prepare("INSERT INTO users (id, email, email_verified, created_at) VALUES ('u_42', 'dana@studio-north.example', 1, 0)").run();
   const { session } = S.createSession(ctx, 'u_42', { amr: ['pwd'], via: ['password'] });
   clock.tick(6 * 60_000);
   assert.throws(() => WA.registrationOptions(ctx, session), /sign in again/, 'adding a passkey needs a sign-in in the last 5 minutes');
@@ -113,4 +113,60 @@ test('ceremonies with the database: recent sign-in, single-use challenges, and a
   WA.finishAuthentication(ctx, txnId, response as never);
   assert.throws(() => WA.finishAuthentication(ctx, txnId, response as never), /failed/, 'a replayed assertion: the challenge is gone');
   cleanup();
+});
+
+test('only a WorkSphere sign-in, with a confirmed address, may add or remove a passkey', async () => {
+  const { ctx, clock, cleanup } = await makeCtx();
+  ctx.origin = 'https://id.worksphere.example';
+  ctx.db.prepare("INSERT INTO users (id, email, email_verified, created_at) VALUES ('u_42', 'dana@studio-north.example', 1, 0)").run();
+  // Acme's own identity provider vouched for this session. A passkey would outlive Acme's say in it.
+  const { session: acme } = S.createSession(ctx, 'u_42', { amr: ['pwd'], via: ['conn_acme'] });
+  assert.throws(() => WA.registrationOptions(ctx, acme), /WorkSphere/, 'a session through Acme only');
+  // Whoever signed up with an address they never confirmed must not leave a key behind for its owner.
+  ctx.db.prepare("INSERT INTO users (id, email, created_at) VALUES ('u_7', 'omar@globex.example', 0)").run();
+  const { session: unconfirmed } = S.createSession(ctx, 'u_7', { amr: ['pwd'], via: ['password'] });
+  assert.throws(() => WA.registrationOptions(ctx, unconfirmed), /confirm/, 'the address is not confirmed');
+
+  const { session: own } = S.createSession(ctx, 'u_42', { amr: ['pwd'], via: ['password'] });
+  const o = WA.registrationOptions(ctx, own);
+  const made = create({ origin: ctx.origin, rpId: ctx.rpId, challenge: o.challenge, userHandle: o.user.id, flags: 0x45, counter: 1 });
+  const { credentialId } = WA.finishRegistration(ctx, own, made.response as never);
+  assert.deepEqual(WA.listPasskeys(ctx, 'u_42').map((p) => p.id), [credentialId]);
+  assert.deepEqual(WA.listPasskeys(ctx, 'u_7'), []);
+
+  assert.throws(() => WA.removePasskey(ctx, acme, credentialId), /WorkSphere/);
+  assert.equal(WA.removePasskey(ctx, unconfirmed, credentialId), false, 'another user’s passkey');
+  clock.tick(6 * 60_000);
+  assert.throws(() => WA.removePasskey(ctx, own, credentialId), /sign in again/);
+  const { session: fresh } = S.createSession(ctx, 'u_42', { amr: ['pwd'], via: ['password'] });
+  assert.equal(WA.removePasskey(ctx, fresh, credentialId), true);
+  const { txnId, options } = WA.authenticationOptions(ctx);
+  const answer = get(made.credential, { origin: ctx.origin, rpId: ctx.rpId, challenge: options.challenge, counter: 2 });
+  assert.throws(() => WA.finishAuthentication(ctx, txnId, answer as never), /failed/, 'a removed passkey no longer signs in');
+  cleanup();
+});
+
+test('over HTTP: the passkey page lists the passkeys and removes one', async () => {
+  const { ctx, cleanup } = await makeCtx();
+  const app = await startApp(ctx);
+  ctx.rpId = '127.0.0.1';
+  try {
+    const b = new Browser();
+    const account = { email: 'dana@studio-north.example', password: 'EXAMPLE tidal lantern orchard' };
+    await b.request(`${app.origin}/signup`, { form: account });
+    await b.request(`${app.origin}/login`, { form: account });
+    const before = await b.request(`${app.origin}/passkeys`);
+    assert.match(before.body, /Confirm your email address/, 'the page says why there is no button');
+    ctx.db.prepare('UPDATE users SET email_verified = 1').run();
+
+    const { userId } = ctx.db.prepare('SELECT id AS userId FROM users WHERE email = ?').get(account.email) as { userId: string };
+    ctx.db.prepare(`INSERT INTO webauthn_credentials (id, user_id, public_key_jwk, counter, backup_eligible, backed_up, created_at)
+                    VALUES ('EXAMPLE-credential', ?, '{}', 0, 1, 1, 0)`).run(userId);
+    const page = await b.request(`${app.origin}/passkeys`);
+    assert.match(page.body, /id="add"/);
+    const form = { csrf: hidden(page.body, 'csrf'), id: hidden(page.body, 'id') };
+    assert.equal((await b.request(`${app.origin}/passkeys/remove`, { form: { id: form.id } })).status, 403, 'no form token');
+    assert.equal((await b.request(`${app.origin}/passkeys/remove`, { form })).status, 303);
+    assert.doesNotMatch((await b.request(`${app.origin}/passkeys`)).body, /passkeys\/remove/);
+  } finally { await app.close(); cleanup(); }
 });

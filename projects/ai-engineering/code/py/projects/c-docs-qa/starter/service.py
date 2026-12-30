@@ -14,8 +14,9 @@ The shared layer is given and must be **imported**, not copied:
 - ``shared.metrics`` -- ``recallAtK``, ``meanReciprocalRank``, ``ndcg``;
 - ``shared.prompts`` -- ``buildPrompt``, ``estimateTokens``, ``promptHash``.
 
-``documents.py`` and ``provider.py`` are given: the corpus and the recorded
-provider.
+``provider.py`` is given: the recorded provider, and ``CONTEXT_MARKER``, which
+separates the question from the retrieved documents in the user message.
+``documents.py`` is yours: it reads the corpus.
 
 ## The order of operations, and why it is that order
 
@@ -45,7 +46,8 @@ question's ``reference_answer``, its ``relevant_doc_ids`` or its split.
 
 ## The steps
 
-  1. ``prompt_parts()``: the prompt template, with the context and nothing else
+  1. ``prompt_parts()``: the prompt template, with the instructions only: the
+     retrieved documents go in the user message, after ``CONTEXT_MARKER``
   2. ``answer()``: embed, search **with the filter on**, rerank, build the
      prompt, call the provider, and return the answer with its citations
   3. ``may_read()``: the permission rule, applied to one document
@@ -115,6 +117,14 @@ class DocsQaError(Exception):
         self.status = status
 
 
+class RelatedFixtureEntry(TypedDict, total=False):
+    """One entry of the recorded related-articles table."""
+
+    documentId: str
+    relatedDocIds: list[str]
+    crossGroupDocumentId: str
+
+
 #: How many candidates the retrieval keeps before the reranker runs.
 CANDIDATE_K = 8
 #: How many chunks the answer cites.
@@ -127,27 +137,48 @@ NO_ANSWER = "The documents available to you do not answer this question."
 CHUNK_SIZE = 800
 
 
-def prompt_parts(context: str) -> PromptParts:
-    """The prompt template.
+def prompt_parts() -> PromptParts:
+    """The prompt template: the instructions the service controls, and nothing else.
 
-    The parts are the shared builder's parts, so the prompt comes out in the
-    book's section order -- ROLE, TASK, CONTEXT, EXAMPLES, CONSTRAINTS, OUTPUT
-    FORMAT -- and the same parts always hash to the same version. A part that
-    is empty is left out, so the prompt carries no EXAMPLES section.
-
-    The context is filled with the retrieved chunks and nothing else. The
-    question's reference answer, its ``relevant_doc_ids`` and its split never
-    appear anywhere in the prompt.
-
-    **Why there is no worked example.** A worked example is a sample question
-    and the answer it should get. The natural example to write is a Kestrel
-    question, and its answer is that question's ``reference_answer``. Putting
-    it in the prompt would put a gold answer in front of the model, which is
-    exactly the leak this project is built to avoid.
+    It has no context part. The retrieved documents are untrusted data, so they
+    travel in the user message, after ``CONTEXT_MARKER``. It has no examples part
+    either: the natural example is a Kestrel question with its reference answer,
+    and that would put a gold answer in front of the model.
     """
-    # TODO step 1: return the template's parts, with the context in the
-    # context part and no examples part at all.
+    # TODO step 1: return the template's role, task, constraints and output
+    # format, with no context part and no examples part.
     raise NotImplementedError("TODO step 1: write the prompt template")
+
+
+#: The recorded related articles.
+#:
+#: Two entries, both measured with the shared similarity over the shipped
+#: corpus and both frozen here so the acceptance test compares the service
+#: with a known answer.
+#:
+#: - ``KES-DOC-001`` (Platform service map) is related to the documents about
+#:   structured logs, the Atlas release and the retrieval authorization: the
+#:   platform's own machinery.
+#: - ``KES-DOC-034`` (Commerce privileged access) is related to the documents
+#:   about retrieval authorization, the durable backlog and the platform
+#:   service map.
+#:
+#: The ``crossGroupDocumentId`` names a document the similarity ranks but the
+#: reader may not see: ``KES-DOC-035`` is a Commerce document in the ``security``
+#: group, and the platform reader holds neither the Commerce tenant nor the
+#: security group. The recommender must not suggest it.
+RELATED_FIXTURE: list[RelatedFixtureEntry] = [
+    {
+        "documentId": "KES-DOC-001",
+        "relatedDocIds": ["KES-DOC-013", "KES-DOC-003", "KES-DOC-008"],
+        "crossGroupDocumentId": "KES-DOC-035",
+    },
+    {
+        "documentId": "KES-DOC-034",
+        "relatedDocIds": ["KES-DOC-008", "KES-DOC-019", "KES-DOC-001"],
+        "crossGroupDocumentId": "KES-DOC-035",
+    },
+]
 
 
 class DocsQaService:
@@ -206,9 +237,10 @@ class DocsQaService:
         """
         # TODO step 2: embed the question, search the corpus index with the
         # access filter on, rerank, chunk each cited document with the shared
-        # chunker, build the prompt with the retrieved chunks as the context
-        # and nothing else, call the provider, and return the answer with its
-        # citations.
+        # chunker, build the prompt, and call the provider with two messages:
+        # the prompt as the system message, and the question, CONTEXT_MARKER
+        # and the retrieved chunks as the user message. Return the answer with
+        # its citations.
         raise NotImplementedError(f"TODO step 2: answer {question_text!r}")
 
     def recommend(
@@ -229,3 +261,15 @@ class DocsQaService:
         # corpus text, with the same access filter on and the read document
         # itself excluded, and return the first k survivors.
         raise NotImplementedError(f"TODO step 4: recommend articles for {document_id}")
+
+    def related_fixture(self) -> list[RelatedFixtureEntry]:
+        """The related-articles fixture: the recorded, measured result.
+
+        This method is given.
+
+        The recommender's output is a measurement of the shared similarity over
+        the shipped corpus, so the acceptance test checks it against a
+        recorded table rather than against the service's own output. The table
+        is the result the shared layer produced, frozen.
+        """
+        return [RelatedFixtureEntry(**entry) for entry in RELATED_FIXTURE]

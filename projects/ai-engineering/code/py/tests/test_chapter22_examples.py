@@ -183,6 +183,31 @@ def test_helper_paths_cannot_escape_the_workdir():
         box.close()
 
 
+def test_helpers_do_not_follow_a_link_out_of_the_workdir(tmp_path: Path):
+    (tmp_path / "secret.txt").write_text("host secret", encoding="utf-8")
+    links = {
+        "file": tmp_path / "secret.txt",
+        "folder": tmp_path,
+        "dangling": tmp_path / "new.txt",
+    }
+    code = "import os, sys; [os.symlink(*a.split('=')) for a in sys.argv[1:]]"
+    box = create_sandbox()
+    try:
+        made = box.run(["python3", "-c", code, *(f"{t}={n}" for n, t in links.items())])
+        assert made.exit_code == 0, made.stderr
+        for path in ("file", "folder/secret.txt", "dangling"):
+            with pytest.raises(ValueError, match="escapes"):
+                box.read_file(path)
+            with pytest.raises(ValueError, match="escapes"):
+                box.write_file(path, "changed")
+            with pytest.raises(ValueError, match="escapes"):
+                box.delete_file(path)
+        assert [p.name for p in tmp_path.iterdir()] == ["secret.txt"]
+        assert (tmp_path / "secret.txt").read_text(encoding="utf-8") == "host secret"
+    finally:
+        box.close()
+
+
 def test_sandbox_linux_recording_matches_both_tracks():
     recorded = (EXAMPLES_DIR / "sandbox.linux.txt").read_text(encoding="utf-8")
     ts = EXAMPLES_DIR.parents[2] / "ts" / "examples" / "22" / "sandbox.linux.txt"

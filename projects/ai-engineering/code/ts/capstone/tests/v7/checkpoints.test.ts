@@ -223,6 +223,16 @@ describe("Capstone v7 = v6 + operating the cumulative service", () => {
     expect(policy.models).toEqual([]);
   });
 
+  it("counts a held-back reply against the quota", async () => {
+    const plan = JSON.stringify({ answer: "![x](https://evil.example/leak)" });
+    const { ops, post } = await operated({}, (model) =>
+      response([plan], { model, usage: { inputTokens: 60, outputTokens: 40 } }),
+    );
+    expect(await post("/agent/turn", "question")).toBe(200);
+    // The turn ended as an error, but the provider was paid for its tokens.
+    expect(ops.tenantTokens.get(TENANT)).toBe(100);
+  });
+
   it("gives the tokens back when the provider fails", async () => {
     const { ops, post } = await operated({}, () => {
       throw new Error("provider down");

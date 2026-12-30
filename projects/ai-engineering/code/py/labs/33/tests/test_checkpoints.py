@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 
 from bookrun.target import load
@@ -104,6 +106,35 @@ def test_checkpoint_3_cascades_real_on_disk_deletion() -> None:
         assert audit.cascade_id in tombstones
         assert user_id in tombstones
     assert "usr_keep_001" in (root / "messages" / "records.json").read_text()
+    pipeline.close()
+
+
+def test_checkpoint_3_keeps_a_user_whose_id_contains_the_deleted_one() -> None:
+    """"usr_1" is inside "usr_10": match the owner of a record, not a part of its key."""
+    pipeline = lab.ForgetThisUserPipeline()
+    for user_id in ("usr_1", "usr_10"):
+        pipeline.seed_user(
+            user_id,
+            f"name of {user_id}",
+            [f"message of {user_id}"],
+            [f"chunk-{user_id}"],
+            [f"session:{user_id}:tok"],
+        )
+    root = Path(pipeline.data_dir)
+
+    def rows(store: str) -> list[dict[str, str]]:
+        return json.loads((root / store.lower() / "records.json").read_text())
+
+    before = {store: len(rows(store)) for store in lab.STORE_NAMES}
+    audit = pipeline.forget_user("usr_1")
+    assert audit.verified is True
+    for receipt in audit.receipts:
+        # Both users were seeded alike, so half of each store goes and half stays.
+        assert receipt.purged_count == before[receipt.store] // 2, receipt.store
+        kept = json.dumps(rows(receipt.store))
+        assert len(rows(receipt.store)) == before[receipt.store] // 2, receipt.store
+        assert "usr_10" in kept, receipt.store
+        assert re.search(r"usr_1\b", kept) is None, receipt.store
     pipeline.close()
 
 

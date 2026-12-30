@@ -29,7 +29,10 @@ agree name for name and value for value.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import TypedDict
+from typing import Any, TypedDict
+
+from langchain_core.documents import Document
+from langchain_core.vectorstores import VectorStore
 
 # Already the real, shared implementation (R24): not a stub, not a copy.
 from retrieval import (
@@ -140,26 +143,45 @@ class PGDocument(TypedDict):
     score: float
 
 
-class PGVectorStore:
+class PGVectorStore(VectorStore):
     """A LangChain-compatible vector store over pgvector.
 
     ``PGVectorStore`` implements LangChain's ``VectorStore`` interface, so it
-    can be handed to a retriever or to a chain. It holds a connection runner —
-    a function that takes SQL and its parameters and returns the rows — so the
+    can be handed to a retriever or to a chain. It holds a connection runner:
+    a function that takes SQL and its parameters and returns the rows, so the
     store itself never opens a socket and the tests can run it against a
     recording.
 
-    The Python twin uses ``langchain_core.vectorstores.VectorStore``; the
-    TypeScript twin uses ``@langchain/core``'s ``VectorStore`` base class.
+    The runner is async and the two methods below are not: LangChain's
+    ``similarity_search`` blocks, so run the coroutine with ``asyncio.run``.
+    Each row becomes a ``Document`` with the row's ``id``, its ``body`` as
+    ``page_content`` and its ``title`` in the metadata.
+
+    The TypeScript twin uses ``@langchain/core``'s ``VectorStore`` base class.
     """
 
     def __init__(self, options: PGVectorStoreOptions) -> None:
         raise NotImplementedError("Implement PGVectorStore")
 
-    async def similarity_search(self, query: str, k: int) -> list[PGDocument]:
+    def similarity_search(self, query: str, k: int = 4, **kwargs: Any) -> list[Document]:
         """The documents nearest to ``query``, nearest first."""
         raise NotImplementedError("Implement PGVectorStore.similarity_search")
 
-    async def similarity_search_with_score(self, query: str, k: int) -> list[PGDocument]:
+    def similarity_search_with_score(
+        self, query: str, k: int = 4, **kwargs: Any
+    ) -> list[tuple[Document, float]]:
         """The documents nearest to ``query``, with their scores, nearest first."""
         raise NotImplementedError("Implement PGVectorStore.similarity_search_with_score")
+
+    @classmethod
+    def from_texts(
+        cls,
+        texts: list[str],
+        embedding: Any,
+        metadatas: list[dict[str, Any]] | None = None,
+        *,
+        ids: list[str] | None = None,
+        **kwargs: Any,
+    ) -> PGVectorStore:
+        """The store is read-only in this lab, so there is nothing to build. Given."""
+        raise NotImplementedError("PGVectorStore is read-only in this lab")

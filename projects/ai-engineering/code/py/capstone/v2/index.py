@@ -45,6 +45,7 @@ ProviderResponse = _P.ProviderResponse
 RecordedProvider = _P.RecordedProvider
 ProviderFixtureMissingError = _P.ProviderFixtureMissingError
 AccessDeniedError = _P.AccessDeniedError
+HeldBackError = _P.HeldBackError
 JSONResponseError = _P.JSONResponseError
 ChatContextInput = _P.ChatContextInput
 ChatContext = _P.ChatContext
@@ -573,6 +574,7 @@ def create_service(**options: Any) -> LoreService:
         extra = agent.last_results_for(input.session)
         if extra:
             context.context = f"{context.context or ''}\n" + "\n".join(extra)
+            context.personal = True
         return context
 
     service.chat_context = chat_context

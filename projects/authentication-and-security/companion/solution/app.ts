@@ -14,7 +14,7 @@ import {
   clearedSessionCookie, COOKIE, createSession, findSession, revokeAllForUser, revokeSession, rotateSession,
   sessionCookie, type Session, type Via,
 } from './sessions.ts';
-import { authenticationOptions, finishAuthentication, finishRegistration, registrationOptions, WebAuthnError } from './webauthn/webauthn.ts';
+import { authenticationOptions, finishAuthentication, finishRegistration, listPasskeys, registrationOptions, removePasskey, WebAuthnError } from './webauthn/webauthn.ts';
 import { accessWorkspace, mayChangeSignInMethods, workspacesOf } from './workspaces.ts';
 import { randomToken } from './util.ts';
 
@@ -244,9 +244,24 @@ async function route(ctx: Ctx, req: IncomingMessage, res: ServerResponse): Promi
 
   // ------------------------------------------------------------ checkpoint 6: passkeys
   if (method === 'GET' && path === '/passkeys') {
+    const user = session ? findUser(ctx, session.userId) : null;
+    const add = !session ? ''
+      : !mayChangeSignInMethods(session) ? '<p>To add or remove a passkey, <a href="/login?returnTo=/passkeys">sign in to WorkSphere</a> itself first.</p>'
+      : !user?.email_verified ? '<p>Confirm your email address to add a passkey.</p>'
+      : '<button id="add">Add a passkey</button>';
+    const mine = (session ? listPasskeys(ctx, session.userId) : []).map((p) => `<li>Added ${new Date(p.createdAt).toISOString().slice(0, 10)}
+      <form method="post" action="/passkeys/remove">${csrfField()}<input type="hidden" name="id" value="${esc(p.id)}"><button>Remove</button></form></li>`).join('');
     return html(200, 'Passkeys', `<p class="note">This page runs the WebAuthn ceremonies in your browser. The book checked it in Chromium with a virtual authenticator, not with a real passkey; the tests use recorded responses.</p>
-      ${session ? '<button id="add">Add a passkey</button>' : ''} <button id="signin">Sign in with a passkey</button> <p id="out"></p>
+      ${mine ? `<ul>${mine}</ul>` : ''}${add} <button id="signin">Sign in with a passkey</button> <p id="out"></p>
       <script nonce="${nonce}">${PASSKEY_SCRIPT.replace('CSRF_TOKEN', session ? formToken(session.csrfSecret) : '')}</script>`);
+  }
+  if (method === 'POST' && path === '/passkeys/remove') {
+    const s = requireSession(); if (!s || !requireFormToken(s)) return;
+    try { removePasskey(ctx, s, form.id ?? ''); } catch (err) {
+      if (!(err instanceof WebAuthnError)) throw err;
+      return html(401, 'Sign in again', '<p>Changing passkeys needs a WorkSphere sign-in in the last 5 minutes.</p><p><a href="/login?returnTo=/passkeys">Sign in</a></p>');
+    }
+    return redirect(res, 303, '/passkeys');
   }
   if (method === 'POST' && path.startsWith('/passkeys/')) {
     try {

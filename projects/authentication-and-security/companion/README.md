@@ -133,8 +133,10 @@ relying-party library such as `openid-client`; the chapter "The same login in Ne
 The relying party's half of WebAuthn: registration and authentication options with single-use five-minute
 challenges, and verification of the responses: `clientDataJSON` (type, challenge, origin), the authenticator data
 (RP ID hash, UP and UV flags, BE and BS), the COSE public key (ES256 only), the DER signature over
-`authenticatorData || SHA-256(clientDataJSON)`, and the signature counter. Adding a passkey needs a sign-in in the
-last five minutes.
+`authenticatorData || SHA-256(clientDataJSON)`, and the signature counter. Adding or removing
+a passkey needs WorkSphere's own sign-in (the rule of checkpoint 4) in the last five minutes, and adding one needs a
+confirmed address. Otherwise a customer's identity provider, or a stranger who signed up with your address, could
+leave a key to your account behind. A password reset does not remove passkeys, so `/passkeys` lists them.
 
 **What is not run here.** A real ceremony needs a browser, an authenticator and a person, so it cannot run in a
 test. The tests verify fixed responses in `fixtures/webauthn-vectors.json`, recorded once from the software

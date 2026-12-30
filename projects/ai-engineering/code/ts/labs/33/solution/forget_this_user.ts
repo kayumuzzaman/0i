@@ -51,6 +51,8 @@ export interface DeletionAuditResult {
 }
 
 interface RecordRow {
+  /** Whose record it is. A deletion matches this, never a part of the key. */
+  owner: string;
   key: string;
   value: string;
 }
@@ -148,13 +150,13 @@ export class ForgetThisUserPipeline {
     chunkIds: string[],
     sessionKeys: string[],
   ): void {
-    const rows: Record<string, RecordRow[]> = {
+    const rows: Record<string, Omit<RecordRow, "owner">[]> = {
       POSTGRES: [{ key: userId, value: name }],
       MESSAGES: messages.map((m, i) => ({
         key: `${userId}:msg:${i}`,
         value: m,
       })),
-      VECTOR_INDEX: chunkIds.map((c) => ({ key: c, value: userId })),
+      VECTOR_INDEX: chunkIds.map((c) => ({ key: c, value: "embedding" })),
       TRACES: [
         { key: `${userId}:trace:1`, value: "query trace" },
         { key: `${userId}:trace:2`, value: "tool trace" },
@@ -167,7 +169,10 @@ export class ForgetThisUserPipeline {
     for (const [storeName, storeRows] of Object.entries(rows)) {
       const store = this.stores.get(storeName);
       if (!store) throw new Error(`unknown store ${storeName}`);
-      store.writeRecords([...store.readRecords(), ...storeRows]);
+      store.writeRecords([
+        ...store.readRecords(),
+        ...storeRows.map((row) => ({ owner: userId, ...row })),
+      ]);
     }
   }
 
@@ -242,10 +247,8 @@ export class ForgetThisUserPipeline {
       const tombstoneId = `tomb_${name.toLowerCase()}_${cascadeId.slice(0, 8)}`;
       try {
         const before = store.readRecords();
-        const matches = (row: RecordRow) =>
-          name === "VECTOR_INDEX"
-            ? row.value === userId
-            : row.key.includes(userId);
+        // The whole owner id: "usr_1" is also a part of "usr_10".
+        const matches = (row: RecordRow) => row.owner === userId;
         const purgedCount = before.filter(matches).length;
 
         // 1. Record intent durably before touching live data.

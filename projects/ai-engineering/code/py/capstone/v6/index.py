@@ -2,9 +2,9 @@
 """Lore Capstone v6 = v5 + guardrails, scoped caches and truthful erasure receipts.
 
 Every provider call (chat, agent plan, digest, media) passes the same guard, which refuses
-an injected text and redacts personal data. An answer is held back until it passes as well,
-both caches are keyed by tenant and access groups, and an erasure receipt is computed by
-re-querying the four stores it names.
+an injected text and redacts personal data. What the model writes is held back until it
+passes as well, both caches are keyed by tenant, access groups and model, and an erasure
+receipt is computed by re-querying the four stores it names.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ ProviderResponse = _P.ProviderResponse
 RecordedProvider = _P.RecordedProvider
 ProviderFixtureMissingError = _P.ProviderFixtureMissingError
 AccessDeniedError = _P.AccessDeniedError
+HeldBackError = _P.HeldBackError
 JSONResponseError = _P.JSONResponseError
 ChatContextInput = _P.ChatContextInput
 ChatContext = _P.ChatContext
@@ -270,6 +271,47 @@ class LoreHardenedCore:
 
         return bool(OTHER_LINK.search(INLINE_LINK.sub(drop_allowed, answer)))
 
+    def violation_of(self, text: str) -> str | None:
+        """Why a text that the model wrote must not leave the service, or None."""
+        if self.detect_prompt_injection(text).is_injection:
+            return "generated answer failed output guardrails"
+        if self.has_unsafe_link(text):
+            return "generated answer links to a host that is not allowed"
+        return None
+
+    def guard_reply(self, response: ProviderResponse) -> ProviderResponse:
+        """The guard behind a provider call: hold an unsafe reply back, redact the rest.
+
+        A step of the agent is JSON, and JSON can write "[" as "\\u005b". So its strings are
+        checked as the loop will read them, not as they were written.
+        """
+
+        def clean(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {clean(key): clean(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [clean(item) for item in value]
+            if not isinstance(value, str):
+                return value
+            violation = self.violation_of(value)
+            if violation:
+                raise HeldBackError(violation, response.usage)
+            return self.redact_pii(value).sanitized
+
+        text = "".join(response.tokens)
+        start, end = text.find("{"), text.rfind("}") + 1
+        try:
+            step = json.loads(text[start:end])
+        except ValueError:
+            step = None
+        if not isinstance(step, dict):
+            return replace(response, tokens=[clean(text)])
+        # A model may write a sentence before or after its JSON.
+        checked = json.dumps(clean(step), ensure_ascii=False)
+        return replace(
+            response, tokens=[clean(text[:start]), checked, clean(text[end:])]
+        )
+
     def copies_of(self, owner: str) -> dict[str, int]:
         """Copies of one user's data that the stores hold right now."""
         return {
@@ -339,7 +381,10 @@ def create_service(**options: Any) -> LoreService:
 
     def app_key(input: ChatContextInput) -> str:
         return core.app_cache.key(
-            input.tenant_id, groups_of(input.session), input.prompt.strip().lower()
+            input.tenant_id,
+            groups_of(input.session),
+            input.model,
+            input.prompt.strip().lower(),
         )
 
     def cached_answer(input: ChatContextInput) -> str | None:
@@ -356,13 +401,8 @@ def create_service(**options: Any) -> LoreService:
         response: ProviderResponse, request: ProviderRequest
     ) -> PreparedAnswer:
         sanitized = core.redact_pii("".join(response.tokens)).sanitized
-        if core.detect_prompt_injection(sanitized).is_injection:
-            return PreparedAnswer([], "generated answer failed output guardrails")
-        if core.has_unsafe_link(sanitized):
-            return PreparedAnswer(
-                [], "generated answer links to a host that is not allowed"
-            )
-        return PreparedAnswer([sanitized])
+        violation = core.violation_of(sanitized)
+        return PreparedAnswer([] if violation else [sanitized], violation)
 
     service.guard_input = guard_input
     service.guard_context = guard_context
@@ -385,9 +425,13 @@ def create_service(**options: Any) -> LoreService:
                 for m in request.messages
             ],
         )
+        # `prepare_answer` guards a chat answer, so that its stream can say why it stopped.
+        # Every other reply (an agent's step, a digest, a transcript) is guarded here.
+        if request.purpose != "chat":
+            return core.guard_reply(complete(guarded, caller))
         # Only chat answers without retrieved documents are reused, and only for a user
         # with the same groups who sends the same text to the same model.
-        if caller is None or request.purpose != "chat" or request.contextual:
+        if caller is None or request.contextual:
             return complete(guarded, caller)
         key = core.gateway_cache.key(
             request.tenant_id, groups_of(caller), request.model, guarded.messages

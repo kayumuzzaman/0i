@@ -104,6 +104,7 @@ export type ResetResult = { ok: true; userId: string } | { ok: false; problem: s
 export async function resetPassword(ctx: Ctx, token: unknown, newPassword: string): Promise<ResetResult> {
   // peekToken first; check policyProblem BEFORE consuming, so a weak password does not burn the link.
   // Then consumeToken, setPassword, mark the address verified, revoke ALL sessions, email a notice.
+  // Also mark every other unused token of this user as used: an attacker may have asked for an address change.
   throw new Error('TODO checkpoint 3: resetPassword');
 }
 

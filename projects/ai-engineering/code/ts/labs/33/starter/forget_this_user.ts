@@ -59,7 +59,7 @@ export class ForgetThisUserPipeline {
     _chunkIds: string[],
     _sessionKeys: string[],
   ): void {
-    // TODO: seed records into every real store.
+    // TODO: seed records into every real store, each with the user who owns it.
   }
 
   redact(_text: string): PiiScanResult {
@@ -80,7 +80,8 @@ export class ForgetThisUserPipeline {
 
   forgetUser(_userId: string): DeletionAuditResult {
     // TODO: append a tombstone to each store before deleting, re-read to verify,
-    // and return a signed receipt per store.
+    // and return a receipt per store. Match the whole owner id: "usr_1" is also a
+    // part of "usr_10".
     return { receipts: [], verified: false, cascadeId: "" };
   }
 }

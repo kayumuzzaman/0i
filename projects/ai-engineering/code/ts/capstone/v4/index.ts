@@ -3,9 +3,9 @@
  * idempotent ambient digests.
  *
  * The sandbox is the shared OS-process boundary from code/ts/shared/sandbox: a shell-free
- * argv, a temporary working directory, a scrubbed environment, a timeout and (on macOS)
- * a Seatbelt profile that denies writes outside the workdir and all network access.
- * There is no regex denylist anywhere in this version.
+ * argv, a new temporary working directory for each run, a scrubbed environment, a timeout
+ * and (on macOS) a Seatbelt profile that denies writes outside the workdir and all network
+ * access. There is no regex denylist anywhere in this version.
  */
 import { createHash } from "node:crypto";
 import {
@@ -15,8 +15,8 @@ import {
 import {
   createSandbox,
   DENIED_EXIT_CODE,
-  type Sandbox,
   type SandboxCommand,
+  type SandboxOptions,
   TIMEOUT_EXIT_CODE,
 } from "../../shared/sandbox/index.ts";
 import {
@@ -25,6 +25,7 @@ import {
   type AppOptions,
   createApp as createV3App,
   createService as createV3Service,
+  HeldBackError,
   type LoreService,
   requireScope,
   type ServiceOptions,
@@ -53,50 +54,54 @@ export interface SandboxExecutionResult {
   enforcement: "seatbelt" | "process-only";
 }
 
-/** Policy wrapper: the shared sandbox is the boundary; this only picks an argv allowlist. */
+/**
+ * Policy wrapper: the shared sandbox is the boundary; this only picks an argv allowlist.
+ *
+ * Every run gets a sandbox of its own, closed when the run ends. One sandbox for the whole
+ * service would keep one user's files for the next user of any tenant.
+ */
 export class LoreSandboxExecutor {
-  readonly sandbox: Sandbox;
+  private readonly options: SandboxOptions;
 
-  constructor(options: { timeoutMs?: number; sandbox?: Sandbox } = {}) {
-    this.sandbox =
-      options.sandbox ??
-      createSandbox({
-        timeoutMs: options.timeoutMs ?? 1000,
-        allowedCommands: [
-          "echo",
-          "cat",
-          "printf",
-          "node",
-          "python3",
-          "true",
-          "false",
-        ],
-      });
+  constructor(options: { timeoutMs?: number } = {}) {
+    this.options = {
+      timeoutMs: options.timeoutMs ?? 1000,
+      allowedCommands: [
+        "echo",
+        "cat",
+        "printf",
+        "node",
+        "python3",
+        "true",
+        "false",
+      ],
+    };
   }
 
   async execute(
     command: SandboxCommand,
     input = "",
   ): Promise<SandboxExecutionResult> {
-    const result = await this.sandbox.run(command, input);
-    return {
-      success: result.exitCode === 0,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      exitCode: result.exitCode,
-      error:
-        result.exitCode === DENIED_EXIT_CODE
-          ? "Command denied by the process sandbox"
-          : result.exitCode === TIMEOUT_EXIT_CODE
-            ? "Command exceeded its wall-clock deadline"
-            : undefined,
-      executionTimeMs: result.durationMs,
-      enforcement: this.sandbox.enforcement,
-    };
-  }
-
-  close(): void {
-    this.sandbox.close();
+    const sandbox = createSandbox(this.options);
+    try {
+      const result = await sandbox.run(command, input);
+      return {
+        success: result.exitCode === 0,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        exitCode: result.exitCode,
+        error:
+          result.exitCode === DENIED_EXIT_CODE
+            ? "Command denied by the process sandbox"
+            : result.exitCode === TIMEOUT_EXIT_CODE
+              ? "Command exceeded its wall-clock deadline"
+              : undefined,
+        executionTimeMs: result.durationMs,
+        enforcement: sandbox.enforcement,
+      };
+    } finally {
+      sandbox.close();
+    }
   }
 }
 
@@ -295,7 +300,11 @@ export function createApp(
               ),
             );
           } catch (error) {
-            if (error instanceof AccessDeniedError) throw error;
+            if (
+              error instanceof AccessDeniedError ||
+              error instanceof HeldBackError
+            )
+              throw error;
             return c.json({ error: "upstream provider unavailable" }, 502);
           }
         },
@@ -333,7 +342,11 @@ export function createApp(
               ),
             );
           } catch (error) {
-            if (error instanceof AccessDeniedError) throw error;
+            if (
+              error instanceof AccessDeniedError ||
+              error instanceof HeldBackError
+            )
+              throw error;
             return c.json({ error: "upstream provider unavailable" }, 502);
           }
         },

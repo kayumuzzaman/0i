@@ -216,17 +216,28 @@ class AccessDeniedError(Exception):
         self.status = status
 
 
+class HeldBackError(Exception):
+    """A guard held back what the model wrote (v6). Its tokens were spent all the same."""
+
+    def __init__(self, message: str, usage: dict[str, int]) -> None:
+        super().__init__(message)
+        self.usage = usage
+
+
 @dataclass
 class ChatContextInput:
     prompt: str
     tenant_id: str
     session: UserSession
+    model: str = "lore-local"
 
 
 @dataclass
 class ChatContext:
     context: str | None = None
     citations: list[dict[str, str]] = field(default_factory=list)
+    # True when a part of the context is for this user only: such an answer is not cached.
+    personal: bool = False
 
 
 @dataclass
@@ -390,6 +401,10 @@ def create_app(
     async def refused(_request: Request, error: AccessDeniedError) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         return JSONResponse({"error": str(error)}, error.status)
 
+    @app.exception_handler(HeldBackError)
+    async def held_back(_request: Request, error: HeldBackError) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+        return JSONResponse({"error": str(error)}, 502)
+
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "version": VERSION}
@@ -442,7 +457,12 @@ def create_app(
             service.assert_tenant(session, tenant_id)
         except AccessDeniedError as error:
             return _deny(error)
-        hook = ChatContextInput(prompt=prompt, tenant_id=tenant_id, session=session)
+        hook = ChatContextInput(
+            prompt=prompt,
+            tenant_id=tenant_id,
+            session=session,
+            model=body.get("model", "lore-local"),
+        )
 
         def emit(event: str, payload: dict[str, Any]) -> str:
             """Store an event under this user and return it as an SSE frame."""
@@ -467,7 +487,8 @@ def create_app(
                     media_type="text/event-stream",
                 )
             safe_prompt = service.guard_input(hook)
-            cached = service.cached_answer(hook)
+            # An answer with this user's own context is theirs alone: neither read nor stored.
+            cached = None if context.personal else service.cached_answer(hook)
         except AccessDeniedError as error:
             return _deny(error)
 
@@ -490,7 +511,7 @@ def create_app(
             return StreamingResponse(cached_frames(), media_type="text/event-stream")
 
         provider_request = service.build_chat_request(
-            model=body.get("model", "lore-local"),
+            model=hook.model,
             prompt=safe_prompt,
             tenant_id=tenant_id,
             context=context.context,
@@ -518,7 +539,8 @@ def create_app(
             if prepared.violation:
                 yield emit("held_back", {"reason": prepared.violation})
             else:
-                service.remember_answer(hook, prepared.tokens)
+                if not context.personal:
+                    service.remember_answer(hook, prepared.tokens)
                 for token in prepared.tokens:
                     yield emit("token", {"token": token})
                 yield emit(
