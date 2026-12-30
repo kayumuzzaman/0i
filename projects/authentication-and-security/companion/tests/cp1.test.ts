@@ -2,7 +2,7 @@
 // Run: node --test tests/cp1.test.ts   (WS_IMPL=work to test your copy)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { load, makeCtx } from './helpers.ts';
+import { Browser, load, makeCtx, startApp } from './helpers.ts';
 
 const pw = await load<typeof import('../solution/passwords.ts')>('passwords.ts');
 const acc = await load<typeof import('../solution/accounts.ts')>('accounts.ts');
@@ -116,4 +116,18 @@ test('the 100th consecutive failure stops password login, before any hashing; su
   assert.deepEqual(await acc.passwordLogin(ctx, 'priya@acme.example', PASS), { ok: false, reason: 'locked' }, 'even the right password');
   assert.ok(performance.now() - t < 100, 'a locked account is refused without computing a hash');
   cleanup();
+});
+
+test('a paused account and an address without an account get the same answer', async () => {
+  const { ctx, cleanup } = await makeCtx();
+  await acc.signUp(ctx, 'priya@acme.example', PASS);
+  ctx.db.prepare('UPDATE users SET failed_logins = 100').run();
+  const app = await startApp(ctx);
+  try {
+    const answer = async (email: string) => {
+      const r = await new Browser().request(`${app.origin}/login`, { form: { email, password: 'EXAMPLE wrong passphrase here' } });
+      return [r.status, r.body.replace(/nonce="[^"]*"/g, '')];
+    };
+    assert.deepEqual(await answer('priya@acme.example'), await answer('nobody@acme.example'), 'the page must not say which address has an account');
+  } finally { await app.close(); cleanup(); }
 });

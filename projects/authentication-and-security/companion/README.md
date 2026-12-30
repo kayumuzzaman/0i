@@ -77,11 +77,13 @@ or with the `argon2` package, the chapter's Argon2id at 19 MiB, t=2, p=1 is the 
 The tests check: a random 16-byte salt per hash; verification with the row's own parameters; rehash at login when
 the parameters were weaker; NFC normalization; refusal (never truncation) above 256 characters; the SP 800-63B-4
 policy (15 characters, no composition rules, a blocklist, context words); that a second sign-up for the same
-address changes nothing; that an unknown email costs a real hash (timing); and the 100-failure ceiling, checked
-before any hashing.
+address changes nothing; that an unknown email costs a real hash (timing); the 100-failure ceiling, checked
+before any hashing; and that the login page answers a paused account and an unknown address with the same text.
 
 Left out on purpose: the Pwned Passwords range query (no network here; a short local list stands in), throttling
-per network and the global budget, and TOTP.
+per network and the global budget, and TOTP. One trace stays: a paused account is refused faster than an unknown
+address, because no hash is computed. Counting failures per address, with or without an account, closes that gap
+(the throttle in the Passwords chapter does so).
 
 ## Checkpoint 2: server-side sessions and CSRF
 
@@ -117,7 +119,8 @@ non-member gets 404, the same as a workspace that does not exist.
 authorization endpoint whose sign-in page lets you pick a test user (no passwords: test only), and a token
 endpoint with `client_secret_basic`, single-use 60-second codes and PKCE (S256 only). It can be told to
 misbehave (`idp.tamper`): a wrong nonce, another audience, an extra audience, an issuer with a trailing slash,
-an expired token, a stranger's key under the published `kid`, `alg: none`, a mix-up `iss` parameter.
+an expired token, a stranger's key under the published `kid`, `alg: none`, a mix-up `iss` parameter. A reply that is
+not what the standard promises (an HTML error page, a key set without keys) must end as a failed login, not as a 500.
 
 You write the relying party: the callback (single-use transaction, `state`, the RFC 9207 `iss` parameter, the
 code exchange with the verifier) and ID token validation in the order of OIDC Core 3.1.3.7, signature first with
@@ -133,7 +136,8 @@ relying-party library such as `openid-client`; the chapter "The same login in Ne
 The relying party's half of WebAuthn: registration and authentication options with single-use five-minute
 challenges, and verification of the responses: `clientDataJSON` (type, challenge, origin), the authenticator data
 (RP ID hash, UP and UV flags, BE and BS), the COSE public key (ES256 only), the DER signature over
-`authenticatorData || SHA-256(clientDataJSON)`, and the signature counter. Adding or removing
+`authenticatorData || SHA-256(clientDataJSON)`, the signature counter, and the user handle, which is required because
+nobody types a name first. Adding or removing
 a passkey needs WorkSphere's own sign-in (the rule of checkpoint 4) in the last five minutes, and adding one needs a
 confirmed address. Otherwise a customer's identity provider, or a stranger who signed up with your address, could
 leave a key to your account behind. A password reset does not remove passkeys, so `/passkeys` lists them.

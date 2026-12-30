@@ -19,6 +19,12 @@ export function getConnection(ctx: Ctx, id: string): Connection | null {
     verifiedDomains: JSON.parse(r.verified_domains) as string[], defaultRole: r.default_role };
 }
 
+/** The origins of every configured provider, for the pages' form-action policy. */
+export function providerOrigins(ctx: Ctx): string[] {
+  const rows = ctx.db.prepare('SELECT DISTINCT issuer FROM connections').all() as { issuer: string }[];
+  return [...new Set(rows.map((r) => new URL(r.issuer).origin))];
+}
+
 export class LoginFailed extends Error {}
 
 // ---------------------------------------------------------------- discovery and keys
@@ -30,13 +36,28 @@ interface Metadata {
 const metadataCache = new Map<string, Metadata>();
 const jwksCache = new Map<string, Jwk[]>();
 
+/** Asks a provider for a JSON object. No answer, or anything else, is a failed login and not a fault of this server. */
+async function askProvider<T>(what: string, url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; body: Partial<T> }> {
+  let status = 0;
+  try {
+    const res = await fetch(url, init);
+    status = res.status;
+    const body: unknown = await res.json();
+    if (typeof body !== 'object' || body === null) throw new Error('not a JSON object');
+    return { ok: res.ok, status, body: body as Partial<T> };
+  } catch (err) {
+    throw new LoginFailed(`${what}: ${status ? `status ${status}, ` : ''}${err instanceof Error ? err.message : 'no answer'}`);
+  }
+}
+
 export async function discover(issuer: string): Promise<Metadata> {
   const hit = metadataCache.get(issuer);
   if (hit) return hit;
-  const res = await fetch(`${issuer}/.well-known/openid-configuration`);
+  const res = await askProvider<Metadata>('discovery', `${issuer}/.well-known/openid-configuration`);
   if (!res.ok) throw new LoginFailed(`discovery returned ${res.status}`);
-  const meta = (await res.json()) as Metadata;
+  const meta = res.body as Metadata;
   if (meta.issuer !== issuer) throw new LoginFailed('discovery: issuer does not match configuration'); // ✓ configuration pins it
+  if (![meta.authorization_endpoint, meta.token_endpoint, meta.jwks_uri].every((u) => URL.canParse(String(u)))) throw new LoginFailed('discovery: an endpoint is missing');
   metadataCache.set(issuer, meta);
   return meta;
 }
@@ -45,9 +66,9 @@ export async function discover(issuer: string): Promise<Metadata> {
 export async function keyFor(jwksUri: string, kid: string): Promise<Jwk | null> {
   const find = () => (jwksCache.get(jwksUri) ?? []).find((k) => k.kid === kid) ?? null;
   if (find()) return find();
-  const res = await fetch(jwksUri);
-  if (!res.ok) return null;
-  jwksCache.set(jwksUri, ((await res.json()) as { keys: Jwk[] }).keys);
+  const res = await askProvider<{ keys: Jwk[] }>('jwks', jwksUri);
+  if (!res.ok || !Array.isArray(res.body.keys)) return null;
+  jwksCache.set(jwksUri, res.body.keys);
   return find();
 }
 
@@ -89,6 +110,7 @@ export async function startLogin(ctx: Ctx, conn: Connection, returnTo: string): 
   const nonce = randomToken(32);
   const verifier = randomToken(32);                                         // 43 characters, inside RFC 7636's 43 to 128
   const challenge = createHash('sha256').update(verifier).digest('base64url');
+  ctx.db.prepare('DELETE FROM login_txns WHERE expires_at <= ?').run(ctx.clock.now());                // ✓ logins that nobody finished
   ctx.db.prepare('INSERT INTO login_txns (id_hash, connection_id, state, nonce, verifier, return_to, expires_at) VALUES (?,?,?,?,?,?,?)')
     .run(sha256hex(txnId), conn.id, state, nonce, verifier, returnTo, ctx.clock.now() + TXN_TTL_MS);
   const url = new URL(meta.authorization_endpoint);
@@ -114,7 +136,8 @@ export async function handleCallback(ctx: Ctx, conn: Connection, txnId: string |
   // takeTxn (single use) and check it belongs to this connection; state must match (sameText);
   // an iss parameter must equal conn.issuer, and may be missing only when the provider's metadata does not
   // advertise it (RFC 9207); stop on an error parameter; then POST the
-  // code to the token endpoint with client_secret_basic, redirect_uri and code_verifier, and verifyIdToken
+  // code to the token endpoint (use askProvider: a reply that is not JSON must end as LoginFailed) with
+  // client_secret_basic, redirect_uri and code_verifier, check that id_token is a string, and verifyIdToken
   // with the transaction's nonce. Return { claims, returnTo }.
   throw new Error('TODO checkpoint 5: handleCallback');
 }

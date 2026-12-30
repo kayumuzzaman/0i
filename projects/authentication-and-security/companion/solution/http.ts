@@ -12,10 +12,18 @@ export async function readBody(req: IncomingMessage, limit = 64 * 1024): Promise
   return Buffer.concat(chunks).toString('utf8');
 }
 
+/** The client's mistake: answered with 400, not logged as a server fault. */
+export class BadRequest extends Error {}
+
 export async function readForm(req: IncomingMessage): Promise<Record<string, string>> {
   const type = String(req.headers['content-type'] ?? '');
   const raw = await readBody(req);
-  if (type.startsWith('application/json')) return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+  if (type.startsWith('application/json')) {
+    let body: unknown;
+    try { body = raw ? JSON.parse(raw) : {}; } catch { throw new BadRequest('not JSON'); }
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new BadRequest('not a JSON object');
+    return body as Record<string, string>;
+  }
   return Object.fromEntries(new URLSearchParams(raw));
 }
 
