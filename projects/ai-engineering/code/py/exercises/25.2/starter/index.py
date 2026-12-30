@@ -1,4 +1,4 @@
-"""Exercise 25.2 Starter: Provenance Attribution Verifier."""
+"""Exercise 25.2 Starter: Bounding-Box Validator."""
 
 from __future__ import annotations
 

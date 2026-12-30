@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
-import { boxProblem, toPixels } from "./grounding.ts";
+import { amountFor, boxProblem, toPixels } from "./grounding.ts";
 import {
   claudeTokens,
   geminiTileTokens,
@@ -52,4 +52,10 @@ test("boxes are validated before they are scaled", () => {
   expect(boxProblem([10, 10, 5, 20])).toBe("empty or inverted");
   expect(boxProblem([0, 0, 1001, 10])).toBe("outside 0-1000");
   expect(toPixels([500, 500, 1000, 1000])).toEqual([877, 620, 1754, 1240]);
+});
+
+test("the amounts are read from the OCR words, not typed in", () => {
+  expect(
+    ["Compute", "Storage", "Subtotal", "VAT", "Total"].map(amountFor),
+  ).toEqual(["912.00", "158.40", "1,070.40", "214.08", "1,284.48"]);
 });

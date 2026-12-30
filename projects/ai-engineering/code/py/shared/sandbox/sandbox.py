@@ -21,6 +21,7 @@ options and an ``{exitCode, stdout, stderr, durationMs}`` result.
 
 from __future__ import annotations
 
+import codecs
 import os
 import re
 import resource
@@ -260,8 +261,7 @@ class Sandbox:
         assert proc.stdout is not None
         assert proc.stderr is not None
 
-        stdout = ""
-        stderr = ""
+        output = {"stdout": bytearray(), "stderr": bytearray()}
         killed = False
         limited = False
         selector = selectors.DefaultSelector()
@@ -309,20 +309,11 @@ class Sandbox:
                     if not chunk:
                         selector.unregister(key.fileobj)
                         continue
-                    text = chunk.decode("utf-8", errors="replace")
-                    current = stdout if name == "stdout" else stderr
-                    if len(current) + len(text) > self._opts.max_output_bytes:
-                        room = max(0, self._opts.max_output_bytes - len(current))
-                        if name == "stdout":
-                            stdout += text[:room]
-                        else:
-                            stderr += text[:room]
+                    output[name] += chunk
+                    if len(output[name]) > self._opts.max_output_bytes:
+                        del output[name][self._opts.max_output_bytes :]
                         limited = True
                         kill()
-                    elif name == "stdout":
-                        stdout += text
-                    else:
-                        stderr += text
                 if proc.poll() is not None and not selector.get_map():
                     break
         finally:
@@ -336,6 +327,13 @@ class Sandbox:
             kill()
             code = proc.wait(timeout=1)
         duration_ms = int((time.monotonic() - started) * 1000)
+
+        def text_of(raw: bytearray) -> str:
+            # The ceiling counts bytes, so the text is decoded once, at the end. A character
+            # that the ceiling cut in half is left out.
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            return decoder.decode(bytes(raw), final=not limited)
+
         note = ""
         if killed:
             code = TIMEOUT_EXIT_CODE
@@ -343,7 +341,7 @@ class Sandbox:
         elif limited:
             code = OUTPUT_LIMIT_EXIT_CODE
             note = f"\nOutputLimit: captured output exceeded {self._opts.max_output_bytes} bytes"
-        return SandboxResult(code, stdout, stderr + note, duration_ms)
+        return SandboxResult(code, text_of(output["stdout"]), text_of(output["stderr"]) + note, duration_ms)
 
     def write_file(self, relative_path: str, content: str) -> None:
         full = self._safe_path(relative_path)

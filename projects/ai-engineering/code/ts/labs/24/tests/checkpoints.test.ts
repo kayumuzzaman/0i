@@ -102,10 +102,18 @@ describe("Lab 24: MCP 2026-07-28 server and client", () => {
     });
     expect(noMeta.error?.code).toBe(-32602);
 
-    const execError = await client.sendRequest("tools/call", {
-      name: "kestrel_get_incident",
-      arguments: {},
-    });
-    expect((execError.result as { isError: boolean }).isError).toBe(true);
+    // An argument that the tool's schema requires is missing or empty.
+    for (const [name, args] of [
+      ["kestrel_get_incident", {}],
+      ["kestrel_get_incident", { incident_id: "" }],
+      ["kestrel_escalate_incident", { incident_id: "INC-551" }],
+      ["kestrel_escalate_incident", { incident_id: "INC-551", reason: "" }],
+    ] as const) {
+      const execError = await client.sendRequest("tools/call", {
+        name,
+        arguments: args,
+      });
+      expect((execError.result as { isError: boolean }).isError).toBe(true);
+    }
   });
 });

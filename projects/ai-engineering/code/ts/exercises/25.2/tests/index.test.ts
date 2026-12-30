@@ -4,7 +4,7 @@ import type * as ExModule from "../solution/index.ts";
 
 const exMod = await load<typeof ExModule>("index");
 
-describe("Exercise 25.2: Provenance Attribution Verifier", () => {
+describe("Exercise 25.2: Bounding-Box Validator", () => {
   it("approves valid normalized bounding boxes", () => {
     expect(exMod.verifyBoundingBox([100, 150, 200, 350], 1000)).toBe(true);
     expect(exMod.verifyBoundingBox([0, 0, 1000, 1000], 1000)).toBe(true);
@@ -22,5 +22,20 @@ describe("Exercise 25.2: Provenance Attribution Verifier", () => {
 
     // Degenerate (zero area: ymin === ymax)
     expect(exMod.verifyBoundingBox([100, 100, 100, 200], 1000)).toBe(false);
+  });
+
+  it("rejects a box that does not have exactly four numbers", () => {
+    for (const box of [
+      [100, 150, 200],
+      [100, 150, 200, 350, 400],
+      ["100", 150, 200, 350],
+    ]) {
+      expect(
+        exMod.verifyBoundingBox(
+          box as unknown as [number, number, number, number],
+          1000,
+        ),
+      ).toBe(false);
+    }
   });
 });

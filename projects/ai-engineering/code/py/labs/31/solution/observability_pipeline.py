@@ -75,7 +75,7 @@ class ObservabilityPipeline:
             completion_tokens += ct
 
         total_tokens = prompt_tokens + completion_tokens
-        # Claude Sonnet 5.5: $2 per million input tokens, $10 per million output
+        # EXAMPLE prices: $2 per million input tokens, $10 per million output
         cost = (prompt_tokens / 1_000_000.0) * 2.0 + (completion_tokens / 1_000_000.0) * 10.0
 
         return TraceSummary(

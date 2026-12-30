@@ -26,7 +26,8 @@ class RequestSpec:
 class ActiveRequest:
     id: str
     max_decode: int
-    blocks: int
+    prompt_tokens: int
+    blocks: list[int]
     first_token_time: int
     arrival_time: int
     # Tokens sent so far, the first one (from the prefill) included.
@@ -73,7 +74,7 @@ class InferenceScheduler:
         for spec in specs:
             blocks = self.allocate((spec.prompt_tokens + self.block_size - 1) // self.block_size)
             self.active.append(
-                ActiveRequest(spec.id, spec.max_decode, len(blocks), PREFILL_END_MS, 0)
+                ActiveRequest(spec.id, spec.max_decode, spec.prompt_tokens, blocks, PREFILL_END_MS, 0)
             )
             log(f"[BatchScheduler] Ingesting Request {spec.id} (prompt: {spec.prompt_tokens} tokens, max_decode: {spec.max_decode})")
             plural = "" if len(blocks) == 1 else "s"
@@ -89,12 +90,18 @@ class InferenceScheduler:
         now = PREFILL_END_MS + DECODE_STEP_MS
         log(f"[BatchScheduler] Continuous batch decode iteration 1: {len(self.active)} active sequences (prompt tokens: {sum(s.prompt_tokens for s in specs)})")
         for req in self.active:
+            # The step reads the newest token, so the cache now holds the prompt and every token
+            # so far. When that no longer fits, the request takes one more block.
+            cached_tokens = req.prompt_tokens + req.decoded
+            if cached_tokens > len(req.blocks) * self.block_size:
+                req.blocks += self.allocate(1)
+                log(f"[PagedAttention] Allocated 1 physical block [block_{req.blocks[-1]}] for {req.id} (decode phase)")
             req.decoded += 1
             log(f"[BatchScheduler] Decode output {req.id} -> token_id {self.token_id(req, req.decoded)} [TPOT: {self.tpot(req, now):.1f}ms]")
 
         finished = next(r for r in self.active if r.decoded >= r.max_decode)
-        released = finished.blocks
-        self.free_blocks.append(2)  # block_2 returns to the pool
+        released = len(finished.blocks)
+        self.free_blocks += finished.blocks
         self.active = [r for r in self.active if r is not finished]
         self.completed.append(finished)
         log(f"[PagedAttention] Request {finished.id} completed. Released {released} physical block(s)")

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 import { align, chunkForSpeech, truncateAt } from "./speaking.ts";
-import { detect, synthesise } from "./vad.ts";
+import { detect, SAMPLE_RATE, synthesise } from "./vad.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const run = (args: string[]) =>
@@ -56,4 +56,14 @@ test("a barge-in keeps only the words that finished playing", () => {
     "Hi there.",
     "More words follow",
   ]);
+});
+
+test("speech that is still open when the audio ends is a segment too", () => {
+  const cfg = { startDb: -35, stopDb: -40, hangoverMs: 600, minSpeechMs: 120 };
+  const cut = synthesise().subarray(0, SAMPLE_RATE); // one second: speech began at 0.6 s
+  expect(detect(cut, cfg)).toEqual([
+    { startMs: 600, endMs: 1000, decidedMs: 1000 },
+  ]);
+  const short = synthesise().subarray(0, 0.7 * SAMPLE_RATE); // 100 ms is too short
+  expect(detect(short, cfg)).toEqual([]);
 });

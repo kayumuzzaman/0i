@@ -55,7 +55,7 @@ class ObservabilityPipeline:
         spans: list[OpenTelemetrySpan],
     ) -> TraceSummary:
         # TODO: Calculate duration, token counts, cost estimate, and errors.
-        # Cost at Claude Sonnet 5.5 rates: $2 per million input tokens, $10 per million output.
+        # Cost at EXAMPLE prices: $2 per million input tokens, $10 per million output.
         return TraceSummary(
             trace_id=trace_id,
             total_duration_ms=0,

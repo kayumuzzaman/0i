@@ -2,7 +2,7 @@
 
 Quantisation stores each weight as a small integer and one shared scale per
 group of weights: ``w ~ scale * q``. This example does it by hand on a
-256 x 256 matrix and measures, for five schemes, the memory and two errors:
+256 x 256 matrix and measures, for six schemes, the memory and two errors:
 how far the weights moved, and how far the layer's output ``W x`` moved for a
 fixed input. Nothing here needs a GPU; it is the arithmetic every quantiser
 starts from (round to nearest, symmetric, absmax scale). GPTQ and AWQ add

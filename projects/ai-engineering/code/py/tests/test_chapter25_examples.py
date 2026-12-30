@@ -51,3 +51,8 @@ def test_boxes_are_validated_before_scaling() -> None:
     assert box_problem([10, 10, 5, 20]) == "empty or inverted"
     assert box_problem([0, 0, 1001, 10]) == "outside 0-1000"
     assert to_pixels([500, 500, 1000, 1000]) == [877, 620, 1754, 1240]
+
+
+def test_the_amounts_are_read_from_the_ocr_words_not_typed_in() -> None:
+    labels = ["Compute", "Storage", "Subtotal", "VAT", "Total"]
+    assert [_grounding.amount_for(label) for label in labels] == ["912.00", "158.40", "1,070.40", "214.08", "1,284.48"]

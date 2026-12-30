@@ -1,10 +1,10 @@
-"""Exercise 25.2 Solution: Provenance Attribution Verifier."""
+"""Exercise 25.2 Solution: Bounding-Box Validator."""
 
 from __future__ import annotations
 
 
 def verify_bounding_box(bbox: list[int] | tuple[int, int, int, int], max_coord: int = 1000) -> bool:
-    if len(bbox) != 4:
+    if len(bbox) != 4 or not all(isinstance(v, (int, float)) for v in bbox):
         return False
 
     ymin, xmin, ymax, xmax = bbox

@@ -34,3 +34,18 @@ def test_rejects_invalid_signatures_or_data() -> None:
         "signatureValid": True,
         "signedAt": "invalid-timestamp",
     }) is False
+
+
+def test_rejects_a_date_that_is_not_iso_8601_does_not_exist_or_has_no_time() -> None:
+    for signed_at in (
+        "Nov 20 2026 14:30:00",
+        "1",
+        "2026-13-45T14:30:00Z",
+        "2026-02-30T14:30:00Z",
+        "2026-11-20",
+    ):
+        assert ex.validate_c2pa_manifest({
+            "claimGenerator": "Adobe CAI",
+            "signatureValid": True,
+            "signedAt": signed_at,
+        }) is False, signed_at

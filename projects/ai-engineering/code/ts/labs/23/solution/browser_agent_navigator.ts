@@ -76,6 +76,13 @@ export class BrowserAgentNavigator {
       };
     }
 
+    if (plan.action !== "read" && !target.isActionable) {
+      return {
+        success: false,
+        message: `Node "${target.name}" is not actionable`,
+      };
+    }
+
     // Safety Gate: submissions require explicit approval (by action, or by "submit" in the name)
     const isSensitive =
       plan.action === "submit" ||

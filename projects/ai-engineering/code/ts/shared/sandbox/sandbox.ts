@@ -320,8 +320,10 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
         stdio: ["pipe", "pipe", "pipe"],
       });
 
-      let stdout = "";
-      let stderr = "";
+      const output: Record<"stdout" | "stderr", Buffer> = {
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.alloc(0),
+      };
       let killed = false;
       let limited = false;
       const kill = (): void => {
@@ -339,22 +341,19 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       let finish: (code: number | null) => void = () => {};
 
       const collect = (stream: "stdout" | "stderr", chunk: Buffer): void => {
-        const text = chunk.toString("utf-8");
-        if (stream === "stdout") {
-          if (stdout.length + text.length > maxOutputBytes) {
-            stdout += text.slice(
-              0,
-              Math.max(0, maxOutputBytes - stdout.length),
-            );
-            limited = true;
-            kill();
-          } else stdout += text;
-        } else if (stderr.length + text.length > maxOutputBytes) {
-          stderr += text.slice(0, Math.max(0, maxOutputBytes - stderr.length));
+        output[stream] = Buffer.concat([output[stream], chunk]);
+        if (output[stream].length > maxOutputBytes) {
+          output[stream] = output[stream].subarray(0, maxOutputBytes);
           limited = true;
           kill();
-        } else stderr += text;
+        }
       };
+      // The ceiling counts bytes, so the text is decoded once, at the end. A character that
+      // the ceiling cut in half is left out.
+      const textOf = (stream: "stdout" | "stderr"): string =>
+        new TextDecoder("utf-8", { ignoreBOM: true }).decode(output[stream], {
+          stream: limited,
+        });
 
       child.stdout?.on("data", (chunk: Buffer) => collect("stdout", chunk));
       child.stderr?.on("data", (chunk: Buffer) => collect("stderr", chunk));
@@ -373,8 +372,8 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           clearTimeout(timer);
           resolveRun({
             exitCode: DENIED_EXIT_CODE,
-            stdout,
-            stderr: `${stderr}SpawnError: ${error.message}`,
+            stdout: textOf("stdout"),
+            stderr: `${textOf("stderr")}SpawnError: ${error.message}`,
             durationMs: Date.now() - started,
           });
         });
@@ -394,8 +393,8 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           }
           resolveRun({
             exitCode,
-            stdout,
-            stderr: stderr + note,
+            stdout: textOf("stdout"),
+            stderr: textOf("stderr") + note,
             durationMs: Date.now() - started,
           });
         };
