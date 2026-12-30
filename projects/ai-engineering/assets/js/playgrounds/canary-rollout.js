@@ -133,12 +133,12 @@
 
     if (state.isRolledBack) {
       statStatus.textContent = "ROLLED BACK";
-      statStatus.style.color = "var(--fig-sig)";
-      statErrRate.style.color = "var(--fig-sig)";
+      statStatus.style.color = "var(--fig-fault-ink)";
+      statErrRate.style.color = "var(--fig-fault-ink)";
     } else {
       statStatus.textContent = "ROUTING";
       statStatus.style.color = "var(--fig-store-ink)";
-      statErrRate.style.color = rate >= state.threshold ? "var(--fig-sig)" : "var(--fig-store-ink)";
+      statErrRate.style.color = rate >= state.threshold ? "var(--fig-fault-ink)" : "var(--fig-store-ink)";
     }
   }
 
@@ -154,7 +154,7 @@
 
   btnRun.addEventListener("click", () => {
     const behavior = behaviorSelect.value;
-    const errProb = behavior === "failing" ? 0.75 : behavior === "degraded" ? 0.25 : 0.02;
+    const errProb = behavior === "failing" ? 0.75 : behavior === "degraded" ? 0.25 : 0.01;
 
     for (let i = 0; i < 25; i++) {
       state.reqCount++;

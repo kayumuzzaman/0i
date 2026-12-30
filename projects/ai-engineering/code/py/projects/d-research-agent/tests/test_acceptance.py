@@ -231,6 +231,37 @@ def test_reflection_identifies_gaps_and_triggers_followup():
     assert len(reflection2["gaps"]) == 0
 
 
+def test_complete_reflection_ends_the_loop():
+    """A complete reflection ends the loop, also when it still suggests a query."""
+    extra = "Relay webhook delivery contract history"
+    calls: list[Any] = []
+
+    class ChattyProvider(RecordedResearchProvider):
+        def reflect(self, question: str, plan: Any, evidence: Any) -> Any:
+            recorded: Any = super()
+            reflection: dict[str, Any] = recorded.reflect(question, plan, evidence)
+            calls.append(reflection)
+            if reflection["isComplete"]:
+                return {**reflection, "followUpQueries": [extra]}
+            return reflection
+
+    searched: list[str] = []
+
+    def _on_step(e: dict[str, Any]) -> None:
+        if e.get("step") == "searching":
+            searched.append(json.dumps(e, default=str))
+
+    agent = DeepResearchAgent(READER, provider=ChattyProvider(), on_step=_on_step)
+    agent.run(
+        "Analyze the Kestrel platform incident response procedures and webhook"
+        " reliability architecture"
+    )
+
+    assert len(calls) == 2
+    assert len(searched) > 0
+    assert not any(extra in step for step in searched)
+
+
 def test_synthesizes_report_with_valid_citations():
     """Generated report contains valid markdown citations matching sources."""
     agent = DeepResearchAgent(READER)

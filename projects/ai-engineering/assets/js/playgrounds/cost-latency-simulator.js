@@ -86,9 +86,19 @@
     </div>
   `;
 
+  // The breaker of Lab 34: three failures in a row open it, one second of cooldown,
+  // then two good probes in a row close it. Requests arrive 100 simulated ms apart.
+  const FAILURE_THRESHOLD = 3;
+  const COOLDOWN_MS = 1000;
+  const PROBES_TO_CLOSE = 2;
+  const REQUEST_GAP_MS = 100;
+
   // State
   let circuitState = "CLOSED";
   let failureCount = 0;
+  let probeSuccesses = 0;
+  let clock = 0;
+  let openedAt = 0;
   let totalCost = 0;
   let totalSavings = 0;
   let latencies = [];
@@ -119,7 +129,7 @@
     if (circuitState === "CLOSED") {
       statCircuit.style.color = "var(--fig-store-ink)";
     } else if (circuitState === "OPEN") {
-      statCircuit.style.color = "var(--fig-sig)";
+      statCircuit.style.color = "var(--fig-fault-ink)";
     } else {
       statCircuit.style.color = "var(--warn)";
     }
@@ -142,43 +152,48 @@
     logDiv.scrollTop = logDiv.scrollHeight;
   }
 
+  // The model this request would go to, its latency and its price.
+  function routeRequest() {
+    const haiku = { model: "claude-haiku-5-5", latency: 180, price: 0.0006 };
+    const sonnet = { model: "claude-sonnet-5-6", latency: 650, price: 0.0045 };
+    const modelTier = modelTierSelect.value;
+    if (modelTier === "fast") return haiku;
+    // Hybrid: 70% simple queries go to Haiku, 30% complex ones to Sonnet.
+    if (modelTier === "hybrid" && Math.random() < 0.70) return haiku;
+    return sonnet;
+  }
+
+  function openCircuit() {
+    circuitState = "OPEN";
+    openedAt = clock;
+  }
+
   function simulateOneRequest(injectFailure = false) {
     reqCounter++;
+    clock += REQUEST_GAP_MS;
     const cacheHitRate = parseInt(slider.value, 10) / 100;
-    const modelTier = modelTierSelect.value;
     const processingTier = processingTierSelect.value;
     const batchDiscount = processingTier === "batch" ? 0.5 : 1.0;
+    const route = routeRequest();
+    const cost = route.price * batchDiscount;
 
     const isCacheHit = !injectFailure && Math.random() < cacheHitRate;
 
     if (isCacheHit) {
       const latency = Math.floor(Math.random() * 8) + 4;
       latencies.push(latency);
-      const saved = (0.003 * batchDiscount);
-      totalSavings += saved;
-      logEntries.push(`<span style="color:var(--fig-store-ink);">[REQ #${reqCounter}]</span> CACHE_HIT (exact) · Latency: ${latency}ms · Cost: $0.0000 (Saved: $${saved.toFixed(4)})`);
+      // A hit saves what this request would have cost at its own model.
+      totalSavings += cost;
+      logEntries.push(`<span style="color:var(--fig-store-ink);">[REQ #${reqCounter}]</span> CACHE_HIT (exact) · Latency: ${latency}ms · Cost: $0.0000 (Saved: $${cost.toFixed(4)}, ${route.model})`);
       return;
     }
 
-    // Determine primary model and cost
-    let primaryModel = "claude-sonnet-5-6";
-    let baseLatency = 650;
-    let baseCost = 0.0045 * batchDiscount;
-
-    if (modelTier === "fast") {
-      primaryModel = "claude-haiku-5-5";
-      baseLatency = 180;
-      baseCost = 0.0006 * batchDiscount;
-    } else if (modelTier === "hybrid") {
-      // 70% simple queries go to Haiku, 30% complex to Sonnet
-      if (Math.random() < 0.70) {
-        primaryModel = "claude-haiku-5-5";
-        baseLatency = 190;
-        baseCost = 0.0006 * batchDiscount;
-      }
+    // Circuit breaker: after the cooldown the next request is a probe.
+    if (circuitState === "OPEN" && clock - openedAt >= COOLDOWN_MS) {
+      circuitState = "HALF_OPEN";
+      probeSuccesses = 0;
     }
 
-    // Circuit Breaker Logic
     if (circuitState === "OPEN") {
       // Direct fast fallback to Haiku
       const fallbackLatency = 180;
@@ -189,24 +204,32 @@
       return;
     }
 
+    const isProbe = circuitState === "HALF_OPEN";
+
     if (injectFailure) {
       failureCount++;
-      if (failureCount >= 3) {
-        circuitState = "OPEN";
-      }
+      // One failed probe is enough to open the breaker again.
+      if (isProbe || failureCount >= FAILURE_THRESHOLD) openCircuit();
       const errLatency = 500;
       latencies.push(errLatency);
       const fallbackCost = 0.0006 * batchDiscount;
       totalCost += fallbackCost;
-      logEntries.push(`<span style="color:var(--fig-fault);">[REQ #${reqCounter}]</span> PRIMARY_503_ERROR · Tripped to Fallback · Circuit: ${circuitState} · Latency: ${errLatency}ms`);
+      logEntries.push(`<span style="color:var(--fig-fault-ink);">[REQ #${reqCounter}]</span> ${isProbe ? "HALF_OPEN PROBE · " : ""}PRIMARY_503_ERROR · Tripped to Fallback · Circuit: ${circuitState} · Latency: ${errLatency}ms`);
       return;
     }
 
     // Normal successful execution
-    const latency = baseLatency + Math.floor(Math.random() * 60) - 30;
+    failureCount = 0;
+    let probeNote = "";
+    if (isProbe) {
+      probeSuccesses++;
+      if (probeSuccesses >= PROBES_TO_CLOSE) circuitState = "CLOSED";
+      probeNote = `HALF_OPEN PROBE ${probeSuccesses}/${PROBES_TO_CLOSE} OK · Circuit: ${circuitState} · `;
+    }
+    const latency = route.latency + Math.floor(Math.random() * 60) - 30;
     latencies.push(latency);
-    totalCost += baseCost;
-    logEntries.push(`<span>[REQ #${reqCounter}]</span> ${primaryModel} (${processingTier}) · Latency: ${latency}ms · Cost: $${baseCost.toFixed(4)}`);
+    totalCost += cost;
+    logEntries.push(`<span>[REQ #${reqCounter}]</span> ${probeNote}${route.model} (${processingTier}) · Latency: ${latency}ms · Cost: $${cost.toFixed(4)}`);
   }
 
   btnRun.addEventListener("click", () => {
@@ -226,6 +249,9 @@
   btnReset.addEventListener("click", () => {
     circuitState = "CLOSED";
     failureCount = 0;
+    probeSuccesses = 0;
+    clock = 0;
+    openedAt = 0;
     totalCost = 0;
     totalSavings = 0;
     latencies = [];

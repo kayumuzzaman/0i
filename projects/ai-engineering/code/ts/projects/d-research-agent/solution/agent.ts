@@ -41,6 +41,7 @@ interface ResearchGraphState {
   plan?: ResearchPlan;
   evidence: EvidenceItem[];
   followUpQueries: string[];
+  isComplete: boolean;
   iteration: number;
   report?: ResearchReport;
   verification?: CitationVerification;
@@ -57,6 +58,10 @@ const researchState = Annotation.Root({
   followUpQueries: Annotation<string[]>({
     reducer: (_l, r) => r ?? [],
     default: () => [],
+  }),
+  isComplete: Annotation<boolean>({
+    reducer: (_l, r) => r ?? false,
+    default: () => false,
   }),
   iteration: Annotation<number>({
     reducer: (_l, r) => r ?? 0,
@@ -316,6 +321,7 @@ export class DeepResearchAgent {
           );
           return {
             followUpQueries: [...reflection.followUpQueries],
+            isComplete: reflection.isComplete,
             iteration: state.iteration + 1,
             lastNode: "reflect",
           };
@@ -363,35 +369,29 @@ export class DeepResearchAgent {
       ],
       conditionalEdges: {
         reflect: (state: ResearchGraphState) => {
-          const complete =
+          // Three reasons to stop: the reflection says the evidence is
+          // complete, the iteration limit is reached, or there is nothing to search.
+          const stop =
+            state.isComplete ||
             state.iteration >= this.maxIterations ||
             state.followUpQueries.length === 0;
-          const lastReflection = this.lastReflectionNeeded(state);
-          return complete || lastReflection ? "synthesize" : "search";
+          return stop ? "synthesize" : "search";
         },
       },
       checkpointer: new MemoryCheckpointer(),
     });
 
     const finalState = (await graph.invoke(
-      { question, evidence: [], followUpQueries: [], iteration: 0 },
+      {
+        question,
+        evidence: [],
+        followUpQueries: [],
+        isComplete: false,
+        iteration: 0,
+      },
       threadConfig(`research-${question.length}-${Date.now()}`),
     )) as ResearchGraphState;
     return finalState.report as ResearchReport;
-  }
-
-  /**
-   * The reflect node records whether the provider said the evidence is
-   * complete; we read it back from the recorded request count only to keep the
-   * router state-driven, never by re-running the provider.
-   */
-  private lastReflectionNeeded(state: ResearchGraphState): boolean {
-    // A recorded reflection with no gaps is final; the provider was already
-    // called in the reflect node, so this inspects the state it returned.
-    return (
-      state.followUpQueries.length === 0 ||
-      state.iteration >= this.maxIterations
-    );
   }
   // #endregion deep-research-loop
 }
