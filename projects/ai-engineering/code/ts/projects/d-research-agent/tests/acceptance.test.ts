@@ -443,6 +443,36 @@ describe("Project D: Deep Research Agent Acceptance", () => {
     expect(mutated.authoredTextInRequests).toBe(true);
   });
 
+  it("a complete reflection ends the loop, also when it still suggests a query", async () => {
+    const extra = "Relay webhook delivery contract history";
+    let reflections = 0;
+    class ChattyProvider extends RecordedResearchProvider {
+      override async reflect(
+        ...args: Parameters<TypesModule.ResearchProvider["reflect"]>
+      ): Promise<TypesModule.ReflectionResult> {
+        reflections += 1;
+        const reflection = await super.reflect(...args);
+        return reflection.isComplete
+          ? { ...reflection, followUpQueries: [extra] }
+          : reflection;
+      }
+    }
+    const searched: string[] = [];
+    const agent = new DeepResearchAgent({
+      reader,
+      provider: new ChattyProvider(),
+      onStep: (event) => {
+        if (event.step === "searching") searched.push(JSON.stringify(event));
+      },
+    });
+    await agent.run(
+      "Analyze the Kestrel platform incident response procedures and webhook reliability architecture",
+    );
+    expect(reflections).toBe(2);
+    expect(searched.length).toBeGreaterThan(0);
+    expect(searched.some((event) => event.includes(extra))).toBe(false);
+  });
+
   // Live mode is the solution's own extra: a starter has no provider for it.
   const extras: Partial<typeof ProviderModule> = providerModule;
   const Live = extras.LiveResearchProvider;

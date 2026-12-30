@@ -56,6 +56,7 @@ class ResearchState(TypedDict, total=False):
     plan: Annotated[ResearchPlan | None, last_value]
     evidence: Annotated[list[EvidenceItem], append_messages]
     followUpQueries: Annotated[list[str], last_value]
+    isComplete: Annotated[bool, last_value]
     iteration: Annotated[int, last_value]
     report: Annotated[ResearchReport | None, last_value]
     verification: Annotated[CitationVerification | None, last_value]
@@ -288,6 +289,7 @@ class DeepResearchAgent:
             )
             return {
                 "followUpQueries": list(reflection["followUpQueries"]),
+                "isComplete": reflection["isComplete"],
                 "iteration": state.get("iteration", 0) + 1,
                 "lastNode": "reflect",
             }
@@ -320,11 +322,14 @@ class DeepResearchAgent:
             return {"verification": verification, "lastNode": "verify"}
 
         def router(state: ResearchState) -> str:
-            complete = (
-                state.get("iteration", 0) >= self.max_iterations
+            # Three reasons to stop: the reflection says the evidence is
+            # complete, the iteration limit is reached, or there is nothing to search.
+            stop = (
+                state.get("isComplete", False)
+                or state.get("iteration", 0) >= self.max_iterations
                 or not state.get("followUpQueries")
             )
-            return "synthesize" if complete else "search"
+            return "synthesize" if stop else "search"
 
         graph = create_graph(
             ResearchState,
@@ -351,6 +356,7 @@ class DeepResearchAgent:
                     "question": question,
                     "evidence": [],
                     "followUpQueries": [],
+                    "isComplete": False,
                     "iteration": 0,
                 },
                 config=thread_config(f"research-{len(question)}-{uuid.uuid4().hex[:8]}"),
