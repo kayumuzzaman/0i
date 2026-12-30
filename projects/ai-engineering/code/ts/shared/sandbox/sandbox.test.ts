@@ -103,6 +103,21 @@ describe("shared process sandbox (TS)", () => {
     expect(res.stdout.length).toBeLessThanOrEqual(64);
   });
 
+  it("counts bytes, not characters, against the output ceiling", async () => {
+    const box = sandbox({ maxOutputBytes: 64 });
+    // 40 characters of three bytes each are 120 bytes.
+    const flood = await box.run({
+      argv: ["python3", "-c", "print('€' * 40)"],
+    });
+    expect(flood.exitCode).toBe(125);
+    expect(flood.stdout).toBe("€".repeat(21)); // 63 bytes: no half character at the cut
+    const small = await box.run({
+      argv: ["python3", "-c", "print('€' * 21, end='')"],
+    });
+    expect(small.exitCode).toBe(0);
+    expect(small.stdout).toBe("€".repeat(21));
+  });
+
   // The kernel Seatbelt profile exists only on macOS; elsewhere the sandbox is
   // process-only (see Chapter 22), so these two guarantees are macOS-only.
   it.skipIf(process.platform !== "darwin")(

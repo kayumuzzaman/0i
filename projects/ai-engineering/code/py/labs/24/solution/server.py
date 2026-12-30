@@ -36,7 +36,7 @@ class McpResponse:
 class KestrelMcpServer:
     def __init__(self) -> None:
         self.server_info = {"name": "kestrel-mcp-server", "version": "1.0.0"}
-        self.tools = [
+        self.tools: list[dict[str, Any]] = [
             {
                 "name": "kestrel_get_incident",
                 "description": "Lookup Kestrel incident details by ID",
@@ -105,16 +105,19 @@ class KestrelMcpServer:
             name = params.get("name", "")
             args = params.get("arguments", {})
 
-            if not any(tool["name"] == name for tool in self.tools):
+            tool = next((t for t in self.tools if t["name"] == name), None)
+            if tool is None:
                 return self._error(req.id, -32602, f"Unknown tool: {name}")
 
-            if not args.get("incident_id"):
+            required = tool["inputSchema"]["required"]
+            missing = next((key for key in required if not isinstance(args.get(key), str) or not args[key]), None)
+            if missing:
                 return McpResponse(
                     jsonrpc="2.0",
                     id=req.id,
                     result={
                         "resultType": "complete",
-                        "content": [{"type": "text", "text": "Invalid arguments: incident_id is required"}],
+                        "content": [{"type": "text", "text": f"Invalid arguments: {missing} is required"}],
                         "isError": True,
                     },
                 )
@@ -131,7 +134,7 @@ class KestrelMcpServer:
                     "id": args["incident_id"],
                     "severity": "P1",
                     "status": "escalated",
-                    "escalationReason": args.get("reason", ""),
+                    "escalationReason": args["reason"],
                     "oncallNotified": True,
                 }
             return McpResponse(

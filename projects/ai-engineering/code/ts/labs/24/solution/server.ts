@@ -116,10 +116,14 @@ export class KestrelMcpServer {
       const name = (req.params?.name as string) ?? "";
       const args = (req.params?.arguments as Record<string, unknown>) ?? {};
 
-      if (!this.tools.some((t) => t.name === name)) {
+      const tool = this.tools.find((t) => t.name === name);
+      if (!tool) {
         return this.error(req.id, -32602, `Unknown tool: ${name}`);
       }
-      if (typeof args.incident_id !== "string") {
+      const missing = tool.inputSchema.required.find(
+        (key) => typeof args[key] !== "string" || args[key] === "",
+      );
+      if (missing) {
         return {
           jsonrpc: "2.0",
           id: req.id,
@@ -128,7 +132,7 @@ export class KestrelMcpServer {
             content: [
               {
                 type: "text",
-                text: "Invalid arguments: incident_id is required",
+                text: `Invalid arguments: ${missing} is required`,
               },
             ],
             isError: true,
@@ -148,7 +152,7 @@ export class KestrelMcpServer {
               id: args.incident_id,
               severity: "P1",
               status: "escalated",
-              escalationReason: args.reason ?? "",
+              escalationReason: args.reason,
               oncallNotified: true,
             };
       return {

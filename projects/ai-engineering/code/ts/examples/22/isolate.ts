@@ -112,11 +112,29 @@ if lib.seccomp_load(ctx) != 0:
 os.execvp(sys.argv[1], sys.argv[1:])
 `;
 
-/** Runs inside the new namespaces: every mount read-only, then the folder read-write. */
+/**
+ * A remount can fail, so this looks at every mount afterwards and stops if one that can be
+ * reached is still writable.
+ */
+const MOUNT_CHECK = String.raw`
+import os, sys
+for line in open("/proc/self/mountinfo", "rb"):
+    # The fifth field is the mount point, with a space written as \040.
+    point = line.split()[4].decode("unicode_escape").encode("latin-1")
+    try:
+        read_only = os.statvfs(point).f_flag & os.ST_RDONLY
+    except OSError:
+        continue  # out of reach from here, so out of the program's reach too
+    if not read_only:
+        sys.exit("still writable: " + os.fsdecode(point))
+`;
+
+/** Runs inside the new namespaces: every mount read-only, the check, then the folder read-write. */
 const MOUNT_SCRIPT =
   'for m in $(cut -d" " -f5 /proc/self/mountinfo); do ' +
-  'mount -o remount,bind,ro "$m" 2>/dev/null; done; ' +
-  'mount --bind "$1" "$1" && mount -o remount,bind,rw "$1" && cd "$1" && shift && exec "$@"';
+  'mount -o remount,bind,ro "$(printf %b "$m")" 2>/dev/null; done; ' +
+  'python3 -I -c "$1" && mount --bind "$2" "$2" && mount -o remount,bind,rw "$2" && ' +
+  'cd "$2" && shift 2 && exec "$@"';
 
 /** The argv for one boundary, and the folder to start in (undefined: the mount script cds). */
 function boundary(
@@ -162,7 +180,16 @@ function boundary(
     ...program,
   ];
   return [
-    [...namespaces, "sh", "-c", MOUNT_SCRIPT, "sh", work, ...inner],
+    [
+      ...namespaces,
+      "sh",
+      "-c",
+      MOUNT_SCRIPT,
+      "sh",
+      MOUNT_CHECK,
+      work,
+      ...inner,
+    ],
     undefined,
   ];
 }
@@ -253,6 +280,9 @@ async function main(): Promise<void> {
           timeout: 30_000,
           env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
         });
+        if ((proc.stderr ?? "").includes("still writable: ")) {
+          throw new Error(`The boundary was not built: ${proc.stderr.trim()}`);
+        }
         row.push((proc.stdout ?? "").trim() === "ok" ? "yes" : "no");
         rmSync(join(outside, "escape.txt"), { force: true });
         rmSync(join(work, "result.txt"), { force: true });

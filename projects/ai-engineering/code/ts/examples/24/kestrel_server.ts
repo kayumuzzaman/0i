@@ -180,7 +180,8 @@ function callTool(name: string, args: Json): Json {
   const already = escalated.has(id);
   escalated.add(id);
   const state = already ? "already escalated" : "escalated";
-  return textResult(`${id} ${state}; the owning team has been paged.`, false, {
+  const paged = already ? "was not paged again" : "has been paged";
+  return textResult(`${id} ${state}; the owning team ${paged}.`, false, {
     id,
     state,
   });
@@ -218,7 +219,7 @@ export function handle(msg: Message): Json | null {
     return error(isObject(msg) ? msg.id : null, -32600, "Invalid Request");
   }
   if (msg.id === undefined) return null; // e.g. notifications/cancelled
-  if (typeof msg.id !== "string" && typeof msg.id !== "number") {
+  if (typeof msg.id !== "string" && !Number.isInteger(msg.id)) {
     return error(
       null,
       -32600,

@@ -66,6 +66,15 @@ def test_checkpoint_2_collects_information_and_fills_fields() -> None:
     assert fill_res["success"] is True
     assert nav.collect_fields()["Max Replicas"] == "25"
 
+    # A heading is not actionable, so filling it is refused and changes nothing.
+    refused = nav.execute_action({
+        "action": "fill",
+        "targetId": "node-1",
+        "payload": "Owned",
+    })
+    assert refused["success"] is False
+    assert "System Config" not in nav.collect_fields()
+
 
 def test_checkpoint_3_blocks_sensitive_submission_until_human_approves() -> None:
     sample_page = {

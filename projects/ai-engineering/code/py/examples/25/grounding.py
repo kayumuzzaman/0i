@@ -47,7 +47,7 @@ EXTRACTION: list[Extracted] = [
     {"field": "total", "value": "1,070.40", "box_2d": [672, 661, 692, 936]},
     {"field": "vat", "value": "214.08", "box_2d": [700, 838, 1040, 936]},
 ]
-LINE_ITEMS = ["912.00", "158.40"]
+LINE_ITEMS = ["Compute", "Storage"]  # the first word of each line
 # endregion fixture
 
 
@@ -73,6 +73,12 @@ def words_in(box: Box) -> list[str]:
     top, left, bottom, right = box
     return [text for text, l, t, r, b in OCR
             if left <= (l + r) / 2 <= right and top <= (t + b) / 2 <= bottom]
+
+
+def amount_for(label: str) -> str:
+    """The amount printed on the line that has this label: the line's last OCR word."""
+    top, bottom = next((t, b) for text, _, t, _, b in OCR if text == label)
+    return [text for text, _, t, _, b in OCR if top <= (t + b) / 2 <= bottom][-1]
 
 
 def norm(s: str) -> str:
@@ -108,8 +114,8 @@ def main() -> None:
             review.append(field)
 
     print("\narithmetic, from the OCR words, not from the model:")
-    lines = sum(money(v) for v in LINE_ITEMS)
-    subtotal, vat, printed = money("1,070.40"), money("214.08"), money("1,284.48")
+    lines = sum(money(amount_for(v)) for v in LINE_ITEMS)
+    subtotal, vat, printed = (money(amount_for(v)) for v in ("Subtotal", "VAT", "Total"))
     print(f"line items {eur(lines)} = subtotal {eur(subtotal)}: {str(lines == subtotal).lower()}")
     print(f"subtotal + VAT {eur(subtotal + vat)} = printed total {eur(printed)}: {str(subtotal + vat == printed).lower()}")
     claimed = money(next(f["value"] for f in EXTRACTION if f["field"] == "total"))

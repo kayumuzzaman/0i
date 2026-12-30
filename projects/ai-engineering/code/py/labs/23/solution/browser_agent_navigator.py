@@ -74,6 +74,9 @@ class BrowserAgentNavigator:
         if not target:
             return {"success": False, "message": f'Node with id "{plan["targetId"]}" not found'}
 
+        if plan["action"] != "read" and not target.get("isActionable", False):
+            return {"success": False, "message": f'Node "{target["name"]}" is not actionable'}
+
         is_sensitive = plan["action"] == "submit" or (
             plan["action"] == "click" and "submit" in target["name"].lower()
         )

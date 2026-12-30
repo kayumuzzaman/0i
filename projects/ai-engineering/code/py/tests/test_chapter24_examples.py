@@ -52,3 +52,19 @@ def test_unknown_resource_is_invalid_params() -> None:
                     "params": {"uri": "kestrel://nope", "_meta": META}})
     assert reply is not None
     assert reply["error"] == {"code": -32602, "message": "Resource not found", "data": {"uri": "kestrel://nope"}}
+
+
+def test_an_id_must_be_a_string_or_an_integer() -> None:
+    reply = handle({"jsonrpc": "2.0", "id": 1.5, "method": "tools/list", "params": {"_meta": META}})
+    assert (reply["id"], reply["error"]["code"]) == (None, -32600)
+
+
+def test_escalating_twice_pages_the_team_once_and_says_so() -> None:
+    def escalate() -> str:
+        arguments = {"id": "KES-INCIDENT-004", "reason": "customers cannot sign in"}
+        reply = handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "escalate_incident", "arguments": arguments, "_meta": META}})
+        return reply["result"]["content"][0]["text"]
+
+    assert escalate() == "KES-INCIDENT-004 escalated; the owning team has been paged."
+    assert escalate() == "KES-INCIDENT-004 already escalated; the owning team was not paged again."

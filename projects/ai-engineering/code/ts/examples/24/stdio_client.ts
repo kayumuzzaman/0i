@@ -23,10 +23,15 @@ const META = {
   "io.modelcontextprotocol/clientCapabilities": {},
 };
 
-class StdioClient {
+export class StdioClient {
   private nextId = 1;
-  private waiting = new Map<number, (reply: Json) => void>();
+  private waiting = new Map<
+    number,
+    { resolve: (reply: Json) => void; reject: (error: Error) => void }
+  >();
   private child;
+  private died?: Error;
+  private closed: Promise<number | null>;
   readonly log: string[] = [];
 
   constructor(command: string, args: string[]) {
@@ -34,18 +39,34 @@ class StdioClient {
     // One JSON-RPC message per line; match each reply to its request by id.
     createInterface({ input: this.child.stdout }).on("line", (line) => {
       const reply = JSON.parse(line) as Json;
-      this.waiting.get(reply.id)?.(reply);
+      this.waiting.get(reply.id)?.resolve(reply);
       this.waiting.delete(reply.id);
     });
     // stderr is the server's log, not an error channel: keep it, show it later.
     createInterface({ input: this.child.stderr }).on("line", (line) =>
       this.log.push(line),
     );
+    // A server that died answers nobody, so refuse every request that still waits.
+    const fail = (error: Error) => {
+      this.died = error;
+      for (const { reject } of this.waiting.values()) reject(error);
+      this.waiting.clear();
+    };
+    this.child.on("error", fail); // the command did not start
+    this.child.stdin.on("error", () => {}); // "close" tells us why the pipe broke
+    this.closed = new Promise((resolve) => {
+      // "close" comes after the server's pipes drain.
+      this.child.on("close", (code) => {
+        fail(new Error(`the server exited with code ${code}`));
+        resolve(code);
+      });
+    });
   }
 
   sendRaw(line: string, id: number): Promise<Json> {
-    return new Promise((resolve) => {
-      this.waiting.set(id, resolve);
+    return new Promise((resolve, reject) => {
+      if (this.died) return reject(this.died);
+      this.waiting.set(id, { resolve, reject });
       this.child.stdin.write(`${line}\n`);
     });
   }
@@ -63,10 +84,8 @@ class StdioClient {
 
   /** Shutdown as the stdio transport describes it: close stdin, wait for exit. */
   close(): Promise<number | null> {
-    return new Promise((resolve) => {
-      this.child.on("close", (code) => resolve(code)); // after its pipes drain
-      this.child.stdin.end();
-    });
+    this.child.stdin.end();
+    return this.closed;
   }
 }
 // #endregion client
@@ -163,4 +182,6 @@ async function main(): Promise<void> {
 }
 // #endregion session
 
-await main();
+if (import.meta.url === `file://${process.argv[1]}`) {
+  await main();
+}

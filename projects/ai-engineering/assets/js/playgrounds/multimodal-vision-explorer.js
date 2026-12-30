@@ -51,7 +51,7 @@
         { name: "Total", value: "$45.68", score: 0.95, bbox: [710, 400, 750, 550] }
       ],
       c2pa: {
-        issuer: "Hardware POS SynthID Embedder",
+        issuer: "Metro POS Receipt App",
         algorithm: "ECDSA-P256",
         valid: true,
         timestamp: "2026-11-21T09:12:00Z"

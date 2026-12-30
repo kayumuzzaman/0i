@@ -85,6 +85,9 @@ def detect(samples: list[int], cfg: VadConfig) -> list[dict[str, int]]:
             if (last_loud + 1 - start) * 20 >= cfg.min_speech_ms:
                 segments.append({"start_ms": start * 20, "end_ms": (last_loud + 1) * 20, "decided_ms": (f + 1) * 20})
             start = -1
+    # The audio ended before the hang-over did: whatever was said so far is still speech.
+    if start >= 0 and (last_loud + 1 - start) * 20 >= cfg.min_speech_ms:
+        segments.append({"start_ms": start * 20, "end_ms": (last_loud + 1) * 20, "decided_ms": frames * 20})
     return segments
 # endregion detector
 

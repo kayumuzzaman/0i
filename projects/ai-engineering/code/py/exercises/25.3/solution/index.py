@@ -23,6 +23,6 @@ def validate_c2pa_manifest(manifest: C2paManifest) -> bool:
     signed_at = manifest.get("signedAt", "")
     try:
         datetime.fromisoformat(signed_at)
-        return True
+        return "T" in signed_at  # a date with no time is not a date-time
     except (ValueError, TypeError):
         return False

@@ -111,11 +111,27 @@ if lib.seccomp_load(ctx) != 0:
 os.execvp(sys.argv[1], sys.argv[1:])
 """
 
-#: Runs inside the new namespaces: every mount read-only, then the folder read-write.
+#: A remount can fail, so this looks at every mount afterwards and stops if one that can be
+#: reached is still writable.
+MOUNT_CHECK = r"""
+import os, sys
+for line in open("/proc/self/mountinfo", "rb"):
+    # The fifth field is the mount point, with a space written as \040.
+    point = line.split()[4].decode("unicode_escape").encode("latin-1")
+    try:
+        read_only = os.statvfs(point).f_flag & os.ST_RDONLY
+    except OSError:
+        continue  # out of reach from here, so out of the program's reach too
+    if not read_only:
+        sys.exit("still writable: " + os.fsdecode(point))
+"""
+
+#: Runs inside the new namespaces: every mount read-only, the check, then the folder read-write.
 MOUNT_SCRIPT = (
     'for m in $(cut -d" " -f5 /proc/self/mountinfo); do '
-    'mount -o remount,bind,ro "$m" 2>/dev/null; done; '
-    'mount --bind "$1" "$1" && mount -o remount,bind,rw "$1" && cd "$1" && shift && exec "$@"'
+    'mount -o remount,bind,ro "$(printf %b "$m")" 2>/dev/null; done; '
+    'python3 -I -c "$1" && mount --bind "$2" "$2" && mount -o remount,bind,rw "$2" && '
+    'cd "$2" && shift 2 && exec "$@"'
 )
 
 
@@ -130,7 +146,7 @@ def boundary(name: str, work: Path, program: list[str], launcher: Path) -> tuple
     namespaces = ["unshare", "--user", "--map-root-user", "--net", "--pid", "--fork",
                   "--mount", "--mount-proc", "--kill-child", "--"]
     inner = limits + (["python3", "-I", str(launcher)] if name == "+ seccomp filter" else []) + program
-    return namespaces + ["sh", "-c", MOUNT_SCRIPT, "sh", str(work), *inner], None
+    return namespaces + ["sh", "-c", MOUNT_SCRIPT, "sh", MOUNT_CHECK, str(work), *inner], None
 # endregion boundaries
 
 
@@ -176,6 +192,8 @@ def main() -> None:
                 argv, cwd = boundary(name, work, program, launcher)
                 proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=30, check=False,
                                       env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
+                if "still writable: " in proc.stderr:
+                    sys.exit(f"The boundary was not built: {proc.stderr.strip()}")
                 row.append("yes" if proc.stdout.strip() == "ok" else "no")
                 for leftover in (outside / "escape.txt", work / "result.txt"):
                     leftover.unlink(missing_ok=True)

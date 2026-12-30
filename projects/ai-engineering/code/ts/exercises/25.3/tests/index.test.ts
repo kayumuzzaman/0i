@@ -39,4 +39,23 @@ describe("Exercise 25.3: C2PA Manifest Inspector", () => {
       }),
     ).toBe(false);
   });
+
+  it("rejects a date that is not ISO 8601, does not exist, or has no time", () => {
+    for (const signedAt of [
+      "Nov 20 2026 14:30:00",
+      "1",
+      "2026-13-45T14:30:00Z",
+      "2026-02-30T14:30:00Z",
+      "2026-11-20",
+    ]) {
+      expect(
+        exMod.validateC2paManifest({
+          claimGenerator: "Adobe CAI",
+          signatureValid: true,
+          signedAt,
+        }),
+        signedAt,
+      ).toBe(false);
+    }
+  });
 });

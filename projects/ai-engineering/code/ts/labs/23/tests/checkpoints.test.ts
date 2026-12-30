@@ -66,6 +66,15 @@ describe("Lab 23: Browser Agent Navigator", () => {
     });
     expect(fillRes.success).toBe(true);
     expect(nav.collectFields()["Max Replicas"]).toBe("25");
+
+    // A heading is not actionable, so filling it is refused and changes nothing.
+    const refused = nav.executeAction({
+      action: "fill",
+      targetId: "node-1",
+      payload: "Owned",
+    });
+    expect(refused.success).toBe(false);
+    expect(nav.collectFields()["System Config"]).toBeUndefined();
   });
 
   it("Checkpoint 3: blocks sensitive submission actions until human approves", () => {
