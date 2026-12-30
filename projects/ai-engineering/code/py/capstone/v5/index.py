@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import re
 import sys
 from collections.abc import Callable
@@ -80,6 +81,8 @@ DENIED_EXIT_CODE = _P.DENIED_EXIT_CODE
 TIMEOUT_EXIT_CODE = _P.TIMEOUT_EXIT_CODE
 
 VERSION = "v5"
+# A plain decimal number. `float` alone also reads "1_0" and " 1 ".
+DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?", re.IGNORECASE)
 V5_CAPABILITIES = [
     "evals.shared-metrics",
     "evals.pass-at-k",
@@ -312,15 +315,19 @@ def create_app(
             }
 
         @app.get("/evals/drift")
-        def drift(request: Request, baseline: float = 0, recent: str = ""):
+        def drift(request: Request, baseline: str = "0", recent: str = ""):
             try:
                 require_scope(svc, "evals:read")(request)
             except JSONResponseError as error:
                 return JSONResponse(
                     {"error": str(error)}, error.status, headers=error.headers
                 )
-            values = [float(v) for v in recent.split(",") if v]
-            return telemetry_of(svc).drift(baseline, values)
+            written = [baseline, *(v for v in recent.split(",") if v)]
+            numbers = [float(v) if DECIMAL.fullmatch(v) else math.nan for v in written]
+            if not all(math.isfinite(v) for v in numbers):
+                return JSONResponse({"error": "baseline and recent must be numbers"}, 400)
+            base, *values = numbers
+            return telemetry_of(svc).drift(base, values)
 
         @app.get("/telemetry")
         def telemetry(request: Request, traceId: str | None = None):

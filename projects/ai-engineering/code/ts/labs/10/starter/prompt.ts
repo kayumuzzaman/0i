@@ -3,7 +3,7 @@
  *
  * The book's shared prompt layer already does this, in both languages:
  *
- *   TypeScript: import { buildPrompt, PromptRegistry } from "../../shared/prompts/index.ts";
+ *   TypeScript: import { buildPrompt, PromptRegistry } from "../../../shared/prompts/index.ts";
  *   Python:     from shared.prompts import buildPrompt, PromptRegistry
  *
  * Use it. Do not write a private copy: Chapter 11's context packer and Project B's

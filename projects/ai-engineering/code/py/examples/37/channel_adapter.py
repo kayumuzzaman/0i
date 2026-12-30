@@ -26,10 +26,12 @@ def dumps(value: Any) -> str:
 # region verify
 def verify_slack(secret: str, timestamp: str, raw_body: str, signature: str, now_seconds: int) -> str:
     """Slack's request signing: HMAC-SHA256 over "v0:{timestamp}:{raw body}"."""
+    if not re.fullmatch(r"[0-9]{1,12}", timestamp):
+        return "bad timestamp"
     if abs(now_seconds - int(timestamp)) > 60 * 5:
         return "stale: older than five minutes, possibly a replay"
     digest = hmac.new(secret.encode(), f"v0:{timestamp}:{raw_body}".encode(), hashlib.sha256).hexdigest()
-    return "valid" if hmac.compare_digest(f"v0={digest}", signature) else "bad signature"
+    return "valid" if hmac.compare_digest(f"v0={digest}".encode(), signature.encode()) else "bad signature"
 # endregion verify
 
 

@@ -178,8 +178,8 @@ describe("checkpoint 3: the packer names what it dropped and why", () => {
 
   it("reports a required source that does not fit, and says it was required", () => {
     // The question is the one source the packer must never drop. Here it is
-    // 8 tokens and the system section is 31, so a budget of 37 leaves room
-    // for the question and nothing else.
+    // 8 tokens and the system section is 31, so a budget of 37 leaves 6
+    // tokens: not enough for the question. A budget of 39 is just enough.
     const required = {
       id: "question",
       origin: "user",
@@ -222,6 +222,11 @@ describe("checkpoint 4: forgetting really removes the fact", () => {
       expect(store.recall("sam", "fridays").memories).toEqual([]);
       expect(store.recall("sam", "fridays").agedOut).toEqual([]);
       expect(readFileSync(path, "utf8")).not.toContain("Deploys on Fridays.");
+
+      // A fresh store over the same file does not know the fact either.
+      const fresh = new MemoryStore({ path, now: () => FIXED_DATE });
+      expect(fresh.list("sam").map((m) => m.id)).toEqual([keep.id]);
+      expect(fresh.recall("sam", "fridays").memories).toEqual([]);
     } finally {
       rmSync(folder, { recursive: true, force: true });
     }

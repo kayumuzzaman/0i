@@ -2262,7 +2262,7 @@
         return;
       }
       var perDay = users * each, avg = perDay / 86400, top = avg * peak, inApp = 100 - push - email - sms;
-      var smsDay = perDay * sms / 100, cost = smsDay * price, keyBytes = perDay * 100, minutes = campaign / rate / 60;
+      var smsDay = perDay * sms / 100, cost = smsDay * price, keyBytes = perDay * 2 * 100, minutes = campaign / rate / 60;
       out(root, 'total', compact(avg) + ' /s, peak ' + compact(top) + ' /s');
       out(root, 'push', compact(top * push / 100) + ' /s at peak');
       out(root, 'email', compact(top * email / 100) + ' /s at peak');

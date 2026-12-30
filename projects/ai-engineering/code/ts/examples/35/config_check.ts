@@ -31,7 +31,10 @@ export interface ServiceConfig {
   apiKey: string; // the secret: used, never printed
 }
 
-/** What decides the model's behaviour. Not the key, not the timeout. */
+/**
+ * What decides the model's behaviour. Not the key, not the timeout.
+ * A service with tools or retrieval adds a version of each here.
+ */
 export function releaseSettings(c: ServiceConfig): Record<string, unknown> {
   return {
     max_tokens: c.maxTokens,

@@ -7,10 +7,13 @@
 //      35% of the questions (chance with four options is about 25%).
 // Lengths are characters of the visible option text: tags removed, entities decoded,
 // whitespace collapsed, the explanation (<span class="why">, <div class="ex-note">) left out.
+// A question that this script cannot read is a problem too, and so is a book without questions
+// (System Design has none that count: its design exercises have no best option).
 // Usage: node scripts/check-choice-lengths.mjs [--verbose]
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
+const NO_QUESTIONS = new Set(["system-design"]);
 const BOOKS = ["system-design", "sql-and-nosql", "authentication-and-security"];
 const MAX_RATIO = 1.15;
 const MAX_SHARE = 0.35;
@@ -41,18 +44,27 @@ function optionsAfter(html, from) {
 }
 
 let problems = 0;
+let checked = 0;
 for (const book of BOOKS) {
   const dir = join("projects", book, "src", "chapters");
   const groups = { "quick check": [], prediction: [], "design exercise": [] };
   for (const file of readdirSync(dir).filter((f) => f.endsWith(".html")).sort()) {
     const html = readFileSync(join(dir, file), "utf8");
-    for (const m of html.matchAll(/<div class="(mcq(?: predict)?|exercise)"([^>]*)>/g)) {
-      const attrs = m[2];
+    for (const m of html.matchAll(/<\w+[^>]*\sclass=["']([^"']*)["'][^>]*>/g)) {
+      const classes = m[1].split(/\s+/);
+      if (!classes.includes("mcq") && !classes.includes("exercise")) continue;
+      const attrs = m[0];
+      const kind = classes.includes("exercise") ? "design exercise" : classes.includes("predict") ? "prediction" : "quick check";
+      // A design exercise without data-best is an open question, with nothing to choose.
+      if (kind === "design exercise" && !/data-best=/.test(attrs)) continue;
       const answer = (attrs.match(/data-(?:answer|best)="([a-z])"/) ?? [])[1];
-      if (!answer) continue;
-      const kind = m[1] === "exercise" ? "design exercise" : m[1] === "mcq" ? "quick check" : "prediction";
       const options = optionsAfter(html, m.index);
-      if (!options || !options.has(answer) || options.size < 2) continue;
+      if (!answer || !options || !options.has(answer) || options.size < 2) {
+        problems += 1;
+        console.error(`${book}/${file}: cannot read this ${kind} (its answer or its options): ${attrs.slice(0, 120)}`);
+        continue;
+      }
+      checked += 1;
       const right = options.get(answer);
       const wrong = Math.max(...[...options].filter(([k]) => k !== answer).map(([, v]) => v));
       const id = (attrs.match(/id="([^"]+)"/) ?? [])[1] ?? `${file} #${groups[kind].length + 1}`;
@@ -62,6 +74,10 @@ for (const book of BOOKS) {
         console.error(`${book}/${file}: ${kind} ${id}: the answer is ${(right / wrong).toFixed(2)} times the longest wrong option (limit ${MAX_RATIO})`);
       }
     }
+  }
+  if (!NO_QUESTIONS.has(book) && Object.values(groups).every((list) => list.length === 0)) {
+    problems += 1;
+    console.error(`${book}: found no questions to check`);
   }
   for (const [kind, list] of Object.entries(groups)) {
     if (list.length === 0) continue;
@@ -78,4 +94,4 @@ if (problems > 0) {
   console.error(`check-choice-lengths: ${problems} problem(s)`);
   process.exit(1);
 }
-console.log("check-choice-lengths: no answer is given away by its length");
+console.log(`check-choice-lengths: ${checked} questions, and no answer is given away by its length`);

@@ -82,6 +82,14 @@ export class TenantPolicyManager {
       remaining: tenant.monthlyTokenQuota - tenant.tokensConsumed,
     };
   }
+
+  /** Undoes one consumeTokens: the call it paid for never answered. */
+  returnTokens(tenantId: string, tokens: number, costPerToken: number): void {
+    const tenant = this.tenants.get(tenantId);
+    if (!tenant) return;
+    tenant.tokensConsumed -= tokens;
+    tenant.totalCostUsd -= tokens * costPerToken;
+  }
 }
 
 export interface ModelRelease {
@@ -266,15 +274,14 @@ export class DeploymentGateway {
     let selected = this.baseline;
     let flagApplied: string | null = null;
     const forceFlag = `force_candidate:${req.userId}`;
-    if (this.config.flags[forceFlag] === true) {
-      selected = this.candidate;
-      flagApplied = forceFlag;
-    } else if (
-      !this.isRolledBack &&
-      this.canaryPercent > 0 &&
-      base.bucket < this.canaryPercent
-    ) {
-      selected = this.candidate;
+    // A rolled-back candidate serves nobody, whatever a flag says.
+    if (!this.isRolledBack) {
+      if (this.config.flags[forceFlag] === true) {
+        selected = this.candidate;
+        flagApplied = forceFlag;
+      } else if (this.canaryPercent > 0 && base.bucket < this.canaryPercent) {
+        selected = this.candidate;
+      }
     }
 
     let compliance = this.tenantManager.validateDataCompliance(
@@ -321,8 +328,15 @@ export class DeploymentGateway {
       };
     }
 
+    const giveQuotaBack = () =>
+      this.tenantManager.returnTokens(
+        req.tenantId,
+        req.tokens,
+        selected.costPerToken,
+      );
     const provider = this.providers[selected.version];
     if (!provider) {
+      giveQuotaBack();
       return {
         ...base,
         servedByVersion: selected.version,
@@ -350,6 +364,7 @@ export class DeploymentGateway {
         flagApplied,
       };
     } catch {
+      giveQuotaBack();
       if (selected.version === this.candidate.version) {
         this.candidateCalls++;
         this.candidateErrors++;

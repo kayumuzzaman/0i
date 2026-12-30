@@ -301,3 +301,27 @@ def test_cross_tenant_receipt_denied() -> None:
         "/ops/retention-receipt?tenantId=someone-else", headers=auth(prepared.token)
     )
     assert res.status_code == 403
+
+
+def test_adding_usage_needs_more_than_a_read_permission() -> None:
+    prepared = setup()
+    reader = prepared.service.auth.create_session_token(
+        USER, TENANT, scopes=["ops:read"], now_seconds=NOW
+    )
+
+    def usage(credential: str, tokens: int) -> Any:
+        return prepared.client.post(
+            "/ops/usage", headers=auth(credential), json={"tokens": tokens}
+        )
+
+    assert usage(prepared.token, 100).json()["tokensUsed"] == 100
+    assert usage(reader, 900).status_code == 403
+    looked = usage(reader, 0)
+    assert (looked.status_code, looked.json()["tokensUsed"]) == (200, 100)
+
+
+def test_no_scores_means_no_promotion() -> None:
+    prepared = setup()
+    for body in ({}, {"baseline": [0.1]}, {"candidate": [0.9]}, {"baseline": [], "candidate": []}):
+        res = prepared.client.post("/ops/migrate", headers=auth(prepared.token), json=body)
+        assert res.json()["canPromote"] is False, body

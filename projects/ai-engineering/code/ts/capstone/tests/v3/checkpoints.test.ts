@@ -520,4 +520,42 @@ describe("Capstone v3 = v2 + MCP over Streamable HTTP", () => {
     expect(server.issuer).toBe(issuer.origin);
     expect(new URL(server.token_endpoint).pathname).toBe("/oauth/token");
   });
+
+  it("refuses broken encodings instead of crashing", async () => {
+    const { app } = await prepare(v3 as never, { prompt: "x", tokens: ["y"] });
+    const token = async (
+      basic: string,
+      body:
+        | string
+        | Uint8Array<ArrayBuffer> = "grant_type=client_credentials&scope=tools%3Aread",
+    ) => {
+      const res = await app.request("/oauth/token", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Authorization: `Basic ${basic}`,
+        },
+        body,
+      });
+      return res.status;
+    };
+    const strayPercent = Buffer.from("client%:50%zz").toString("base64");
+    for (const basic of [strayPercent, "***", "/w=="])
+      expect(await token(basic)).toBe(401);
+    const notUtf8 = Uint8Array.from([
+      ...new TextEncoder().encode("grant_type="),
+      0xff,
+      0xfe,
+    ]);
+    expect(await token("", notUtf8)).toBe(400);
+  });
+
+  it("advertises only scopes that a route uses", async () => {
+    const { app } = await prepare(v3 as never, { prompt: "x", tokens: ["y"] });
+    const { scopes } = (await (await app.request("/capabilities")).json()) as {
+      scopes: string[];
+    };
+    expect(scopes).toContain("tools:read");
+    expect(scopes).not.toContain("mcp:register");
+  });
 });

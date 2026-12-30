@@ -30,6 +30,8 @@ class MigrationIndex(TypedDict):
     entries: list[MigrationEntry]
 
 
+# migrateIndex only copies vectors. The batch job has already re-embedded the
+# documents with the new model, so both indexes below name that one model.
 def make_index(name: str, embedding_model: str, count: int) -> MigrationIndex:
     return {
         "name": name,
@@ -47,7 +49,7 @@ def make_index(name: str, embedding_model: str, count: int) -> MigrationIndex:
 
 
 def test_moves_every_document_in_batches_and_reports_the_total() -> None:
-    source = make_index("kestrel-v1", "hashed-64", 23)
+    source = make_index("kestrel-v1", "pinned-onnx-embedder", 23)
     target = make_index("kestrel-v2", "pinned-onnx-embedder", 0)
     clock = [0]
 
@@ -67,7 +69,7 @@ def test_moves_every_document_in_batches_and_reports_the_total() -> None:
 
 
 def test_leaves_the_source_untouched_the_target_is_a_copy() -> None:
-    source = make_index("kestrel-v1", "hashed-64", 5)
+    source = make_index("kestrel-v1", "pinned-onnx-embedder", 5)
     target = make_index("kestrel-v2", "pinned-onnx-embedder", 0)
     migrateIndex(source, target)
     assert len(source["entries"]) == 5
@@ -76,21 +78,21 @@ def test_leaves_the_source_untouched_the_target_is_a_copy() -> None:
 
 
 def test_counts_the_batches_correctly_when_the_total_divides_evenly() -> None:
-    source = make_index("kestrel-v1", "hashed-64", 20)
+    source = make_index("kestrel-v1", "pinned-onnx-embedder", 20)
     target = make_index("kestrel-v2", "pinned-onnx-embedder", 0)
     report = migrateIndex(source, target, {"batchSize": 5})
     assert report["batches"] == 4
 
 
 def test_defaults_to_a_batch_size_of_10() -> None:
-    source = make_index("kestrel-v1", "hashed-64", 25)
+    source = make_index("kestrel-v1", "pinned-onnx-embedder", 25)
     target = make_index("kestrel-v2", "pinned-onnx-embedder", 0)
     report = migrateIndex(source, target)
     assert report["batches"] == 3
 
 
 def test_reports_cutover_trivially_for_an_empty_source() -> None:
-    source = make_index("kestrel-v1", "hashed-64", 0)
+    source = make_index("kestrel-v1", "pinned-onnx-embedder", 0)
     target = make_index("kestrel-v2", "pinned-onnx-embedder", 0)
     report = migrateIndex(source, target)
     assert report["total"] == 0
@@ -99,7 +101,7 @@ def test_reports_cutover_trivially_for_an_empty_source() -> None:
 
 
 def test_rejects_a_batch_size_below_1() -> None:
-    source = make_index("kestrel-v1", "hashed-64", 3)
+    source = make_index("kestrel-v1", "pinned-onnx-embedder", 3)
     target = make_index("kestrel-v2", "pinned-onnx-embedder", 0)
     with pytest.raises(ValueError, match="batchSize"):
         migrateIndex(source, target, {"batchSize": 0})

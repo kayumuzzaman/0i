@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 import { handle, handleLine } from "./kestrel_server.ts";
+import { StdioClient } from "./stdio_client.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const run = (args: string[]) =>
@@ -60,4 +61,51 @@ test("an unknown resource is -32602 with the uri, not an empty contents list", (
     message: "Resource not found",
     data: { uri: "kestrel://nope" },
   });
+});
+
+test("an id must be a string or an integer", () => {
+  const reply = handle({
+    jsonrpc: "2.0",
+    id: 1.5,
+    method: "tools/list",
+    params: { _meta: meta },
+  });
+  expect(reply?.id).toBeNull();
+  expect(reply?.error).toMatchObject({ code: -32600 });
+});
+
+test("escalating twice pages the team once and says so", () => {
+  const escalate = () => {
+    const reply = handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "escalate_incident",
+        arguments: {
+          id: "KES-INCIDENT-004",
+          reason: "customers cannot sign in",
+        },
+        _meta: meta,
+      },
+    });
+    return JSON.stringify(reply?.result);
+  };
+  expect(escalate()).toContain("escalated; the owning team has been paged.");
+  expect(escalate()).toContain(
+    "already escalated; the owning team was not paged again.",
+  );
+});
+
+test("a request to a server that died is refused, not left waiting", async () => {
+  // Reads one line, then dies without an answer.
+  const dies = 'process.stdin.once("data", () => process.exit(3))';
+  const client = new StdioClient(process.execPath, ["-e", dies]);
+  await expect(client.request("tools/list")).rejects.toThrow(
+    "the server exited with code 3",
+  );
+  await expect(client.request("tools/list")).rejects.toThrow(
+    "the server exited with code 3",
+  );
+  expect(await client.close()).toBe(3);
 });

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Offline check: load every page in scripts/screens.list with Playwright and
-// fail if any request goes to an origin other than 127.0.0.1.
+// fail if any request goes to an origin other than 127.0.0.1, if the page or one
+// of its files does not load, or if the page reports an error in the console.
 //
 // Usage: node scripts/offline.mjs
 //
@@ -130,6 +131,7 @@ async function main() {
   const server = await makeServer();
   let browser;
   const external = [];
+  const broken = [];
   let requests = 0;
   let loads = 0;
   try {
@@ -144,6 +146,10 @@ async function main() {
         try {
           await initTheme(context, theme);
           const tab = await context.newPage();
+          const report = (what) => broken.push(`${slug}/${page} [${theme}] ${what}`);
+          tab.on('console', (msg) => { if (msg.type() === 'error') report(`console error: ${msg.text().slice(0, 300)}`); });
+          tab.on('pageerror', (err) => report(`uncaught error: ${String((err && err.message) || err).slice(0, 300)}`));
+          tab.on('response', (res) => { if (res.status() >= 400) report(`HTTP ${res.status()} for ${res.url()}`); });
           tab.on('request', (request) => {
             requests += 1;
             let url;
@@ -178,6 +184,11 @@ async function main() {
     process.exitCode = 1;
   } else {
     console.log('offline: every request stayed on 127.0.0.1.');
+  }
+  if (broken.length) {
+    console.error(`offline: ${broken.length} error(s) while the pages loaded:`);
+    console.error([...new Set(broken)].join('\n'));
+    process.exitCode = 1;
   }
   if (missing.length) {
     console.error(`offline: ${missing.length} listed page(s) missing and skipped:`);

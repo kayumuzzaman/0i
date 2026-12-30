@@ -5,11 +5,14 @@
 const KEY = 'zi-labs';
 const draftKey = (id) => `zi-lab-draft:${id}`;
 
+// What this browser would not store: it lasts until the page is closed.
+const visit = new Map();
 function read(key) {
-  try { const v = JSON.parse(localStorage.getItem(key)); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch { return {}; }
+  try { const v = JSON.parse(visit.has(key) ? visit.get(key) : localStorage.getItem(key)); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch { return {}; }
 }
 function write(key, value) {
-  try { if (Object.keys(value).length) localStorage.setItem(key, JSON.stringify(value)); else localStorage.removeItem(key); } catch { /* private mode: progress lasts for this visit */ }
+  const text = Object.keys(value).length ? JSON.stringify(value) : null;
+  try { if (text) localStorage.setItem(key, text); else localStorage.removeItem(key); visit.delete(key); } catch { visit.set(key, text); }
 }
 
 const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
@@ -26,9 +29,11 @@ export function saveTask(id, task, mark, n) {
   write(KEY, all);
 }
 export function clearProgress() {
+  visit.clear();
   try { Object.keys(localStorage).filter((k) => k === KEY || k.startsWith('zi-lab-draft:')).forEach((k) => localStorage.removeItem(k)); } catch { /* nothing stored */ }
 }
-export const readDrafts = (id) => read(draftKey(id));
+// Every draft is a string. Anything else is damaged, and the task starts from its beginning.
+export const readDrafts = (id) => Object.fromEntries(Object.entries(read(draftKey(id))).filter(([, v]) => typeof v === 'string'));
 export function saveDraft(id, task, text) {
   const all = readDrafts(id);
   if (text === null) delete all[task]; else all[task] = text;

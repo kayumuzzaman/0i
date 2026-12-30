@@ -131,29 +131,35 @@ for (const n of [1_000, 10_000, 100_000]) {
 {
   const events = season(5_000, 50_000, 9);
   const random = seeded(10);
-  // what the score service receives: 5% of matches delivered twice, and some pairs out of order
-  const deliveries: number[] = [];
-  events.forEach((_, i) => { deliveries.push(i); if (random() < 0.05) deliveries.push(i); });
+  // what the score service receives: 5% of matches delivered again, 2,000 matches later, and some pairs out of order
+  const arrivals: { at: number; match: number }[] = [];
+  events.forEach((_, i) => { arrivals.push({ at: i, match: i }); if (random() < 0.05) arrivals.push({ at: i + 2_000.5, match: i }); });
+  const deliveries = arrivals.sort((a, b) => a.at - b.at).map((a) => a.match);
   for (let i = 0; i + 1 < deliveries.length; i += 1) if (random() < 0.05) [deliveries[i], deliveries[i + 1]] = [deliveries[i + 1] as number, deliveries[i] as number];
   const byIncrement = new SortedSet(seeded(11)), byTotal = new SortedSet(seeded(11));
   const recorded = new Set<number>(), totals = new Map<string, number>(), truth = new Map<string, number>();
-  for (const e of events) truth.set(e.player, (truth.get(e.player) ?? 0) + e.points);
+  const reached = new Map<string, number>(), lastWin = new Map<string, number>();   // when the total was reached: in the database, and in truth
+  for (const e of events) { truth.set(e.player, (truth.get(e.player) ?? 0) + e.points); lastWin.set(e.player, e.second); }
   for (const i of deliveries) {
     const e = events[i] as (typeof events)[number];
     byIncrement.incrBy(e.player, e.points);                       // ZINCRBY on every delivery
     if (!recorded.has(i)) {                                       // the database's unique match id
       recorded.add(i);
       totals.set(e.player, (totals.get(e.player) ?? 0) + e.points);
+      reached.set(e.player, Math.max(reached.get(e.player) ?? 0, e.second));
     }
-    byTotal.addIfGreater(e.player, packed(totals.get(e.player) as number, e.second));   // ZADD GT with the total
+    // ZADD GT with the total and its time, both from the database: a late retry must not bring its own, earlier time
+    byTotal.addIfGreater(e.player, packed(totals.get(e.player) as number, reached.get(e.player) as number));
   }
-  let wrongIncrement = 0, wrongTotal = 0;
+  let wrongIncrement = 0, wrongTotal = 0, wrongTime = 0;
   for (const [p, pts] of truth) {
     if (byIncrement.score(p) !== pts) wrongIncrement += 1;
     if (pointsOf(byTotal.score(p) as number) !== pts) wrongTotal += 1;
+    if (byTotal.score(p) !== packed(pts, lastWin.get(p) as number)) wrongTime += 1;
   }
   console.log(`retries: ${fmt(deliveries.length - events.length)} repeated deliveries of ${fmt(events.length)} matches; ZINCRBY left ${fmt(wrongIncrement)} of ${fmt(truth.size)} players with the wrong score, ZADD GT of the total left ${wrongTotal}`);
   assert.equal(wrongTotal, 0);
+  assert.equal(wrongTime, 0, "ties are decided by the time the total was reached");
   assert.ok(wrongIncrement > 0);
 }
 console.log("ok");

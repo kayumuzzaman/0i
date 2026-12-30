@@ -168,6 +168,9 @@ test('the worker joins the trace as a child of the publisher', () => {
   assert.deepEqual(consume(publish('x', context), ids),
     { traceId: context.traceId, spanId: 'c'.repeat(16), parentId: context.spanId, sampled: true });
 });
+test('a trace that was not sampled stays that way in the worker', () => {
+  assert.equal(consume(publish('x', { ...context, sampled: false }), ids).sampled, false, 'the decision is made once, at the start of the trace');
+});
 test('a missing or all-zero header starts a fresh trace', () => {
   const fresh = { traceId: 'c'.repeat(32), spanId: 'c'.repeat(16), parentId: null, sampled: false };
   assert.deepEqual(consume({ body: 'x', headers: {} }, ids), fresh);
@@ -202,6 +205,17 @@ function consume(message: Message, newId: (length: number) => string): Child {
   const m = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/.exec(message.headers.traceparent ?? '');
   if (!m || /^0+$/.test(m[1])) return { traceId: newId(32), spanId: newId(16), parentId: null, sampled: false };
   return { traceId: m[1], spanId: m[2], parentId: m[2], sampled: m[3] === '01' };
+}
+```
+
+```ts wrong | Samples every message, whatever the publisher decided
+function publish(body: string, context: Context): Message {
+  return { body, headers: { traceparent: `00-${context.traceId}-${context.spanId}-${context.sampled ? '01' : '00'}` } };
+}
+function consume(message: Message, newId: (length: number) => string): Child {
+  const m = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/.exec(message.headers.traceparent ?? '');
+  if (!m || /^0+$/.test(m[1]) || /^0+$/.test(m[2])) return { traceId: newId(32), spanId: newId(16), parentId: null, sampled: false };
+  return { traceId: m[1], spanId: newId(16), parentId: m[2], sampled: true };
 }
 ```
 

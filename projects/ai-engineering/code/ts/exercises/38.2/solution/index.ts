@@ -62,7 +62,8 @@ export class JwtTenantFilter {
       const claims = JSON.parse(
         Buffer.from(payload, "base64url").toString("utf-8"),
       ) as UserClaims;
-      if (claims.exp && nowSeconds >= claims.exp) {
+      // A token that does not say when it ends would work for ever, so it is refused.
+      if (typeof claims.exp !== "number" || nowSeconds >= claims.exp) {
         return { valid: false, error: "Token expired" };
       }
       if (requiredTeamId && claims.teamId !== requiredTeamId) {

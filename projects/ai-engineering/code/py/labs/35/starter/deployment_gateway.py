@@ -53,7 +53,8 @@ class TenantPolicyManager:
     def consume_tokens(
         self, tenant_id: str, tokens: int, cost_per_token: float
     ) -> QuotaResult:
-        # TODO: enforce the monthly quota and attribute cost.
+        # TODO: enforce the monthly quota and attribute cost. Add a method that gives
+        # both back, for a call that failed.
         raise NotImplementedError
 
 

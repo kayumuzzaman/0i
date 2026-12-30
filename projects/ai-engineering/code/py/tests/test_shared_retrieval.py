@@ -208,6 +208,18 @@ class TestChunker:
             "Finch builds the index. The database is the authority."
         )
 
+    def test_counts_the_gaps_between_sentences_and_paragraphs_too(self) -> None:
+        # A chunk is a slice of the text, so the space between two sentences
+        # and the blank line between two paragraphs are part of its length.
+        sentences = chunk(
+            ("Aa b. " * 60).strip(), {"strategy": "sentence", "chunkSize": 100}
+        )
+        assert [len(piece["text"]) for piece in sentences] == [95, 95, 95, 71]
+        # Two paragraphs of 20 characters and a blank line are 42.
+        two = "a" * 20 + "\n\n" + "b" * 20
+        assert len(chunk(two, {"strategy": "paragraph", "chunkSize": 41})) == 2
+        assert len(chunk(two, {"strategy": "paragraph", "chunkSize": 42})) == 1
+
     def test_gives_no_chunks_for_an_empty_text(self) -> None:
         assert chunk("") == []
 

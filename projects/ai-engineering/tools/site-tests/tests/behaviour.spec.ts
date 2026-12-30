@@ -59,7 +59,7 @@ test("the five-book drawer links and 0i/book-home links resolve from every page 
   }
 });
 
-test("every page records a last position and chapters record opened", async ({ page }) => {
+test("a chapter, and no other page, is recorded as the last position and as opened", async ({ page }) => {
   for (const path of ["index.html", CHAPTER, "run-the-code.html", "map.html"]) {
     await page.goto(path);
   }
@@ -68,8 +68,8 @@ test("every page records a last position and chapters record opened", async ({ p
   expect(state.last?.u).toBe(CHAPTER);
   expect(state.last?.t).toContain("What an AI engineer does");
   expect(state.last?.ts).toBeGreaterThan(0);
-  expect(Object.keys(state.opened)).toContain(CHAPTER);
-  expect(/^\d+ of 43 chapters opened$/.test((await page.locator(WORKSPACE).count()) ? "0 of 43 chapters opened" : "0 of 43 chapters opened")).toBe(true);
+  // The home, "Run the code" and the map were opened too, but only a chapter counts.
+  expect(Object.keys(state.opened)).toEqual([CHAPTER]);
 });
 
 test("the home follows the shared book-home block order and keeps old anchors", async ({ page }) => {

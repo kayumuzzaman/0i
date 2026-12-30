@@ -105,11 +105,26 @@ test("the playground lets reader simulate traffic, caching, and circuit breakers
   await expect(root.locator("#stat-circuit-status")).toHaveText("OPEN");
   await expect(root.locator("#gateway-stream-log")).toContainText("PRIMARY_503_ERROR");
 
+  // No cache: the breaker rejects until the cooldown ends, then two probes close it.
+  await root.locator("#cache-rate-slider").fill("0");
+  await runBtn.click();
+  await expect(root.locator("#gateway-stream-log")).toContainText("CIRCUIT_OPEN");
+  await expect(root.locator("#gateway-stream-log")).toContainText("HALF_OPEN PROBE 1/2 OK");
+  await expect(root.locator("#gateway-stream-log")).toContainText("HALF_OPEN PROBE 2/2 OK");
+  await expect(root.locator("#stat-circuit-status")).toHaveText("CLOSED");
+
   // Reset simulator
   const resetBtn = root.locator("#btn-reset-simulator");
   await resetBtn.click();
   await expect(root.locator("#stat-circuit-status")).toHaveText("CLOSED");
   await expect(root.locator("#stat-cost")).toHaveText("$0.0000");
+
+  // A cache hit saves the price of the model the request would have used.
+  await root.locator("#cache-rate-slider").fill("90");
+  await root.locator("#model-tier-select").selectOption("fast");
+  for (let i = 0; i < 3; i++) await runBtn.click();
+  await expect(root.locator("#gateway-stream-log")).toContainText("Saved: $0.0006");
+  await expect(root.locator("#gateway-stream-log")).not.toContainText("Saved: $0.0030");
 });
 
 test("accessibility: axe scan reveals no critical violations", async ({

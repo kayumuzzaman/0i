@@ -122,20 +122,20 @@
       "  </div>" +
 
       '  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 0.75rem; margin-bottom: 1rem;">' +
-      '    <div style="padding: 0.75rem; border-radius: 6px; border: 2px solid ' + (humanPass ? "var(--fig-store-ink)" : "var(--fig-sig)") + '; background: var(--paper-3); min-width: 0;">' +
+      '    <div style="padding: 0.75rem; border-radius: 6px; border: 2px solid ' + (humanPass ? "var(--fig-store-ink)" : "var(--fig-fault-ink)") + '; background: var(--paper-3); min-width: 0;">' +
       '      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem; flex-wrap: wrap; gap: 0.25rem;">' +
       '        <strong style="color: var(--ink); font-size: 0.9rem;">Human Expert</strong>' +
-      '        <span style="font-weight: 700; font-size: 0.8rem; padding: 0.15rem 0.4rem; border-radius: 4px; background: ' + (humanPass ? "var(--fig-store-ink)" : "var(--fig-sig)") + '; color: var(--on-accent);">' +
+      '        <span style="font-weight: 700; font-size: 0.8rem; padding: 0.15rem 0.4rem; border-radius: 4px; background: ' + (humanPass ? "var(--fig-store-ink)" : "var(--fig-fault-ink)") + '; color: var(--on-accent);">' +
       (humanPass ? "PASS (" + sample.humanLabel + "/5)" : "FAIL (" + sample.humanLabel + "/5)") +
       "        </span>" +
       "      </div>" +
       '      <p style="margin: 0; font-size: 0.85rem; color: var(--ink); word-break: break-word;">' + sample.humanReason + "</p>" +
       "    </div>" +
 
-      '    <div style="padding: 0.75rem; border-radius: 6px; border: 2px solid ' + (judgePass ? "var(--fig-store-ink)" : "var(--fig-sig)") + '; background: var(--paper-3); min-width: 0;">' +
+      '    <div style="padding: 0.75rem; border-radius: 6px; border: 2px solid ' + (judgePass ? "var(--fig-store-ink)" : "var(--fig-fault-ink)") + '; background: var(--paper-3); min-width: 0;">' +
       '      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem; flex-wrap: wrap; gap: 0.25rem;">' +
       '        <strong style="color: var(--ink); font-size: 0.9rem;">LLM-as-a-Judge</strong>' +
-      '        <span style="font-weight: 700; font-size: 0.8rem; padding: 0.15rem 0.4rem; border-radius: 4px; background: ' + (judgePass ? "var(--fig-store-ink)" : "var(--fig-sig)") + '; color: var(--on-accent);">' +
+      '        <span style="font-weight: 700; font-size: 0.8rem; padding: 0.15rem 0.4rem; border-radius: 4px; background: ' + (judgePass ? "var(--fig-store-ink)" : "var(--fig-fault-ink)") + '; color: var(--on-accent);">' +
       (judgePass ? "PASS (" + sample.judgeScore + "/5)" : "FAIL (" + sample.judgeScore + "/5)") +
       "        </span>" +
       "      </div>" +
@@ -157,7 +157,7 @@
       '      <span style="font-weight: 700; font-family: var(--font-mono, monospace); font-size: 0.9rem; color: var(--ink);">≥ ' + threshold + "/5</span>" +
       "    </div>" +
       '    <div style="font-size: 0.8rem; color: var(--ink-soft);">' +
-      '      Calibration Accuracy: <strong style="color: ' + (accuracy >= 80 ? "var(--fig-store-ink)" : "var(--fig-sig)") + ';">' + accuracy + "%</strong>" +
+      '      Calibration Accuracy: <strong style="color: ' + (accuracy >= 80 ? "var(--fig-store-ink)" : "var(--fig-fault-ink)") + ';">' + accuracy + "%</strong>" +
       "    </div>" +
       "  </div>" +
       "</div>";

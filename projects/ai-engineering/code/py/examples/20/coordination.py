@@ -37,7 +37,7 @@ INVOICE_ROWS = "\n".join(
     for n in range(1, 13)
 )
 LEDGER_LINES = "\n".join(
-    f"write K-{n:02d} accepted once; {'2 retries deduplicated' if n == 9 else 'no retries'}"
+    f"write K-{n:02d} accepted once; {'3 retries deduplicated' if n == 9 else 'no retries'}"
     for n in range(1, 10)
 )
 DOC_024 = (
@@ -50,7 +50,7 @@ DOC_024 = (
 #: What each specialist says back. Scripted for this book; not model output.
 SCRIPTED = {
     "billing": "Invoice has 12 rows but 9 unique operation IDs; rows 10 to 12 repeat OP-09. KES-DOC-024 bills unique accepted operations.",
-    "platform": "Ledger accepted 9 writes; key K-09 had 2 retries that dedupe dropped. Billing 12 would charge the retries.",
+    "platform": "Ledger accepted 9 writes; key K-09 had 3 retries that dedupe dropped. Billing 12 would charge the retries.",
     "reviewer": "Approved: the finding cites KES-DOC-024 and the ledger and answers the question asked.",
 }
 # endregion fixture

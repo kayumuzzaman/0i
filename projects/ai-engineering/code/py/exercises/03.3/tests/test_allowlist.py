@@ -47,6 +47,16 @@ def test_always_flags_urls_paths_and_git_specs() -> None:
     )["flagged"] == ["user/repo", "./local", "git+https://x.test/a.git"]
 
 
+def test_flags_an_npm_alias_which_installs_another_package_under_a_locked_name() -> None:
+    assert check_install(
+        "npm install react@npm:react-codeshift @types/node@file:./local zod@4 @types/node@microsoft/evil", NPM_LOCK
+    ) == {
+        "manager": "npm",
+        "requested": ["react@npm:react-codeshift", "@types/node@file:./local", "zod", "@types/node@microsoft/evil"],
+        "flagged": ["react@npm:react-codeshift", "@types/node@file:./local", "@types/node@microsoft/evil"],
+    }
+
+
 def test_a_spec_is_flagged_even_when_the_lockfile_lists_it() -> None:
     assert check_install("npm install ./local user/repo", ["./local", "user/repo"]) == {
         "manager": "npm",
@@ -85,6 +95,10 @@ def test_rejects_other_commands_and_unsupported_options() -> None:
         "pip install -r requirements.txt",
         "pip install --requirement=r.txt",
         "uv pip install -e .",
+        "pip install -rrequirements.txt pytest",
+        "pip install -e./local",
+        "uv add --requirements=r.txt",
+        "uv pip install --constraints c.txt",
     ]:
         with pytest.raises(ValueError, match="unsupported option"):
             check_install(cmd, PY_LOCK)

@@ -6,7 +6,7 @@
  * named after the Russian nesting dolls: the big vector contains the small
  * one, which contains a smaller one still. Take the first 64 dimensions of a
  * 384-dimensional vector and you still have a usable vector -- just a smaller
- * one, and four times less to store.
+ * one, and six times less to store.
  *
  * That is the trade this exercise measures. The vectors are the book's own,
  * produced by the pinned model and shipped in

@@ -85,6 +85,13 @@ def test_checkpoint_4_version_and_meta_validation():
     assert no_meta.error is not None
     assert no_meta.error["code"] == -32602
 
-    exec_error = client.send_request("tools/call", {"name": "kestrel_get_incident", "arguments": {}})
-    assert exec_error.result is not None
-    assert exec_error.result["isError"] is True
+    # An argument that the tool's schema requires is missing or empty.
+    for name, args in (
+        ("kestrel_get_incident", {}),
+        ("kestrel_get_incident", {"incident_id": ""}),
+        ("kestrel_escalate_incident", {"incident_id": "INC-551"}),
+        ("kestrel_escalate_incident", {"incident_id": "INC-551", "reason": ""}),
+    ):
+        exec_error = client.send_request("tools/call", {"name": name, "arguments": args})
+        assert exec_error.result is not None
+        assert exec_error.result["isError"] is True, (name, args)

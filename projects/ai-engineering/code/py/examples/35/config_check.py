@@ -41,7 +41,8 @@ class ServiceConfig:
     api_key: str  # the secret: used, never printed
 
     def release_settings(self) -> dict[str, object]:
-        """What decides the model's behaviour. Not the key, not the timeout."""
+        """What decides the model's behaviour. Not the key, not the timeout.
+        A service with tools or retrieval adds a version of each here."""
         return {
             "max_tokens": self.max_tokens,
             "model_id": self.model_id,

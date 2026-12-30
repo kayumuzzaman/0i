@@ -54,6 +54,13 @@ describe("Exercise 24.3: Agent Commerce Payment Tool", () => {
       consentToken: `consent_approved_${challenge}`,
     });
     expect(forged.status).toBe("consent_required");
+    // As many characters as a real token, but more bytes.
+    const odd = await paymentTool.pay({
+      amountCents: 1500,
+      recipient: "cloud_gpu_host",
+      consentToken: "é".repeat(paymentTool.issueConsentToken(challenge).length),
+    });
+    expect(odd.status).toBe("consent_required");
     expect(paymentTool.totalSpentCents).toBe(0);
 
     const token = paymentTool.issueConsentToken(challenge);

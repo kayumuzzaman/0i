@@ -5,6 +5,16 @@ import { seeded } from "./random.ts";
 
 const fmt = (x: number) => x.toLocaleString("en-US", { maximumFractionDigits: 1 });
 
+// --- amounts are whole cents, in every command that names one
+{
+  const one = new Partition();
+  one.handle({ type: "open", account: "ana" }); one.handle({ type: "open", account: "ben" });
+  assert.equal(one.handle({ type: "deposit", account: "ana", amount: 0.5, ref: "d0" }).length, 0);
+  one.handle({ type: "deposit", account: "ana", amount: 100, ref: "d1" });
+  assert.deepEqual(one.handle({ type: "transfer", id: "t1", from: "ana", to: "ben", amount: 0.5 }), [{ type: "Rejected", id: "t1", reason: "bad amount" }]);
+  assert.deepEqual(one.handle({ type: "send", id: "t2", from: "ana", amount: 0.5, toPartition: 1, to: "chi" }), [{ type: "Rejected", id: "t2", reason: "bad amount" }]);
+}
+
 // --- one partition: 20,000 wallets, 200,000 transfer requests
 const p = new Partition();
 const random = seeded(95);

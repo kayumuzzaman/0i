@@ -29,7 +29,9 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  renameSync,
   rmSync,
+  truncateSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -52,12 +54,19 @@ const ISSUES: Record<string, [string, string]> = {
 
 type Entry = Record<string, string>;
 
+/** A line counts once its newline is on disk, so a torn last line is skipped. */
 function readJsonl(path: string): Entry[] {
   if (!existsSync(path)) return [];
   return readFileSync(path, "utf8")
     .split("\n")
-    .filter(Boolean)
+    .slice(0, -1)
     .map((line) => JSON.parse(line) as Entry);
+}
+
+/** Cut off a torn last line, so the next entry starts on a line of its own. */
+function cutTornLine(path: string): void {
+  if (!existsSync(path)) return;
+  truncateSync(path, readFileSync(path).lastIndexOf("\n") + 1);
 }
 
 function appendJsonl(path: string, entry: Entry): void {
@@ -86,6 +95,7 @@ function worker(folder: string, crashAfter: string | undefined): void {
     "inbox.jsonl",
     "steer.jsonl",
   ].map((name) => join(folder, name));
+  cutTornLine(journal);
   let plan: string[];
   if (existsSync(planFile)) {
     plan = JSON.parse(readFileSync(planFile, "utf8")) as string[];
@@ -94,7 +104,8 @@ function worker(folder: string, crashAfter: string | undefined): void {
     // The planner: severity first, then id. Written once, never recomputed.
     const rank = (id: string) => `${ISSUES[id][1]} ${id}`;
     plan = Object.keys(ISSUES).sort((a, b) => (rank(a) < rank(b) ? -1 : 1));
-    writeFileSync(planFile, JSON.stringify(plan));
+    writeFileSync(`${planFile}.tmp`, JSON.stringify(plan), { flush: true });
+    renameSync(`${planFile}.tmp`, planFile); // the whole plan or none, never half
     say(`  plan written: ${plan.join(", ")}`);
   }
   const done = new Set(

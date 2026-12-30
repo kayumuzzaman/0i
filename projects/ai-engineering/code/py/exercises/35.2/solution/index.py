@@ -7,10 +7,13 @@ one; otherwise retry connection errors and timeouts and the statuses 408,
 back off exponentially from 0.5 s up to 8 s. Two choices are this book's,
 not the SDK's: full jitter on the backoff, and giving up (so the caller can
 fall back) when ``retry-after`` asks for more than ``max_retry_after_s``.
+HTTP also allows a date in ``retry-after``; this policy reads only seconds
+and treats anything else as no header, so the usual backoff applies.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -53,8 +56,8 @@ class RetryPolicy:
             return RetryDecision(False, 0.0, "not retryable")
         if attempt >= self.max_retries:
             return RetryDecision(False, 0.0, "retry budget spent")
-        header = response.headers.get("retry-after")
-        if header is not None:
+        header = response.headers.get("retry-after", "")
+        if re.fullmatch(r"[0-9]+(\.[0-9]+)?", header):
             wait = float(header)
             if wait > self.max_retry_after_s:
                 return RetryDecision(False, 0.0, f"retry-after {wait:g} s is too long: fall back")

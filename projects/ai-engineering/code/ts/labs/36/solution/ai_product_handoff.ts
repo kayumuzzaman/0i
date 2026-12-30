@@ -325,8 +325,7 @@ export class ABHarness {
     );
     const zScore = se > 0 ? (b.rate - a.rate) / se : 0;
     const pValue = 2 * (1 - normalCdf(Math.abs(zScore)));
-    const critical = alpha === 0.05 ? 1.96 : alpha === 0.01 ? 2.576 : 1.96;
-    const significant = ready && Math.abs(zScore) > critical;
+    const significant = ready && pValue < alpha;
     return {
       stats,
       zScore,

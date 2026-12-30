@@ -164,7 +164,8 @@ def _call_tool(name: str, args: Json) -> Json:
     already = incident_id in _escalated
     _escalated.add(incident_id)
     state = "already escalated" if already else "escalated"
-    return _text_result(f"{incident_id} {state}; the owning team has been paged.", False,
+    paged = "was not paged again" if already else "has been paged"
+    return _text_result(f"{incident_id} {state}; the owning team {paged}.", False,
                         {"id": incident_id, "state": state})
 # endregion tools
 

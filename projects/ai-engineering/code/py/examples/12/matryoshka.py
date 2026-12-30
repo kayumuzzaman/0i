@@ -3,7 +3,7 @@
 Some embedding models are trained so that the **first** ``d`` dimensions of
 their vector are, on their own, a good embedding of the text. Take the first
 64 dimensions of a 384-dimensional vector and you still have a usable vector
--- just a smaller one, and a quarter of the storage.
+-- just a smaller one, and a sixth of the storage.
 
 This example measures the trade on the book's own held-out split: the 12
 Kestrel questions in the ``test`` split, the 40 Kestrel documents, and the

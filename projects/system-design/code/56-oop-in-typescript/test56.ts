@@ -23,6 +23,8 @@ album.remove("p1"); assert.equal(coverId(), "p2");
 album.remove("p2"); assert.equal(coverId(), null); assert.equal(album.size, 0);
 album.add({ id: "p3", bytes: 1 }); album.add({ id: "p4", bytes: 1 }); album.add({ id: "p5", bytes: 1 });
 assert.throws(() => album.add({ id: "p6", bytes: 1 }), /at most 3/);
+album.add({ id: "p3", bytes: 9 }); // a repeated photo is ignored, even by a full album
+assert.equal(album.size, 3); assert.equal(album.list()[0].bytes, 1);
 assert.throws(() => album.setCover("nope"), /must be a photo/);
 const copy = album.list() as { id: string; bytes: number }[]; copy.length = 0;
 assert.equal(album.size, 3);

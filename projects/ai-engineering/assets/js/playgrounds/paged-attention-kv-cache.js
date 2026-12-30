@@ -83,10 +83,10 @@
 
       req.generatedTokens++;
       const currentTotalTokens = req.promptTokens + req.generatedTokens;
-      const logicalBlockIdx = Math.floor(currentTotalTokens / BLOCK_SIZE);
+      const blocksNeeded = Math.ceil(currentTotalTokens / BLOCK_SIZE);
 
-      // Check if crossing block boundary
-      if (logicalBlockIdx >= req.blocks.length) {
+      // A new block is taken only for a token that no longer fits in the last one
+      if (blocksNeeded > req.blocks.length) {
         if (freeBlocks.length > 0) {
           req.blocks.push(freeBlocks.shift());
         } else {

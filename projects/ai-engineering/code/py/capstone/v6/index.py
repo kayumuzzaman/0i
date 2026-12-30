@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -100,6 +101,17 @@ V6_CAPABILITIES = [
     "privacy.verified-erasure",
 ]
 STORE_NAMES = ("POSTGRES", "VECTOR_INDEX", "REDIS_CACHE", "REPLAY_BUFFER")
+# Where else a user's text may be. Each needs its own rule: delete, expire or keep.
+NOT_CHECKED = (
+    "PENDING_APPROVALS",
+    "TOOL_RESULTS",
+    "AMBIENT_DIGESTS",
+    "TRACES",
+    "LOGS",
+    "EVAL_SETS",
+    "BACKUPS",
+)
+CACHE_TTL_SECONDS = 3600
 
 # An inline Markdown image or link with a plain https URL: `[text](url "title")`.
 INLINE_LINK = re.compile(
@@ -110,7 +122,8 @@ TARGET = r"\s*<?[^\s)]*[:/\\&]"
 OTHER_LINK = re.compile(
     rf"!\[|\]\({TARGET}|^ {{0,3}}\[(?!\^)[^\]]+\]:{TARGET}"
     # HTML loads or links through an attribute (src, href, poster, style) or a style sheet.
-    r"|<[a-z][\w:-]*[\s/][^<>]*=|<(?:style|script)\b",
+    # A browser reads a "<" inside a tag as part of the tag, so only "<" and a letter ends it here.
+    r"|<[a-z](?:[^\s/<>]|<(?![a-z]))*[\s/](?:[^<>]|<(?![a-z]))*=|<(?:style|script)\b",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -136,6 +149,8 @@ class DeletionAuditReceipt:
     remaining_copies: dict[str, int]
     tombstones: dict[str, str]
     verified_zero_copies: bool
+    # Places that may still hold something of this user: "verified" is not "everything".
+    not_checked: list[str]
     timestamp_ms: int
 
     def as_json(self) -> dict[str, Any]:
@@ -146,6 +161,7 @@ class DeletionAuditReceipt:
             "remainingCopies": self.remaining_copies,
             "tombstones": self.tombstones,
             "verifiedZeroCopies": self.verified_zero_copies,
+            "notChecked": self.not_checked,
             "timestampMs": self.timestamp_ms,
         }
 
@@ -157,22 +173,28 @@ def groups_of(session: UserSession) -> list[str]:
 class ScopedCache:
     """App answers and gateway calls are separate stores with exact per-user ownership.
 
-    An owner is an `owner_key(tenant_id, user_id)`: a user id alone is not unique.
+    An owner is an `owner_key(tenant_id, user_id)`: a user id alone is not unique. An entry
+    lives for CACHE_TTL_SECONDS.
     """
 
-    def __init__(self, prefix: str) -> None:
+    def __init__(self, prefix: str, clock: Callable[[], int]) -> None:
         self.prefix = prefix
-        self.entries: dict[str, str] = {}
+        self.clock = clock
+        self.entries: dict[str, tuple[str, int]] = {}  # the value and when it expires
         self.owners: dict[str, set[str]] = {}
 
     def key(self, *parts: Any) -> str:
         return f"{self.prefix}:{json.dumps(parts)}"
 
     def get(self, key: str) -> str | None:
-        return self.entries.get(key)
+        value, expires_at = self.entries.get(key, (None, 0))
+        if value is not None and self.clock() >= expires_at:
+            del self.entries[key]
+            return None
+        return value
 
     def set(self, key: str, value: str, owner: str) -> None:
-        self.entries[key] = value
+        self.entries[key] = (value, self.clock() + CACHE_TTL_SECONDS)
         self.owners.setdefault(owner, set()).add(key)
 
     def delete_owner(self, owner: str) -> int:
@@ -184,15 +206,24 @@ class ScopedCache:
                 removed += 1
         return removed
 
+    def delete_tenant(self, tenant_id: str) -> None:
+        for owner in list(self.owners):
+            if json.loads(owner)[0] == tenant_id:
+                self.delete_owner(owner)
+
     def copies_of(self, owner: str) -> int:
         return sum(1 for key in self.owners.get(owner, set()) if key in self.entries)
 
 
 class LoreHardenedCore:
-    def __init__(self, stream: LoreStreamingChat) -> None:
+    def __init__(
+        self,
+        stream: LoreStreamingChat,
+        clock: Callable[[], int] = lambda: int(time.time()),
+    ) -> None:
         self._stream = stream
-        self.app_cache = ScopedCache("app")
-        self.gateway_cache = ScopedCache("gw")
+        self.app_cache = ScopedCache("app", clock)
+        self.gateway_cache = ScopedCache("gw", clock)
         # Keyed by owner_key, like the ownerId of a chunk and the owners of both caches.
         self.postgres_users: dict[str, dict[str, str]] = {}
         self.vector_chunks: dict[str, dict[str, str]] = {}
@@ -281,11 +312,12 @@ class LoreHardenedCore:
             return "generated answer links to a host that is not allowed"
         return None
 
-    def guard_reply(self, response: ProviderResponse) -> ProviderResponse:
+    def guard_reply(self, response: ProviderResponse, purpose: str) -> ProviderResponse:
         """The guard behind a provider call: hold an unsafe reply back, redact the rest.
 
         A step of the agent is JSON, and JSON can write "[" as "\\u005b". So its strings are
-        checked as the loop will read them, not as they were written.
+        checked as the loop will read them, not as they were written. Every other reply is
+        shown as it is, so it is checked in one piece.
         """
 
         def clean(value: Any) -> Any:
@@ -301,6 +333,8 @@ class LoreHardenedCore:
             return self.redact_pii(value).sanitized
 
         text = "".join(response.tokens)
+        if purpose != "agent-plan":
+            return replace(response, tokens=[clean(text)])
         start, end = text.find("{"), text.rfind("}") + 1
         try:
             step = json.loads(text[start:end])
@@ -356,6 +390,7 @@ class LoreHardenedCore:
             remaining,
             tombstones,
             all(count == 0 for count in remaining.values()),
+            list(NOT_CHECKED),
             now_ms,
         )
         self.receipts.append(receipt)
@@ -370,8 +405,31 @@ def create_service(**options: Any) -> LoreService:
     service = _P.create_service(**options)
     service.capabilities.extend(V6_CAPABILITIES)
     service.scopes.append("privacy:admin")
-    core = LoreHardenedCore(service.stream)
+    core = LoreHardenedCore(service.stream, service.now)
     service.state["hardened"] = core
+
+    # A new, changed or restricted document can change any answer of its tenant. The gateway
+    # cache holds no answer that used documents.
+    document_versions: dict[str, int] = {}
+    retriever = retriever_of(service)
+    store_document = retriever.add_document
+
+    def add_document(doc: KnowledgeDocument) -> None:
+        store_document(doc)
+        document_versions[doc.tenant_id] = document_versions.get(doc.tenant_id, 0) + 1
+        core.app_cache.delete_tenant(doc.tenant_id)
+
+    retriever.add_document = add_document
+
+    # An answer that was started before such a change is delivered, but not stored.
+    started_at: WeakKeyDictionary[ChatContextInput, int] = WeakKeyDictionary()
+    base_context = service.chat_context
+
+    def chat_context(input: ChatContextInput) -> ChatContext:
+        started_at[input] = document_versions.get(input.tenant_id, 0)
+        return base_context(input)
+
+    service.chat_context = chat_context
 
     # v0 builds the request from the guarded prompt, so its key matches what is sent.
     def guard_input(input: ChatContextInput) -> str:
@@ -393,6 +451,8 @@ def create_service(**options: Any) -> LoreService:
         return core.app_cache.get(app_key(input))
 
     def remember_answer(input: ChatContextInput, tokens: list[str]) -> None:
+        if started_at.get(input) != document_versions.get(input.tenant_id, 0):
+            return
         core.app_cache.set(
             app_key(input),
             "".join(tokens),
@@ -430,7 +490,7 @@ def create_service(**options: Any) -> LoreService:
         # `prepare_answer` guards a chat answer, so that its stream can say why it stopped.
         # Every other reply (an agent's step, a digest, a transcript) is guarded here.
         if request.purpose != "chat":
-            return core.guard_reply(complete(guarded, caller))
+            return core.guard_reply(complete(guarded, caller), request.purpose)
         # Only chat answers without retrieved documents are reused, and only for a user
         # with the same groups who sends the same text to the same model.
         if caller is None or request.contextual:

@@ -135,6 +135,14 @@ test('the file is checked before anything else happens', () => {
 test('the bytes are stored before the album lists the photo', () => {
   assert.ok(one('S', 'save').row < one('A', 'save').row, 'a crash between the two would leave a photo with no file');
 });
+test('the album is found before anything is saved', () => {
+  assert.ok(one('A', 'find').row < Math.min(one('S', 'save').row, one('A', 'save').row), 'the uploader needs the album before it can add to it');
+});
+test('an accepted file ends with the photo going back to the client', () => {
+  const back = messages.filter((m) => m.row < elseRow && m.from === 'U' && m.to === 'C');
+  assert.deepEqual(back.map((m) => m.arrow), ['-->>'], 'the accepted branch should hold one return to the client');
+  assert.ok(back[0].row > one('A', 'save').row, 'the client may hear of the photo only when it is saved');
+});
 test('the notifier is told without waiting', () => {
   assert.ok(one('N', 'photoAdded').arrow.endsWith(')'), 'a filled arrowhead means the uploader waits');
 });
@@ -196,6 +204,22 @@ sequenceDiagram
     U-->>C: photo
   else file refused
     U->>C: Rejected
+  end
+```
+
+```text wrong | Never answers the client when the file is accepted
+sequenceDiagram
+  C->>U: upload(albumId, file)
+  U->>V: check(file)
+  V-->>U: problem or null
+  alt file accepted
+    U->>A: find(albumId)
+    A-->>U: album
+    U->>S: save(id, bytes)
+    U->>A: save(album)
+    U-)N: photoAdded(album, photo)
+  else file refused
+    U-->>C: Rejected
   end
 ```
 

@@ -627,12 +627,13 @@ function paragraphSpans(text: string): Span[] {
  * Pack spans into chunks of at most `chunkSize` characters.
  *
  * A span longer than `chunkSize` is cut with the fixed strategy, so a chunk
- * is never longer than `chunkSize`.
+ * is never longer than `chunkSize`. A chunk is a slice of the text, so its
+ * length runs from the start of its first span to the end of its last one,
+ * with the gaps between the spans included.
  */
 function packedPieces(text: string, chunkSize: number, spans: Span[]): Span[] {
   const pieces: Span[] = [];
   let current: Span[] = [];
-  let currentLength = 0;
   const flush = (): void => {
     if (current.length === 0) return;
     const start = current[0]?.start ?? 0;
@@ -640,7 +641,6 @@ function packedPieces(text: string, chunkSize: number, spans: Span[]): Span[] {
     const end = last?.end ?? start;
     pieces.push({ text: text.slice(start, end), start, end });
     current = [];
-    currentLength = 0;
   };
   for (const span of spans) {
     if (span.text.length > chunkSize) {
@@ -654,11 +654,9 @@ function packedPieces(text: string, chunkSize: number, spans: Span[]): Span[] {
       }
       continue;
     }
-    if (currentLength + span.text.length > chunkSize && currentLength > 0) {
-      flush();
-    }
+    const first = current[0];
+    if (first && span.end - first.start > chunkSize) flush();
     current.push(span);
-    currentLength += span.text.length;
   }
   flush();
   return pieces;

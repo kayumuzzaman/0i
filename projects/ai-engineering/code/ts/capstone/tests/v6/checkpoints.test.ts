@@ -352,6 +352,10 @@ describe("Capstone v6 = v5 + guardrails and truthful erasure", () => {
     expect(JSON.parse(held.approve.text).turn.status).toBe("error");
     expect([held.digest.status, held.transcript.status]).toEqual([502, 502]);
 
+    // Only a step of the agent is read as JSON. A digest is shown as it is written.
+    const split = await everything('<img {"a":1} src=https://evil.example/x>');
+    expect([split.digest.status, split.transcript.status]).toEqual([502, 502]);
+
     // A link to a host you allow still passes, with its title in the JSON's own quotes.
     const core = v6.hardenedOf(service) as V6Module.LoreHardenedCore;
     core.allowedLinkHosts.add("wiki.kestrel.internal");
@@ -386,6 +390,8 @@ describe("Capstone v6 = v5 + guardrails and truthful erasure", () => {
       '<p style="background:url(https://evil.example/x)">x</p>',
       '<style>@import "https://evil.example/x"</style>',
       '<a href="https://evil.example/x">runbook</a>',
+      "<img < src=https://evil.example/x>",
+      '<x.y style="background:url(https://evil.example/x)">x</x.y>',
     ]) {
       expect(await deliver(bad), bad).toBe("HELD_BACK");
     }
@@ -394,6 +400,7 @@ describe("Capstone v6 = v5 + guardrails and truthful erasure", () => {
       '[runbook](https://wiki.kestrel.internal/kafka "Kafka")',
       "Restart the broker [^1][^2]\n\n[^1]: Kafka runbook",
       "Call `handlers[0](event)` and see https://kubernetes.io/docs",
+      "Use a List<String> when n < 5, so that size = 5",
     ]) {
       expect(await deliver(good), good).toBe(good);
     }
@@ -448,5 +455,91 @@ describe("Capstone v6 = v5 + guardrails and truthful erasure", () => {
       body: JSON.stringify({ userId: USER }),
     });
     expect(res.status).toBe(403);
+  });
+
+  it("lets a cached answer expire, and drops it when a document changes", async () => {
+    let now = NOW;
+    const core = new v6.LoreHardenedCore(new v6.LoreStreamingChat(), () => now);
+    const owner = v6.ownerKey(TENANT, USER);
+    for (const cache of [core.appCache, core.gatewayCache]) {
+      now = NOW;
+      cache.set("k", "answer", owner);
+      now = NOW + v6.CACHE_TTL_SECONDS - 1;
+      expect(cache.get("k")).toBe("answer");
+      now = NOW + v6.CACHE_TTL_SECONDS;
+      expect(cache.get("k")).toBeNull();
+    }
+
+    const { service, received, ask } = observed(
+      ({ messages }) => messages.at(-1)?.content ?? "",
+    );
+    const store = (
+      content: string,
+      tenantId = TENANT,
+      requiredGroup?: string,
+    ) =>
+      v6.retrieverOf(service).addDocument({
+        id: "d1",
+        tenantId,
+        title: "Plan",
+        content,
+        requiredGroup,
+        confidentiality: "internal",
+      });
+    store("plan old words");
+    expect(await ask("plan?")).toContain("old words");
+    store("plan of a neighbour", "team_other");
+    await ask("plan?");
+    // Still from the cache: another tenant's document changed.
+    expect(received).toHaveLength(1);
+    store("plan new words", TENANT, "hr");
+    // Restricted now, and Alice is not in hr.
+    expect(await ask("plan?")).not.toContain("words");
+  });
+
+  it("does not store an answer when a document changed while it was written", async () => {
+    let restrict = false;
+    const { service, received, ask } = observed(({ messages }) => {
+      if (restrict) store("other words", "hr");
+      return messages.at(-1)?.content ?? "";
+    });
+    const store = (content: string, requiredGroup?: string) =>
+      v6.retrieverOf(service).addDocument({
+        id: "d1",
+        tenantId: TENANT,
+        title: "Plan",
+        content: `plan ${content}`,
+        requiredGroup,
+        confidentiality: "internal",
+      });
+    store("secret words");
+    restrict = true;
+    expect(await ask("plan?")).toContain("secret words");
+    restrict = false;
+    expect(await ask("plan?", { userId: "usr_carol" })).not.toContain("words");
+    expect(received).toHaveLength(2);
+  });
+
+  it("lists in the receipt what it did not check", async () => {
+    const { app, token } = await prepare(v6 as never, {
+      prompt: "x",
+      tokens: ["y"],
+    });
+    const res = await app.request("/privacy/forget", {
+      method: "POST",
+      headers: { ...authHeader(token), "Content-Type": "application/json" },
+      body: JSON.stringify({ userId: USER }),
+    });
+    const receipt = (await res.json()) as V6Module.DeletionAuditReceipt;
+    expect(receipt.verifiedZeroCopies).toBe(true);
+    expect(receipt.notChecked).toEqual(
+      expect.arrayContaining([
+        "PENDING_APPROVALS",
+        "AMBIENT_DIGESTS",
+        "BACKUPS",
+      ]),
+    );
+    for (const store of receipt.notChecked)
+      expect(receipt.remainingCopies).not.toHaveProperty(store);
   });
 });

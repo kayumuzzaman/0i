@@ -176,3 +176,63 @@ test('over HTTP: the passkey page lists the passkeys and removes one', async () 
     assert.doesNotMatch((await b.request(`${app.origin}/passkeys`)).body, /passkeys\/remove/);
   } finally { await app.close(); cleanup(); }
 });
+
+test('a sign-in without a user handle is refused: nobody was named before the ceremony', async () => {
+  const { ctx, cleanup } = await makeCtx();
+  ctx.origin = 'https://id.worksphere.example';
+  ctx.db.prepare("INSERT INTO users (id, email, email_verified, created_at) VALUES ('u_42', 'dana@studio-north.example', 1, 0)").run();
+  const { session } = S.createSession(ctx, 'u_42', { amr: ['pwd'], via: ['password'] });
+  const o = WA.registrationOptions(ctx, session);
+  const made = create({ origin: ctx.origin, rpId: ctx.rpId, challenge: o.challenge, userHandle: o.user.id, flags: 0x45, counter: 1 });
+  WA.finishRegistration(ctx, session, made.response as never);
+  const signIn = (counter: number, change: object) => {
+    const { txnId, options } = WA.authenticationOptions(ctx);
+    const r = get(made.credential, { origin: ctx.origin, rpId: ctx.rpId, challenge: options.challenge, counter }) as { response: object };
+    return WA.finishAuthentication(ctx, txnId, { ...r, response: { ...r.response, ...change } } as never);
+  };
+  for (const [i, userHandle] of [undefined, null, '', 'EXAMPLE-someone-else'].entries()) {
+    assert.throws(() => signIn(2 + i, { userHandle }), WA.WebAuthnError, `user handle ${String(userHandle)}`);
+  }
+  assert.equal(signIn(9, {}).userId, 'u_42');
+  cleanup();
+});
+
+test('an abandoned challenge is deleted when it expires and somebody asks for another', async () => {
+  const { ctx, clock, cleanup } = await makeCtx();
+  WA.authenticationOptions(ctx);
+  clock.tick(WA.CHALLENGE_TTL_MS);
+  WA.authenticationOptions(ctx);
+  assert.equal((ctx.db.prepare('SELECT count(*) AS n FROM webauthn_challenges').get() as { n: number }).n, 1, 'only the new challenge is left');
+  cleanup();
+});
+
+test('malformed responses are refused, never a server error', async () => {
+  const r = V.registration.response as Reg;
+  const b64 = (b: Uint8Array | string) => Buffer.from(b).toString('base64url');
+  const attestation = Buffer.from(r.response.attestationObject, 'base64url');
+  const offCurve = Buffer.from(attestation);
+  offCurve[offCurve.length - 1] ^= 1;                                // the last byte of the public key's y
+  for (const [what, change] of [
+    ['CBOR that stops in the middle', { attestationObject: b64(attestation.subarray(0, 40)) }],
+    ['CBOR with a type WebAuthn never uses', { attestationObject: b64(Uint8Array.of(0xc0, 0x00)) }],
+    ['CBOR nested ten thousand deep', { attestationObject: b64(Buffer.alloc(10_000, 0x81)) }],
+    ['a public key that is not on the curve', { attestationObject: b64(offCurve) }],
+    ['clientDataJSON that is null', { clientDataJSON: b64('null') }],
+  ] as const) {
+    assert.throws(() => WA.verifyRegistrationResponse({ ...r, response: { ...r.response, ...change } }, at(V.registration.challenge)), WA.WebAuthnError, what);
+  }
+  const { ctx, cleanup } = await makeCtx();
+  const app = await startApp(ctx);
+  try {
+    const headers = { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin' };
+    for (const body of ['{', 'null', '[]', '"text"', '{"id":7,"response":null}']) {
+      const res = await fetch(`${app.origin}/passkeys/login`, { method: 'POST', headers, body });
+      assert.equal(res.status, 400, `a body of ${body}`);
+    }
+    // Only the passkey pages send JSON with objects in it. Everywhere else a field is text.
+    for (const path of ['/login', '/signup', '/forgot']) {
+      const res = await fetch(`${app.origin}${path}`, { method: 'POST', headers, body: '{"email":7,"password":8}' });
+      assert.equal(res.status, 400, `numbers sent to ${path}`);
+    }
+  } finally { await app.close(); cleanup(); }
+});

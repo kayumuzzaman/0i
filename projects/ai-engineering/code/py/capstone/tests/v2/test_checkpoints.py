@@ -329,3 +329,20 @@ def test_a_tool_runs_with_the_session_of_its_turn() -> None:
         turn = post(prepared, credential, "/agent/turn", {"prompt": "who"}).json()
         assert turn["steps"][0]["result"]["result"] == tenant
         assert turn["answer"] == f'Observation 1 from who_am_i: "{tenant}"'
+
+
+def test_a_key_belongs_to_one_call_even_when_two_calls_look_alike() -> None:
+    prepared = prepare(v2, prompt="x", tokens=["y"])
+    agent = v2.agent_of(prepared.service)
+    ticket = {"title": "same", "body": "same"}
+    first = agent.request_approval("draft_ticket", ticket, prepared.session)
+    second = agent.request_approval("draft_ticket", ticket, prepared.session)
+
+    def approve(call: Any) -> Any:
+        body = {"callId": call["id"], "approved": True, "idempotencyKey": "k"}
+        return prepared.client.post("/agent/approve", headers=auth(prepared.token), json=body)
+
+    assert approve(first).status_code == 200
+    # The stored result is the first call's. The second one is not told that it ran.
+    assert approve(second).status_code == 422
+    assert approve(first).status_code == 200

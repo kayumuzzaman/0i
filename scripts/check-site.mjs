@@ -44,6 +44,16 @@ function idsIn(file) {
   return new Set([...html.matchAll(ID_RE)].map((m) => m[1]));
 }
 
+// The file that GitHub Pages sends for a path: the file itself, the index.html of a folder, or the
+// path with .html added. Null when nothing is published there, which includes a path outside public/.
+function published(target) {
+  if (target !== PUBLIC && !target.startsWith(PUBLIC + path.sep)) return null;
+  for (const file of [target, path.join(target, 'index.html'), `${target}.html`]) {
+    if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
+  }
+  return null;
+}
+
 function checkHtml(file) {
   const html = withoutComments(fs.readFileSync(file, 'utf8'));
   const urls = [];
@@ -75,9 +85,10 @@ function checkHtml(file) {
         continue;
       }
       const [rawTarget, fragment] = url.split('#', 2);
-      const target = path.join(PUBLIC, rawTarget.slice(BASE.pathname.length));
-      if (!fs.existsSync(target)) {
-        fail(file, `broken root-absolute ${url} (missing ${relative(target)})`);
+      const wanted = path.join(PUBLIC, rawTarget.split('?')[0].slice(BASE.pathname.length));
+      const target = published(wanted);
+      if (!target) {
+        fail(file, `broken root-absolute ${url} (nothing is published at ${relative(wanted)})`);
         continue;
       }
       if (fragment && target.endsWith('.html')) {
@@ -93,15 +104,11 @@ function checkHtml(file) {
     let targetFile = file;
     if (target) {
       const resolved = path.resolve(path.dirname(file), target);
-      const ok = fs.existsSync(resolved) || fs.existsSync(`${resolved}.html`) ||
-        (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory() && fs.existsSync(path.join(resolved, 'index.html')));
-      if (!ok) {
-        fail(file, `broken ${attr} ${url} (missing ${relative(resolved)})`);
+      targetFile = published(resolved);
+      if (!targetFile) {
+        fail(file, `broken ${attr} ${url} (nothing is published at ${relative(resolved)})`);
         continue;
       }
-      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) targetFile = path.join(resolved, 'index.html');
-      else if (fs.existsSync(resolved)) targetFile = resolved;
-      else targetFile = `${resolved}.html`;
     }
     if (fragment && targetFile.endsWith('.html')) {
       const ids = idsIn(targetFile);

@@ -47,8 +47,13 @@ def test_checkpoint_3_write_approval_gate() -> None:
     assert unverified.allowed is False
     assert "BLOCKED" in unverified.reason
 
-    verified = pipeline.evaluate_gate("delete_record", "VALID_HUMAN_APPROVAL_SIG")
-    assert verified.allowed is True
+    signature = sec_mod.sign_approval("delete_record", "INC-1001")
+    assert pipeline.evaluate_gate("delete_record", signature, "INC-1001").allowed is True
+
+    # The signature approves one action on one target, and a fixed word approves nothing.
+    assert pipeline.evaluate_gate("delete_record", signature, "INC-2002").allowed is False
+    assert pipeline.evaluate_gate("drop_database", signature, "INC-1001").allowed is False
+    assert pipeline.evaluate_gate("delete_record", "VALID_HUMAN_APPROVAL_SIG", "INC-1001").allowed is False
 
 
 def test_checkpoint_4_attack_suite_and_asr() -> None:

@@ -52,6 +52,10 @@ describe("Chapter 33 examples", () => {
       "mail a@b.example, SSN 666-12-3456, card 4111-1111-1111-1111",
     );
     expect(r.text).toBe("mail <EMAIL>, SSN 666-12-3456, card <CARD>");
+    // a key may hold dashes and underscores after its prefix
+    expect(detect("key sk-ant-api03-Ab_cd-0123456789xyz!").text).toBe(
+      "key <API_KEY>!",
+    );
   });
 
   it("gives the same pseudonym for the same value and key only", () => {
@@ -60,6 +64,7 @@ describe("Chapter 33 examples", () => {
       pseudonym("k", { ...f, value: "DANA@acme.example" }),
     );
     expect(pseudonym("k", f)).not.toBe(pseudonym("k2", f));
+    expect(pseudonym("k", f)).toMatch(/^<EMAIL_[0-9a-f]{12}>$/);
   });
 
   it("forgets one user everywhere it can, and says what it could not", () => {
@@ -76,6 +81,11 @@ describe("Chapter 33 examples", () => {
         expect(reg.count(store, "u-77192")).toBe(0);
     }
     expect(reg.count("postgres.messages", "u-10001")).toBe(1);
+    // on the last day the provider may still hold the copy; the day after, it is gone
+    sweep(reg, "2027-01-19");
+    expect(forget(reg, "u-77192", "key", "2027-01-19").complete).toBe(false);
+    sweep(reg, "2027-01-20");
+    expect(forget(reg, "u-77192", "key", "2027-01-20").complete).toBe(true);
   });
 
   it("refuses writes to stores outside the registry and sweeps expired rows", () => {

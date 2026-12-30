@@ -9,7 +9,8 @@ import { findUser } from '../accounts.ts';
 import type { Session } from '../sessions.ts';
 import { mayChangeSignInMethods } from '../workspaces.ts';
 import { randomToken, sameText, sha256hex } from '../util.ts';
-import { decodeCbor, decodeCborAll, type Cbor } from './cbor.ts';
+import * as cbor from './cbor.ts';
+import type { Cbor } from './cbor.ts';
 
 export type EcJwk = { kty: 'EC'; crv: 'P-256'; x: string; y: string };   // a type, not an interface, so it fits node's JsonWebKey
 export class WebAuthnError extends Error {}
@@ -18,6 +19,12 @@ const fromB64url = (s: unknown, what: string): Buffer => {
   if (typeof s !== 'string' || !/^[\w-]*$/.test(s)) throw new WebAuthnError(`${what}: not base64url`);
   return Buffer.from(s, 'base64url');
 };
+// The bytes come from the client, so CBOR that cannot be read is a refused ceremony, not a server fault.
+const orRefuse = <T>(decode: () => T): T => {
+  try { return decode(); } catch (err) { throw new WebAuthnError(err instanceof Error ? err.message : 'CBOR'); }
+};
+const decodeCbor = (bytes: Uint8Array, offset = 0) => orRefuse(() => cbor.decodeCbor(bytes, offset));
+const decodeCborAll = (bytes: Uint8Array) => orRefuse(() => cbor.decodeCborAll(bytes));
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest();
 
 export const FLAGS = { UP: 0x01, UV: 0x04, BE: 0x08, BS: 0x10, AT: 0x40, ED: 0x80 } as const;
@@ -54,7 +61,9 @@ export function coseToJwk(key: Map<Cbor, Cbor>): EcJwk {
   const y = key.get(-3);
   if (key.get(1) !== 2 || key.get(3) !== -7 || key.get(-1) !== 1) throw new WebAuthnError('public key: only ES256 on P-256 is allowed');
   if (!(x instanceof Uint8Array) || !(y instanceof Uint8Array) || x.length !== 32 || y.length !== 32) throw new WebAuthnError('public key: bad coordinates');
-  return { kty: 'EC', crv: 'P-256', x: Buffer.from(x).toString('base64url'), y: Buffer.from(y).toString('base64url') };
+  const jwk: EcJwk = { kty: 'EC', crv: 'P-256', x: Buffer.from(x).toString('base64url'), y: Buffer.from(y).toString('base64url') };
+  try { createPublicKey({ key: jwk, format: 'jwk' }); } catch { throw new WebAuthnError('public key: not a point on P-256'); }
+  return jwk;
 }
 
 interface ClientData { type: string; challenge: string; origin: string; crossOrigin?: boolean; topOrigin?: string }
@@ -62,6 +71,7 @@ interface ClientData { type: string; challenge: string; origin: string; crossOri
 function checkClientData(raw: Buffer, type: 'webauthn.create' | 'webauthn.get', challenge: string, origin: string): void {
   let c: ClientData;
   try { c = JSON.parse(raw.toString('utf8')) as ClientData; } catch { throw new WebAuthnError('clientDataJSON: not JSON'); }
+  if (typeof c !== 'object' || c === null) throw new WebAuthnError('clientDataJSON: not an object');
   if (c.type !== type) throw new WebAuthnError(`clientDataJSON: type is ${c.type}`);
   if (typeof c.challenge !== 'string' || !sameText(c.challenge, challenge)) throw new WebAuthnError('clientDataJSON: challenge');
   if (c.origin !== origin) throw new WebAuthnError(`clientDataJSON: origin is ${c.origin}`);   // ✓ the browser wrote this, not the page
@@ -145,6 +155,7 @@ function takeChallenge(ctx: Ctx, key: string, purpose: string): { challenge: str
 
 function putChallenge(ctx: Ctx, key: string, purpose: string, userId: string | null): string {
   const challenge = randomToken(32);
+  ctx.db.prepare('DELETE FROM webauthn_challenges WHERE expires_at <= ?').run(ctx.clock.now());        // ✓ ceremonies that nobody finished
   ctx.db.prepare('INSERT OR REPLACE INTO webauthn_challenges (key, purpose, challenge, user_id, expires_at) VALUES (?,?,?,?,?)')
     .run(key, purpose, challenge, userId, ctx.clock.now() + CHALLENGE_TTL_MS);
   return challenge;
@@ -213,7 +224,7 @@ export function finishAuthentication(ctx: Ctx, txnId: string | undefined, respon
   if (!pending || !row || row.status !== 'active') throw new WebAuthnError('sign-in failed');
   const v = verifyAuthenticationResponse(response, { challenge: pending.challenge, origin: ctx.origin, rpId: ctx.rpId },
     { id: row.id, publicKeyJwk: JSON.parse(row.public_key_jwk) as EcJwk, counter: row.counter, backupEligible: row.backup_eligible === 1 });
-  if (v.userHandle !== null && v.userHandle !== row.webauthn_handle) throw new WebAuthnError('sign-in failed');
+  if (v.userHandle !== row.webauthn_handle) throw new WebAuthnError('sign-in failed');                   // ✓ required: nobody was named before the ceremony
   if (v.possibleClone && row.backup_eligible === 0) throw new WebAuthnError('sign-in failed');           // device-bound: refuse, ask for another factor
   ctx.db.prepare('UPDATE webauthn_credentials SET counter = ?, backed_up = ? WHERE id = ?').run(v.newCounter, v.backedUp ? 1 : 0, row.id);
   return { userId: row.user_id, possibleClone: v.possibleClone };

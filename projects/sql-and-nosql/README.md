@@ -6,7 +6,7 @@ Formerly titled *Rows and Documents*.
 
 Source and build for a multi-page HTML e-book that teaches SQL and NoSQL, from the first query to the data model, on one fictional online shop (Jhuri). PostgreSQL for the SQL half; MongoDB, Redis and DynamoDB for the NoSQL half. No frameworks and no external requests. It uses the build system and design of [The System Design Fieldbook](https://github.com/kayumuzzaman/0i/tree/main/projects/system-design) and [Behind the Login](https://github.com/kayumuzzaman/0i/tree/main/projects/authentication-and-security).
 
-Everything the other two books have (search palette, glossary, a saved reading position (footer and home continue card), an "On this page" timeline, playable figures, quick checks, predictions, exercises, a Practice page, highlights and notes kept in the reader's browser, dark and light themes, a phone layout), plus:
+Everything the other two books have (search palette, glossary, a saved reading position (footer and home continue card), an "On this page" timeline, playable figures, quick checks, predictions, exercises, a Practice page, dark and light themes, a phone layout), plus:
 
 - **Queries you can run.** Every runnable SQL block shows the result PostgreSQL returned when the book was built. **Run** and **Edit** execute it again in the reader's browser, on PostgreSQL 18 compiled to WebAssembly ([PGlite](https://pglite.dev/), vendored in `src/assets/vendor/pglite`, about 5 MB compressed, loaded on the first Run only). With scripts off, in print, or opened from disk, the static results remain.
 - **Row-flow figures.** Playable figures that show rows being read, matched, rejected and sent to a result, written in a short text form (`x-rows`).
@@ -52,8 +52,9 @@ src/data/                 the Jhuri shop: shop.sql (PostgreSQL), big.sql (large 
                           shop.json and mongo-seed.js (the same data for the NoSQL chapters)
 src/pages/                about page, practice page, the clickable map on the home page
 src/assets/               btl.js (quizzes, exercises, decision trees, practice; shared with Behind the Login);
-                          rd.css and sqlbox.js (this book: result tables, Run and Edit, row-flow styles); fonts;
-                          book.css / book.js / figures.js / notes.js come from the shared kit
+                          rd.css, sqlbox.js and sqlbox-worker.js (this book: result tables, Run and Edit,
+                          PostgreSQL in a worker, row-flow styles); fonts;
+                          book.css / book.js / figures.js come from the shared kit
 src/assets/vendor/pglite/ PostgreSQL compiled to WebAssembly (Apache 2.0), gzip-compressed
 src/assets/widgets/       one calculator script per chapter that has one
 AUTHORING.md              the chapter format and authoring standard: read before writing
@@ -65,15 +66,15 @@ run/                      for the page "Run the shop yourself": redis-seed.txt, 
 dist/                     generated output (git-ignored)
 ```
 
-A chapter is published when `src/chapters/<slug>.html` exists for a slug in `outline.json`. To turn the Run buttons off for the whole book, remove the `sqlbox.js` script tag in `build.mjs`; every result stays.
+A chapter is published when `src/chapters/<slug>.html` exists for a slug in `outline.json`. To turn the Run buttons off for the whole book, remove `sqlbox.js` from the `scripts` list in `book.config.json`; every result stays.
 
 ### Changing the sample data
 
 Edit the lists in `tools/make_seed.py`, run it, then `node tools/results.mjs --all` and rebuild. Read the changed results: prose that quotes a number does not update itself.
 
-### Keeping in step with the other books
+### What it shares with the other books
 
-`book.css`, `figures.js`, `notes.js`, the reader core of `book.js` and the page templates in `build.mjs` come from the Fieldbook, and `btl.js` from Behind the Login. A fix to one of those files in any of the three books should be copied to the others by hand. This book stores its reader state under `rd-` keys so that the three books do not overwrite each other on the same site.
+`book.css`, `book.js`, `figures.js` and the page templates come from `../../packages/book-kit/`, which the Fieldbook and Behind the Login use too, so a fix there reaches all three. `btl.js` is a copy of the one in Behind the Login, with another storage key. Copy a fix from one to the other by hand. This book stores its reader state under `rd-` keys so that the three books do not overwrite each other on the same site.
 
 ## Writing guide
 

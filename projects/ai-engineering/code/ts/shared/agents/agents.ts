@@ -228,7 +228,8 @@ export class ToolRegistry {
   }
 
   /**
-   * Safely execute multiple tool calls in parallel using Promise.allSettled.
+   * Safely execute multiple tool calls in parallel. Promise.all is safe here:
+   * `execute` never rejects, so one failure cannot lose the other results.
    */
   async executeParallel(calls: readonly ToolCall[]): Promise<ToolResult[]> {
     return Promise.all(calls.map((call) => this.execute(call)));

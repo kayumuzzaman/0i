@@ -3,11 +3,14 @@
 CREATE TABLE IF NOT EXISTS ambient_digests (
     id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL REFERENCES teams(id),
-    week_id TEXT NOT NULL UNIQUE,
+    week_id TEXT NOT NULL,
+    access_groups TEXT[] NOT NULL DEFAULT '{}',
     digest_markdown TEXT NOT NULL,
     sources_cited TEXT[] NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'DRAFT',
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    -- One digest a week for a tenant and the (sorted) groups that may read its sources.
+    UNIQUE (tenant_id, week_id, access_groups)
 );
 
 CREATE TABLE IF NOT EXISTS eval_metrics (

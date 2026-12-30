@@ -35,7 +35,7 @@ describe("Chapter 28 Examples: Serving & Inference Scheduler", () => {
       logs.some((l) => l.includes("Continuous batch decode iteration 1")),
     ).toBe(true);
     expect(
-      logs.some((l) => l.includes("active_requests=1, free_blocks=62/64")),
+      logs.some((l) => l.includes("active_requests=1, free_blocks=61/64")),
     ).toBe(true);
   });
 

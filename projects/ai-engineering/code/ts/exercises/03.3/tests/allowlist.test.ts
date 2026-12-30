@@ -56,6 +56,28 @@ it("always flags URLs, paths and git specs, as written", () => {
   ).toEqual(["user/repo", "./local", "git+https://x.test/a.git"]);
 });
 
+it("flags an npm alias, which installs another package under a locked name", () => {
+  expect(
+    checkInstall(
+      "npm install react@npm:react-codeshift @types/node@file:./local zod@4 @types/node@microsoft/evil",
+      NPM_LOCK,
+    ),
+  ).toEqual({
+    manager: "npm",
+    requested: [
+      "react@npm:react-codeshift",
+      "@types/node@file:./local",
+      "zod",
+      "@types/node@microsoft/evil",
+    ],
+    flagged: [
+      "react@npm:react-codeshift",
+      "@types/node@file:./local",
+      "@types/node@microsoft/evil",
+    ],
+  });
+});
+
 it("flags a spec even when the lockfile lists the same text", () => {
   expect(
     checkInstall("npm install ./local user/repo", ["./local", "user/repo"]),
@@ -109,6 +131,10 @@ it("rejects other commands and options it cannot check", () => {
     "pip install -r requirements.txt",
     "pip install --requirement=r.txt",
     "uv pip install -e .",
+    "pip install -rrequirements.txt pytest",
+    "pip install -e./local",
+    "uv add --requirements=r.txt",
+    "uv pip install --constraints c.txt",
   ])
     expect(() => checkInstall(cmd, PY_LOCK), cmd).toThrow(/unsupported option/);
 });

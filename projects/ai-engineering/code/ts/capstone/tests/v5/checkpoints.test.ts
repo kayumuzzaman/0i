@@ -158,4 +158,29 @@ describe("Capstone v5 = v4 + measured evals and traces", () => {
     expect(body.hasDrift).toBe(true);
     expect(body.driftPercentage).toBeCloseTo(0.25);
   });
+
+  it("answers a bad number in the drift address with 400", async () => {
+    const { app, token } = await prepare(v5 as never, {
+      prompt: "x",
+      tokens: ["y"],
+    });
+    for (const query of [
+      "recent=abc",
+      "recent=0.5,nan",
+      "baseline=0.8&recent=0.6,inf",
+      "baseline=x",
+      "baseline=",
+      "baseline=0x1",
+      "recent=1_0",
+      "recent=0.5,%20,0.6",
+    ]) {
+      const res = await app.request(`/evals/drift?${query}`, {
+        headers: authHeader(token),
+      });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toContain(
+        "numbers",
+      );
+    }
+  });
 });

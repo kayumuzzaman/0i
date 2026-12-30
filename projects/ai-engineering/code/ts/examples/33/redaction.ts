@@ -44,7 +44,7 @@ export function ssnValid(ssn: string): boolean {
 const PATTERNS: [string, RegExp, (v: string) => boolean][] = [
   [
     "API_KEY",
-    /\b(?:sk-(?:live|test|proj)-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16})\b/g,
+    /\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16})\b/g,
     () => true,
   ],
   ["EMAIL", /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, () => true],
@@ -88,7 +88,7 @@ export function pseudonym(key: string, f: Finding): string {
   const mac = createHmac("sha256", key)
     .update(`${f.type}:${f.value.toLowerCase()}`)
     .digest("hex");
-  return `<${f.type}_${mac.slice(0, 6)}>`;
+  return `<${f.type}_${mac.slice(0, 12)}>`;
 }
 // #endregion pseudonymise
 

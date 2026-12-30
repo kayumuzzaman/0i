@@ -100,14 +100,17 @@ export class LatencyBudgetRouter {
         this.reasoningBreaker.recordFailure(nowMs);
       }
       // Fallback to fast
-      if (this.fastBreaker.canExecute(nowMs) && !simulateFastFail) {
-        this.fastBreaker.recordSuccess();
-        return {
-          selectedModel: this.fastModel.name,
-          fallbackUsed: true,
-          estimatedCost: (tokenCount / 1000) * this.fastModel.costPer1kTokens,
-          expectedLatencyMs: this.fastModel.expectedLatencyMs,
-        };
+      if (this.fastBreaker.canExecute(nowMs)) {
+        if (!simulateFastFail) {
+          this.fastBreaker.recordSuccess();
+          return {
+            selectedModel: this.fastModel.name,
+            fallbackUsed: true,
+            estimatedCost: (tokenCount / 1000) * this.fastModel.costPer1kTokens,
+            expectedLatencyMs: this.fastModel.expectedLatencyMs,
+          };
+        }
+        this.fastBreaker.recordFailure(nowMs);
       }
     } else {
       // Primary choice is fast
@@ -123,16 +126,19 @@ export class LatencyBudgetRouter {
         }
         this.fastBreaker.recordFailure(nowMs);
       }
-      // Fallback to reasoning if budget permits
-      if (this.reasoningBreaker.canExecute(nowMs) && !simulateReasoningFail) {
-        this.reasoningBreaker.recordSuccess();
-        return {
-          selectedModel: this.reasoningModel.name,
-          fallbackUsed: true,
-          estimatedCost:
-            (tokenCount / 1000) * this.reasoningModel.costPer1kTokens,
-          expectedLatencyMs: this.reasoningModel.expectedLatencyMs,
-        };
+      // Fallback to reasoning: slower than the budget, but better than no answer
+      if (this.reasoningBreaker.canExecute(nowMs)) {
+        if (!simulateReasoningFail) {
+          this.reasoningBreaker.recordSuccess();
+          return {
+            selectedModel: this.reasoningModel.name,
+            fallbackUsed: true,
+            estimatedCost:
+              (tokenCount / 1000) * this.reasoningModel.costPer1kTokens,
+            expectedLatencyMs: this.reasoningModel.expectedLatencyMs,
+          };
+        }
+        this.reasoningBreaker.recordFailure(nowMs);
       }
     }
 

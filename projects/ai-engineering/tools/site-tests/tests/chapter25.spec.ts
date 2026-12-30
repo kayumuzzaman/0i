@@ -78,6 +78,23 @@ test("the playground lets reader process document with VLM and verify C2PA", asy
   await expect(output).toContainText("VLM Idle");
   await expect(viewport).toContainText("Invoice");
 
+  // Every box frames the value that is printed there, in both documents.
+  for (const doc of ["receipt", "invoice"]) {
+    await root.locator("#select-vlm-doc").selectOption(doc);
+    const framed = await viewport.evaluate((el) =>
+      [...el.querySelectorAll<HTMLElement>(".bbox-overlay")].map((box) => {
+        const b = box.getBoundingClientRect();
+        const t = el
+          .querySelector(`svg text[data-field="${box.dataset.field}"]`)!
+          .getBoundingClientRect();
+        const middle = (t.top + t.bottom) / 2;
+        return t.left >= b.left - 2 && t.right <= b.right + 2 && middle > b.top && middle < b.bottom;
+      }),
+    );
+    expect(framed.length).toBeGreaterThan(2);
+    expect(framed.every(Boolean)).toBe(true);
+  }
+
   // Process document
   await btnProcess.click();
   await expect(output).toContainText("VLM EXTRACTION COMPLETE");

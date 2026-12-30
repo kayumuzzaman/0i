@@ -28,13 +28,19 @@ export interface Decoded { header: JwtHeader; payload: Claims; signingInput: str
 export function decodeJwt(token: string): Decoded {
   const parts = token.split('.');
   if (parts.length !== 3) throw new Error('not a compact JWS');
-  const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as JwtHeader;
-  const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as Claims;
+  const json = (part: string): unknown => {
+    const v: unknown = JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+    if (typeof v !== 'object' || v === null) throw new Error('not a JSON object');
+    return v;
+  };
+  const header = json(parts[0]) as JwtHeader;
+  const payload = json(parts[1]) as Claims;
   return { header, payload, signingInput: `${parts[0]}.${parts[1]}`, signature: Buffer.from(parts[2], 'base64url') };
 }
 
 export function verifyEs256(signingInput: string, signature: Buffer, jwk: Jwk): boolean {
   if (jwk.kty !== 'EC' || jwk.crv !== 'P-256' || signature.length !== 64) return false;
-  const key = createPublicKey({ key: { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y }, format: 'jwk' });
+  let key: KeyObject;
+  try { key = createPublicKey({ key: { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y }, format: 'jwk' }); } catch { return false; } // not a point on the curve
   return verify('sha256', Buffer.from(signingInput), { key, dsaEncoding: 'ieee-p1363' }, signature);
 }

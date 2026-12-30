@@ -88,6 +88,14 @@ export function detect(samples: Int16Array, cfg: VadConfig) {
       start = -1;
     }
   }
+  // The audio ended before the hang-over did: whatever was said so far is still speech.
+  if (start >= 0 && ms(lastLoud + 1 - start) >= cfg.minSpeechMs) {
+    segments.push({
+      startMs: ms(start),
+      endMs: ms(lastLoud + 1),
+      decidedMs: ms(frames),
+    });
+  }
   return segments;
 }
 // #endregion detector

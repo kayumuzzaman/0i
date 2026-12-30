@@ -321,8 +321,7 @@ class ABHarness:
         )
         z_score = (b.rate - a.rate) / se if se > 0 else 0.0
         p_value = 2 * (1 - 0.5 * (1 + math.erf(abs(z_score) / math.sqrt(2))))
-        critical = 1.96 if alpha == 0.05 else 2.576 if alpha == 0.01 else 1.96
-        significant = ready and abs(z_score) > critical
+        significant = ready and p_value < alpha
         winner: Literal["A", "B"] | None = (
             "B" if z_score > 0 else "A"
         ) if significant else None

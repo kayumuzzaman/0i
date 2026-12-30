@@ -249,6 +249,13 @@ const WORKERS: Record<string, Worker> = {
   },
 };
 
+/** The step check: "draft", or a worker that exists and one id for it. */
+function isStep(step: string): boolean {
+  const [name, arg, ...more] = step.split(" ");
+  const known = Object.hasOwn(WORKERS, name) && Boolean(arg);
+  return step === "draft" || (known && more.length === 0);
+}
+
 /** Planner-executor: run the plan step by step; on a failed step, ask for a new plan. */
 export async function orchestrate(
   model: KeyedModel,
@@ -263,7 +270,12 @@ export async function orchestrate(
   for (let attempt = 1; attempt <= maxPlans; attempt++) {
     log(`plan ${attempt}: ${plan.join(" | ")}`);
     let failed: string | null = null;
-    for (const step of plan) {
+    const bad = plan.find((step) => !isStep(step));
+    if (bad !== undefined) {
+      failed = `"${bad}" does not name a worker and one id`;
+      log(`  refused ${failed}`);
+    }
+    for (const step of failed ? [] : plan) {
       if (step === "draft") {
         return model.ask(
           "draft",
@@ -281,7 +293,7 @@ export async function orchestrate(
         break;
       }
     }
-    if (failed === null) break;
+    if (failed === null || attempt === maxPlans) break;
     plan = JSON.parse(
       await model.ask(
         "replanner",

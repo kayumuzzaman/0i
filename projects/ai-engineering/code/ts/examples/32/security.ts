@@ -69,6 +69,7 @@ export function quarantinedExtractor(fenced: string): Intent {
 }
 
 const KEY = Buffer.from("demo-key-not-a-secret"); // a real key lives in a secret store
+const usedNonces = new Set<string>(); // a real gate keeps them in its database
 
 export function signApproval(
   action: string,
@@ -80,7 +81,7 @@ export function signApproval(
     .digest("hex");
 }
 
-/** The gate: reads pass; a write passes only with a valid signature for this exact call. */
+/** The gate: reads pass; a write needs a valid signature for this exact call, and only once. */
 export function gate(
   action: string,
   target: string,
@@ -90,7 +91,11 @@ export function gate(
   if (!WRITE_TOOLS.has(action)) return true;
   const expected = Buffer.from(signApproval(action, target, nonce), "hex");
   const given = Buffer.from(signature, "hex");
-  return given.length === expected.length && timingSafeEqual(given, expected);
+  const valid =
+    given.length === expected.length && timingSafeEqual(given, expected);
+  if (!valid || usedNonces.has(nonce)) return false;
+  usedNonces.add(nonce);
+  return true;
 }
 
 /** Defence B: the planner acts only on the extractor's intent, through the gate. */
@@ -190,5 +195,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   );
   console.log(
     `same signature, other user:   ${gate("delete_account", "admin", "n-77", sig)}`,
+  );
+  console.log(
+    `same signature, second time:  ${gate("delete_account", "user-1", "n-77", sig)}`,
   );
 }

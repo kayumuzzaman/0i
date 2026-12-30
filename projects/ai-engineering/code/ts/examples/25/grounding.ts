@@ -55,7 +55,7 @@ const EXTRACTION: { field: string; value: string; box_2d: Box }[] = [
   { field: "total", value: "1,070.40", box_2d: [672, 661, 692, 936] },
   { field: "vat", value: "214.08", box_2d: [700, 838, 1040, 936] },
 ];
-const LINE_ITEMS = ["912.00", "158.40"];
+const LINE_ITEMS = ["Compute", "Storage"]; // the first word of each line
 // #endregion fixture
 
 // #region checks
@@ -79,6 +79,16 @@ export function wordsIn([top, left, bottom, right]: Box): string[] {
     const [cx, cy] = [(l + r) / 2, (t + b) / 2];
     return cx >= left && cx <= right && cy >= top && cy <= bottom;
   }).map(([text]) => text);
+}
+
+/** The amount printed on the line that has this label: the line's last OCR word. */
+export function amountFor(label: string): string {
+  const [, , top, , bottom] = OCR.find(([text]) => text === label)!;
+  const line = OCR.filter(([, , t, , b]) => {
+    const middle = (t + b) / 2;
+    return middle >= top && middle <= bottom;
+  });
+  return line.at(-1)![0];
 }
 
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9.]/g, "");
@@ -111,10 +121,10 @@ function main(): void {
   }
 
   console.log("\narithmetic, from the OCR words, not from the model:");
-  const lines = LINE_ITEMS.reduce((sum, v) => sum + money(v), 0);
-  const subtotal = money("1,070.40");
-  const vat = money("214.08");
-  const printed = money("1,284.48");
+  const lines = LINE_ITEMS.reduce((sum, v) => sum + money(amountFor(v)), 0);
+  const subtotal = money(amountFor("Subtotal"));
+  const vat = money(amountFor("VAT"));
+  const printed = money(amountFor("Total"));
   console.log(
     `line items ${eur(lines)} = subtotal ${eur(subtotal)}: ${lines === subtotal}`,
   );

@@ -255,8 +255,12 @@ def create_sql_tool(
     issues_path: Path | str | None = None,
     incidents_path: Path | str | None = None,
 ) -> ToolDefinition:
-    """Creates the safe read-only query_sql tool definition."""
-    db_conn = conn if conn is not None else sqlite3.connect(":memory:")
+    """Creates the safe read-only query_sql tool definition.
+
+    The registry runs the calls of one turn in threads, so a connection of your own needs
+    `check_same_thread=False` as well.
+    """
+    db_conn = conn if conn is not None else sqlite3.connect(":memory:", check_same_thread=False)
     db_conn.row_factory = sqlite3.Row
     seed_database(db_conn, issues_path, incidents_path)
     # Defence in depth: the keyword guard is a teaching example of an

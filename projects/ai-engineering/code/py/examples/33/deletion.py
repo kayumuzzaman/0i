@@ -128,7 +128,8 @@ def sweep(reg: LineageRegistry, today: str) -> dict[str, int]:
     for store in reg.stores.values():
         n = 0
         spec = store.spec
-        if spec.deletable and spec.retention_days is not None:
+        # A provider deletes by its own rule on the same schedule; there we drop only our record of it.
+        if spec.retention_days is not None:
             for r in list(store.rows.values()):
                 if (now - date.fromisoformat(r.created_at)).days > spec.retention_days:
                     del store.rows[r.id]

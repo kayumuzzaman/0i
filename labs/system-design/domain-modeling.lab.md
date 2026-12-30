@@ -23,6 +23,9 @@ function allocate(total: number, weights: number[]): number[] {
 test('proportional shares of 100 cents over lines worth 1, 1 and 1', () => {
   assert.deepEqual(allocate(100, [1, 1, 1]), [34, 33, 33]);
 });
+test('four leftover cents go to the first four lines, one each', () => {
+  assert.deepEqual(allocate(100, [1, 1, 1, 1, 1, 1]), [17, 17, 17, 17, 16, 16]);
+});
 test('a line three times as expensive gets three times the discount', () => {
   assert.deepEqual(allocate(400, [300, 100]), [300, 100]);
 });
@@ -66,6 +69,15 @@ function allocate(total: number, weights: number[]): number[] {
 function allocate(total: number, weights: number[]): number[] {
   const sum = weights.reduce((a, b) => a + b, 0);
   return weights.map((w) => Math.floor((total * w) / sum));
+}
+```
+
+```ts wrong | Gives every leftover cent to the first line
+function allocate(total: number, weights: number[]): number[] {
+  const sum = weights.reduce((a, b) => a + b, 0);
+  const shares = weights.map((w) => Math.floor((total * w) / sum));
+  shares[weights.findIndex((w) => w > 0)] += total - shares.reduce((a, b) => a + b, 0);
+  return shares;
 }
 ```
 

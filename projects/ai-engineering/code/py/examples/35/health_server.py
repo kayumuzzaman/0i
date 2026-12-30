@@ -39,7 +39,15 @@ class State:
 STATE = State()
 
 
+class DrainingServer(ThreadingHTTPServer):
+    # The default is daemon threads, which are cut off when the process exits. With this,
+    # server_close() waits for the requests still in flight.
+    daemon_threads = False
+
+
 class Handler(BaseHTTPRequestHandler):
+    timeout = 4  # seconds: a connection that sends nothing must not hold up the exit
+
     def _send(self, status: int, body: dict[str, object]) -> None:
         data = json.dumps(body, sort_keys=True).encode("utf-8")
         self.send_response(status)
@@ -75,7 +83,7 @@ def get(port: int, path: str) -> str:
 
 
 def self_test() -> None:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = DrainingServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -99,7 +107,7 @@ def self_test() -> None:
 
 def serve() -> None:
     port = int(os.environ.get("PORT", "8080"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    server = DrainingServer(("0.0.0.0", port), Handler)
     STATE.release_id = os.environ.get("RELEASE_ID", "unknown")
 
     def on_sigterm(signum: int, frame: object) -> None:
@@ -111,6 +119,7 @@ def serve() -> None:
 
     signal.signal(signal.SIGTERM, on_sigterm)
     server.serve_forever()
+    server.server_close()  # wait for the requests in flight, then exit
 
 
 if __name__ == "__main__":

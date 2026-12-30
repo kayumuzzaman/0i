@@ -469,4 +469,31 @@ describe("Capstone v2 = v1 + an agent loop", () => {
     expect(body.status).toBe("error");
     expect(body.steps[0]?.result?.isError).toBe(true);
   });
+
+  it("keeps a key for one call, also when two calls look alike", async () => {
+    const { app, service, token, session } = await prepare(v2 as never, {
+      prompt: "x",
+      tokens: ["y"],
+    });
+    const agent = v2.agentOf(service);
+    const ticket = { title: "same", body: "same" };
+    const first = agent.requestApproval("draft_ticket", ticket, session);
+    const second = agent.requestApproval("draft_ticket", ticket, session);
+    const approve = async (call: { id: string }) => {
+      const res = await app.request("/agent/approve", {
+        method: "POST",
+        headers: { ...authHeader(token), "Content-Type": "application/json" },
+        body: JSON.stringify({
+          callId: call.id,
+          approved: true,
+          idempotencyKey: "k",
+        }),
+      });
+      return res.status;
+    };
+    expect(await approve(first)).toBe(200);
+    // The stored result is the first call's. The second one is not told that it ran.
+    expect(await approve(second)).toBe(422);
+    expect(await approve(first)).toBe(200);
+  });
 });

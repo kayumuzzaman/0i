@@ -18,7 +18,11 @@ export class PromptCache {
   totalTokensSaved = 0;
   totalCostSavedUsd = 0;
 
-  constructor(readonly ttlMs: number = 30_000) {}
+  constructor(
+    readonly ttlMs: number = 30_000,
+    public model: string = "",
+    public promptVersion: string = "v1",
+  ) {}
 
   get(
     _prompt: string,
@@ -27,7 +31,8 @@ export class PromptCache {
     _nowMs: number = 0,
   ): CacheEntry | null {
     // TODO: key on a SHA-256 of (normalized prompt, tenant, sorted access
-    // groups), evict expired entries, account for savings.
+    // groups, this.model, this.promptVersion), evict expired entries, account
+    // for savings.
     return null;
   }
 

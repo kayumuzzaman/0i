@@ -4,8 +4,8 @@
  * Demonstrates:
  * - JWT session decoding with team and access-group claims.
  * - Access-filtered retrieval preventing cross-tenant and cross-group document leakage.
- * - Simulated, access-controlled retrieval ranking with EXAMPLE scores; no model is run.
- * - Streaming response synthesis with verifiable citation markers.
+ * - Ranking by the share of the question's words that a readable document holds; no model is run.
+ * - An answer with citation markers, or a refusal when no readable document matches.
  */
 
 (function () {
@@ -13,7 +13,7 @@
   if (!container) return;
 
   container.innerHTML = `
-    <p class="hint"><span class="example-tag">EXAMPLE</span> Simulated Lore data, scores and timings written for this book — not measured from a live deployment.</p>
+    <p class="hint"><span class="example-tag">EXAMPLE</span> Simulated Lore documents and people, written for this book. The score is the share of the question's words that a document holds: word overlap, the weak ranking that v1 starts with.</p>
     <div class="playground-card" style="border: 1px solid var(--color-border); border-radius: 8px; padding: 1.25rem; background: var(--color-surface); margin: 1.5rem 0;">
       <h3 style="margin-top: 0; margin-bottom: 0.75rem;">Interactive Multi-Tenant RAG &amp; Citation Explorer</h3>
       <p style="font-size: 0.95rem; color: var(--color-text-muted); margin-bottom: 1.25rem;">
@@ -91,31 +91,27 @@
       accessGroups: ["eng", "infra"],
       title: "Kafka partition rebalance protocol and coordinator brokers",
       text: "Kafka consumer groups rebalance automatically when partitions are reassigned.",
-      score: 0.942,
     },
     {
       id: "doc_runbook_04",
       teamId: "platform",
       accessGroups: ["infra"],
       title: "Incident runbook for stuck partition consumer groups",
-      text: "Runbook procedures for unsticking rebalancing consumers.",
-      score: 0.825,
+      text: "Restart the stuck consumers one at a time, and wait for each rebalance to finish.",
     },
     {
       id: "doc_exec_confidential",
       teamId: "platform",
       accessGroups: ["exec"],
       title: "Executive roadmap for platform infrastructure",
-      text: "Confidential future plans and acquisition targets.",
-      score: 0.65,
+      text: "The platform roadmap moves infrastructure spending to two regions next year.",
     },
     {
       id: "doc_sec_soc",
       teamId: "security",
       accessGroups: ["soc"],
       title: "SOC 2 Type II Incident Escalation Procedures",
-      text: "Critical escalation matrix for security alerts.",
-      score: 0.71,
+      text: "Security alerts escalate to the SOC lead within 15 minutes.",
     },
   ];
 
@@ -126,10 +122,34 @@
   const filterDisplay = document.getElementById("rag-filter-display");
   const outputDisplay = document.getElementById("rag-output-display");
 
+  const STOP_WORDS = new Set("a an and are at by can do does for from how i in is it my of on or our should that the their there they this to was we what when where which who why will with you your".split(" "));
+
+  // Lower-case words without a plural or verb ending, so "rebalancing" meets "rebalance".
+  function terms(text) {
+    const words = text.toLowerCase().match(/[a-z0-9]+/g) || [];
+    return new Set(words.filter((w) => !STOP_WORDS.has(w)).map((w) => (w.length > 4 ? w.replace(/(ing|es|ed|e|s)$/, "") : w)));
+  }
+
+  // The share of the question's words that the document holds.
+  function scoreOf(doc, queryTerms) {
+    if (queryTerms.size === 0) return 0;
+    const docTerms = terms(`${doc.title} ${doc.text}`);
+    return [...queryTerms].filter((t) => docTerms.has(t)).length / queryTerms.size;
+  }
+
+  function citation(doc) {
+    return `<span style="background: color-mix(in srgb, var(--fig-sig) 15%, transparent); border: 1px solid var(--fig-sig); border-radius: 3px; padding: 0 4px; font-weight: bold; cursor: help;" title="${doc.title}">[${doc.id}]</span>`;
+  }
+
   function runRag() {
     const userKey = userSelect.value;
     const user = users[userKey];
-    const query = queryInput.value.trim();
+    const queryTerms = terms(queryInput.value);
+    if (queryTerms.size === 0) {
+      filterDisplay.innerHTML = "Type a question first.";
+      outputDisplay.innerHTML = "Awaiting query execution...";
+      return;
+    }
 
     let filterHtml = "";
     const matchedDocs = [];
@@ -139,9 +159,13 @@
       const groupMatch = doc.accessGroups.some((g) => user.accessGroups.includes(g));
       const allowed = teamMatch && groupMatch;
 
+      // The filter runs first: a document this person may not read is never scored.
       let statusBadge = "";
+      let scoreText = "not scored";
       if (allowed) {
-        matchedDocs.push(doc);
+        const score = scoreOf(doc, queryTerms);
+        scoreText = `score=${score.toFixed(2)}`;
+        if (score > 0) matchedDocs.push({ ...doc, score });
         statusBadge = '<span style="color: var(--fig-store-ink); font-weight: bold;">[PERMITTED]</span>';
       } else if (!teamMatch) {
         statusBadge = `<span style="color: var(--fig-fault);">[BLOCKED: team ${doc.teamId} != ${user.teamId}]</span>`;
@@ -151,28 +175,25 @@
 
       filterHtml += `<div style="margin-bottom: 0.5rem; padding-bottom: 0.35rem; border-bottom: 1px dashed var(--color-border);">
         <strong>${doc.id}</strong> (${doc.title.slice(0, 32)}...):<br>
-        &nbsp;${statusBadge} score=${doc.score.toFixed(3)}
+        &nbsp;${statusBadge} ${scoreText}
       </div>`;
     }
 
     filterDisplay.innerHTML = filterHtml;
 
     if (matchedDocs.length === 0) {
-      outputDisplay.innerHTML = `<em>No accessible documents found for team "${user.teamId}" with groups [${user.accessGroups.join(", ")}]. Query aborted without cross-tenant leakage.</em>`;
+      outputDisplay.innerHTML = `<em>No document that team "${user.teamId}" with groups [${user.accessGroups.join(", ")}] may read matches this question. No model is asked, and the answer does not say what the blocked documents hold.</em>`;
       return;
     }
 
     matchedDocs.sort((a, b) => b.score - a.score);
     const topDocs = matchedDocs.slice(0, 2);
 
-    let answer = `According to team records, ${topDocs[0].title.toLowerCase()} <span style="background: color-mix(in srgb, var(--fig-sig) 15%, transparent); border: 1px solid var(--fig-sig); border-radius: 3px; padding: 0 4px; font-weight: bold; cursor: help;" title="${topDocs[0].title}">[${topDocs[0].id}]</span>. `;
-    if (topDocs.length > 1) {
-      answer += `Operational runbook guidance notes that ${topDocs[1].text} <span style="background: color-mix(in srgb, var(--fig-sig) 15%, transparent); border: 1px solid var(--fig-sig); border-radius: 3px; padding: 0 4px; font-weight: bold; cursor: help;" title="${topDocs[1].title}">[${topDocs[1].id}]</span>.`;
-    }
+    const answer = topDocs.map((doc) => `${doc.text} ${citation(doc)}`).join(" ");
 
     outputDisplay.innerHTML = `
       <div style="font-size: 0.85rem; color: var(--color-text-muted); margin-bottom: 0.5rem;">
-        Simulated retrieval ranking (EXAMPLE scores) — no model or vector index is run in this playground
+        Simulated: the best passages stand in for an answer. No model or vector index runs in this playground.
       </div>
       <div>${answer}</div>
     `;

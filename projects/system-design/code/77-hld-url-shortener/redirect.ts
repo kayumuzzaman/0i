@@ -28,10 +28,12 @@ export class ClickBuffer {
   private sending = false;
   private readonly send: (batch: Click[]) => Promise<void>;
   private readonly maxPending: number;
+  private readonly sendMs: number;
 
-  constructor(send: (batch: Click[]) => Promise<void>, maxPending = 100_000) {
+  constructor(send: (batch: Click[]) => Promise<void>, maxPending = 100_000, sendMs = 5_000) {
     this.send = send;
     this.maxPending = maxPending;
+    this.sendMs = sendMs;
   }
 
   add(click: Click): void {
@@ -45,14 +47,19 @@ export class ClickBuffer {
     const batch = this.pending;
     this.pending = [];
     this.sending = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => { // without it, one send that never ends stops all later ones
+      timer = setTimeout(() => reject(new Error("the click log did not answer")), this.sendMs);
+    });
     try {
-      await this.send(batch);
+      await Promise.race([this.send(batch), late]);
       return batch.length;
     } catch {
       this.pending = batch.concat(this.pending); // try again at the next flush
       this.trim(); // clicks arrived during the send, so the two together may be over the bound
       return 0;
     } finally {
+      clearTimeout(timer);
       this.sending = false;
     }
   }

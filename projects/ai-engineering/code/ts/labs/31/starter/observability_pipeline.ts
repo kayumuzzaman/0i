@@ -54,7 +54,7 @@ export class ObservabilityPipeline {
    */
   aggregateTrace(traceId: string, _spans: OpenTelemetrySpan[]): TraceSummary {
     // TODO: Calculate total wall duration, token sums, cost estimation, and error count.
-    // Cost at Claude Sonnet 5.5 rates: $2 per million input tokens, $10 per million output.
+    // Cost at EXAMPLE prices: $2 per million input tokens, $10 per million output.
     return {
       traceId,
       totalDurationMs: 0,

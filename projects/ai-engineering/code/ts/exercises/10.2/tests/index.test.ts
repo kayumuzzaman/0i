@@ -60,6 +60,21 @@ it("refuses a version number that does not exist yet", () => {
   );
 });
 
+it("counts a return to older content as a new version", () => {
+  const registry = new VersionedRegistry();
+  registry.register("triage", V1);
+  registry.register("triage", V2);
+  expect(registry.register("triage", V1).version).toBe(3);
+  expect(registry.list("triage")).toHaveLength(3);
+});
+
+it("lets you pin the next free number", () => {
+  const registry = new VersionedRegistry();
+  registry.register("triage", V1);
+  expect(registry.registerVersion("triage", 2, V2).version).toBe(2);
+  expect(registry.get("triage", 2)?.hash).toBe(promptHash(V2));
+});
+
 it("allows the same content under the same version number", () => {
   const registry = new VersionedRegistry();
   const first = registry.register("triage", V1);

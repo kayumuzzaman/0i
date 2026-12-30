@@ -38,9 +38,16 @@ ISSUES = {
 
 
 def read_jsonl(path: Path) -> list[dict[str, str]]:
+    """A line counts once its newline is on disk, so a torn last line is skipped."""
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").split("\n")[:-1]]
+
+
+def cut_torn_line(path: Path) -> None:
+    """Cut off a torn last line, so the next entry starts on a line of its own."""
+    if path.exists():
+        os.truncate(path, path.read_bytes().rfind(b"\n") + 1)
 
 
 def append_jsonl(path: Path, entry: dict[str, str]) -> None:
@@ -60,12 +67,18 @@ def post_draft(inbox: Path, key: str, text: str) -> str:
 
 def worker(folder: Path, crash_after: str | None) -> None:
     plan_file, journal, inbox, steer = (folder / n for n in ("plan.json", "journal.jsonl", "inbox.jsonl", "steer.jsonl"))
+    cut_torn_line(journal)
     if plan_file.exists():
         plan = json.loads(plan_file.read_text(encoding="utf-8"))
         print(f"  plan read from disk: {len(plan)} steps")
     else:  # the planner: severity first, then id. Written once, never recomputed.
         plan = sorted(ISSUES, key=lambda i: (ISSUES[i][1], i))
-        plan_file.write_text(json.dumps(plan), encoding="utf-8")
+        draft = plan_file.with_name("plan.json.tmp")
+        with draft.open("w", encoding="utf-8") as f:
+            f.write(json.dumps(plan))
+            f.flush()
+            os.fsync(f.fileno())
+        draft.replace(plan_file)  # the whole plan or none, never half
         print(f"  plan written: {', '.join(plan)}")
     done = {entry["key"] for entry in read_jsonl(journal) if entry.get("kind") == "step"}
     applied = {entry["steer"] for entry in read_jsonl(journal) if entry.get("kind") == "steer"}

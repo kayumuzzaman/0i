@@ -58,7 +58,7 @@ class LoreAuthManager:
 
     def _sign(self, encoded: str) -> str:
         return hmac.new(
-            self.secret_key.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256
+            self.secret_key.encode("utf-8"), encoded.encode("utf-8"), hashlib.sha256
         ).hexdigest()[:32]
 
     def create_session_token(
@@ -75,8 +75,9 @@ class LoreAuthManager:
             "userId": user_id,
             "tenantId": tenant_id,
             "role": role,
-            "accessGroups": list(access_groups or ["public"]),
-            "scopes": list(scopes or ["chat:read", "events:read"]),
+            # Only a missing list gets the default: an empty one means "nothing".
+            "accessGroups": ["public"] if access_groups is None else list(access_groups),
+            "scopes": ["chat:read", "events:read"] if scopes is None else list(scopes),
             "expiresAt": now_seconds + ttl_seconds,
         }
         encoded = (
@@ -94,7 +95,8 @@ class LoreAuthManager:
         parts = token.split(".")
         if len(parts) != 3 or parts[0] != "lore":
             return None
-        if not hmac.compare_digest(self._sign(parts[1]), parts[2]):
+        # Bytes, because compare_digest raises for a string that is not ASCII.
+        if not hmac.compare_digest(self._sign(parts[1]).encode(), parts[2].encode()):
             return None
         try:
             padded = parts[1] + "=" * (-len(parts[1]) % 4)
@@ -224,7 +226,7 @@ class HeldBackError(Exception):
         self.usage = usage
 
 
-@dataclass
+@dataclass(eq=False)  # one object for each request, so v6 can keep a note beside it
 class ChatContextInput:
     prompt: str
     tenant_id: str
@@ -384,7 +386,11 @@ def _deny(error: Exception) -> JSONResponse:
 
 
 async def _json(request: Request) -> dict[str, Any]:
-    body: object = await request.json()
+    """The JSON object in the body. Anything else, such as `null` or broken JSON, counts as empty."""
+    try:
+        body: object = await request.json()
+    except ValueError:
+        return {}
     return cast(dict[str, Any], body) if isinstance(body, dict) else {}
 
 

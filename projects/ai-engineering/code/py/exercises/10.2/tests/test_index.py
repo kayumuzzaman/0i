@@ -60,6 +60,21 @@ def test_refuses_a_version_number_that_does_not_exist_yet() -> None:
         registry.register_version("triage", 3, V2)
 
 
+def test_counts_a_return_to_older_content_as_a_new_version() -> None:
+    registry = VersionedRegistry()
+    registry.register("triage", V1)
+    registry.register("triage", V2)
+    assert registry.register("triage", V1)["version"] == 3
+    assert len(registry.list("triage")) == 3
+
+
+def test_lets_you_pin_the_next_free_number() -> None:
+    registry = VersionedRegistry()
+    registry.register("triage", V1)
+    assert registry.register_version("triage", 2, V2)["version"] == 2
+    assert registry.get("triage", 2)["hash"] == promptHash(V2)
+
+
 def test_allows_the_same_content_under_the_same_version_number() -> None:
     registry = VersionedRegistry()
     first = registry.register("triage", V1)

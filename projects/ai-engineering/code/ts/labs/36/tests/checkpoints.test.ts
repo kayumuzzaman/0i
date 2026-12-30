@@ -103,6 +103,18 @@ describe("Lab 36: product handover, feedback eval sets and A/B testing", () => {
     expect(result.pValue).toBeLessThan(0.05);
     expect(result.significant).toBe(true);
     expect(result.winner).toBe("B");
+
+    // 20 of 100 against 32 of 100 has a p-value of about 0.053: the level asked for decides.
+    const close = new labMod.ABHarness();
+    for (let i = 0; i < 100; i++) {
+      close.recordExposure("A");
+      close.recordExposure("B");
+      if (i < 20) close.recordSuccess("A");
+      if (i < 32) close.recordSuccess("B");
+    }
+    expect(close.analyze(30, 0.1).winner).toBe("B");
+    expect(close.analyze(30, 0.05).winner).toBeNull();
+    expect(harness.analyze(30, 0.000001).winner).toBeNull();
   });
 
   it("Mutation: tied outcomes and too-small samples never declare a winner", () => {

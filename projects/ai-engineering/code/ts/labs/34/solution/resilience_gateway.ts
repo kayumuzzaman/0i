@@ -26,9 +26,16 @@ export class PromptCache {
   public totalTokensSaved = 0;
   public totalCostSavedUsd = 0;
 
-  constructor(public readonly ttlMs: number = 30_000) {}
+  constructor(
+    public readonly ttlMs: number = 30_000,
+    public model: string = "",
+    public promptVersion: string = "v1",
+  ) {}
 
-  /** hash(query, tenant_id, acl_scope): a cached answer never crosses either. */
+  /**
+   * Everything that changes the right answer: a cached one never crosses a
+   * tenant, an access scope, a model or a prompt version.
+   */
   private key(
     prompt: string,
     tenantId: string,
@@ -36,7 +43,15 @@ export class PromptCache {
   ): string {
     const scope = [...new Set(accessGroups)].sort();
     return createHash("sha256")
-      .update(JSON.stringify([prompt.trim().toLowerCase(), tenantId, scope]))
+      .update(
+        JSON.stringify([
+          prompt.trim().toLowerCase(),
+          tenantId,
+          scope,
+          this.model,
+          this.promptVersion,
+        ]),
+      )
       .digest("hex");
   }
 
@@ -233,7 +248,8 @@ export class ResilienceGateway {
     cacheTtlMs: number = 30_000,
   ) {
     this.breaker = new CircuitBreaker(failureThreshold, cooldownMs, 2);
-    this.cache = new PromptCache(cacheTtlMs);
+    // only the primary's answers are cached
+    this.cache = new PromptCache(cacheTtlMs, primary.name);
   }
 
   route(req: GatewayRequest, nowMs: number = 0): GatewayResponse {

@@ -164,6 +164,38 @@ class TestCheckpoint3AgentLoop:
         assert messages[3]["role"] == "assistant"
         assert "KES-ISSUE-001" in messages[3]["content"]
 
+    def test_runs_two_tools_that_the_model_asked_for_in_one_turn(self) -> None:
+        # The registry runs the calls of one turn in threads, and each tool has to allow that.
+        registry = (
+            ToolRegistry()
+            .register(tools.create_search_issues_tool())
+            .register(tools.create_sql_tool())
+        )
+        query = "SELECT COUNT(*) AS n FROM incidents"
+
+        class TwoCallsProvider:
+            def generate_next(self, history: list[AgentMessage]) -> AgentMessage:
+                if len(history) > 1:
+                    return {"role": "assistant", "content": "Done."}
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "toolCalls": [
+                        {"id": "c1", "name": "search_issues", "arguments": {"query": "kafka"}},
+                        {"id": "c2", "name": "query_sql", "arguments": {"query": query}},
+                    ],
+                }
+
+        state = tools.run_agent_turn(
+            registry=registry,
+            provider=TwoCallsProvider(),
+            messages=[{"role": "user", "content": "Two things"}],
+        )
+        assert state["status"] == "completed"
+        results = [m["content"] for m in state["messages"] if m["role"] == "tool"]
+        assert len(results) == 2
+        assert not any('"error"' in content for content in results), results
+
     def test_stops_on_budget_exceeded(self) -> None:
         registry = ToolRegistry().register(tools.create_search_issues_tool())
 

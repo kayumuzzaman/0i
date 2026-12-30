@@ -59,6 +59,30 @@ describe("Exercise 17.2: recorded evaluator-optimizer", () => {
     expect(run.finalDraft).toBe(target.NEUTRAL_REF_1);
   });
 
+  it("keeps the best draft at the cap, not the last one", async () => {
+    const at = (score: number) => ({
+      scores: {
+        accuracy: score,
+        completeness: score,
+        clarity: score,
+        actionability: score,
+      },
+      feedback: ["Clarity: try again."],
+    });
+    const provider = target.createRecordedRubricProvider(
+      { first: at(2), better: at(3), worse: at(1) },
+      { first: "better", better: "worse" },
+    );
+    const run = await target.runOptimizationLoop("first", 16, 3, provider);
+    expect(run.converged).toBe(false);
+    expect(run.history.map((h) => h.draft)).toEqual([
+      "first",
+      "better",
+      "worse",
+    ]);
+    expect(run.finalDraft).toBe("better");
+  });
+
   it("passes immediately for a recorded quality draft", async () => {
     const recorded = target.RECORDED_EVALUATIONS[target.QUALITY_DRAFT];
     const run = await target.runOptimizationLoop(target.QUALITY_DRAFT, 16, 3);

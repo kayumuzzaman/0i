@@ -7,8 +7,8 @@ import {
   confirmEmail, confirmEmailChange, peekToken, requestEmailChange, requestMagicLink, requestPasswordReset,
   resetPassword, sendAlreadyRegistered, sendVerification, signInWithMagicLink, MAGIC_REQUESTED,
 } from './email-links.ts';
-import { cookies, esc, readForm, redirect, send, sendJson } from './http.ts';
-import { getConnection, handleCallback, LoginFailed, startLogin, TXN_COOKIE, TXN_TTL_MS } from './oidc/client.ts';
+import { BadRequest, cookies, esc, readForm, redirect, send, sendJson } from './http.ts';
+import { getConnection, handleCallback, LoginFailed, providerOrigins, startLogin, TXN_COOKIE, TXN_TTL_MS } from './oidc/client.ts';
 import { FederationError, onFederatedLogin } from './oidc/federation.ts';
 import {
   clearedSessionCookie, COOKIE, createSession, findSession, revokeAllForUser, revokeSession, rotateSession,
@@ -40,17 +40,19 @@ input,button{font:inherit;padding:.3rem .5rem;margin:.2rem 0}label{display:block
 <h1>${esc(title)}</h1>${body}</html>`;
 }
 
-const headersFor = (nonce: string, extra: Record<string, string> = {}) => ({
+// Some browsers apply form-action to the redirects that follow a form post too, and signing in can lead on to
+// a customer's provider. So the policy names those origins; a bare http: or https: would let an injected form post anywhere.
+const headersFor = (nonce: string, formTargets: string[]) => ({
   'Content-Type': 'text/html; charset=utf-8',
-  'Content-Security-Policy': `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; form-action 'self' http: https:; frame-ancestors 'none'; base-uri 'none'`,
+  'Content-Security-Policy': `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; form-action ${["'self'", ...formTargets].join(' ')}; frame-ancestors 'none'; base-uri 'none'`,
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
-  ...extra,
 });
 
 export function createApp(ctx: Ctx): Server {
   return createServer((req, res) => {
     route(ctx, req, res).catch((err: unknown) => {
+      if (err instanceof BadRequest) return send(res, 400, 'Bad request.', { 'Content-Type': 'text/plain' });
       console.error(err);
       if (!res.headersSent) send(res, 500, 'Something went wrong.', { 'Content-Type': 'text/plain' });
     });
@@ -64,7 +66,7 @@ async function route(ctx: Ctx, req: IncomingMessage, res: ServerResponse): Promi
   const jar = cookies(req);
   const nonce = randomToken(16);
   const html = (status: number, title: string, body: string, extra: Record<string, string | string[]> = {}) =>
-    send(res, status, page(title, body, nonce), { ...headersFor(nonce), ...extra });
+    send(res, status, page(title, body, nonce), { ...headersFor(nonce, providerOrigins(ctx)), ...extra });
   let session = findSession(ctx, jar[COOKIE]);
 
   // Every unsafe request, login included, must come from this origin (Chapter 3; login CSRF, Chapter 5).
@@ -72,6 +74,8 @@ async function route(ctx: Ctx, req: IncomingMessage, res: ServerResponse): Promi
   if (crossSite) return send(res, 403, 'Cross-site request refused.', { 'Content-Type': 'text/plain' });
 
   const form = method === 'POST' ? await readForm(req) : {};
+  // Only the passkey pages send JSON with objects in it. Everywhere else a field is text.
+  if (!path.startsWith('/passkeys/') && Object.values(form).some((value) => typeof value !== 'string')) throw new BadRequest('a field is not text');
   const csrfField = () => (session ? `<input type="hidden" name="csrf" value="${formToken(session.csrfSecret)}">` : '');
   const requireSession = (): Session | null => {
     if (session) return session;
@@ -126,8 +130,8 @@ async function route(ctx: Ctx, req: IncomingMessage, res: ServerResponse): Promi
     if (method === 'GET') return html(200, 'Sign in', formHtml());
     const r = await passwordLogin(ctx, form.email ?? '', form.password ?? '');
     if (!r.ok) {
-      const msg = r.reason === 'locked' ? 'Password sign-in is paused for this account. Use “Forgot your password?” to continue.' : 'Email or password is incorrect.';
-      return html(400, 'Sign in', formHtml(`<p class="err">${msg}</p>`));
+      // ✓ One text for a wrong password, an unknown address and a paused account: naming the pause would confirm the account.
+      return html(400, 'Sign in', formHtml('<p class="err">Email or password is incorrect. After many failed tries only a new password helps: use “Forgot your password?”.</p>'));
     }
     const id = signedIn(r.userId, 'password', ['pwd']);
     return redirect(res, 303, returnTo, { 'Set-Cookie': sessionCookie(id) });
@@ -221,8 +225,14 @@ async function route(ctx: Ctx, req: IncomingMessage, res: ServerResponse): Promi
   if (method === 'GET' && start) {
     const conn = getConnection(ctx, start[1]);
     if (!conn) return html(404, 'Not found', '<p>Unknown connection.</p>');
-    const { txnId, url: to } = await startLogin(ctx, conn, safeReturnTo(url.searchParams.get('returnTo'), ctx.origin));
-    return redirect(res, 302, to, { 'Set-Cookie': `${TXN_COOKIE}=${txnId}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${TXN_TTL_MS / 1000}` });
+    try {
+      const { txnId, url: to } = await startLogin(ctx, conn, safeReturnTo(url.searchParams.get('returnTo'), ctx.origin));
+      return redirect(res, 302, to, { 'Set-Cookie': `${TXN_COOKIE}=${txnId}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${TXN_TTL_MS / 1000}` });
+    } catch (err) {
+      if (!(err instanceof LoginFailed)) throw err;
+      console.warn(`login via ${conn.id} could not start: ${err.message}`);
+      return html(502, 'Sign-in failed', '<p>Your company’s sign-in page cannot be reached. <a href="/login">Try again</a>.</p>');
+    }
   }
   const cb = /^\/auth\/callback\/(conn_[\w-]+)$/.exec(path);
   if (method === 'GET' && cb) {

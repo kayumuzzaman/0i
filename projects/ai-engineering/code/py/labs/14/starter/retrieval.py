@@ -2,7 +2,7 @@
 
 The book's shared retrieval layer already does this, in both languages:
 
-    TypeScript: import { chunk, embed, retrieve } from "../../shared/retrieval/index.ts";
+    TypeScript: import { chunk, embed, retrieve } from "../../../shared/retrieval/index.ts";
     Python:     from shared.retrieval import chunk, embed, retrieve
 
 Use it. Do not write a private copy: Chapter 12, Chapter 13, Chapter 15 and

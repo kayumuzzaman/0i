@@ -26,6 +26,7 @@ import {
   createApp as createV3App,
   createService as createV3Service,
   HeldBackError,
+  jsonBody,
   type LoreService,
   requireScope,
   type ServiceOptions,
@@ -256,11 +257,11 @@ export function createApp(
     service: options.service,
     extend(app, svc) {
       app.post("/sandbox/run", requireScope(svc, "sandbox:run"), async (c) => {
-        const body = await c.req.json<{
+        const body = await jsonBody<{
           argv?: string[];
           input?: string;
           tenantId?: string;
-        }>();
+        }>(c);
         if (!Array.isArray(body.argv) || body.argv.length === 0) {
           return c.json({ error: "argv must be a non-empty array" }, 400);
         }
@@ -283,10 +284,10 @@ export function createApp(
         "/media/transcribe",
         requireScope(svc, "media:read"),
         async (c) => {
-          const body = await c.req.json<{
+          const body = await jsonBody<{
             audioBase64?: string;
             language?: string;
-          }>();
+          }>(c);
           // Text that is not base64 decodes to nothing.
           const { audioBase64 = "", language } = body;
           if (Buffer.from(audioBase64, "base64").length === 0)
@@ -315,10 +316,10 @@ export function createApp(
         requireScope(svc, "ambient:run"),
         async (c) => {
           const session = c.get("session");
-          const body = await c.req.json<{
+          const body = await jsonBody<{
             tenantId?: string;
             events?: AmbientEvent[];
-          }>();
+          }>(c);
           const key = c.req.header("X-Idempotency-Key");
           if (!key || !Array.isArray(body.events)) {
             return c.json(

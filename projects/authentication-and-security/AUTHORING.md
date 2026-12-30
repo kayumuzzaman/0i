@@ -11,7 +11,7 @@ Fieldbook prose; this book goes deeper and follows WorkSphere.
 - The chapter: `src/chapters/<slug>.html` (slugs and order are in `src/outline.json`; `STORY.md` §4 says what each covers).
 - Optional calculator or lab script: `src/assets/widgets/<slug>.js` (loaded only on that chapter).
 - Glossary detail for the terms the chapter defines: `src/glossary/<slug>.json` (see §16).
-- Shared browser code (`book.css`, `book.js`, `figures.js`, `notes.js`) now lives in `../../packages/book-kit/assets/`;
+- Shared browser code (`book.css`, `book.js`, `figures.js`) lives in `../../packages/book-kit/assets/`;
   `build.mjs` here is a wrapper around the kit. Local extras (`btl.js`, `widgets/`, fonts) stay in `src/assets/`.
   Kit options are in `book.config.json` under `"kit"`. The kit's code and `STORY.md` affect every chapter: after
   changing them, rebuild and smoke-test the whole book.

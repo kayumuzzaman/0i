@@ -72,6 +72,10 @@ process.on("unhandledRejection", () => void (unhandled += 1));
   assert.ok(!lines[0]?.includes('"twice":["[circular]"')); // the same object twice is not a cycle
   console.log("json with a cycle, a BigInt and an Error:", lines[0]);
 
+  assert.deepEqual(redact(["password"])({ time: 0, level: "info", msg: "m", fields: { loop, twice: [loop, loop], password: "x" } })?.fields,
+    { loop: { id: 1, self: "[circular]" }, twice: [{ id: 1, self: "[circular]" }, { id: 1, self: "[circular]" }], password: "[redacted]" });
+  assert.equal(json({ time: 0, level: "error", msg: "low", fields: { level: 3, msg: "x", id: 7 } }), '{"time":"1970-01-01T00:00:00.000Z","level":"error","msg":"low","id":7}');
+
   // never take the application down: a sink that throws, one that rejects, a filter that throws
   const good = new MemorySink();
   const throws: Sink = { write: () => { throw new Error("disk full"); } };

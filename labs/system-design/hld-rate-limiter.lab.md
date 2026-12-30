@@ -140,7 +140,7 @@ why: If refused requests used up the per-second limit, a client over its minute 
 ## code | one-probe | Probe a dead store with one request
 see: store-down
 
-In the simulation, the breaker still let 2.4% of requests wait out the 5 ms timeout: every request that arrived while a probe was unanswered went to the store too. Fix that.
+In the simulation, the breaker still let 2.4% of requests wait out the 5 ms timeout. A gateway there gets only about 50 requests a second, so most of these were the probes themselves, one a second. The rest arrived while a probe was unanswered and went to the store too. At 10,000 requests a second that is 50 requests for each probe. Fix that.
 
 `Breaker` answers one question: may this request try the store?
 

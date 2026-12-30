@@ -53,7 +53,7 @@ function search({ pts, layers, d }, q, ef) {
 
 export function mount(fig) {
   const s = stage(fig, { at: [8.5, 7.5, 12.5], look: [0, 0.1, 0], fov: 38 });
-  const g = build(); const qr = rng(5); let q = { x: 0.62, y: 0.33 }; let ef = 4; let run = search(g, q, ef); let step = 0; let busy = false;
+  const g = build(); const qr = rng(5); let q = { x: 0.62, y: 0.33 }; let ef = 4; let run = search(g, q, ef); let step = 0; let busy = false; let changed = false;
   const pos = (p, lv) => new T.Vector3((p.x - 0.5) * SIZE, (lv - 1) * GAP, (p.y - 0.5) * SIZE);
   const plane = new T.MeshBasicMaterial({ transparent: true, opacity: 0.5, side: T.DoubleSide, depthWrite: false }); const edge = new T.LineBasicMaterial({ transparent: true, opacity: 0.45 });
   const meshes = [0, 1, 2].map((lv) => {
@@ -96,10 +96,11 @@ export function mount(fig) {
     }
     s.render();
   }
-  const guard = (fn) => async () => { if (busy) return; busy = true; try { await fn(); } finally { busy = false; } };
+  const guard = (fn) => async () => { if (busy) return; busy = true; try { await fn(); } finally { busy = false; if (changed) { changed = false; reset(); } } };
   const next = s.button('Next step', guard(one), true);
-  const play = s.button('Play', guard(async () => { while (step < run.steps.length) { await one(); await new Promise((r) => setTimeout(r, 120)); } }));
+  const play = s.button('Play', guard(async () => { while (step < run.steps.length && !changed) { await one(); await new Promise((r) => setTimeout(r, 120)); } }));
   s.button('New query', guard(async () => { q = { x: 0.08 + qr() * 0.84, y: 0.08 + qr() * 0.84 }; reset(); }));
-  s.select('ef', [['1', '1'], ['4', '4'], ['16', '16']], '4', (v) => { if (busy) return; ef = Number(v); reset(); });
+  // The steps of a run belong to one value of ef, so a new value ends the run and starts the search again.
+  s.select('ef', [['1', '1'], ['4', '4'], ['16', '16']], '4', (v) => { ef = Number(v); if (busy) changed = true; else reset(); });
   s.turnButtons(); s.onPaint(paint); tag.el.style.fontWeight = '700'; reset();
 }

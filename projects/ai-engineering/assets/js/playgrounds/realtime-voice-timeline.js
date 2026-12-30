@@ -1,7 +1,7 @@
 /**
  * Chapter 26 Playground: Realtime Voice Turn Timeline Simulator
  *
- * Simulates a full-duplex realtime voice pipeline waterfall:
+ * Simulates one turn of a turn-based voice pipeline as a waterfall:
  * VAD speech detection -> STT transcription -> streaming LLM tokens -> TTS audio generation.
  * Demonstrates latency metrics (TTFT, TTFA, Turn Latency, RTF) and interruption barge-in handling.
  * Conforms to WCAG 2.2 AA accessibility guidelines.
@@ -32,7 +32,7 @@
       turnLatencyMs: 720,
       synthesisMs: 266,
     },
-    fullduplex: {
+    turntaking: {
       name: "Turn-Taking S2S (OpenAI Realtime / Gemini Live)",
       vadMs: 30,
       sttMs: 40,
@@ -67,8 +67,8 @@
   }
 
   function renderTurnSimulation() {
-    const profileKey = selectProfile ? selectProfile.value : "fullduplex";
-    const profile = PROFILES[profileKey] || PROFILES.fullduplex;
+    const profileKey = selectProfile ? selectProfile.value : "turntaking";
+    const profile = PROFILES[profileKey] || PROFILES.turntaking;
 
     statusPanel.innerHTML = `
       <div class="voice-status-card">

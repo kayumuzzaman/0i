@@ -34,6 +34,11 @@ def test_signs_and_validates_jwt_claims_matching_team_id() -> None:
     assert expired["valid"] is False
     assert "Token expired" in expired["error"]
 
+    # A token that never says when it ends is refused too.
+    for exp in ({}, {"exp": 0}, {"exp": None}, {"exp": "never"}):
+        endless = filter_obj.sign_claims({"userId": "u-dev-1", "teamId": "security", **exp})
+        assert filter_obj.decode_and_validate(endless, "security", now)["valid"] is False, exp
+
 
 def test_builds_parameterized_sql_predicate() -> None:
     secret = "test-jwt-secret-key-42"

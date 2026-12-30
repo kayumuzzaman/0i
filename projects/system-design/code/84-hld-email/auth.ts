@@ -64,11 +64,12 @@ export type Verdict = { readonly spf: Result; readonly dkim: Result; readonly dm
 export function evaluate(dns: Dns, m: Message): Verdict {
   const from = domainOf(m.headers['from'] ?? '');
   const s = spf(dns, m), k = dkim(dns, m);
-  const record = dns.get(`_dmarc.${from}`) ?? dns.get(`_dmarc.${organizational(from)}`);
+  const own = dns.get(`_dmarc.${from}`), record = own ?? dns.get(`_dmarc.${organizational(from)}`);
   const aligned = (d: string) => organizational(d) === organizational(from);
   const pass = (s === 'pass' && aligned(domainOf(m.mailFrom))) || (k === 'pass' && aligned(m.dkim?.d ?? ''));
   if (!record?.startsWith('v=DMARC1')) return { spf: s, dkim: k, dmarc: 'none', action: 'deliver' };
-  const policy = record.match(/p=(\w+)/)?.[1] ?? 'none';
+  const tag = (name: string) => record.match(new RegExp(`(?:^|;)\\s*${name}=(\\w+)`))?.[1];
+  const policy = (own ? undefined : tag('sp')) ?? tag('p') ?? 'none';   // sp: for subdomains without a record of their own
   const action = pass || policy === 'none' ? 'deliver' : policy === 'reject' ? 'reject' : 'quarantine';
   return { spf: s, dkim: k, dmarc: pass ? 'pass' : 'fail', action };
 }

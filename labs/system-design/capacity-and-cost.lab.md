@@ -23,14 +23,14 @@ function usableCapacity(rows: Row[], p99LimitMs: number): number {
 ```ts tests
 const row = (offered: number, completed: number, p99: number): Row => ({ offered, completed, p99 });
 const measured = [
-  row(500, 495, 3.7), row(1000, 998, 4.4), row(2000, 1965, 10), row(3000, 3012, 20), row(3500, 3474, 32),
+  row(500, 495, 3.7), row(1000, 998, 4.4), row(2000, 1965, 10.5), row(3000, 3012, 20), row(3500, 3474, 32),
   row(4000, 4011, 147), row(4300, 4237, 329), row(4600, 4503, 248), row(5000, 4506, 1194),
 ];
 test('with 99% under 50 ms the capacity is 3,500 a second', () => {
   assert.equal(usableCapacity(measured, 50), 3500);
 });
 test('a stricter promise gives the same machine a smaller capacity', () => {
-  assert.equal(usableCapacity(measured, 5), 1000);
+  assert.equal(usableCapacity(measured, 10), 1000);
   assert.equal(usableCapacity(measured, 32), 3500, 'exactly at the limit still meets it');
 });
 test('a lucky pass after a failure does not count', () => {

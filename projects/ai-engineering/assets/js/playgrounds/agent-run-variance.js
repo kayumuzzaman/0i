@@ -54,7 +54,7 @@
       return (
         '<div style="display: flex; justify-content: space-between; align-items: center; padding: 0.4rem 0.6rem; margin-bottom: 0.25rem; background: var(--paper-3); border-radius: 4px; font-size: 0.85rem; border: 1px solid var(--line);">' +
         '  <span><strong>Trial #' + t.trialNum + '</strong> (' + t.turnsCompleted + '/' + maxTurns + ' turns)</span>' +
-        '  <span style="font-weight: 700; color: ' + (t.passed ? "var(--fig-store-ink)" : "var(--fig-sig)") + ';">' +
+        '  <span style="font-weight: 700; color: ' + (t.passed ? "var(--fig-store-ink)" : "var(--fig-fault-ink)") + ';">' +
         (t.passed ? "✓ SUCCESS" : "✗ " + t.status) +
         "  </span>" +
         "</div>"
@@ -95,9 +95,9 @@
       '      <p style="margin: 0; font-size: 0.75rem; color: var(--ink-soft);">Measures best-of-k capability. Deceptive for production workflows where users experience every single run.</p>' +
       "    </div>" +
 
-      '    <div style="padding: 0.75rem; border-radius: 6px; border: 2px solid ' + (metrics.passPowerK >= 70 ? "var(--fig-store-ink)" : "var(--fig-sig)") + '; background: var(--paper-3);">' +
-      '      <div style="font-weight: 700; color: ' + (metrics.passPowerK >= 70 ? "var(--fig-store-ink)" : "var(--fig-sig)") + '; font-size: 0.9rem;">pass^' + trialCount + " (Consistent reliability)</div>" +
-      '      <div style="font-size: 1.5rem; font-weight: 800; color: ' + (metrics.passPowerK >= 70 ? "var(--fig-store-ink)" : "var(--fig-sig)") + '; margin: 0.25rem 0;">' + metrics.passPowerK + "%</div>" +
+      '    <div style="padding: 0.75rem; border-radius: 6px; border: 2px solid ' + (metrics.passPowerK >= 70 ? "var(--fig-store-ink)" : "var(--fig-fault-ink)") + '; background: var(--paper-3);">' +
+      '      <div style="font-weight: 700; color: ' + (metrics.passPowerK >= 70 ? "var(--fig-store-ink)" : "var(--fig-fault-ink)") + '; font-size: 0.9rem;">pass^' + trialCount + " (Consistent reliability)</div>" +
+      '      <div style="font-size: 1.5rem; font-weight: 800; color: ' + (metrics.passPowerK >= 70 ? "var(--fig-store-ink)" : "var(--fig-fault-ink)") + '; margin: 0.25rem 0;">' + metrics.passPowerK + "%</div>" +
       '      <p style="margin: 0; font-size: 0.75rem; color: var(--ink-soft);">Measures deterministic consistency: probability that an autonomous agent succeeds across all k consecutive tasks without human intervention.</p>' +
       "    </div>" +
       "  </div>" +

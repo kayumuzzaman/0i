@@ -222,6 +222,18 @@ const fmt = (n: number) => n.toLocaleString("en-US");
   assert.equal(stale.state(staleSim), "closed");
   console.log(`s19 a late failed trial after a good one: breaker ${stale.state(staleSim)}`);
 
+  // So must a failure from a call that started while the breaker was closed and ends after it opened.
+  const slow = new CircuitBreaker();
+  const slowSim = new Sim(22);
+  for (let i = 0; i < 9; i += 1) slow.observe(slowSim, true);
+  const straggler = assert.rejects(slow.call(slowSim, async () => { await slowSim.sleep(2_000); throw new HttpError(503, "late failure"); }), HttpError);
+  for (let i = 0; i < 11; i += 1) slow.observe(slowSim, false);
+  assert.equal(slow.state(slowSim), "open");
+  await slowSim.run();
+  await straggler;
+  await play(slowSim, () => slowSim.sleep(VIDEO_NUMBERS.breakerOpenMs - 2_000));
+  assert.equal(slow.state(slowSim), "half-open");
+
   const cool = new CircuitBreaker();
   const coolSim = new Sim(21);
   for (let i = 0; i < 9; i += 1) cool.observe(coolSim, true);

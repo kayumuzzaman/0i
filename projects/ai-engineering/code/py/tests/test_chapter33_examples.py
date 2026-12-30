@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from dataclasses import asdict
@@ -66,11 +67,14 @@ def test_redaction_keeps_look_alikes() -> None:
     assert mod.ssn_valid("219-09-9999") and not mod.ssn_valid("000-12-3456")
     text, _ = mod.detect("mail a@b.example, SSN 666-12-3456, card 4111-1111-1111-1111")
     assert text == "mail <EMAIL>, SSN 666-12-3456, card <CARD>"
+    # a key may hold dashes and underscores after its prefix
+    assert mod.detect("key sk-ant-api03-Ab_cd-0123456789xyz!")[0] == "key <API_KEY>!"
     f = mod.Finding("EMAIL", "dana@acme.example")
     assert mod.pseudonym("k", f) == mod.pseudonym(
         "k", mod.Finding("EMAIL", "DANA@acme.example")
     )
     assert mod.pseudonym("k", f) != mod.pseudonym("k2", f)
+    assert re.fullmatch(r"<EMAIL_[0-9a-f]{12}>", mod.pseudonym("k", f))
 
 
 def test_forget_everywhere_and_report_what_remains() -> None:
@@ -88,6 +92,11 @@ def test_forget_everywhere_and_report_what_remains() -> None:
         if store != "provider.logs":
             assert reg.count(store, "u-77192") == 0
     assert reg.count("postgres.messages", "u-10001") == 1
+    # on the last day the provider may still hold the copy; the day after, it is gone
+    mod.sweep(reg, "2027-01-19")
+    assert mod.forget(reg, "u-77192", "key", "2027-01-19").complete is False
+    mod.sweep(reg, "2027-01-20")
+    assert mod.forget(reg, "u-77192", "key", "2027-01-20").complete is True
     with pytest.raises(KeyError, match="not in the lineage registry"):
         mod.LineageRegistry().write("nowhere", mod.Row("x", "u", "2026-01-01"))
     removed = mod.sweep(mod.seed(), "2026-12-27")

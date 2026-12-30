@@ -3,7 +3,8 @@
  *
  * YOUR TASK: implement a ReAct loop that executes planned tool calls from a
  * recorded Responses provider, captures reflections from recorded reasoning,
- * and enforces real token/cost budgets and periodic-cycle detection.
+ * and enforces real token/cost budgets and periodic-cycle detection. Check the
+ * budget before the tools of a reply run, and count from zero in every run.
  */
 
 import type { ResponsesSeam } from "../../../examples/18/recorded.ts";

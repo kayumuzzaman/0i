@@ -160,6 +160,10 @@ test('the default system turn is masked too', () => {
   const out = labels(PROMPT.slice(1), REPLY);
   assert.ok(!decode(out.filter((l) => l !== -100)).includes('Qwen'));
 });
+test('a reply that does not continue the prompt text is refused', () => {
+  const notAReply: Msg = { role: 'user', content: 'Any news?' };
+  assert.throws(() => labels(PROMPT, notAReply), undefined, 'the prompt text ends with the assistant header, and a user turn does not start with it');
+});
 ```
 
 ```ts solution
@@ -183,6 +187,13 @@ function labels(prompt: Msg[], reply: Msg): number[] {
 function labels(prompt: Msg[], reply: Msg): number[] {
   const n = encode(render(prompt, true)).length;
   return encode(render([...prompt, reply], false)).map((id, i) => (i < n ? id : -100));
+}
+```
+
+```ts wrong | Never checks that the full text starts with the prompt text
+function labels(prompt: Msg[], reply: Msg): number[] {
+  const n = encode(render(prompt, true)).length;
+  return encode(render([...prompt, reply], false)).map((id, i) => (i < n ? -100 : id));
 }
 ```
 

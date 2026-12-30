@@ -144,6 +144,11 @@ def test_checkpoint_3_observed_errors_and_latency_trigger_rollback() -> None:
     assert gateway.canary_percent == 0
     assert "Error rate" in str(gateway.rollback_reason)
     assert gateway.route(request("u3", "Normal")).served_by_version == BASELINE.version
+    # A rolled-back candidate serves nobody, not even a user a flag put on it.
+    gateway.config.flags["force_candidate:u4"] = True
+    forced = gateway.route(request("u4", "Normal"))
+    assert forced.served_by_version == BASELINE.version
+    assert forced.flag_applied is None
 
     slow = lab.DeploymentGateway(
         BASELINE,
@@ -165,16 +170,31 @@ def test_checkpoint_3_observed_errors_and_latency_trigger_rollback() -> None:
 
 
 def test_mutation_missing_provider_fails_closed() -> None:
+    tenants = manager()
     gateway = lab.DeploymentGateway(
         BASELINE,
         CANDIDATE,
-        manager(),
+        tenants,
         config(100),
         {BASELINE.version: lab.ScriptedReleaseProvider({"Hello": output("BASELINE hello")})},
     )
     res = gateway.route(request("u", "Hello"))
     assert res.status == "ERROR_UPSTREAM"
     assert "Success" not in res.response
+    assert tenants.get_tenant("tenant-saas").tokens_consumed == 0
+
+
+def test_checkpoint_1_a_failed_call_gives_the_quota_back() -> None:
+    tenants = manager()
+    provider = lab.ScriptedReleaseProvider({"Hello": output("hello")}, [1])
+    gateway = lab.DeploymentGateway(
+        BASELINE, CANDIDATE, tenants, config(0), {BASELINE.version: provider}
+    )
+    assert gateway.route(request("u1", "Hello")).status == "ERROR_UPSTREAM"
+    tenant = tenants.get_tenant("tenant-saas")
+    assert (tenant.tokens_consumed, tenant.total_cost_usd) == (0, 0.0)
+    assert gateway.route(request("u1", "Hello")).status == "OK"
+    assert tenants.get_tenant("tenant-saas").tokens_consumed == 100
 
 
 def zdr_manager() -> Any:

@@ -4,7 +4,7 @@
 
 Source and build for a multi-page HTML e-book on tokens, authentication, authorization and secure systems. It follows one fictional product, WorkSphere, through twelve stages. Zero dependencies, no frameworks, no external requests. It uses the build system and design of [The System Design Fieldbook](https://github.com/kayumuzzaman/0i/tree/main/projects/system-design).
 
-Search palette (Ctrl K or /), glossary with plain-language detail, a saved reading position (footer and home continue card), an "On this page" reading timeline, playable protocol diagrams (sequence flows with scenes and state readouts), calculators and in-browser labs (PKCE, JWT, DPoP, CSP), quick checks, predictions, exercises and decision trees, a Practice page that collects missed questions, highlights and notes (kept in the reader's browser only), dark and light themes, and a phone layout with a bottom reading bar.
+Search palette (Ctrl K or /), glossary with plain-language detail, a saved reading position (footer and home continue card), an "On this page" reading timeline, playable protocol diagrams (sequence flows with scenes and state readouts), calculators and in-browser labs (PKCE, JWT, DPoP, CSP), quick checks, predictions, exercises and decision trees, a Practice page that collects missed questions, dark and light themes, and a phone layout with a bottom reading bar.
 
 ## Read it
 
@@ -42,21 +42,20 @@ src/chapters/<slug>.html  one HTML fragment per chapter
 src/glossary/<slug>.json  plain-language glossary detail for terms a chapter defines
 src/pages/                about page, practice page, clickable system-map SVG
 src/assets/               btl.js (quizzes, exercises, decision trees, practice); fonts;
-                          book.css / book.js / figures.js / notes.js come from the shared kit
+                          book.css / book.js / figures.js come from the shared kit
 src/assets/widgets/       one calculator or lab script per chapter, loaded only there
 AUTHORING.md              the chapter format and authoring standard: read before writing
 STORY.md                  the WorkSphere story bible: canonical people, IDs, decisions
-docs/                     the original brief and the accuracy review reports
-tools/                    browser smoke test, screenshots, prose checks
+tools/                    browser smoke test, screenshots, prose checks, the test of the return address code
 companion/                the companion project: a WorkSphere login app in six checkpoints (Node 22, no dependencies; see its README)
 dist/                     generated output (git-ignored)
 ```
 
 A chapter is published when `src/chapters/<slug>.html` exists for a slug in `outline.json`; numbering follows `outline.json` order. Chapter files are HTML fragments with a `<!--meta {...}-->` header; the build adds all chrome.
 
-### Keeping in step with the Fieldbook
+### What it shares with the other books
 
-`book.css`, `figures.js`, `notes.js`, the reader core of `book.js` and the page templates in `build.mjs` come from the Fieldbook. A fix to one of those files in either book (for example the Fieldbook's pager-width fix, already included here) should be copied to the other by hand.
+`book.css`, `book.js`, `figures.js` and the page templates come from `../../packages/book-kit/`, which the Fieldbook and SQL and NoSQL use too, so a fix there reaches all three. Only `btl.js` has a second copy: SQL and NoSQL keeps its own, with another storage key. Copy a fix from one to the other by hand.
 
 ## Writing guide
 

@@ -47,6 +47,17 @@ describe("Exercise 35.2: a retry policy that reads the provider's own signals", 
     expect(
       policy.decide(0, resp(429, { "retry-after": "120" }), half).retry,
     ).toBe(false);
+    // HTTP also allows a date here. A value that is not a number of seconds means the usual backoff.
+    for (const value of [
+      "Wed, 21 Oct 2026 07:28:00 GMT",
+      "soon",
+      "",
+      "-5",
+      "nan",
+    ]) {
+      const d = policy.decide(0, resp(429, { "retry-after": value }), half);
+      expect(d).toMatchObject({ retry: true, delayS: 0.25 });
+    }
   });
 
   it("respects the retry budget", () => {

@@ -16,6 +16,7 @@ lru.put("e", 5); assert.deepEqual(lru.keys(), ["e", "d", "a"]);                 
 lru.put("a", 10); assert.equal(lru.get("a"), 10); assert.equal(lru.size, 3);                    // updating is a use, and adds nothing
 assert.equal(lru.delete("d"), true); assert.equal(lru.delete("d"), false); assert.deepEqual(lru.keys(), ["a", "e"]);
 assert.throws(() => new LruCache(0), /capacity/);
+assert.throws(() => new LruMapCache(0), /capacity/); // or it would grow without limit
 const one = new LruCache<string, number>(1); one.put("x", 1); one.put("y", 2); assert.deepEqual(one.keys(), ["y"]);
 
 // the exercise at the end of the chapter

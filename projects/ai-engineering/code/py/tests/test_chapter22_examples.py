@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import socket
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -268,3 +270,42 @@ def test_input_larger_than_the_pipe_arrives_whole():
         assert count.stdout.strip() == "200000"
     finally:
         box.close()
+
+
+def _isolate_example() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("isolate_example", EXAMPLES_DIR / "isolate.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_isolate_boundary_stops_when_a_mount_stays_writable(tmp_path: Path) -> None:
+    isolate = _isolate_example()
+    if not sys.platform.startswith("linux") or isolate.missing_support():
+        pytest.skip("this machine cannot create the namespaces")
+    argv, _ = isolate.boundary("namespaces + limits", tmp_path, ["echo", "the program ran"], tmp_path)
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    good = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False, env=env)
+    assert good.stdout == "the program ran\n", good.stderr
+    broken = [arg.replace("mount -o remount,bind,ro ", "false ") for arg in argv]
+    assert broken != argv
+    bad = subprocess.run(broken, capture_output=True, text=True, timeout=30, check=False, env=env)
+    assert bad.returncode != 0
+    assert "still writable: " in bad.stderr
+    assert bad.stdout == ""
+    ts = (EXAMPLES_DIR.parents[2] / "ts" / "examples" / "22" / "isolate.ts").read_text(encoding="utf-8")
+    assert isolate.MOUNT_CHECK in ts, "both tracks run the same check"
+
+
+def test_the_output_limit_counts_bytes_not_characters():
+    sandbox = create_sandbox(SandboxOptions(max_output_bytes=64, allowed_commands=["python3"]))
+    try:
+        # 40 characters of three bytes each are 120 bytes.
+        flood = sandbox.run(["python3", "-c", "print('\u20ac' * 40)"])
+        assert flood.exit_code == 125
+        assert flood.stdout == "\u20ac" * 21  # 63 bytes: no half character at the cut
+        small = sandbox.run(["python3", "-c", "print('\u20ac' * 21, end='')"])
+        assert (small.exit_code, small.stdout) == (0, "\u20ac" * 21)
+    finally:
+        sandbox.close()

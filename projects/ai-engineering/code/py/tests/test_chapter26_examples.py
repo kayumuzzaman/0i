@@ -48,3 +48,11 @@ def test_barge_in_keeps_only_played_words() -> None:
     words = align("One two three.")
     assert truncate_at(words, words[1].end_ms)["heard_text"] == "One two"
     assert chunk_for_speech(["Hi there. More", " words follow"]) == ["Hi there.", "More words follow"]
+
+
+def test_speech_still_open_when_the_audio_ends_is_a_segment_too() -> None:
+    cfg = VadConfig(start_db=-35, stop_db=-40, hangover_ms=600, min_speech_ms=120)
+    samples = synthesise()
+    cut = samples[: _vad.SAMPLE_RATE]  # one second: speech began at 0.6 s
+    assert detect(cut, cfg) == [{"start_ms": 600, "end_ms": 1000, "decided_ms": 1000}]
+    assert detect(samples[: _vad.SAMPLE_RATE * 7 // 10], cfg) == []  # 100 ms is too short

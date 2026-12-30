@@ -186,6 +186,12 @@ WORKERS: dict[str, Callable[[str], str]] = {
 }
 
 
+def is_step(step: str) -> bool:
+    """The step check: "draft", or a worker that exists and one id for it."""
+    name, _, arg = step.partition(" ")
+    return step == "draft" or (name in WORKERS and arg != "" and " " not in arg)
+
+
 async def orchestrate(model: KeyedModel, goal: str, log: Callable[[str], None], max_plans: int = 2) -> str:
     """Planner-executor: run the plan step by step; on a failed step, ask for a new plan."""
     plan: list[str] = json.loads(await model.ask("planner", goal, f"Plan the steps to hand off {goal}"))
@@ -193,7 +199,11 @@ async def orchestrate(model: KeyedModel, goal: str, log: Callable[[str], None], 
     for attempt in range(1, max_plans + 1):
         log(f"plan {attempt}: {' | '.join(plan)}")
         failed: str | None = None
-        for step in plan:
+        bad = next((step for step in plan if not is_step(step)), None)
+        if bad is not None:
+            failed = f'"{bad}" does not name a worker and one id'
+            log(f"  refused {failed}")
+        for step in plan if failed is None else []:
             if step == "draft":
                 return await model.ask("draft", goal, f"Draft the handoff for {goal} from:\n" + "\n".join(facts))
             name, arg = step.split(" ")
@@ -204,7 +214,7 @@ async def orchestrate(model: KeyedModel, goal: str, log: Callable[[str], None], 
                 failed = f"{step} failed: {err}"
                 log(f"  fail {failed}")
                 break
-        if failed is None:
+        if failed is None or attempt == max_plans:
             break
         plan = json.loads(
             await model.ask("replanner", goal, f"For {goal}, {failed}. Known: {'; '.join(facts)}. New plan?")

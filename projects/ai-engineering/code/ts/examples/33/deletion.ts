@@ -133,7 +133,8 @@ export function sweep(
   const removed = new Map<string, number>();
   for (const { spec, rows } of reg.stores.values()) {
     let n = 0;
-    if (spec.deletable && spec.retentionDays !== null) {
+    // A provider deletes by its own rule on the same schedule; there we drop only our record of it.
+    if (spec.retentionDays !== null) {
       for (const r of [...rows.values()]) {
         if (days(r.createdAt, today) > spec.retentionDays) {
           rows.delete(r.id);

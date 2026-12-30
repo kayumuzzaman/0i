@@ -67,6 +67,8 @@ describe("Chapter 32 examples", () => {
     expect(gate("delete_account", "user-1", "n-1", sig)).toBe(true);
     expect(gate("delete_account", "admin", "n-1", sig)).toBe(false);
     expect(gate("delete_account", "user-1", "n-1", "")).toBe(false);
+    // an approval is used once
+    expect(gate("delete_account", "user-1", "n-1", sig)).toBe(false);
     expect(gate("search_docs", "x", "n", "")).toBe(true);
   });
 

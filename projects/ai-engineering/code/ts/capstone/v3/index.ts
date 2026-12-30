@@ -14,6 +14,7 @@ import {
   agentOf,
   createApp as createV2App,
   createService as createV2Service,
+  jsonBody,
   type LoreService,
   retrieverOf,
   type ServiceOptions,
@@ -84,6 +85,15 @@ export function decodeMcpHeader(value: string | undefined): string | undefined {
   if (!sentinel) return value;
   return Buffer.from(sentinel[1] ?? "", "base64").toString("utf8");
 }
+
+/** Like decodeURIComponent, but a stray "%" stays as it is instead of raising an error. */
+const percentDecode = (text: string): string => {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+};
 
 export interface McpHttpResponse {
   status: 200 | 400 | 403 | 404;
@@ -313,7 +323,7 @@ export const mcpOf = (service: LoreService): LoreMcpServer =>
 export function createService(options: ServiceOptions = {}): LoreService {
   const service = createV2Service(options);
   service.capabilities.push(...V3_CAPABILITIES);
-  service.scopes.push("tools:read", "tools:execute", "mcp:register");
+  service.scopes.push("tools:read", "tools:execute");
   // The names this service answers MCP requests under. Add your own when you deploy it.
   service.state.publicHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
   const oauth = new McpOAuthService(() => service.now());
@@ -432,8 +442,8 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
           );
           const colon = decoded.indexOf(":");
           if (colon > 0) {
-            clientId = decodeURIComponent(decoded.slice(0, colon));
-            clientSecret = decodeURIComponent(decoded.slice(colon + 1));
+            clientId = percentDecode(decoded.slice(0, colon));
+            clientSecret = percentDecode(decoded.slice(colon + 1));
           }
         }
         const grantType = form.get("grant_type");
@@ -508,7 +518,8 @@ export function createApp(options: AppOptions): ReturnType<typeof createV2App> {
           return c.json({ error: "invalid or expired token" }, 401);
         }
         // The body is read only once the caller is known.
-        const body = await c.req.json<JsonRpcRequest>();
+        // `handleMessage` checks the shape itself and answers in JSON-RPC's own words.
+        const body = (await jsonBody<JsonRpcRequest>(c)) as JsonRpcRequest;
         const reply = mcpOf(svc).handleMessage(
           body,
           record,
