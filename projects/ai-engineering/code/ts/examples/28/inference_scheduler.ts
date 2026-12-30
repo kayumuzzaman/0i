@@ -20,7 +20,8 @@ export interface RequestSpec {
 interface ActiveRequest {
   id: string;
   maxDecode: number;
-  blocks: number;
+  promptTokens: number;
+  blocks: number[];
   firstTokenTime: number;
   arrivalTime: number;
   /** Tokens sent so far, the first one (from the prefill) included. */
@@ -88,7 +89,8 @@ export class InferenceScheduler {
       this.active.push({
         id: spec.id,
         maxDecode: spec.maxDecode,
-        blocks: blocks.length,
+        promptTokens: spec.promptTokens,
+        blocks,
         firstTokenTime: PREFILL_END_MS,
         arrivalTime: 0,
         decoded: 0,
@@ -116,6 +118,16 @@ export class InferenceScheduler {
       `[BatchScheduler] Continuous batch decode iteration 1: ${this.active.length} active sequences (prompt tokens: ${specs.reduce((s, r) => s + r.promptTokens, 0)})`,
     );
     for (const req of this.active) {
+      // The step reads the newest token, so the cache now holds the prompt and every token so
+      // far. When that no longer fits, the request takes one more block.
+      const cachedTokens = req.promptTokens + req.decoded;
+      if (cachedTokens > req.blocks.length * this.blockSize) {
+        const [block] = this.allocate(1);
+        req.blocks.push(block);
+        log(
+          `[PagedAttention] Allocated 1 physical block [block_${block}] for ${req.id} (decode phase)`,
+        );
+      }
       req.decoded += 1;
       log(
         `[BatchScheduler] Decode output ${req.id} -> token_id ${this.tokenId(req, req.decoded)} [TPOT: ${this.tpot(req, now).toFixed(1)}ms]`,
@@ -126,8 +138,8 @@ export class InferenceScheduler {
     const finished = this.active.find((r) => r.decoded >= r.maxDecode);
     if (!finished)
       throw new Error("no active request reached its decode budget");
-    const released = finished.blocks;
-    this.freeBlocks.push(2); // block_2, held by req_002, returns to the pool
+    const released = finished.blocks.length;
+    this.freeBlocks.push(...finished.blocks);
     this.active = this.active.filter((r) => r !== finished);
     this.completed.push(finished);
     log(

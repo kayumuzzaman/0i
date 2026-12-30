@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -206,6 +208,46 @@ def test_the_scripts_use_the_documented_apis() -> None:
     assert ".merge_and_unload()" in merge
     predict = (FOLDER / "predict.py").read_text(encoding="utf-8")
     assert "add_generation_prompt=True" in predict and "do_sample=False" in predict
+
+
+def test_predictions_run_on_the_gpu_when_there_is_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand-ins for torch, transformers and peft: only where the model is put is checked."""
+    placed: list[str] = []
+
+    class Model:
+        device = "cpu"
+
+        def to(self, device: str) -> Model:
+            placed.append(device)
+            self.device = device
+            return self
+
+        def eval(self) -> Model:
+            return self
+
+    model = Model()
+
+    def give_model(*_: object, **__: object) -> Model:
+        return model
+
+    fakes = {
+        "torch": SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: True),
+            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+        ),
+        "transformers": SimpleNamespace(
+            AutoTokenizer=SimpleNamespace(from_pretrained=give_model),
+            AutoModelForCausalLM=SimpleNamespace(from_pretrained=give_model),
+        ),
+        "peft": SimpleNamespace(PeftModel=SimpleNamespace(from_pretrained=give_model)),
+    }
+    for name, fake in fakes.items():
+        monkeypatch.setitem(sys.modules, name, fake)
+    assert load("predict").with_transformers([], "out/adapter") == []
+    assert placed == ["cuda"]
+    fakes["torch"].cuda.is_available = lambda: False
+    load("predict").with_transformers([], None)
+    assert placed == ["cuda", "cpu"]
 
 
 def test_every_training_requirement_is_pinned() -> None:

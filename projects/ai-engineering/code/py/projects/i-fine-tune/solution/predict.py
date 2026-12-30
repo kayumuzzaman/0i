@@ -41,15 +41,18 @@ def records(data_dir: str) -> list[dict[str, Any]]:
 
 
 def with_transformers(prompts: list[list[dict[str, str]]], adapter: str | None) -> list[str]:
+    import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    # from_pretrained loads onto the CPU, so move the model to the GPU if there is one.
+    device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
     model = AutoModelForCausalLM.from_pretrained(MODEL_ID)
     if adapter:
         from peft import PeftModel
 
         model = PeftModel.from_pretrained(model, adapter)
-    model.eval()
+    model.to(device).eval()
     out: list[str] = []
     for messages in prompts:
         inputs = tokenizer.apply_chat_template(

@@ -79,7 +79,7 @@ export class ObservabilityPipeline {
     }
 
     const totalTokens = promptTokens + completionTokens;
-    // Claude Sonnet 5.5: $2 per million input tokens, $10 per million output
+    // EXAMPLE prices: $2 per million input tokens, $10 per million output
     const cost =
       (promptTokens / 1_000_000) * 2.0 + (completionTokens / 1_000_000) * 10.0;
 
