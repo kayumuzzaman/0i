@@ -237,6 +237,26 @@ describe("the shared retrieval layer", () => {
       );
     });
 
+    it("counts the gaps between sentences and paragraphs too", () => {
+      // A chunk is a slice of the text, so the space between two sentences
+      // and the blank line between two paragraphs are part of its length.
+      const sentences = chunk("Aa b. ".repeat(60).trim(), {
+        strategy: "sentence",
+        chunkSize: 100,
+      });
+      expect(sentences.map((piece) => piece.text.length)).toEqual([
+        95, 95, 95, 71,
+      ]);
+      // Two paragraphs of 20 characters and a blank line are 42.
+      const two = `${"a".repeat(20)}\n\n${"b".repeat(20)}`;
+      expect(chunk(two, { strategy: "paragraph", chunkSize: 41 })).toHaveLength(
+        2,
+      );
+      expect(chunk(two, { strategy: "paragraph", chunkSize: 42 })).toHaveLength(
+        1,
+      );
+    });
+
     it("gives no chunks for an empty text", () => {
       expect(chunk("")).toEqual([]);
     });

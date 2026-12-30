@@ -3,7 +3,7 @@
 The book's shared prompt layer already does this, in both languages:
 
     Python:     from shared.prompts import buildPrompt, PromptRegistry
-    TypeScript: import { buildPrompt, PromptRegistry } from "../../shared/prompts/index.ts";
+    TypeScript: import { buildPrompt, PromptRegistry } from "../../../shared/prompts/index.ts";
 
 Use it. Do not write a private copy: Chapter 11's context packer and Project B's
 triage service use the same module, and a second implementation would put two

@@ -542,21 +542,21 @@ def _packed_pieces(text: str, chunk_size: int, spans: list[_Span]) -> list[_Span
     """Pack spans into chunks of at most ``chunk_size`` characters.
 
     A span longer than ``chunk_size`` is cut with the fixed strategy, so a
-    chunk is never longer than ``chunk_size``.
+    chunk is never longer than ``chunk_size``. A chunk is a slice of the text,
+    so its length runs from the start of its first span to the end of its last
+    one, with the gaps between the spans included.
     """
     pieces: list[_Span] = []
     current: list[_Span] = []
-    current_length = 0
 
     def flush() -> None:
-        nonlocal current, current_length
+        nonlocal current
         if not current:
             return
         start = current[0]["start"]
         end = current[-1]["end"]
         pieces.append({"text": text[start:end], "start": start, "end": end})
         current = []
-        current_length = 0
 
     for span in spans:
         if len(span["text"]) > chunk_size:
@@ -570,10 +570,9 @@ def _packed_pieces(text: str, chunk_size: int, spans: list[_Span]) -> list[_Span
                     }
                 )
             continue
-        if current_length + len(span["text"]) > chunk_size and current_length > 0:
+        if current and span["end"] - current[0]["start"] > chunk_size:
             flush()
         current.append(span)
-        current_length += len(span["text"])
     flush()
     return pieces
 

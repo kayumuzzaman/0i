@@ -49,7 +49,7 @@ it("the evidence coverage does move with the chunk size", async () => {
   expect(reports[0]?.evidenceCoverage).toBeCloseTo(0.25, 9);
   expect(reports[1]?.evidenceCoverage).toBeCloseTo(0.25, 9);
   // A 120-character chunk holds only the first lines of the document, and
-  // two of the three answers fall outside them: 2 of 12.
+  // one of the three answers falls outside them: 2 of 12.
   expect(reports[2]?.evidenceCoverage).toBeCloseTo(0.16666666666666666, 9);
   expect(reports[3]?.evidenceCoverage).toBeCloseTo(0.16666666666666666, 9);
   // Smaller chunks never help: the coverage never rises above the widest

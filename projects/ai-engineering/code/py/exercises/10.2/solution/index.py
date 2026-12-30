@@ -41,8 +41,7 @@ class VersionedRegistry:
 
         Refuses with a ``ValueError`` when that version number is taken by
         different content ("version N of ID already holds different content") or
-        is above the highest one registered ("version N of ID does not exist
-        yet").
+        is above the next free number ("version N of ID does not exist yet").
         """
         hash_value = promptHash(parts)
         mine = [entry for entry in self._versions if entry["id"] == id]

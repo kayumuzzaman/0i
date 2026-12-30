@@ -3,7 +3,7 @@
 The book's shared measurement layer already does this, in both languages:
 
     Python:     from shared.metrics.metrics import accuracy, f1
-    TypeScript: import { accuracy, f1 } from "../../shared/metrics/index.ts";
+    TypeScript: import { accuracy, f1 } from "../../../shared/metrics/index.ts";
 
 Use it. Do not write a private copy: Chapter 11, Project B and the eval
 chapters all use the same module, and a second implementation would put two

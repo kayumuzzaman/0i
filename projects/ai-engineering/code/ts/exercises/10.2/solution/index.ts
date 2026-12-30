@@ -41,7 +41,7 @@ export class VersionedRegistry {
    *
    * Refuses with an `Error` when that version number is taken by different
    * content ("version N of ID already holds different content") or is above the
-   * highest one registered ("version N of ID does not exist yet").
+   * next free number ("version N of ID does not exist yet").
    */
   registerVersion(id: string, version: number, parts: PromptParts): Version {
     const hash = promptHash(parts);

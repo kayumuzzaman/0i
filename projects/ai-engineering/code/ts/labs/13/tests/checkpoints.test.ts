@@ -216,8 +216,14 @@ describe("checkpoint 4: pgvector agrees with the in-process search", () => {
 
     const index = buildCorpusIndex();
 
+    // The dataset marks one document as not retrievable. The in-process search
+    // skips it, so it must not reach the table: a SQL search would return it.
+    const quarantined = DOCUMENTS.filter((d) => !d.defaultRetrievable);
+    expect(quarantined.map((d) => d.id)).toEqual(["KES-DOC-025"]);
+
     const rows: string[] = [];
     for (const document of DOCUMENTS) {
+      if (!document.defaultRetrievable) continue;
       rows.push(
         [
           psqlEscapeLiteral(document.id),
@@ -237,6 +243,14 @@ describe("checkpoint 4: pgvector agrees with the in-process search", () => {
     );
     expect(inserted.code).toBe(0);
     expect(inserted.stderr).not.toContain("ERROR");
+    // A table from an earlier run may still hold it.
+    const removed = await runPsql(
+      `DELETE FROM kestrel_ch13_documents WHERE id IN (${quarantined
+        .map((d) => psqlEscapeLiteral(d.id))
+        .join(", ")});`,
+    );
+    expect(removed.code).toBe(0);
+    expect(removed.stderr).not.toContain("ERROR");
 
     for (const question of QUERIES) {
       const query = embed(question.text);
