@@ -100,7 +100,7 @@ class Db {
     { id: 'p_15', workspaceId: 'w_acme', ownerId: 'u_7', visibility: 'workspace', name: 'Launch assets' },
     { id: 'p_12', workspaceId: 'w_acme', ownerId: 'u_7', visibility: 'private', name: 'Q3 roadmap' },
   ];
-  memberships: Record<string, Role> = { 'u_42 w_studio': 'member', 'u_42 w_acme': 'guest', 'u_7 w_acme': 'admin', 'u_51 w_12': 'owner' };
+  memberships: Record<string, Role> = { 'u_42 w_studio': 'admin', 'u_42 w_acme': 'guest', 'u_7 w_acme': 'admin', 'u_51 w_12': 'owner' };
   private check() { if (this.down) throw new Error('membership query timed out after 200 ms'); }
   // Any project with this ID, in any workspace.
   findById(id: string): Project | null { this.check(); return this.projects.find((p) => p.id === id) ?? null; }
