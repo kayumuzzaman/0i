@@ -49,11 +49,11 @@ def test_always_flags_urls_paths_and_git_specs() -> None:
 
 def test_flags_an_npm_alias_which_installs_another_package_under_a_locked_name() -> None:
     assert check_install(
-        "npm install react@npm:react-codeshift @types/node@file:./local zod@4", NPM_LOCK
+        "npm install react@npm:react-codeshift @types/node@file:./local zod@4 @types/node@microsoft/evil", NPM_LOCK
     ) == {
         "manager": "npm",
-        "requested": ["react@npm:react-codeshift", "@types/node@file:./local", "zod"],
-        "flagged": ["react@npm:react-codeshift", "@types/node@file:./local"],
+        "requested": ["react@npm:react-codeshift", "@types/node@file:./local", "zod", "@types/node@microsoft/evil"],
+        "flagged": ["react@npm:react-codeshift", "@types/node@file:./local", "@types/node@microsoft/evil"],
     }
 
 

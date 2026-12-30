@@ -226,7 +226,7 @@ class HeldBackError(Exception):
         self.usage = usage
 
 
-@dataclass
+@dataclass(eq=False)  # one object for each request, so v6 can keep a note beside it
 class ChatContextInput:
     prompt: str
     tenant_id: str

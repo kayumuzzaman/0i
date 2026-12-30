@@ -59,13 +59,22 @@ it("always flags URLs, paths and git specs, as written", () => {
 it("flags an npm alias, which installs another package under a locked name", () => {
   expect(
     checkInstall(
-      "npm install react@npm:react-codeshift @types/node@file:./local zod@4",
+      "npm install react@npm:react-codeshift @types/node@file:./local zod@4 @types/node@microsoft/evil",
       NPM_LOCK,
     ),
   ).toEqual({
     manager: "npm",
-    requested: ["react@npm:react-codeshift", "@types/node@file:./local", "zod"],
-    flagged: ["react@npm:react-codeshift", "@types/node@file:./local"],
+    requested: [
+      "react@npm:react-codeshift",
+      "@types/node@file:./local",
+      "zod",
+      "@types/node@microsoft/evil",
+    ],
+    flagged: [
+      "react@npm:react-codeshift",
+      "@types/node@file:./local",
+      "@types/node@microsoft/evil",
+    ],
   });
 });
 

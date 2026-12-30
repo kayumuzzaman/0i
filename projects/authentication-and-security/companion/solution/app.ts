@@ -74,6 +74,8 @@ async function route(ctx: Ctx, req: IncomingMessage, res: ServerResponse): Promi
   if (crossSite) return send(res, 403, 'Cross-site request refused.', { 'Content-Type': 'text/plain' });
 
   const form = method === 'POST' ? await readForm(req) : {};
+  // Only the passkey pages send JSON with objects in it. Everywhere else a field is text.
+  if (!path.startsWith('/passkeys/') && Object.values(form).some((value) => typeof value !== 'string')) throw new BadRequest('a field is not text');
   const csrfField = () => (session ? `<input type="hidden" name="csrf" value="${formToken(session.csrfSecret)}">` : '');
   const requireSession = (): Session | null => {
     if (session) return session;

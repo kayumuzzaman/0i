@@ -229,5 +229,10 @@ test('malformed responses are refused, never a server error', async () => {
       const res = await fetch(`${app.origin}/passkeys/login`, { method: 'POST', headers, body });
       assert.equal(res.status, 400, `a body of ${body}`);
     }
+    // Only the passkey pages send JSON with objects in it. Everywhere else a field is text.
+    for (const path of ['/login', '/signup', '/forgot']) {
+      const res = await fetch(`${app.origin}${path}`, { method: 'POST', headers, body: '{"email":7,"password":8}' });
+      assert.equal(res.status, 400, `numbers sent to ${path}`);
+    }
   } finally { await app.close(); cleanup(); }
 });

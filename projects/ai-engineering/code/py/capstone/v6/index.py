@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -121,7 +122,8 @@ TARGET = r"\s*<?[^\s)]*[:/\\&]"
 OTHER_LINK = re.compile(
     rf"!\[|\]\({TARGET}|^ {{0,3}}\[(?!\^)[^\]]+\]:{TARGET}"
     # HTML loads or links through an attribute (src, href, poster, style) or a style sheet.
-    r"|<[a-z][\w:-]*[\s/][^<>]*=|<(?:style|script)\b",
+    # A browser reads a "<" inside a tag as part of the tag, so only "<" and a letter ends it here.
+    r"|<[a-z](?:[^\s/<>]|<(?![a-z]))*[\s/](?:[^<>]|<(?![a-z]))*=|<(?:style|script)\b",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -310,11 +312,12 @@ class LoreHardenedCore:
             return "generated answer links to a host that is not allowed"
         return None
 
-    def guard_reply(self, response: ProviderResponse) -> ProviderResponse:
+    def guard_reply(self, response: ProviderResponse, purpose: str) -> ProviderResponse:
         """The guard behind a provider call: hold an unsafe reply back, redact the rest.
 
         A step of the agent is JSON, and JSON can write "[" as "\\u005b". So its strings are
-        checked as the loop will read them, not as they were written.
+        checked as the loop will read them, not as they were written. Every other reply is
+        shown as it is, so it is checked in one piece.
         """
 
         def clean(value: Any) -> Any:
@@ -330,6 +333,8 @@ class LoreHardenedCore:
             return self.redact_pii(value).sanitized
 
         text = "".join(response.tokens)
+        if purpose != "agent-plan":
+            return replace(response, tokens=[clean(text)])
         start, end = text.find("{"), text.rfind("}") + 1
         try:
             step = json.loads(text[start:end])
@@ -405,14 +410,26 @@ def create_service(**options: Any) -> LoreService:
 
     # A new, changed or restricted document can change any answer of its tenant. The gateway
     # cache holds no answer that used documents.
+    document_versions: dict[str, int] = {}
     retriever = retriever_of(service)
     store_document = retriever.add_document
 
     def add_document(doc: KnowledgeDocument) -> None:
         store_document(doc)
+        document_versions[doc.tenant_id] = document_versions.get(doc.tenant_id, 0) + 1
         core.app_cache.delete_tenant(doc.tenant_id)
 
     retriever.add_document = add_document
+
+    # An answer that was started before such a change is delivered, but not stored.
+    started_at: WeakKeyDictionary[ChatContextInput, int] = WeakKeyDictionary()
+    base_context = service.chat_context
+
+    def chat_context(input: ChatContextInput) -> ChatContext:
+        started_at[input] = document_versions.get(input.tenant_id, 0)
+        return base_context(input)
+
+    service.chat_context = chat_context
 
     # v0 builds the request from the guarded prompt, so its key matches what is sent.
     def guard_input(input: ChatContextInput) -> str:
@@ -434,6 +451,8 @@ def create_service(**options: Any) -> LoreService:
         return core.app_cache.get(app_key(input))
 
     def remember_answer(input: ChatContextInput, tokens: list[str]) -> None:
+        if started_at.get(input) != document_versions.get(input.tenant_id, 0):
+            return
         core.app_cache.set(
             app_key(input),
             "".join(tokens),
@@ -471,7 +490,7 @@ def create_service(**options: Any) -> LoreService:
         # `prepare_answer` guards a chat answer, so that its stream can say why it stopped.
         # Every other reply (an agent's step, a digest, a transcript) is guarded here.
         if request.purpose != "chat":
-            return core.guard_reply(complete(guarded, caller))
+            return core.guard_reply(complete(guarded, caller), request.purpose)
         # Only chat answers without retrieved documents are reused, and only for a user
         # with the same groups who sends the same text to the same model.
         if caller is None or request.contextual:

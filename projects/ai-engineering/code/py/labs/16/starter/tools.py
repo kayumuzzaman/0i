@@ -50,6 +50,7 @@ def create_sql_tool(
     issues_path: Path | str | None = None,
     incidents_path: Path | str | None = None,
 ) -> ToolDefinition:
+    # The registry runs the calls of one turn in threads: open SQLite with check_same_thread=False.
     raise NotImplementedError("TODO: create_sql_tool - return query_sql tool definition")
 
 

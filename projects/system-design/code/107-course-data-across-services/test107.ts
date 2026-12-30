@@ -232,7 +232,7 @@ import type { FanOutServices } from "./s27-cqrs.ts";
   // a crash between the two writes must leave neither, or the retry would free another order's pair
   dbs.inventory.exec("UPDATE stock SET reserved = 2 WHERE product = 'p03'");
   dbs.inventory.prepare("INSERT INTO holds VALUES ('o-y', 'p03', 42, 1)").run();
-  dbs.inventory.exec("CREATE TRIGGER crash BEFORE INSERT ON releases BEGIN SELECT RAISE(ABORT, 'crash'); END");
+  dbs.inventory.exec("CREATE TRIGGER crash BEFORE UPDATE ON stock BEGIN SELECT RAISE(ABORT, 'crash'); END");
   assert.throws(() => releaseStockOnce(dbs.inventory, "o-y"), /crash/);
   assert.equal(reserved(), 2, "the crash undoes the stock change too");
   dbs.inventory.exec("DROP TRIGGER crash");

@@ -179,6 +179,14 @@ console.log(`base 62: 125 is ${encode(125)}, 1,000,000 is ${encode(1_000_000)}, 
   assert.equal(await first, 0);
   assert.equal(slow.waiting, 3, "the bound holds after a failed send");
   assert.equal(slow.dropped, 2);
+
+  // A send that never answers is given up, and the next flush sends its clicks again.
+  let answers = false;
+  const stuck = new ClickBuffer(() => (answers ? Promise.resolve() : new Promise<void>(() => {})), 10, 20);
+  stuck.add({ code: "x", at: 0, referrer: null });
+  assert.equal(await stuck.flush(), 0);
+  answers = true;
+  assert.equal(await stuck.flush(), 1, "a hung send does not stop the later ones");
   console.log("redirect: cached for 60 s, misses remembered for 5 s, 410 after expiry or once forgotten, clicks kept while analytics is down, a hung analytics call never delays a redirect");
 }
 console.log("all tests passed");

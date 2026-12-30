@@ -23,7 +23,8 @@ export interface CachedDeliveryResult {
 
 /** An inline Markdown image with a plain https URL: `![alt](url "title")`. */
 const INLINE_IMAGE = /!\[[^[\]]*\]\((https:\/\/[^\s()<>\\]+)(?:\s+"[^"]*")?\)/g;
-const HTML_ATTRIBUTE = /<[a-z][\w:-]*[\s/][^<>]*=|<(?:style|script)\b/i;
+const HTML_ATTRIBUTE =
+  /<[a-z](?:[^\s/<>]|<(?![a-z]))*[\s/](?:[^<>]|<(?![a-z]))*=|<(?:style|script)\b/i;
 
 export class LoreGuardrailPipeline {
   private cache = new Map<string, string>();

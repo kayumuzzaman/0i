@@ -656,7 +656,7 @@ export class CodeServer {
 <p>With steep skew, a cache of 1% of the links answers 59% of the clicks, and 20% answers 84%. With gentler skew the same sizes answer 23% and 61%. The gap to the best possible cache, which always holds the most popular links, is the price of not knowing the future. About 6% of clicks were the first click on their link in the run, so a cache filled only on a miss can never answer them. Three smaller rules complete the read path. Each redirect server keeps a small in-process cache for the hottest links, so one viral link does not land on one node of the shared cache. And an unknown code is remembered for 5 seconds, so that a scanner trying random codes reads the store once per code, not once per try (<x-ref to="dns#caching"></x-ref>). Last, when a link is deleted or disabled, the API server also overwrites its entry in the shared cache, and only then tells the redirect servers to forget it. Otherwise they would read the old link back from that cache.</p>
 
 <h2 id="analytics">Step 6c: Counting clicks</h2>
-<p>A redirect must not wait for analytics, so the click is recorded after the reply. Each redirect server adds the click to a buffer in memory, and about once a second the buffer leaves as one batch for the click log. Aggregators read the log, count clicks per link per minute, and write the counts. The test checks the property that matters: a call to the analytics side that hangs never delays a redirect.</p>
+<p>A redirect must not wait for analytics, so the click is recorded after the reply. Each redirect server adds the click to a buffer in memory, and about once a second the buffer leaves as one batch for the click log. Aggregators read the log, count clicks per link per minute, and write the counts. The test checks the property that matters: a call to the analytics side that hangs never delays a redirect. After 5 seconds the buffer gives such a call up and sends the batch again, so a batch that arrived after all is counted twice; a batch ID lets the aggregators drop the second copy.</p>
 <pre data-lang="ts" data-title="Clicks wait in a bounded buffer and leave in batches">
 export class ClickBuffer {
   dropped = 0;
@@ -664,10 +664,12 @@ export class ClickBuffer {
   private sending = false;
   private readonly send: (batch: Click[]) => Promise<void>;
   private readonly maxPending: number;
+  private readonly sendMs: number;
 
-  constructor(send: (batch: Click[]) => Promise<void>, maxPending = 100_000) {
+  constructor(send: (batch: Click[]) => Promise<void>, maxPending = 100_000, sendMs = 5_000) {
     this.send = send;
     this.maxPending = maxPending;
+    this.sendMs = sendMs;
   }
 
   add(click: Click): void {
@@ -681,14 +683,19 @@ export class ClickBuffer {
     const batch = this.pending;
     this.pending = [];
     this.sending = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => { // without it, one send that never ends stops all later ones
+      timer = setTimeout(() => reject(new Error("the click log did not answer")), this.sendMs);
+    });
     try {
-      await this.send(batch);
+      await Promise.race([this.send(batch), late]);
       return batch.length;
     } catch {
       this.pending = batch.concat(this.pending); // try again at the next flush
       this.trim(); // clicks arrived during the send, so the two together may be over the bound
       return 0;
     } finally {
+      clearTimeout(timer);
       this.sending = false;
     }
   }

@@ -307,6 +307,10 @@ def test_every_model_answer_is_guarded_not_only_the_chat() -> None:
         assert "<REDACTED_EMAIL>, SSN <REDACTED_SSN>" in res.text, route
         assert "alice@x.dev" not in res.text, route
 
+    # Only a step of the agent is read as JSON. A digest is shown as it is written.
+    split = everything('<img {"a":1} src=https://evil.example/x>')
+    assert split["digest"].status_code == split["transcript"].status_code == 502
+
     held = everything(link)
     for route, res in held.items():
         assert "evil.example" not in res.text, route
@@ -346,6 +350,8 @@ def test_an_image_or_a_link_to_a_host_that_is_not_allowed_is_held_back() -> None
         '<p style="background:url(https://evil.example/x)">x</p>',
         '<style>@import "https://evil.example/x"</style>',
         '<a href="https://evil.example/x">runbook</a>',
+        "<img < src=https://evil.example/x>",
+        '<x.y style="background:url(https://evil.example/x)">x</x.y>',
     ]:
         assert deliver(bad) == "HELD_BACK", bad
     for good in [
@@ -420,6 +426,28 @@ def test_a_cached_answer_expires_and_goes_when_a_document_changes() -> None:
     assert len(seen.received) == 1  # still from the cache: another tenant's document changed
     store("plan new words", group="hr")
     assert "words" not in seen.ask("plan?")  # restricted now, and Alice is not in hr
+
+
+def test_an_answer_is_not_stored_when_a_document_changed_while_it_was_written() -> None:
+    restrict = [False]
+
+    def store(text: str, group: str | None = None) -> None:
+        v6.retriever_of(seen.service).add_document(
+            v6.KnowledgeDocument("d1", TENANT, "Plan", f"plan {text}", "internal", group)
+        )
+
+    def answer(request: Any) -> str:
+        if restrict[0]:
+            store("other words", "hr")
+        return request.messages[-1]["content"]
+
+    seen = Observed(answer)
+    store("secret words")
+    restrict[0] = True
+    assert "secret words" in seen.ask("plan?")
+    restrict[0] = False
+    assert "words" not in seen.ask("plan?", user_id="usr_carol")
+    assert len(seen.received) == 2
 
 
 def test_the_receipt_lists_what_it_did_not_check() -> None:

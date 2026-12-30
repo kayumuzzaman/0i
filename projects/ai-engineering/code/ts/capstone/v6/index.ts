@@ -89,7 +89,8 @@ const TARGET = String.raw`\s*<?[^\s)]*[:/\\&]`;
 const OTHER_LINK = new RegExp(
   String.raw`!\[|\]\(${TARGET}|^ {0,3}\[(?!\^)[^\]]+\]:${TARGET}` +
     // HTML loads or links through an attribute (src, href, poster, style) or a style sheet.
-    String.raw`|<[a-z][\w:-]*[\s/][^<>]*=|<(?:style|script)\b`,
+    // A browser reads a "<" inside a tag as part of the tag, so only "<" and a letter ends it here.
+    String.raw`|<[a-z](?:[^\s/<>]|<(?![a-z]))*[\s/](?:[^<>]|<(?![a-z]))*=|<(?:style|script)\b`,
   "im",
 );
 
@@ -268,9 +269,10 @@ export class LoreHardenedCore {
    * The guard behind a provider call: hold an unsafe reply back, redact the rest.
    *
    * A step of the agent is JSON, and JSON can write "[" as "\\u005b". So its strings are
-   * checked as the loop will read them, not as they were written.
+   * checked as the loop will read them, not as they were written. Every other reply is
+   * shown as it is, so it is checked in one piece.
    */
-  guardReply(response: ProviderResponse): ProviderResponse {
+  guardReply(response: ProviderResponse, purpose: string): ProviderResponse {
     const cleanText = (text: string): string => {
       const violation = this.violationOf(text);
       if (violation) throw new HeldBackError(violation, response.usage);
@@ -289,6 +291,8 @@ export class LoreHardenedCore {
     };
 
     const text = response.tokens.join("");
+    if (purpose !== "agent-plan")
+      return { ...response, tokens: [cleanText(text)] };
     const start = text.indexOf("{");
     const end = text.lastIndexOf("}") + 1;
     let step: unknown;
@@ -376,11 +380,22 @@ export function createService(options: ServiceOptions = {}): LoreService {
 
   // A new, changed or restricted document can change any answer of its tenant. The gateway
   // cache holds no answer that used documents.
+  const documentVersions = new Map<string, number>();
+  const versionOf = (tenantId: string): number =>
+    documentVersions.get(tenantId) ?? 0;
   const retriever = retrieverOf(service);
   const storeDocument = retriever.addDocument.bind(retriever);
   retriever.addDocument = (doc) => {
     storeDocument(doc);
+    documentVersions.set(doc.tenantId, versionOf(doc.tenantId) + 1);
     core.appCache.deleteTenant(doc.tenantId);
+  };
+  // An answer that was started before such a change is delivered, but not stored.
+  const startedAt = new WeakMap<ChatContextInput, number>();
+  const chatContext = service.chatContext.bind(service);
+  service.chatContext = async (input) => {
+    startedAt.set(input, versionOf(input.tenantId));
+    return chatContext(input);
   };
   service.state.hardened = core;
 
@@ -413,6 +428,7 @@ export function createService(options: ServiceOptions = {}): LoreService {
     input: ChatContextInput,
     tokens: string[],
   ): Promise<void> => {
+    if (startedAt.get(input) !== versionOf(input.tenantId)) return;
     core.appCache.set(
       appKey(input),
       tokens.join(""),
@@ -440,7 +456,7 @@ export function createService(options: ServiceOptions = {}): LoreService {
     // `prepareAnswer` guards a chat answer, so that its stream can say why it stopped.
     // Every other reply (an agent's step, a digest, a transcript) is guarded here.
     if (request.purpose !== "chat")
-      return core.guardReply(await complete(guarded, caller));
+      return core.guardReply(await complete(guarded, caller), request.purpose);
     // Only chat answers without retrieved documents are reused, and only for a user with
     // the same groups who sends the same text to the same model.
     if (!caller || request.contextual) return complete(guarded, caller);

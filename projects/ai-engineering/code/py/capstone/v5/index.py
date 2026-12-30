@@ -81,6 +81,8 @@ DENIED_EXIT_CODE = _P.DENIED_EXIT_CODE
 TIMEOUT_EXIT_CODE = _P.TIMEOUT_EXIT_CODE
 
 VERSION = "v5"
+# A plain decimal number. `float` alone also reads "1_0" and " 1 ".
+DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?", re.IGNORECASE)
 V5_CAPABILITIES = [
     "evals.shared-metrics",
     "evals.pass-at-k",
@@ -320,13 +322,11 @@ def create_app(
                 return JSONResponse(
                     {"error": str(error)}, error.status, headers=error.headers
                 )
-            try:
-                base = float(baseline)
-                values = [float(v) for v in recent.split(",") if v]
-            except ValueError:
-                base, values = math.nan, []
-            if not all(math.isfinite(v) for v in [base, *values]):
+            written = [baseline, *(v for v in recent.split(",") if v)]
+            numbers = [float(v) if DECIMAL.fullmatch(v) else math.nan for v in written]
+            if not all(math.isfinite(v) for v in numbers):
                 return JSONResponse({"error": "baseline and recent must be numbers"}, 400)
+            base, *values = numbers
             return telemetry_of(svc).drift(base, values)
 
         @app.get("/telemetry")

@@ -376,7 +376,7 @@ async function checkShell(browser) {
     await box.waitFor({ state: 'visible', timeout: 15000 });
     await tab.locator('#zis-scope-all').click();
     await tab.waitForFunction(() => window.__zisearch.state.allLoaded, null, { timeout: 60000 });
-    for (const query of ['cache', 'AI', 'CI', 'IP']) {
+    for (const query of ['cache', 'AI', 'CI', 'IP', 'scale up']) {
       await box.fill(query);
       const found = await tab.locator('#zis-results .zis-row').first()
         .waitFor({ state: 'visible', timeout: 10000 }).then(() => true, () => false);

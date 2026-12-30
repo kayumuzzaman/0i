@@ -14,7 +14,7 @@ from shared.live import chat_text, live_provider
 
 # An inline Markdown image with a plain https URL: ![alt](url "title")
 INLINE_IMAGE = re.compile(r'!\[[^\[\]]*\]\((https://[^\s()<>\\]+)(?:\s+"[^"]*")?\)')
-HTML_ATTRIBUTE = re.compile(r"<[a-z][\w:-]*[\s/][^<>]*=|<(?:style|script)\b", re.IGNORECASE)
+HTML_ATTRIBUTE = re.compile(r"<[a-z](?:[^\s/<>]|<(?![a-z]))*[\s/](?:[^<>]|<(?![a-z]))*=|<(?:style|script)\b", re.IGNORECASE)
 
 
 @dataclass

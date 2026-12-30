@@ -169,6 +169,10 @@ describe("Capstone v5 = v4 + measured evals and traces", () => {
       "recent=0.5,nan",
       "baseline=0.8&recent=0.6,inf",
       "baseline=x",
+      "baseline=",
+      "baseline=0x1",
+      "recent=1_0",
+      "recent=0.5,%20,0.6",
     ]) {
       const res = await app.request(`/evals/drift?${query}`, {
         headers: authHeader(token),

@@ -133,6 +133,8 @@ def test_checkpoint_3_holds_back_images_to_unknown_hosts() -> None:
         '<video poster="https://evil.example/p"></video>',
         '<svg><image href="https://evil.example/p"/></svg>',
         '<p style="background:url(https://evil.example/p)">x</p>',
+        "<img < src=https://evil.example/p>",
+        '<x.y style="background:url(https://evil.example/p)">x</x.y>',
     ]
     for i, answer in enumerate(bad):
         assert send(f"q{i}", answer).source == "HELD_BACK", answer

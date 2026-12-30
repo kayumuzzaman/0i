@@ -61,6 +61,8 @@
     'where', 'why', 'of', 'to', 'for', 'vs', 'versus', 'and', 'or', 'in', 'on',
     'with', 'that', 'this', 'it', 'its', 'my', 'me', 'you', 'your', 'we', 'our',
     'from', 'by', 'at', 'as', 'be', 'about',
+    // Words that are also acronyms in a title (the passkey flag UP): "scale up" must still find scaling.
+    'up', 'us',
   ]);
   const SEED_ACRONYMS = ['rag', 'jwt', 'sql', 'nosql', 'oidc', 'oauth', 'api', 'dns', 'tls', 'llm', 'http', 'tcp', 'udp', 'gpu', 'cpu', 'slo', 'sla'];
 

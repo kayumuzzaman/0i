@@ -37,9 +37,10 @@ function isSpec(word: string, manager: Manager): boolean {
   return (
     word.includes("://") ||
     /^(?:\.|\/|~|git\+|file:|github:)/.test(word) ||
-    // An npm version never holds a ":", so react@npm:other is not "react".
+    // An npm version never holds a ":" or a "/", so react@npm:other is not "react".
+    // The only "/" in a name is the one after a scope.
     (!isPython(manager) &&
-      (word.includes(":") || (!word.startsWith("@") && word.includes("/"))))
+      (word.includes(":") || word.replace(/^@[^/]*\//, "").includes("/")))
   );
 }
 

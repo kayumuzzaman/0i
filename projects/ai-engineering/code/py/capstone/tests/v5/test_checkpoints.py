@@ -123,7 +123,16 @@ def test_drift_and_scope_denial() -> None:
 
 def test_a_bad_number_in_the_drift_address_is_a_400() -> None:
     prepared = prepare(v5, prompt="x", tokens=["y"])
-    for query in ("recent=abc", "recent=0.5,nan", "baseline=0.8&recent=0.6,inf", "baseline=x"):
+    for query in (
+        "recent=abc",
+        "recent=0.5,nan",
+        "baseline=0.8&recent=0.6,inf",
+        "baseline=x",
+        "baseline=",
+        "baseline=0x1",
+        "recent=1_0",
+        "recent=0.5,%20,0.6",
+    ):
         res = prepared.client.get(f"/evals/drift?{query}", headers=auth(prepared.token))
         assert res.status_code == 400, query
         assert "numbers" in res.json()["error"]

@@ -46,10 +46,11 @@ def _is_spec(word: str, manager: Manager) -> bool:
     return (
         "://" in word
         or re.match(r"^(?:\.|/|~|git\+|file:|github:)", word) is not None
-        # An npm version never holds a ":", so react@npm:other is not "react".
+        # An npm version never holds a ":" or a "/", so react@npm:other is not "react".
+        # The only "/" in a name is the one after a scope.
         or (
             not _is_python(manager)
-            and (":" in word or (not word.startswith("@") and "/" in word))
+            and (":" in word or "/" in re.sub(r"^@[^/]*/", "", word))
         )
     )
 

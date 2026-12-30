@@ -34,7 +34,8 @@ def check_install(command: str, locked: Iterable[str]) -> InstallCheck:
     - A URL (contains `://`), a path (starts with `.`, `/` or `~`), a `git+`,
       `file:` or `github:` spec, or for npm-style managers an unscoped name
       containing `/` or any word containing `:` (the alias `react@npm:other`
-      installs `other`) is kept exactly as written and always flagged.
+      installs `other`) is kept exactly as written and always flagged. So is a
+      second `/` after a scope (`@types/node@owner/repo` installs from GitHub).
     - requested lists each name once, in command order; flagged is the subset
       not in the lockfile, in the same order. A bare `pnpm install` requests
       nothing: it installs only what the lockfile already pins.

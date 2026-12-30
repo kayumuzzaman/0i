@@ -22,6 +22,8 @@ import {
 export * from "../v4/index.ts";
 
 export const VERSION = "v5" as const;
+/** A plain decimal number. `Number` alone also reads "", " " and "0x1". */
+const DECIMAL = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i;
 export const V5_CAPABILITIES = [
   "evals.shared-metrics",
   "evals.pass-at-k",
@@ -249,12 +251,15 @@ export function createApp(
       });
 
       app.get("/evals/drift", requireScope(svc, "evals:read"), (c) => {
-        const baseline = Number(c.req.query("baseline") ?? "0");
-        const recent = (c.req.query("recent") ?? "")
-          .split(",")
-          .filter(Boolean)
-          .map(Number);
-        if (![baseline, ...recent].every(Number.isFinite)) {
+        const written = [
+          c.req.query("baseline") ?? "0",
+          ...(c.req.query("recent") ?? "").split(",").filter(Boolean),
+        ];
+        const [baseline = 0, ...recent] = written.map(Number);
+        if (
+          !written.every((text) => DECIMAL.test(text)) ||
+          ![baseline, ...recent].every(Number.isFinite)
+        ) {
           return c.json({ error: "baseline and recent must be numbers" }, 400);
         }
         return c.json(telemetryOf(svc).drift(baseline, recent));

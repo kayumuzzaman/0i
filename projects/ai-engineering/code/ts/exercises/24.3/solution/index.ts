@@ -88,14 +88,11 @@ export class AgentPaymentTool {
           randomBytes(8).toString("hex"),
         );
       this.waiting.set(payment, challenge);
-      const expected = this.consentToken(challenge);
-      const supplied = params.consentToken ?? "";
+      const expected = Buffer.from(this.consentToken(challenge), "utf8");
+      const supplied = Buffer.from(params.consentToken ?? "", "utf8");
       const matches =
         expected.length === supplied.length &&
-        timingSafeEqual(
-          Buffer.from(expected, "utf8"),
-          Buffer.from(supplied, "utf8"),
-        );
+        timingSafeEqual(expected, supplied);
       if (!matches) {
         return {
           status: "consent_required",
