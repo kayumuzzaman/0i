@@ -275,7 +275,7 @@ Write a class `FileSystem` for the in-memory file system. Paths are absolute, su
 - `mkdirs(path)` makes the directory and any missing parents.
 - `write(path, bytes)` creates the file, or replaces its size if it exists. Its parent directory must exist.
 - `size(path)` returns a file's bytes, or the total of every file below a directory.
-- `list(path)` returns the names inside a directory, sorted.
+- `list(path)` returns the names inside a directory, sorted. For a file, it returns the file's own name, alone in the list.
 - `move(from, to)` moves a file or directory so that its new full path is `to`. The parent of `to` must exist and `to` must not. Moving `/`, or a directory into itself or anything below it, throws.
 - Anything that fails throws an `Error` and changes nothing.
 
@@ -296,6 +296,12 @@ test('sizes add up through every level, and a rewrite replaces the size', () => 
   fs.write('/home/ana/notes/a.txt', 100);
   assert.equal(fs.size('/home'), 150, 'writing a file again replaces its size, it does not add to it');
   assert.deepEqual(fs.list('/home/ana'), ['b.txt', 'notes']);
+});
+test('listing a file gives its own name', () => {
+  const fs = new FileSystem();
+  fs.mkdirs('/home/ana'); fs.write('/home/ana/b.txt', 50);
+  assert.deepEqual(fs.list('/home/ana/b.txt'), ['b.txt']);
+  assert.deepEqual(fs.list('/home'), ['ana']);
 });
 test('moving a directory moves its size with it', () => {
   const fs = new FileSystem();
@@ -369,7 +375,7 @@ class FileSystem {
     f.size = bytes;
   }
   size(path: string) { return this.find(path).size; }
-  list(path: string) { return [...(this.find(path).kids?.keys() ?? [])].sort(); }
+  list(path: string) { const kids = this.find(path).kids; return kids ? [...kids.keys()].sort() : [this.split(path).pop()!]; }
   move(from: string, to: string) {
     const node = this.find(from);
     const [dest, name] = this.placeOf(to);
@@ -425,7 +431,7 @@ class FileSystem {
     f.size = bytes;
   }
   size(path: string) { return this.find(path).size; }
-  list(path: string) { return [...(this.find(path).kids?.keys() ?? [])].sort(); }
+  list(path: string) { const kids = this.find(path).kids; return kids ? [...kids.keys()].sort() : [this.split(path).pop()!]; }
   move(from: string, to: string) {
     const node = this.find(from);
     const [dest, name] = this.placeOf(to);
@@ -480,7 +486,7 @@ class FileSystem {
     f.size = bytes;
   }
   size(path: string) { return this.find(path).size; }
-  list(path: string) { return [...(this.find(path).kids?.keys() ?? [])].sort(); }
+  list(path: string) { const kids = this.find(path).kids; return kids ? [...kids.keys()].sort() : [this.split(path).pop()!]; }
   move(from: string, to: string) {
     const node = this.find(from);
     const [dest, name] = this.placeOf(to);
@@ -536,7 +542,7 @@ class FileSystem {
     f.size = bytes;
   }
   size(path: string) { return this.find(path).size; }
-  list(path: string) { return [...(this.find(path).kids?.keys() ?? [])].sort(); }
+  list(path: string) { const kids = this.find(path).kids; return kids ? [...kids.keys()].sort() : [this.split(path).pop()!]; }
   move(from: string, to: string) {
     const node = this.find(from);
     const [dest, name] = this.placeOf(to);
@@ -592,7 +598,7 @@ class FileSystem {
     f.size = bytes;
   }
   size(path: string) { return this.find(path).size; }
-  list(path: string) { return [...(this.find(path).kids?.keys() ?? [])].sort(); }
+  list(path: string) { const kids = this.find(path).kids; return kids ? [...kids.keys()].sort() : [this.split(path).pop()!]; }
   move(from: string, to: string) {
     const node = this.find(from);
     const [dest, name] = this.placeOf(to);
@@ -620,7 +626,7 @@ Sort each line from an attempt at the food-delivery problem by how the rubric sc
 
 item: The order's moves are a table, and every other move is refused in one method || Strong answer || The life cycle is explicit, so a late or repeated tap from any app is refused in one place.
 item: Assigning a courier checks that the order and the courier are both free and writes the assignment in one step || Strong answer || Check and change are one step, which is what makes two accepts end with one winner.
-item: Order lines copy each dish's price when the order is placed || Strong answer || The total is fixed when the customer agreed to it.
+item: Order lines copy each dish's price when the order is placed || Strong answer || The prices are fixed when the customer agreed to them.
 item: The card is authorized when the order is placed and captured at delivery || Strong answer || What is captured can then follow the cancel rule exactly.
 item: A status field that each of the three apps sets to the value it wants || Common gap || Nothing refuses an illegal move, so a restaurant can mark a canceled order ready.
 item: The app reads whether a courier is free, shows the offer, and assigns when the courier taps accept || Common gap || The read and the write are apart, so two couriers can both be told yes.

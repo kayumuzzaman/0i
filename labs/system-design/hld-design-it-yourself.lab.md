@@ -64,6 +64,13 @@ test('renewing keeps a long run, and a finished run stays finished', () => {
   assert.equal(r.finish('job9@11:00', 'w1', l, 45_000), true);
   assert.equal(r.claim('job9@11:00', 'w2', 1_000_000), null, 'a finished run must never start again');
 });
+test('a lease that has ended is worth nothing, even if nobody took the run over', () => {
+  const r = new Runs();
+  const l = r.claim('job7@10:00', 'w1', 0)!;
+  assert.equal(r.renew('job7@10:00', 'w1', l, 30_000), false, 'the lease ended at 30,000: too late to renew it');
+  assert.equal(r.finish('job7@10:00', 'w1', l, 30_001), false, 'too late to finish: another worker may claim the run at any moment');
+  assert.ok(r.claim('job7@10:00', 'w2', 30_002) !== null, 'the run was not finished, so it can be claimed');
+});
 test('separate runs do not block each other', () => {
   const r = new Runs();
   assert.ok(r.claim('a@1', 'w1', 0) !== null);
@@ -155,6 +162,33 @@ class Runs {
   finish(run: string, worker: string, lease: number, now: number): boolean {
     const e = this.runs.get(run);
     if (!e || e.done) return false;
+    e.done = true;
+    return true;
+  }
+}
+```
+
+```ts wrong | Checks the lease number but not whether the lease has ended
+const LEASE_MS = 30_000;
+type Entry = { lease: number; worker: string; end: number; done: boolean };
+class Runs {
+  private runs = new Map<string, Entry>();
+  claim(run: string, worker: string, now: number): number | null {
+    const e = this.runs.get(run);
+    if (e && (e.done || e.end > now)) return null;
+    const lease = (e?.lease ?? 0) + 1;
+    this.runs.set(run, { lease, worker, end: now + LEASE_MS, done: false });
+    return lease;
+  }
+  renew(run: string, worker: string, lease: number, now: number): boolean {
+    const e = this.runs.get(run);
+    if (!e || e.done || e.lease !== lease || e.worker !== worker) return false;
+    e.end = now + LEASE_MS;
+    return true;
+  }
+  finish(run: string, worker: string, lease: number, now: number): boolean {
+    const e = this.runs.get(run);
+    if (!e || e.done || e.lease !== lease || e.worker !== worker) return false;
     e.done = true;
     return true;
   }

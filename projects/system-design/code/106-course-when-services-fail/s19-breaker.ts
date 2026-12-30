@@ -111,6 +111,9 @@ export class CircuitBreaker {
       }
       return;
     }
+    // The same holds for a call that started while the breaker was closed: once it has opened, a
+    // late failure says nothing new and must not start the cool-down again.
+    if (this.#state !== "closed" || generation !== this.#halfOpenGeneration) return;
     this.#outcomes.push(ok);
     if (this.#outcomes.length > this.#cfg.window) this.#outcomes.shift();
     const failures = this.#outcomes.filter((x) => !x).length;

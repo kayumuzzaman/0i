@@ -37,7 +37,7 @@ export function decide(s: State, c: Command): Event[] {
   const bal = (a: string) => s.balances.get(a) ?? 0;
   switch (c.type) {
     case "open": return has(c.account) ? [] : [{ type: "Opened", account: c.account }];
-    case "deposit": return s.seen.has(c.ref) || !has(c.account) || c.amount <= 0 ? [] : [{ type: "Deposited", account: c.account, amount: c.amount, ref: c.ref }];
+    case "deposit": return s.seen.has(c.ref) || !has(c.account) || !Number.isSafeInteger(c.amount) || c.amount <= 0 ? [] : [{ type: "Deposited", account: c.account, amount: c.amount, ref: c.ref }];
     case "transfer":
       if (s.seen.has(c.id)) return [];                                         // a retry of a transfer already decided
       if (!has(c.from) || !has(c.to)) return [{ type: "Rejected", id: c.id, reason: "no such account" }];
@@ -46,7 +46,8 @@ export function decide(s: State, c: Command): Event[] {
       return [{ type: "Transferred", id: c.id, from: c.from, to: c.to, amount: c.amount }];
     case "send":
       if (s.seen.has(c.id)) return [];
-      if (!has(c.from) || bal(c.from) < c.amount || c.amount <= 0) return [{ type: "Rejected", id: c.id, reason: "insufficient funds" }];
+      if (!Number.isSafeInteger(c.amount) || c.amount <= 0) return [{ type: "Rejected", id: c.id, reason: "bad amount" }];
+      if (!has(c.from) || bal(c.from) < c.amount) return [{ type: "Rejected", id: c.id, reason: "insufficient funds" }];
       return [{ type: "SendStarted", id: c.id, from: c.from, amount: c.amount, toPartition: c.toPartition, to: c.to }];
     case "receive":
       if (s.seen.has(c.id)) return [];                                         // delivered twice: already received or refused

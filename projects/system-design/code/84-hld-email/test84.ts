@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { scenarios, world } from './auth.ts';
+import { evaluate, scenarios, world } from './auth.ts';
 import { OUTBOUND, OUTBOUND_POLICIES, runOutbound } from './outbound.ts';
 import { MIX, storage } from './storage.ts';
 
@@ -16,6 +16,15 @@ assert.deepEqual(by.get('Forwarded unchanged'), { spf: 'fail', dkim: 'pass', dma
 assert.equal(by.get('Through a mailing list')?.dmarc, 'fail');
 assert.equal(by.get('Forged From: address')?.action, 'reject');
 assert.equal(by.get('Look-alike domain')?.dmarc, 'pass');
+{ // sp= is the policy for subdomains: it must not be read as p=, wherever it stands in the record
+  const { dns } = world();
+  const forged = (from: string) => evaluate(dns, { connectingIp: '233.252.0.66', mailFrom: 'x@shop-example.com', headers: { from }, body: '' }).action;
+  dns.set('_dmarc.shop.example', 'v=DMARC1; sp=none; p=reject');
+  assert.equal(forged('orders@shop.example'), 'reject');
+  assert.equal(forged('orders@news.shop.example'), 'deliver');
+  dns.set('_dmarc.shop.example', 'v=DMARC1; p=reject');
+  assert.equal(forged('orders@news.shop.example'), 'reject');   // without sp=, p= covers the subdomains too
+}
 
 // 2. Outgoing mail while the largest receiving domain is unreachable for an hour.
 console.log(`\noutbound: ${OUTBOUND.perSecond} messages a second for ${OUTBOUND.seconds / 3600} hours to ${OUTBOUND.domains} domains over ${OUTBOUND.connections} connections;`);
