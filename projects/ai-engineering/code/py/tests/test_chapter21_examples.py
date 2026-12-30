@@ -36,7 +36,7 @@ def test_resume_example_kills_a_real_worker_and_matches_both_recordings():
     assert recorded == ts.read_text(encoding="utf-8")
 
 
-def test_resume_worker_skips_a_torn_last_line_and_writes_the_plan_in_one_piece(tmp_path):
+def test_resume_worker_skips_a_torn_last_line_and_writes_the_plan_in_one_piece(tmp_path: Path) -> None:
     """A crash in the middle of a write leaves half a line. The next run must still work."""
     steps = [json.dumps({"kind": "step", "key": f"triage-draft-KES-ISSUE-{n}", "result": "posted"}) for n in ("004", "008")]
     (tmp_path / "plan.json.tmp").write_text('["KES-ISS', encoding="utf-8")  # half a plan

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
 
-def verify_bounding_box(bbox: list[int] | tuple[int, int, int, int], max_coord: int = 1000) -> bool:
+
+def verify_bounding_box(bbox: list[Any] | tuple[Any, ...], max_coord: int = 1000) -> bool:
     if len(bbox) != 4 or not all(isinstance(v, (int, float)) for v in bbox):
         return False
 

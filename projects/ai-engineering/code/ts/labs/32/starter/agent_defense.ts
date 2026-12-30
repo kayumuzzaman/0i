@@ -3,7 +3,8 @@
  */
 import { createHmac } from "node:crypto";
 
-const APPROVAL_KEY = "lab-key-not-a-secret"; // a real key lives in a secret store
+// A real key lives in a secret store.
+const APPROVAL_KEY = "lab-key-not-a-secret";
 
 /** What the approval screen stores when a person approves this exact call. */
 export function signApproval(action: string, target: string): string {

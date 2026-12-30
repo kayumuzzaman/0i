@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -271,14 +272,15 @@ def test_input_larger_than_the_pipe_arrives_whole():
         box.close()
 
 
-def _isolate_example():
+def _isolate_example() -> ModuleType:
     spec = importlib.util.spec_from_file_location("isolate_example", EXAMPLES_DIR / "isolate.py")
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def test_isolate_boundary_stops_when_a_mount_stays_writable(tmp_path):
+def test_isolate_boundary_stops_when_a_mount_stays_writable(tmp_path: Path) -> None:
     isolate = _isolate_example()
     if not sys.platform.startswith("linux") or isolate.missing_support():
         pytest.skip("this machine cannot create the namespaces")
