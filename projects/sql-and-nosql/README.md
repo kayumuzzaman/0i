@@ -66,7 +66,7 @@ run/                      for the page "Run the shop yourself": redis-seed.txt, 
 dist/                     generated output (git-ignored)
 ```
 
-A chapter is published when `src/chapters/<slug>.html` exists for a slug in `outline.json`. To turn the Run buttons off for the whole book, remove `sqlbox.js` from `kit.scripts` in `book.config.json`; every result stays.
+A chapter is published when `src/chapters/<slug>.html` exists for a slug in `outline.json`. To turn the Run buttons off for the whole book, remove `sqlbox.js` from the `scripts` list in `book.config.json`; every result stays.
 
 ### Changing the sample data
 
