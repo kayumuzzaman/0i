@@ -49,4 +49,28 @@ describe("Exercise 34.2: Model Router with Latency Budget & Circuit Breaker", ()
     expect(d3.selectedModel).toBe("claude-haiku-5-5");
     expect(d3.fallbackUsed).toBe(true);
   });
+
+  it("records a failure of the fallback too", () => {
+    const router = new exMod.LatencyBudgetRouter(
+      {
+        name: "claude-haiku-5-5",
+        expectedLatencyMs: 200,
+        costPer1kTokens: 0.0005,
+      },
+      {
+        name: "claude-sonnet-5-6",
+        expectedLatencyMs: 800,
+        costPer1kTokens: 0.01,
+      },
+    );
+    // Both tiers fail twice: each breaker opens, whichever tier was the fallback.
+    expect(router.route(1000, 1000, true, true, 100).selectedModel).toBe(
+      "none",
+    );
+    expect(router.route(1000, 1000, true, true, 200).selectedModel).toBe(
+      "none",
+    );
+    expect(router.reasoningBreaker.state).toBe("OPEN");
+    expect(router.fastBreaker.state).toBe("OPEN");
+  });
 });

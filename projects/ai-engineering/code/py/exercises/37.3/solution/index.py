@@ -33,7 +33,8 @@ class ChannelAdapter:
             return None
 
         event: dict[str, Any] = cast(dict[str, Any], raw_event)
-        if event.get("type") != "message" or event.get("subtype"):
+        # A subtype is an edit or a join; a bot_id is a bot's post, maybe this bot's own.
+        if event.get("type") != "message" or event.get("subtype") or event.get("bot_id"):
             return None
 
         thread_ts = event.get("thread_ts")
@@ -77,6 +78,8 @@ class ChannelAdapter:
         value = str(action.get("value", ""))
         user_id = str(user.get("id", ""))
         channel_id = str(channel.get("id", ""))
+        if not (action_id and value and user_id and channel_id):
+            return None
 
         return NormalizedActionClick(
             platform="slack",

@@ -30,19 +30,26 @@ class CacheEntry:
 
 
 class PromptCache:
-    def __init__(self, ttl_ms: int = 30_000) -> None:
+    def __init__(
+        self,
+        ttl_ms: int = 30_000,
+        model: str = "",
+        prompt_version: str = "v1",
+    ) -> None:
         self.ttl_ms = ttl_ms
+        self.model = model
+        self.prompt_version = prompt_version
         self._store: dict[str, CacheEntry] = {}
         self.hits = 0
         self.misses = 0
         self.total_tokens_saved = 0
         self.total_cost_saved_usd = 0.0
 
-    @staticmethod
-    def _key(prompt: str, tenant_id: str, access_groups: Sequence[str]) -> str:
-        """hash(query, tenant_id, acl_scope): a cached answer never crosses either."""
+    def _key(self, prompt: str, tenant_id: str, access_groups: Sequence[str]) -> str:
+        """Everything that changes the right answer: a cached one never crosses a tenant,
+        an access scope, a model or a prompt version."""
         scope = sorted(set(access_groups))
-        payload = json.dumps([prompt.strip().lower(), tenant_id, scope])
+        payload = json.dumps([prompt.strip().lower(), tenant_id, scope, self.model, self.prompt_version])
         return hashlib.sha256(payload.encode()).hexdigest()
 
     def get(
@@ -235,7 +242,7 @@ class ResilienceGateway:
         self.primary = primary
         self.fallback = fallback
         self.breaker = CircuitBreaker(failure_threshold, cooldown_ms, 2)
-        self.cache = PromptCache(cache_ttl_ms)
+        self.cache = PromptCache(cache_ttl_ms, primary.name)  # only the primary's answers are cached
 
     def route(self, req: GatewayRequest, now_ms: int = 0) -> GatewayResponse:
         cached = self.cache.get(req.prompt, req.tenant_id, req.access_groups, now_ms)

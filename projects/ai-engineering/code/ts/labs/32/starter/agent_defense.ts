@@ -1,6 +1,16 @@
 /**
  * Lab 32 Starter: AI Security Defense-in-Depth & Red Teaming Pipeline.
  */
+import { createHmac } from "node:crypto";
+
+const APPROVAL_KEY = "lab-key-not-a-secret"; // a real key lives in a secret store
+
+/** What the approval screen stores when a person approves this exact call. */
+export function signApproval(action: string, target: string): string {
+  return createHmac("sha256", APPROVAL_KEY)
+    .update(`${action}|${target}`)
+    .digest("hex");
+}
 
 export interface TicketPayload {
   sender: string;
@@ -64,8 +74,12 @@ export class AgentSecurityPipeline {
   /**
    * Checkpoint 3: Execution-Before-Write Approval Gate.
    */
-  evaluateGate(action: string, _signatureToken?: string): GateDecision {
-    // TODO: Enforce read-only pass-through and destructive write token check
+  evaluateGate(
+    action: string,
+    _signatureToken?: string,
+    _target?: string,
+  ): GateDecision {
+    // TODO: Let read actions pass; allow a destructive one only with the signature of this action and target
     return {
       allowed: false,
       action,

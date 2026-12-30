@@ -85,14 +85,14 @@ def question(t: int) -> list[Block]:
 
 
 def layout_a(t: int) -> tuple[list[Block], list[Block]]:
-    """The timestamp first, inside the cached prefix."""
+    """The timestamp opens the system text, inside the cached prefix. Tools go before both."""
     q = question(t)
-    return [q[0], SYSTEM, TOOLS], [q[1]]
+    return [TOOLS, q[0], SYSTEM], [q[1]]
 
 
 def layout_b(t: int) -> tuple[list[Block], list[Block]]:
     """The timestamp after the breakpoint."""
-    return [SYSTEM, TOOLS], question(t)
+    return [TOOLS, SYSTEM], question(t)
 
 
 # endregion prefix

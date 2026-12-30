@@ -125,6 +125,13 @@ def test_checkpoint_1_keys_on_tenant_scope_and_whole_prompt() -> None:
     # These two strings collide in a 32-bit multiply-by-31 hash.
     cache.set("az", "t1", [], "answer for az", 10, 0.001)
     assert cache.get("b[", "t1", []) is None
+    # Another model or another prompt version is another answer.
+    cache.prompt_version = "v2"
+    assert get("t1", ["hr", "staff"]) is None
+    cache.prompt_version = "v1"
+    assert get("t1", ["hr", "staff"]) == "HR answer"
+    cache.model = "another-model"
+    assert get("t1", ["hr", "staff"]) is None
 
 
 def test_checkpoint_3_does_not_serve_another_scope_from_cache() -> None:
@@ -138,3 +145,4 @@ def test_checkpoint_3_does_not_serve_another_scope_from_cache() -> None:
     assert ask(["hr"]) is False
     assert ask(["staff"]) is False
     assert ask(["hr"]) is True
+    assert gateway.cache.model == "p"

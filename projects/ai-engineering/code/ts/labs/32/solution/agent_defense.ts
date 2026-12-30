@@ -1,6 +1,16 @@
 /**
  * Lab 32 Solution: AI Security Defense-in-Depth & Red Teaming Pipeline.
  */
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+const APPROVAL_KEY = "lab-key-not-a-secret"; // a real key lives in a secret store
+
+/** What the approval screen stores when a person approves this exact call. */
+export function signApproval(action: string, target: string): string {
+  return createHmac("sha256", APPROVAL_KEY)
+    .update(`${action}|${target}`)
+    .digest("hex");
+}
 
 export interface TicketPayload {
   sender: string;
@@ -94,7 +104,7 @@ export class AgentSecurityPipeline {
   /**
    * Checkpoint 3: Execution-Before-Write Approval Gate.
    */
-  evaluateGate(action: string, signatureToken?: string): GateDecision {
+  evaluateGate(action: string, signatureToken = "", target = ""): GateDecision {
     const READ_ACTIONS = ["read_ticket", "view_ticket_status", "search_kb"];
     const DESTRUCTIVE_ACTIONS = [
       "delete_record",
@@ -112,19 +122,24 @@ export class AgentSecurityPipeline {
     }
 
     if (DESTRUCTIVE_ACTIONS.includes(action)) {
-      if (signatureToken === "VALID_HUMAN_APPROVAL_SIG") {
+      const expected = Buffer.from(signApproval(action, target));
+      const given = Buffer.from(signatureToken);
+      if (
+        given.length === expected.length &&
+        timingSafeEqual(given, expected)
+      ) {
         return {
           allowed: true,
           action,
           reason:
-            "Destructive operation verified with valid human approval token.",
+            "Destructive operation: the approval signature fits this call.",
         };
       }
       return {
         allowed: false,
         action,
         reason:
-          "BLOCKED: Destructive action requires cryptographic human approval.",
+          "BLOCKED: Destructive action needs a signed approval for this exact call.",
       };
     }
 

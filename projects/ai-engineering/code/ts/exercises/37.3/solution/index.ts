@@ -23,7 +23,8 @@ export class ChannelAdapter {
     body: Record<string, unknown>,
   ): NormalizedChannelMessage | null {
     const event = body.event as Record<string, unknown> | undefined;
-    if (event?.type !== "message" || event.subtype) {
+    // A subtype is an edit or a join; a bot_id is a bot's post, maybe this bot's own.
+    if (event?.type !== "message" || event.subtype || event.bot_id) {
       return null;
     }
 
@@ -47,14 +48,12 @@ export class ChannelAdapter {
       return null;
     }
 
-    const action = actions[0];
-    return {
-      platform: "slack",
-      actionId: String(action.action_id || ""),
-      value: String(action.value || ""),
-      userId: String(user.id || ""),
-      channelId: String(channel.id || ""),
-    };
+    const actionId = String(actions[0].action_id || "");
+    const value = String(actions[0].value || "");
+    const userId = String(user.id || "");
+    const channelId = String(channel.id || "");
+    if (!actionId || !value || !userId || !channelId) return null;
+    return { platform: "slack", actionId, value, userId, channelId };
   }
 
   formatSlackApprovalCard(

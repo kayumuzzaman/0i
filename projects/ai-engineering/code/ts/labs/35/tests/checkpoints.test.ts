@@ -177,6 +177,11 @@ describe("Lab 35: multi-tenant deployment gateway & canary rollouts", () => {
     expect(gateway.route(request("u3", "Normal")).servedByVersion).toBe(
       baseline.version,
     );
+    // A rolled-back candidate serves nobody, not even a user a flag put on it.
+    gateway.config.flags["force_candidate:u4"] = true;
+    const forced = gateway.route(request("u4", "Normal"));
+    expect(forced.servedByVersion).toBe(baseline.version);
+    expect(forced.flagApplied).toBeNull();
 
     const slow = new labMod.DeploymentGateway(
       baseline,
@@ -205,10 +210,11 @@ describe("Lab 35: multi-tenant deployment gateway & canary rollouts", () => {
   });
 
   it("Mutation: a missing provider fails closed without a fabricated success", () => {
+    const tenants = manager();
     const gateway = new labMod.DeploymentGateway(
       baseline,
       candidate,
-      manager(),
+      tenants,
       config(100),
       {
         [baseline.version]: new labMod.ScriptedReleaseProvider({
@@ -219,6 +225,27 @@ describe("Lab 35: multi-tenant deployment gateway & canary rollouts", () => {
     const res = gateway.route(request("u", "Hello"));
     expect(res.status).toBe("ERROR_UPSTREAM");
     expect(res.response).not.toContain("Success");
+    expect(tenants.getTenant("tenant-saas")?.tokensConsumed).toBe(0);
+  });
+
+  it("Checkpoint 1: a failed call gives the quota back", () => {
+    const tenants = manager();
+    const provider = new labMod.ScriptedReleaseProvider(
+      { Hello: output("hello") },
+      [1],
+    );
+    const gateway = new labMod.DeploymentGateway(
+      baseline,
+      candidate,
+      tenants,
+      config(0),
+      { [baseline.version]: provider },
+    );
+    const used = () => tenants.getTenant("tenant-saas");
+    expect(gateway.route(request("u1", "Hello")).status).toBe("ERROR_UPSTREAM");
+    expect(used()).toMatchObject({ tokensConsumed: 0, totalCostUsd: 0 });
+    expect(gateway.route(request("u1", "Hello")).status).toBe("OK");
+    expect(used()?.tokensConsumed).toBe(100);
   });
 
   const zdrManager = () => {

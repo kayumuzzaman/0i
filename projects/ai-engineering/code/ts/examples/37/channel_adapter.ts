@@ -21,12 +21,15 @@ export function verifySlack(
   signature: string,
   nowSeconds: number,
 ): string {
+  if (!/^[0-9]{1,12}$/.test(timestamp)) return "bad timestamp";
   if (Math.abs(nowSeconds - Number(timestamp)) > 60 * 5)
     return "stale: older than five minutes, possibly a replay";
-  const expected = `v0=${createHmac("sha256", secret).update(`v0:${timestamp}:${rawBody}`).digest("hex")}`;
+  const expected = Buffer.from(
+    `v0=${createHmac("sha256", secret).update(`v0:${timestamp}:${rawBody}`).digest("hex")}`,
+  );
+  const given = Buffer.from(signature);
   const ok =
-    expected.length === signature.length &&
-    timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
+    expected.length === given.length && timingSafeEqual(expected, given);
   return ok ? "valid" : "bad signature";
 }
 // #endregion verify

@@ -49,3 +49,15 @@ def test_falls_back_when_reasoning_circuit_trips() -> None:
     d3 = router.route(1000, 1000, False, False, 300)
     assert d3.selected_model == "claude-haiku-5-5"
     assert d3.fallback_used is True
+
+
+def test_a_failure_of_the_fallback_is_recorded_too() -> None:
+    fast = ex_mod.ModelSpec("claude-haiku-5-5", 200, 0.0005)
+    reasoning = ex_mod.ModelSpec("claude-sonnet-5-6", 800, 0.01)
+    router = ex_mod.LatencyBudgetRouter(fast, reasoning)
+
+    # Both tiers fail twice: each breaker opens, whichever tier was the fallback.
+    assert router.route(1000, 1000, True, True, 100).selected_model == "none"
+    assert router.route(1000, 1000, True, True, 200).selected_model == "none"
+    assert router.reasoning_breaker.state == "OPEN"
+    assert router.fast_breaker.state == "OPEN"

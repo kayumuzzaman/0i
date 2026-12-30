@@ -43,6 +43,16 @@ def test_slack_signature_and_window() -> None:
     assert ca.verify_slack("s3cret", "1000", "a=1", sig, 1010) == "valid"
     assert ca.verify_slack("s3cret", "1000", "a=2", sig, 1010) == "bad signature"
     assert ca.verify_slack("s3cret", "1000", "a=1", sig, 1301).startswith("stale")
+    # Headers from a stranger: refused, not an exception.
+    assert ca.verify_slack("s3cret", "1000", "a=1", "v0=" + "é" * 64, 1010) == "bad signature"
+    for bad in ("", "soon", "1e3", "-1000", "9" * 5000):
+        assert ca.verify_slack("s3cret", bad, "a=1", sig, 1010) == "bad timestamp"
+
+
+def test_a_bad_last_event_id_means_from_the_start() -> None:
+    mod = _load("stream_server")
+    assert [mod.resume_after(h, 15) for h in ("5", "15")] == [5, 15]
+    assert [mod.resume_after(h, 15) for h in (None, "", "0", "abc", "-1", "1.5", "16", "9" * 5000)] == [0] * 8
 
 
 def test_retried_event_is_dropped_and_click_is_checked() -> None:

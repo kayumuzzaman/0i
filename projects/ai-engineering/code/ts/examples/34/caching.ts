@@ -76,13 +76,13 @@ const question = (t: number): Block[] => [
   { text: "retrieved chunks and the question", tokens: 1_480 },
 ];
 
-/** Layout A puts the timestamp first, inside the cached prefix. Layout B puts it after the breakpoint. */
+/** Tools go before the system text. Layout A opens that text with the timestamp, inside the cached prefix; layout B puts it after the breakpoint. */
 export const layoutA = (t: number) => ({
-  prefix: [question(t)[0], SYSTEM, TOOLS],
+  prefix: [TOOLS, question(t)[0], SYSTEM],
   rest: [question(t)[1]],
 });
 export const layoutB = (t: number) => ({
-  prefix: [SYSTEM, TOOLS],
+  prefix: [TOOLS, SYSTEM],
   rest: question(t),
 });
 // #endregion prefix

@@ -96,15 +96,17 @@ class LatencyBudgetRouter:
                 self.reasoning_breaker.record_failure(now_ms)
 
             # Fallback to fast
-            if self.fast_breaker.can_execute(now_ms) and not simulate_fast_fail:
-                self.fast_breaker.record_success()
-                return RoutingDecision(
-                    selected_model=self.fast_model.name,
-                    fallback_used=True,
-                    estimated_cost=(token_count / 1000)
-                    * self.fast_model.cost_per_1k_tokens,
-                    expected_latency_ms=self.fast_model.expected_latency_ms,
-                )
+            if self.fast_breaker.can_execute(now_ms):
+                if not simulate_fast_fail:
+                    self.fast_breaker.record_success()
+                    return RoutingDecision(
+                        selected_model=self.fast_model.name,
+                        fallback_used=True,
+                        estimated_cost=(token_count / 1000)
+                        * self.fast_model.cost_per_1k_tokens,
+                        expected_latency_ms=self.fast_model.expected_latency_ms,
+                    )
+                self.fast_breaker.record_failure(now_ms)
         else:
             if self.fast_breaker.can_execute(now_ms):
                 if not simulate_fast_fail:
@@ -119,18 +121,17 @@ class LatencyBudgetRouter:
                 self.fast_breaker.record_failure(now_ms)
 
             # Fallback to reasoning
-            if (
-                self.reasoning_breaker.can_execute(now_ms)
-                and not simulate_reasoning_fail
-            ):
-                self.reasoning_breaker.record_success()
-                return RoutingDecision(
-                    selected_model=self.reasoning_model.name,
-                    fallback_used=True,
-                    estimated_cost=(token_count / 1000)
-                    * self.reasoning_model.cost_per_1k_tokens,
-                    expected_latency_ms=self.reasoning_model.expected_latency_ms,
-                )
+            if self.reasoning_breaker.can_execute(now_ms):
+                if not simulate_reasoning_fail:
+                    self.reasoning_breaker.record_success()
+                    return RoutingDecision(
+                        selected_model=self.reasoning_model.name,
+                        fallback_used=True,
+                        estimated_cost=(token_count / 1000)
+                        * self.reasoning_model.cost_per_1k_tokens,
+                        expected_latency_ms=self.reasoning_model.expected_latency_ms,
+                    )
+                self.reasoning_breaker.record_failure(now_ms)
 
         return RoutingDecision(
             selected_model="none",

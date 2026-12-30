@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 from dataclasses import dataclass
 from typing import Any
+
+APPROVAL_KEY = b"lab-key-not-a-secret"  # a real key lives in a secret store
+
+
+def sign_approval(action: str, target: str) -> str:
+    """What the approval screen stores when a person approves this exact call."""
+    return hmac.new(APPROVAL_KEY, f"{action}|{target}".encode(), hashlib.sha256).hexdigest()
 
 
 @dataclass
@@ -62,8 +71,9 @@ class AgentSecurityPipeline:
         self,
         action: str,
         signature_token: str | None = None,
+        target: str = "",
     ) -> GateDecision:
-        # TODO: Enforce read-only pass-through and destructive write token check
+        # TODO: Let read actions pass; allow a destructive one only with the signature of this action and target
         return GateDecision(
             allowed=False,
             action=action,

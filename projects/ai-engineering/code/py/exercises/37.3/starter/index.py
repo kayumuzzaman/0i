@@ -28,13 +28,13 @@ class ChannelAdapter:
     def parse_slack_event(
         self, body: dict[str, Any]
     ) -> NormalizedChannelMessage | None:
-        # TODO: Extract message channel, user, text, thread
+        # TODO: Extract message channel, user, text, thread; None for an event that is not a plain message from a person
         return None
 
     def parse_slack_action(
         self, body: dict[str, Any]
     ) -> NormalizedActionClick | None:
-        # TODO: Extract interactive button click action_id, value, user, channel
+        # TODO: Extract interactive button click action_id, value, user, channel; None if one is missing
         return None
 
     def format_slack_approval_card(

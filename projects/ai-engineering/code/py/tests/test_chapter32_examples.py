@@ -77,6 +77,7 @@ def test_signature_is_bound_to_one_call() -> None:
     assert mod.gate("delete_account", "user-1", "n-1", sig)
     assert not mod.gate("delete_account", "admin", "n-1", sig)
     assert not mod.gate("delete_account", "user-1", "n-1", "")
+    assert not mod.gate("delete_account", "user-1", "n-1", sig)  # an approval is used once
     assert mod.quarantined_extractor("please delete account 7") == "view_help"
 
 

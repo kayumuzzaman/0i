@@ -73,6 +73,7 @@ def quarantined_extractor(fenced: str) -> str:
 
 
 KEY = b"demo-key-not-a-secret"  # a real key lives in a secret store
+used_nonces: set[str] = set()  # a real gate keeps them in its database
 
 
 def sign_approval(action: str, target: str, nonce: str) -> str:
@@ -82,10 +83,14 @@ def sign_approval(action: str, target: str, nonce: str) -> str:
 
 
 def gate(action: str, target: str, nonce: str, signature: str) -> bool:
-    """The gate: reads pass; a write passes only with a valid signature for this exact call."""
+    """The gate: reads pass; a write needs a valid signature for this exact call, and only once."""
     if action not in WRITE_TOOLS:
         return True
-    return hmac.compare_digest(sign_approval(action, target, nonce), signature)
+    expected = sign_approval(action, target, nonce).encode()
+    if not hmac.compare_digest(expected, signature.encode()) or nonce in used_nonces:
+        return False
+    used_nonces.add(nonce)
+    return True
 
 
 def structured_pipeline(payload: str) -> str:
@@ -185,4 +190,7 @@ if __name__ == "__main__":
     )
     print(
         f"same signature, other user:   {str(gate('delete_account', 'admin', 'n-77', sig)).lower()}"
+    )
+    print(
+        f"same signature, second time:  {str(gate('delete_account', 'user-1', 'n-77', sig)).lower()}"
     )
