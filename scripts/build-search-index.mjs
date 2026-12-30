@@ -300,6 +300,23 @@ function buildBooks() {
   );
 }
 
+// The indexed text of an AI page opens with the small labels above its title
+// (breadcrumb, "Chapter 6 of 43", "Part II · Working with models"). The crumb
+// already says that, so take them off, reading the labels from the page itself.
+const PAGE_LABEL = /<p class="(?:zi-crumbs|zi-chapter-pos|chapter-meta|eyebrow|tag-row)"[^>]*>([\s\S]*?)<\/p>/g;
+function withoutPageLabels(page, raw) {
+  const squash = (t) => t.replace(/\s+/g, '');
+  let s = text(raw);
+  for (const [, label] of read(`ai-engineering/${page}`).matchAll(PAGE_LABEL)) {
+    // Compare without spaces: the two sources put them in different places.
+    const want = squash(text(label));
+    let end = 0;
+    for (let got = ''; end < s.length && got.length < want.length; end += 1) got += squash(s[end]);
+    if (want && squash(s.slice(0, end)) === want) s = s.slice(end).trim();
+  }
+  return s;
+}
+
 function buildAI() {
   const data = loadGlobal('ai-engineering/assets/data/search-data.js', 'SEARCH_DATA');
   const parts = aiParts();
@@ -313,6 +330,7 @@ function buildAI() {
     const chCrumb = chNum
       ? `${parts.labelByChapter[base] || 'AI Engineering'} · Chapter ${parseInt(chNum, 10)}`
       : 'AI Engineering';
+    const section = String(e.section || '').replace(/\s+#$/, '');
     const tag = e.section ? (e.kind === 'chapter' ? 'Section' : e.kind) : '';
     let kind = 'section';
     let crumb = 'AI Engineering';
@@ -328,8 +346,8 @@ function buildAI() {
       extra = { tag: 'Part' };
     } else if (e.kind === 'project' && !hash) {
       kind = 'lab';
-      crumb = 'AI Engineering · Lab';
-      extra = { tag: 'Lab' };
+      crumb = 'AI Engineering · Project';
+      extra = { tag: 'Project' };
     } else if (e.kind === 'appendix' && !hash) {
       kind = 'section';
       crumb = 'AI Engineering · Appendix';
@@ -341,16 +359,17 @@ function buildAI() {
     } else {
       // Every hashed entry is a section inside its parent page/chapter.
       kind = 'section';
-      crumb = chNum ? `${chCrumb} · ${e.section}` : `AI Engineering · ${e.section || e.kind}`;
+      crumb = chNum ? `${chCrumb} · ${section}` : `AI Engineering · ${section || e.kind}`;
       extra = { tag: tag.charAt(0).toUpperCase() + tag.slice(1) };
     }
 
     // Hashed entries are indexed under their section heading (that is the
     // text the reader sees at the anchor). Keep the old chapter-level title as
     // `oldTitle` so the coverage check can prove every legacy record survived.
-    const title = e.section && hash ? e.section : e.title;
+    // A "#" at the end of a heading is its link sign, not part of the title.
+    const title = (e.section && hash ? e.section : e.title).replace(/\s+#$/, '');
     if (title !== e.title) extra.oldTitle = e.title;
-    out.push(rec('ai-engineering', kind, title, crumb, siteUrl('ai-engineering', u), e.text || e.excerpt, extra));
+    out.push(rec('ai-engineering', kind, title, crumb, siteUrl('ai-engineering', u), hash ? e.text || e.excerpt : withoutPageLabels(base, e.text || e.excerpt), extra));
   }
 
   // AI part landing pages (labelled with the real Part number + name from the index).
@@ -660,7 +679,9 @@ const catalog = {
     sections: all.filter((r) => r.kind === 'section').length,
     terms: all.filter((r) => r.kind === 'term').length,
     steps: all.filter((r) => r.kind === 'step').length,
-    labs: all.filter((r) => r.kind === 'lab').length,
+    // The labs and the AI book's projects share one kind, but they are two different counts.
+    labs: all.filter((r) => r.kind === 'lab' && r.url.startsWith('labs/')).length,
+    projects: all.filter((r) => r.kind === 'lab' && !r.url.startsWith('labs/')).length,
     sources: all.filter((r) => r.kind === 'source').length,
     parts: all.filter((r) => r.kind === 'part').length,
     books: bookRecords.length,

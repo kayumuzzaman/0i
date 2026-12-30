@@ -173,6 +173,25 @@
       });
     };
     render();
+    // A saved question is a copy, so it would keep its old words after the book corrects it. Read each
+    // chapter again and save the question as it stands now. Offline, or on file://, the copy stays.
+    var pages = {}; var saved = load();
+    if (window.fetch && location.protocol !== 'file:') Object.keys(saved).forEach(function (id) { pages[String(saved[id].url).split('#')[0]] = 1; });
+    Object.keys(pages).forEach(function (page) {
+      fetch(page).then(function (res) { return res.ok ? res.text() : ''; }).then(function (html) {
+        var now = load(); var changed = false;
+        $$('.mcq[data-qid]', new DOMParser().parseFromString(html, 'text/html')).forEach(function (q) {
+          var item = now[q.getAttribute('data-qid')];
+          if (!item) return;
+          if (!q.id) q.id = 'q-' + q.getAttribute('data-qid');
+          if (item.html !== q.outerHTML) { item.html = q.outerHTML; changed = true; }
+        });
+        if (!changed) return;
+        save(now);
+        // Once an answer has been given here, the new words wait for the next visit.
+        if (!$('.mcq-opt[aria-pressed]', list)) render();
+      }).catch(function () { /* the saved copy stays */ });
+    });
     var clear = $('#practice-clear');
     if (clear) clear.addEventListener('click', function () { save({}); render(); countMissed(); });
   }

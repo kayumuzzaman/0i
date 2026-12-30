@@ -67,7 +67,7 @@
   // Destinations that used to live in the old bars/search UIs. They survive an
   // empty query. `books` limits a link to its book (home shows all of them).
   const QUICK_LINKS = [
-    { title: 'Contents of this book', crumb: 'System Design · index', url: 'system-design/index.html', tag: 'Contents', books: ['system-design'] },
+    { title: 'Contents', crumb: 'System Design · index', url: 'system-design/index.html', tag: 'Contents', books: ['system-design'] },
     { title: 'Glossary', crumb: 'System Design · index', url: 'system-design/glossary.html', tag: 'Glossary', books: ['system-design'] },
     { title: 'Contents', crumb: 'SQL and NoSQL · index', url: 'sql-and-nosql/index.html', tag: 'Contents', books: ['sql-and-nosql'] },
     { title: 'Glossary', crumb: 'SQL and NoSQL · index', url: 'sql-and-nosql/glossary.html', tag: 'Glossary', books: ['sql-and-nosql'] },
@@ -203,12 +203,20 @@
     return out;
   }
   function highlight(raw, tokens) {
-    const safe = escapeHtml(raw);
+    const plain = String(raw ?? '');
     const usable = tokens.filter((t) => t.length >= 3 || state.acronyms.has(t));
-    if (!usable.length) return safe;
+    if (!usable.length) return escapeHtml(plain);
     // Mark whole words only: "rag" must not light up "storage" (A3·9).
     const re = new RegExp(`(^|[^\\p{L}\\p{N}])(${usable.map(escapeRe).join('|')})(?=$|[^\\p{L}\\p{N}])`, 'giu');
-    return safe.replace(re, '$1<mark>$2</mark>');
+    // Find the words in the plain text and escape each piece after that: in
+    // escaped text "amp" would match inside "&amp;" and break the entity.
+    let out = '', last = 0;
+    for (const m of plain.matchAll(re)) {
+      const from = m.index + m[1].length;
+      out += `${escapeHtml(plain.slice(last, from))}<mark>${escapeHtml(m[2])}</mark>`;
+      last = from + m[2].length;
+    }
+    return out + escapeHtml(plain.slice(last));
   }
   // Optimal-string-alignment Damerau–Levenshtein, cut off early at `max`.
   function damerau(a, b, max) {
@@ -392,14 +400,20 @@
         loadJson('search-index/catalog.json'),
         loadJson('search-index/books.json'),
       ]);
+      if (BOOK_ID) await loadBook(BOOK_ID);
       state.catalog = catalog;
       state.bookRecords = prepare(books);
       state.records.push(...state.bookRecords);
       state.vocab = null;
-      if (BOOK_ID) await loadBook(BOOK_ID);
       updateCounts();
       render();
-    })().catch((err) => { state.lastError = String(err && err.message || err); showUnavailable(); throw err; });
+    })().catch((err) => {
+      // Forget the failed try, so that the next key or the next opening tries again.
+      state.indexPromise = null;
+      state.lastError = String(err && err.message || err);
+      showUnavailable();
+      throw err;
+    });
     return state.indexPromise;
   }
   // Main files first (current book is already loaded by ensureIndex); steps follow.
@@ -426,9 +440,22 @@
         state.loadingAll = false;
         updateCounts();
         render();
-      })().catch((err) => { state.loadingAll = false; showUnavailable(); throw err; });
+      })().catch((err) => {
+        state.allPromise = null;   // the next key or scope change tries again
+        state.loadingAll = false;
+        if (!state.catalog || !state.options.length) showUnavailable();
+        else els.status.textContent = 'Some books did not load. Type again to retry.';
+        throw err;
+      });
     }
     return state.allPromise;
+  }
+  // A query in All books needs the other books, and a query typed after a
+  // failed download needs the index itself.
+  function loadForQuery() {
+    ensureIndex()
+      .then(() => { if (state.query && state.scope === 'all' && !state.allLoaded) return loadAll(); })
+      .catch(() => {});
   }
   function showUnavailable() {
     // R3/D6: ⌘K is the only search. Never send a reader to a removed fallback
@@ -476,7 +503,7 @@
     const icon = opts.step
       ? `<span class="zis-stepno">${escapeHtml(String(r.step ?? i + 1))}</span>`
       : iconSvg(r.kind);
-    const tag = highlight(KIND_TAG[r.kind] || 'Result', tokens);
+    const tag = highlight(r.tag === 'Project' ? 'Project' : KIND_TAG[r.kind] || 'Result', tokens);
     return `<div class="zis-row${solo ? ' is-solo' : ''}${selected ? ' is-selected' : ''}${opts.current ? ' is-current' : ''}" id="zis-opt-${i}" role="option" aria-selected="${selected}" data-i="${i}" data-kind="${r.kind}" data-book="${r.book || ''}">
       <span class="zis-icon" aria-hidden="true">${icon}</span>
       ${solo ? '' : '<span class="zis-accent" aria-hidden="true"></span>'}
@@ -561,7 +588,7 @@
           state.initialSelection = idx;
         }
       }
-      out.push(groupHtml('Quick links · destinations from the old bars', quickLinks(), tokens, { limit: 16 }));
+      out.push(groupHtml('Quick links', quickLinks(), tokens, { limit: 16 }));
       els.count.textContent = meta
         ? `${meta.kinds.chapter || 0} chapters · ${meta.kinds.section || 0} sections · ${meta.kinds.term || 0} terms · ${meta.stepCount || 0} steps`
         : '';
@@ -569,11 +596,11 @@
       const t = state.catalog.totals;
       out.push(groupHtml('The shelf', state.bookRecords, tokens, { limit: 6 }));
       out.push(groupHtml('Quick links · Map, Capstone, Codespaces, Sources', quickLinks(), tokens, { limit: 16 }));
-      els.count.textContent = `5 books · ${t.chapters} chapters · ${t.steps} steps · ${t.labs} labs`;
+      els.count.textContent = `${t.books} books · ${t.chapters} chapters · ${t.steps} steps · ${t.labs} labs · ${t.projects} projects`;
     }
     els.status.textContent = state.stepsLoaded
       ? (state.scope === 'book' ? 'Browse · all steps loaded' : 'Browse · all books loaded')
-      : 'Browse · current book loaded';
+      : (BOOK_ID ? 'Browse · current book loaded' : 'Browse · all five books');
     return out.join('');
   }
 
@@ -675,6 +702,13 @@
 
   function openPalette(trigger) {
     if (state.open || state.opening) return;
+    // The menu keeps focus inside itself and closes on Escape, and so does this
+    // dialog. Close the menu first, so that only one of them is open.
+    const menu = window.ZI && window.ZI.drawer;
+    if (menu && !menu.element.hidden) {
+      menu.close();
+      if (trigger && menu.element.contains(trigger)) trigger = null;
+    }
     state.trigger = trigger || document.activeElement;
     state.opening = true;
     syncTriggerLabels();
@@ -690,12 +724,8 @@
       return ensureIndex();
     }).then(() => {
       updateCounts();
-      // A query typed while the catalog was still loading never reached the
-      // input handler's loadAll() call (it waits for state.catalog), so start
-      // the other books here or that query would end on a false "No results".
-      if (state.query && state.scope === 'all' && !state.allLoaded && !state.allPromise) {
-        loadAll().catch(() => {});
-      }
+      // The box keeps the last query, so its books may still be missing here.
+      if (state.query) loadForQuery();
       render();
     }).catch(() => {});
   }
@@ -807,10 +837,7 @@
   function bind() {
     els.q.addEventListener('input', () => {
       state.query = els.q.value;
-      // A query in All books is the first action that needs the other books.
-      if (state.query && state.scope === 'all' && state.catalog && !state.allLoaded && !state.allPromise) {
-        loadAll().catch(() => {});
-      }
+      if (state.query) loadForQuery();
       render();
     });
     els.q.addEventListener('keydown', (e) => {
