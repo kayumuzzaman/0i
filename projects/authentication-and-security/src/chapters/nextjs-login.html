@@ -51,7 +51,7 @@ Server Component -> Session table : look up SHA-256(cookie) @ look up hash || Th
 </script>
 
 <h2 id="authjs">Auth.js (NextAuth v5)</h2>
-<p>Auth.js is installed as <code>next-auth@beta</code>, which its documentation describes as the v5 release. One file creates the handlers and helpers; a catch-all Route Handler exposes the sign-in, callback and sign-out endpoints; and an optional proxy keeps the session alive. WorkSphere’s OpenID Provider is configured as a custom OIDC provider, which Auth.js discovers from the issuer. All three options in this chapter keep their sessions in WorkSphere’s PostgreSQL database, through one connection pool:</p>
+<p>Auth.js is installed as <code>next-auth@beta</code>, which its documentation describes as the v5 release. One file creates the handlers and helpers; a catch-all Route Handler exposes the sign-in, callback and sign-out endpoints; and an optional proxy keeps the session alive and sends visitors without one to sign-in. WorkSphere’s OpenID Provider is configured as a custom OIDC provider, which Auth.js discovers from the issuer. All three options in this chapter keep their sessions in WorkSphere’s PostgreSQL database, through one connection pool:</p>
 <pre data-lang="ts" data-kind="illustrative" data-title="lib/db.ts (not run)" data-file="lib/db.ts" data-app="authjs better-auth openid-client">
 import { Pool } from 'pg';
 
@@ -64,7 +64,7 @@ import { pool } from '@/lib/db';
 
 export const { handlers, signIn, signOut, auth } = NextAuth({
   adapter: PostgresAdapter(pool),                               // ✓ with an adapter the strategy defaults to "database"
-  session: { strategy: 'database', maxAge: 30 * 24 * 3600, updateAge: 24 * 3600 },
+  session: { strategy: 'database', maxAge: 7 * 24 * 3600, updateAge: 24 * 3600 },  // ✓ it slides, so this is ADR-002's 7-day idle limit
   providers: [{
     id: 'worksphere',                                           // callback: /api/auth/callback/worksphere
     name: 'WorkSphere',
@@ -81,6 +81,9 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
     async session({ session, user }) {
       return session;                                           // ✓ add nothing that the browser should not see
     },
+    authorized({ auth }) {
+      return Boolean(auth?.user);                               // proxy.ts asks this; without it, the proxy lets everyone through
+    },
   },
 });
 </pre>
@@ -91,11 +94,13 @@ export const { GET, POST } = handlers;
 <pre data-lang="ts" data-kind="illustrative" data-title="proxy.ts (not run)" data-file="proxy.ts" data-app="authjs">
 // Next.js 16; before 16 the file is middleware.ts and the export is "auth as middleware"
 export { auth as proxy } from '@/auth';
+export const config = { matcher: ['/reports/:path*'] };          // pages only: each match costs a session lookup
 </pre>
 <p>What the defaults mean for WorkSphere:</p>
 <ul>
 <li><b>Session strategy.</b> <span class="claim impl">Implementation-specific</span> The default is <code>"jwt"</code>, “an encrypted JWT (JWE) in the session cookie”, unless an adapter is configured, in which case it is <code>"database"</code>. Auth.js’s own page on session strategies lists the JWT strategy’s disadvantage plainly: a token cannot be expired early without a server-side blocklist, and signing out deletes the cookie while a copied token stays valid until it expires. That fails the requirement, so Reports configures a database adapter, and “sign out everywhere” becomes possible because “sessions can be modified server-side at any time”.</li>
-<li><b>Lifetimes.</b> <code>maxAge</code> defaults to 30 days and <code>updateAge</code> to one day. Auth.js has one sliding lifetime, not ADR-002’s pair of idle and absolute timeouts, so the 30-day absolute cap needs a check of the session’s creation time in the data access layer, or a scheduled job.</li>
+<li><b>Lifetimes.</b> <code>maxAge</code> defaults to 30 days and <code>updateAge</code> to one day. Auth.js has one sliding lifetime, not ADR-002’s pair of idle and absolute timeouts. Reports sets it to 7 days, the idle limit. The 30-day absolute cap needs the time at which the session was created, and the adapter’s <code>sessions</code> table has only an expiry. Reports adds a <code>created_at</code> column with a default of <code>now()</code> and checks it in the data access layer, or a scheduled job deletes the old rows.</li>
+<li><b>Proxy.</b> <span class="claim impl">Implementation-specific</span> This export is not the cookie-only check that Next.js advises. With database sessions it reads the <code>sessions</code> table for every request that the matcher covers, and it redirects only because <code>auth.ts</code> has an <code>authorized</code> callback. Reports accepts one lookup per page because Auth.js renews the browser’s cookie there. A Server Component cannot set cookies, so without the proxy the cookie would end 7 days after sign-in, however active Dana is. The check that protects the data is still the one in <code>lib/dal.ts</code>.</li>
 <li><b>Callback checks.</b> <span class="claim impl">Implementation-specific</span> In <code>@auth/core</code>’s provider types, <code>checks</code> is “The CSRF protection performed on the callback endpoint” and defaults to <code>["pkce"]</code>; an OIDC provider may add <code>"nonce"</code>, and <code>"state"</code> is added automatically only when a redirect proxy is configured. PKCE alone already defeats code injection, which RFC 9700 accepts, but WorkSphere’s callback design in <x-ref to="callback-security"></x-ref> binds the response to the browser with <code>state</code> and the ID token to the transaction with <code>nonce</code>, so Reports lists all three.</li>
 <li><b>Tokens.</b> The documentation’s examples often copy the provider’s access token into the session callback’s return value. <code>callbacks.session</code> is documented as “exposed to the client”. Reports leaves tokens in the adapter’s accounts table on the server, as <x-ref to="spa-bff-server-rendered"></x-ref> argues.</li>
 <li><b>CSRF.</b> Auth.js’s REST API documentation describes a CSRF token from <code>/api/auth/csrf</code>, using “the double submit cookie method”, which its <code>POST</code> sign-in and sign-out endpoints require (that page is labelled for v4; the v5 reference still lists a <code>skipCSRFCheck</code> option). It protects Auth.js’s own endpoints only. Reports’ own state changes are Server Actions, which get Next.js’s Origin check, and any custom Route Handler needs the Fetch Metadata check of <x-ref to="http-browsers-and-trust"></x-ref>.</li>
@@ -164,7 +169,7 @@ export const verifySession = cache(async () => {
 <li><b>CSRF.</b> The security page says requests from untrusted origins are rejected by checking the <code>Origin</code> header against the app’s base URL and any <code>trustedOrigins</code>, that Fetch Metadata headers add protection “for first-login scenarios”, and that session cookies are <code>SameSite=Lax</code> by default.</li>
 <li><b>Proxy.</b> The Next.js integration page shows two proxies: a full check with <code>auth.api.getSession</code>, and a cookie-only one with <code>getSessionCookie</code>, which “only checks for the existence of a session cookie; it does not validate it”, with the comment “THIS IS NOT SECURE!” in the example.</li>
 <li><b>Passwords, if enabled.</b> scrypt by default (parameters not stated on the security page), a default length of at least 8 and at most 128 characters, and other sessions are not revoked on reset unless <code>revokeSessionsOnPasswordReset</code> is set (<x-ref to="email-links"></x-ref>). Reports has no passwords: they live at the OpenID Provider.</li>
-<li><b>What to check yourself.</b> The generic OAuth plugin’s page documents PKCE and discovery; it does not say, on the page checked, which ID token claims the plugin validates or whether it sends a <code>nonce</code>. Test it against a provider that misbehaves, as the companion’s test IdP does, before relying on it.</li>
+<li><b>ID token checks.</b> <span class="claim impl">Implementation-specific</span> The generic OAuth plugin’s page says that, for a provider configured with a <code>discoveryUrl</code> that publishes a <code>jwks_uri</code>, the ID token’s signature, issuer, audience and signing algorithm are verified before its claims are used. It also sends a <code>nonce</code> made by the server and refuses an ID token that does not repeat it. Both are on by default; <code>disableIdTokenNonceBinding</code> turns the second off, so leave it alone. Test them against a provider that misbehaves, as the companion’s test IdP does, before relying on them.</li>
 </ul>
 
 <h2 id="openid-client">openid-client and a session of your own</h2>
@@ -224,7 +229,8 @@ import { createSession, loginTxns, userFor } from '@/lib/session';
 export async function GET(req: NextRequest) {
   const jar = await cookies();
   const txn = await loginTxns.take(jar.get('__Host-ws_txn')?.value);   // ✓ deleted as it is read
-  jar.delete('__Host-ws_txn');
+  // ✓ Same attributes as when it was set. jar.delete(name) sends no Secure, and browsers ignore that for a __Host- name.
+  jar.set('__Host-ws_txn', '', { httpOnly: true, secure: true, sameSite: 'lax', path: '/', maxAge: 0 });
   // ✓ The registered address, not req.url: behind a proxy req.url can name the internal host, and the exchange would fail.
   const callback = new URL(REDIRECT_URI);
   callback.search = req.nextUrl.search;
@@ -357,7 +363,7 @@ export function admits(session: { via: string[] }, ws: { connectionId?: string; 
 <script type="text/x-seq" data-id="fig-next-flow" data-title="Sign-in to a Next.js app, and what the session cookie is" data-caption="The protocol is the same in every scene. A database session can be ended by deleting a row; a self-contained session cookie stays valid until it expires, because nothing on the server is consulted." data-scenes="db=Database session|jwt=JWT session|revoked=JWT after sign out everywhere">
 actors: Browser | Next.js app | id.worksphere.example | Session table*
 boundary: Browser
-Browser -> Next.js app : GET /api/auth/signin/worksphere @ sign in || The library’s handler (or your Route Handler) creates state, nonce and a PKCE verifier and stores them for this browser. ## Browser holds: transaction cookie
+Browser -> Next.js app : POST /api/auth/signin/worksphere @ sign in || The sign-in button posts to Auth.js, with its CSRF token. (Your own Route Handler can start from <code>GET /auth/login</code> instead.) The handler creates state, nonce and a PKCE verifier and stores them for this browser. ## Browser holds: transaction cookie
 Next.js app --> Browser : 302 to /authorize @ 302 /authorize || The authorization request carries client_id=ws-reports, the exact redirect URI, state, nonce and an S256 challenge.
 Browser -> id.worksphere.example : sign in at the OP @ sign in || Password, TOTP or passkey, or a redirect onward to Acme: Reports never sees any of it.
 id.worksphere.example --> Browser : 302 /callback?code&state&iss @ code + state || Back to the registered redirect URI with a one-time code.
@@ -379,7 +385,7 @@ Browser -> Next.js app : GET /callback @ GET /callback || The handler checks sta
 <tr><th>Session by default</th><td>Encrypted JWT in a cookie; database with an adapter</td><td>Database table; optional signed cookie cache</td><td>Whatever you build; here the Part I table</td></tr>
 <tr><th>Ends on the next request after revocation</th><td>With the database strategy</td><td>Yes, unless the cookie cache is on (then after its <code>maxAge</code>)</td><td>Yes</td></tr>
 <tr><th>Idle and absolute timeouts</th><td>One sliding <code>maxAge</code>; absolute cap is yours</td><td><code>expiresIn</code> with <code>updateAge</code>; absolute cap is yours</td><td>Both, from ADR-002</td></tr>
-<tr><th>OIDC callback checks</th><td>Configurable <code>checks</code>; default <code>["pkce"]</code></td><td>PKCE on by default in the generic OAuth plugin; test the rest</td><td>Each check named in your call: state, nonce, PKCE, <code>max_age</code></td></tr>
+<tr><th>OIDC callback checks</th><td>Configurable <code>checks</code>; default <code>["pkce"]</code></td><td>PKCE, <code>nonce</code> and ID token verification on by default in the generic OAuth plugin, with a <code>discoveryUrl</code>; test them</td><td>Each check named in your call: state, nonce, PKCE, <code>max_age</code></td></tr>
 <tr><th>CSRF on its own endpoints</th><td>Double-submit token on sign-in and sign-out</td><td>Origin check, Fetch Metadata for first login, <code>SameSite=Lax</code></td><td>Yours to write; Server Actions get Next.js’s Origin check</td></tr>
 <tr><th>Which sign-in it came through (<x-ref to="enterprise-sso"></x-ref>)</th><td>Copy the provider’s <code>via</code> claim in your callbacks; the check per workspace is yours</td><td>An extra session field; the check is yours</td><td>The <code>via</code> column and <code>admits()</code></td></tr>
 <tr><th>Provider tokens</th><td>Accounts table with an adapter; never copy into the session callback</td><td>Its database</td><td>Your sealed column</td></tr>

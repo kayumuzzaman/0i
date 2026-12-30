@@ -166,14 +166,17 @@ const tokens = await orbit.exchangeCode({
   code, codeVerifier: txn.codeVerifier, redirectUri: ORBIT.redirectUri,   // values from this attempt only
 });                                                                          // client_secret_basic, secret from the secret manager
 const granted = parseScope(tokens.scope ?? txn.requestedScope);              // ✓ RFC 6749 §3.3: absent means as requested
-await grants.upsert({
-  userId: txn.userId, workspaceId: txn.workspaceId, provider: 'orbit',      // ✓ key comes from the transaction, not the URL
+const key = { userId: txn.userId, workspaceId: txn.workspaceId, provider: 'orbit' }; // ✓ from the transaction, not the URL
+const old = await grants.refreshToken(key);                                  // null, unless Dana is connecting again
+if (old && !(await orbit.revoke(old))) await revokeLater.add(key, old);      // ✓ end the old grant before its token is overwritten
+await grants.upsert({ ...key,
   scope: granted, accessToken: tokens.access_token, refreshToken: tokens.refresh_token,
   accessExpiresAt: Date.now() + tokens.expires_in * 1000,
 });                                                                          // grants.upsert encrypts; see the next section
 log.info({ event: 'integration.connected', provider: 'orbit', userId: txn.userId, scope: granted }); // ✓ no token in the log
 return res.redirect(303, '/settings/integrations');
 </pre>
+<p>The two lines about <code>old</code> matter when Dana connects a second time, for example to add the write scope. At Orbit, each run through the flow is a grant of its own, and the row has room for one refresh token. Overwriting the old token without revoking it would leave a live grant at Orbit that WorkSphere can no longer end. If Orbit cannot be reached, <code>revokeLater</code> keeps the token encrypted and the retry job of the last section takes over. <span class="claim impl">Implementation-specific</span> Check how your provider counts grants: one that keeps a single grant per user and app would end the new connection too, and there the old token must be left alone.</p>
 <p><b>How to test.</b> Drive the callback with no transaction cookie, with a transaction for another provider, with a reused transaction, with <code>error=access_denied</code>, and with a token response whose scope is narrower than requested. The first three must stop before any call to Orbit (assert on a fake Orbit that receives nothing), the fourth must show “not connected”, and the fifth must store and enable only the granted scope.</p>
 
 <h2 id="custody">Token custody: holding someone else’s keys</h2>
@@ -333,6 +336,7 @@ export async function orbitToken(grantId: string): Promise&lt;string | null&gt; 
 <thead><tr><th>Event</th><th>At Orbit (RFC 7009)</th><th>At WorkSphere</th><th>What remains, and for how long</th></tr></thead>
 <tbody>
 <tr><th>Dana clicks Disconnect</th><td>Revoke the refresh token</td><td>Delete the row and cached events</td><td>An access token already handed to a job could work for up to an hour, unless Orbit cascades revocation</td></tr>
+<tr><th>Dana connects again, or adds a scope</th><td>Revoke the refresh token that is being replaced</td><td>Overwrite the row with the new grant</td><td>The same hour, at most</td></tr>
 <tr><th>Dana is removed from Studio North</th><td>Revoke Studio North’s grant only</td><td>Delete that row; her Acme grant stays</td><td>The same hour, at most</td></tr>
 <tr><th>Dana’s account is disabled or deprovisioned</th><td>Revoke all her grants</td><td>Delete all her rows</td><td>The same hour, at most</td></tr>
 <tr><th>Workspace admin turns the integration off</th><td>Revoke every grant in the workspace</td><td>Delete the workspace’s rows</td><td>The same hour, at most</td></tr>

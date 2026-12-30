@@ -74,10 +74,10 @@ test('a response that nobody asked for is refused', () => {
 });
 test('a clock that is 60 seconds off does not lock anybody out', () => {
   assert.equal(send({ at: -60 }), 'accept', 'the broker is 60 seconds behind Acme, and the form arrived at once');
-  assert.equal(send({ at: 320 }), 'accept', '20 seconds late by a clock that may be 60 seconds ahead');
+  assert.equal(send({ at: 359 }), 'accept', 'it arrives one second before the window closes, on a clock that is 60 seconds ahead');
 });
 test('the window does not stay open longer than the clocks require', () => {
-  assert.notEqual(send({ at: 300 + 120 }), 'accept', 'two minutes after the window closed');
+  assert.notEqual(send({ at: 300 + 60 }), 'accept', 'no clock that is at most 60 seconds off can still show a time inside the window');
 });
 test('the same assertion does not work twice', () => {
   const one = broker(answer);
