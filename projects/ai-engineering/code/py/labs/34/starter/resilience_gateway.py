@@ -23,8 +23,15 @@ class CacheEntry:
 
 
 class PromptCache:
-    def __init__(self, ttl_ms: int = 30_000) -> None:
+    def __init__(
+        self,
+        ttl_ms: int = 30_000,
+        model: str = "",
+        prompt_version: str = "v1",
+    ) -> None:
         self.ttl_ms = ttl_ms
+        self.model = model
+        self.prompt_version = prompt_version
         self.hits = 0
         self.misses = 0
         self.total_tokens_saved = 0
@@ -34,7 +41,8 @@ class PromptCache:
         self, prompt: str, tenant_id: str, access_groups: Sequence[str], now_ms: int = 0
     ) -> CacheEntry | None:
         # TODO: key on a SHA-256 of (normalized prompt, tenant, sorted access
-        # groups), evict expired entries, account for savings.
+        # groups, self.model, self.prompt_version), evict expired entries,
+        # account for savings.
         raise NotImplementedError
 
     def set(

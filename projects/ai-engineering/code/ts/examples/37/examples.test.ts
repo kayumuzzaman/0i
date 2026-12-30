@@ -9,6 +9,7 @@ import {
   onInteraction,
   verifySlack,
 } from "./channel_adapter.ts";
+import { resumeAfter } from "./stream_server.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const run = (args: string[]) =>
@@ -44,6 +45,20 @@ describe("Chapter 37 examples: agent front ends and channels", () => {
     expect(verifySlack("s3cret", "1000", "a=1", sig, 1000 + 301)).toMatch(
       /^stale/,
     );
+    // Headers from a stranger: refused, not an exception.
+    expect(
+      verifySlack("s3cret", "1000", "a=1", `v0=${"é".repeat(64)}`, 1010),
+    ).toBe("bad signature");
+    for (const bad of ["", "soon", "1e3", "-1000", "9".repeat(5000)])
+      expect(verifySlack("s3cret", bad, "a=1", sig, 1010)).toBe(
+        "bad timestamp",
+      );
+  });
+
+  it("reads a bad Last-Event-ID as: from the start", () => {
+    for (const id of [5, 15]) expect(resumeAfter(String(id), 15)).toBe(id);
+    for (const bad of [undefined, "", "0", "abc", "-1", "1.5", "16"])
+      expect(resumeAfter(bad, 15)).toBe(0);
   });
 
   it("drops a retried event with the same event_id", () => {

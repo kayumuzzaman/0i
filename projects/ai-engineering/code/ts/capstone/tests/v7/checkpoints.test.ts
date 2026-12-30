@@ -315,6 +315,47 @@ describe("Capstone v7 = v6 + operating the cumulative service", () => {
     );
     expect(res.status).toBe(403);
   });
+
+  it("asks more than a read permission to add usage", async () => {
+    const { app, token, service } = await setup();
+    const reader = service.auth.createSessionToken(
+      { userId: USER, tenantId: TENANT, scopes: ["ops:read"] },
+      3600,
+      NOW,
+    );
+    const usage = async (credential: string, tokens: number) => {
+      const res = await app.request("/ops/usage", {
+        method: "POST",
+        headers: {
+          ...authHeader(credential),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ tokens }),
+      });
+      const body = (await res.json()) as { tokensUsed?: number };
+      return [res.status, body.tokensUsed];
+    };
+    expect(await usage(token, 100)).toEqual([200, 100]);
+    expect(await usage(reader, 900)).toEqual([403, undefined]);
+    expect(await usage(reader, 0)).toEqual([200, 100]);
+  });
+
+  it("promotes nothing without scores", async () => {
+    const { app, token } = await setup();
+    for (const body of [
+      {},
+      { baseline: [0.1] },
+      { candidate: [0.9] },
+      { baseline: [], candidate: [] },
+    ]) {
+      const res = await app.request("/ops/migrate", {
+        method: "POST",
+        headers: { ...authHeader(token), "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(await res.json()).toMatchObject({ canPromote: false });
+    }
+  });
 });
 
 function v6Cache(service: LoreService): ScopedCache {

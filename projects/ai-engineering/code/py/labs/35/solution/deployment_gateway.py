@@ -96,6 +96,13 @@ class TenantPolicyManager:
             remaining=tenant.monthly_token_quota - tenant.tokens_consumed,
         )
 
+    def return_tokens(self, tenant_id: str, tokens: int, cost_per_token: float) -> None:
+        """Undo one ``consume_tokens``: the call it paid for never answered."""
+        tenant = self._tenants.get(tenant_id)
+        if tenant is not None:
+            tenant.tokens_consumed -= tokens
+            tenant.total_cost_usd -= tokens * cost_per_token
+
 
 @dataclass
 class ModelRelease:
@@ -285,14 +292,12 @@ class DeploymentGateway:
         selected = self.baseline
         flag_applied: str | None = None
         force_flag = f"force_candidate:{req.user_id}"
-        if self.config.flags.get(force_flag) is True:
+        if self.is_rolled_back:
+            pass  # a rolled-back candidate serves nobody, whatever a flag says
+        elif self.config.flags.get(force_flag) is True:
             selected = self.candidate
             flag_applied = force_flag
-        elif (
-            not self.is_rolled_back
-            and self.canary_percent > 0
-            and bucket < self.canary_percent
-        ):
+        elif self.canary_percent > 0 and bucket < self.canary_percent:
             selected = self.candidate
 
         compliance = self.tenant_manager.validate_data_compliance(
@@ -334,6 +339,7 @@ class DeploymentGateway:
 
         provider = self.providers.get(selected.version)
         if provider is None:
+            self.tenant_manager.return_tokens(req.tenant_id, req.tokens, selected.cost_per_token)
             return DeploymentResponse(
                 request_id=req.request_id,
                 served_by_version=selected.version,
@@ -347,6 +353,7 @@ class DeploymentGateway:
         try:
             result = provider.generate(req.prompt)
         except ProviderError:
+            self.tenant_manager.return_tokens(req.tenant_id, req.tokens, selected.cost_per_token)
             if selected.version == self.candidate.version:
                 self._candidate_calls += 1
                 self._candidate_errors += 1

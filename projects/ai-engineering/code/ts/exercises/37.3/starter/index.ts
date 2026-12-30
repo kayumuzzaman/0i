@@ -22,14 +22,14 @@ export class ChannelAdapter {
   parseSlackEvent(
     _body: Record<string, unknown>,
   ): NormalizedChannelMessage | null {
-    // TODO: Extract message channel, user, text, thread
+    // TODO: Extract message channel, user, text, thread; null for an event that is not a plain message from a person
     return null;
   }
 
   parseSlackAction(
     _body: Record<string, unknown>,
   ): NormalizedActionClick | null {
-    // TODO: Extract interactive button click actionId, value, user, channel
+    // TODO: Extract interactive button click actionId, value, user, channel; null if one is missing
     return null;
   }
 

@@ -392,3 +392,41 @@ def test_erasure_requires_privacy_scope() -> None:
         "/privacy/forget", headers=auth(prepared.token), json={"userId": USER}
     )
     assert res.status_code == 403
+
+
+def test_a_cached_answer_expires_and_goes_when_a_document_changes() -> None:
+    now = [NOW]
+    core = v6.LoreHardenedCore(v6.LoreStreamingChat(), lambda: now[0])
+    owner = v6.owner_key(TENANT, USER)
+    for cache in (core.app_cache, core.gateway_cache):
+        now[0] = NOW
+        cache.set("k", "answer", owner)
+        now[0] = NOW + v6.CACHE_TTL_SECONDS - 1
+        assert cache.get("k") == "answer"
+        now[0] = NOW + v6.CACHE_TTL_SECONDS
+        assert cache.get("k") is None
+
+    seen = Observed(lambda request: request.messages[-1]["content"])
+
+    def store(text: str, tenant_id: str = TENANT, group: str | None = None) -> None:
+        v6.retriever_of(seen.service).add_document(
+            v6.KnowledgeDocument("d1", tenant_id, "Plan", text, "internal", group)
+        )
+
+    store("plan old words")
+    assert "old words" in seen.ask("plan?")
+    store("plan of a neighbour", "team_other")
+    seen.ask("plan?")
+    assert len(seen.received) == 1  # still from the cache: another tenant's document changed
+    store("plan new words", group="hr")
+    assert "words" not in seen.ask("plan?")  # restricted now, and Alice is not in hr
+
+
+def test_the_receipt_lists_what_it_did_not_check() -> None:
+    prepared = prepare(v6, prompt="x", tokens=["y"])
+    receipt = prepared.client.post(
+        "/privacy/forget", headers=auth(prepared.token), json={"userId": USER}
+    ).json()
+    assert receipt["verifiedZeroCopies"] is True
+    assert {"PENDING_APPROVALS", "AMBIENT_DIGESTS", "BACKUPS"} <= set(receipt["notChecked"])
+    assert not set(receipt["notChecked"]) & set(receipt["remainingCopies"])

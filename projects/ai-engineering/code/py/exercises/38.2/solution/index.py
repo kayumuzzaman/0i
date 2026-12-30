@@ -55,7 +55,7 @@ class JwtTenantFilter:
             ).digest()
         )
         # Compare in constant time, so the time taken says nothing about the right bytes.
-        if not hmac.compare_digest(sig, expected_sig):
+        if not hmac.compare_digest(sig.encode(), expected_sig.encode()):
             return {"valid": False, "error": "Invalid signature"}
         # Trust only the algorithm this service signs with: never "none", never another.
         try:
@@ -68,8 +68,9 @@ class JwtTenantFilter:
 
         try:
             claims = json.loads(self._b64url_decode(payload).decode("utf-8"))
+            # A token that does not say when it ends would work for ever, so it is refused.
             exp = claims.get("exp")
-            if exp and now_seconds >= exp:
+            if not isinstance(exp, int | float) or now_seconds >= exp:
                 return {"valid": False, "error": "Token expired"}
             if required_team_id and claims.get("teamId") != required_team_id:
                 return {
@@ -77,7 +78,7 @@ class JwtTenantFilter:
                     "error": f"Tenant mismatch: expected {required_team_id}, got {claims.get('teamId')}",
                 }
             return {"valid": True, "user": claims}
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, AttributeError):
             return {"valid": False, "error": "Invalid JSON payload"}
 
     def build_sql_predicate(self, user: dict[str, Any]) -> dict[str, Any]:

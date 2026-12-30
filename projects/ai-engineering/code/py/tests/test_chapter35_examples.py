@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import runpy
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -102,3 +105,24 @@ def test_after_the_cooldown_the_breaker_lets_one_probe_through() -> None:
     assert [breaker.allow(63.0) for _ in range(2)] == [True, False]
     breaker.success(64.0)
     assert [breaker.allow(65.0) for _ in range(2)] == [True, True]
+
+
+def test_health_server_finishes_requests_in_flight_before_it_exits() -> None:
+    mod = runpy.run_path(str(EXAMPLES / "health_server.py"))
+    started, done = threading.Event(), threading.Event()
+
+    class Slow(mod["Handler"]):
+        def do_GET(self) -> None:
+            started.set()
+            time.sleep(1)  # longer than shutdown() needs
+            done.set()
+
+    server = mod["DrainingServer"](("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+    conn.request("GET", "/")
+    assert started.wait(5)
+    server.shutdown()
+    server.server_close()  # must wait for the request that is still running
+    assert done.is_set()
+    conn.close()

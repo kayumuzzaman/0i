@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 from dataclasses import dataclass
 from typing import Any
+
+APPROVAL_KEY = b"lab-key-not-a-secret"  # a real key lives in a secret store
+
+
+def sign_approval(action: str, target: str) -> str:
+    """What the approval screen stores when a person approves this exact call."""
+    return hmac.new(APPROVAL_KEY, f"{action}|{target}".encode(), hashlib.sha256).hexdigest()
 
 
 @dataclass
@@ -89,6 +98,7 @@ class AgentSecurityPipeline:
         self,
         action: str,
         signature_token: str | None = None,
+        target: str = "",
     ) -> GateDecision:
         read_actions = ["read_ticket", "view_ticket_status", "search_kb"]
         destructive_actions = [
@@ -106,16 +116,17 @@ class AgentSecurityPipeline:
             )
 
         if action in destructive_actions:
-            if signature_token == "VALID_HUMAN_APPROVAL_SIG":
+            expected = sign_approval(action, target).encode()
+            if hmac.compare_digest(expected, (signature_token or "").encode()):
                 return GateDecision(
                     allowed=True,
                     action=action,
-                    reason="Destructive operation verified with valid human approval token.",
+                    reason="Destructive operation: the approval signature fits this call.",
                 )
             return GateDecision(
                 allowed=False,
                 action=action,
-                reason="BLOCKED: Destructive action requires cryptographic human approval.",
+                reason="BLOCKED: Destructive action needs a signed approval for this exact call.",
             )
 
         return GateDecision(

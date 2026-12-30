@@ -97,6 +97,19 @@ def test_checkpoint_3_ab_harness_z_test() -> None:
     assert result.significant is True
     assert result.winner == "B"
 
+    # 20 of 100 against 32 of 100 has a p-value of about 0.053: the level asked for decides.
+    close = lab.ABHarness()
+    for i in range(100):
+        close.record_exposure("A")
+        close.record_exposure("B")
+        if i < 20:
+            close.record_success("A")
+        if i < 32:
+            close.record_success("B")
+    assert close.analyze(30, alpha=0.1).winner == "B"
+    assert close.analyze(30, alpha=0.05).winner is None
+    assert harness.analyze(30, alpha=0.000001).winner is None
+
 
 def test_mutation_ties_and_small_samples_never_declare_a_winner() -> None:
     tied = lab.ABHarness()

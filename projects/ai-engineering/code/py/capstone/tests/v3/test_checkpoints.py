@@ -407,3 +407,31 @@ def test_names_its_protected_resource_metadata_in_the_401() -> None:
     server = prepared.client.get("/.well-known/oauth-authorization-server").json()
     assert server["issuer"] == metadata["authorization_servers"][0]
     assert urlparse(server["token_endpoint"]).path == "/oauth/token"
+
+
+def test_broken_encodings_are_refused_not_a_crash() -> None:
+    prepared = prepare(v3, prompt="x", tokens=["y"])
+    for value in ("=?base64?a?=", "=?base64?/w==?=", "=?base64?é?="):
+        assert v3.decode_mcp_header(value) == value
+
+    def token(basic: str, body: bytes = b"grant_type=client_credentials&scope=tools%3Aread") -> Any:
+        return prepared.client.post(
+            "/oauth/token",
+            content=body,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Authorization": f"Basic {basic}",
+            },
+        )
+
+    stray_percent = base64.b64encode(b"client%:50%zz").decode()
+    for basic in (stray_percent, "***", "/w=="):
+        assert token(basic).status_code == 401
+    assert token("", b"grant_type=\xff\xfe").status_code == 400
+
+
+def test_advertises_only_scopes_that_a_route_uses() -> None:
+    prepared = prepare(v3, prompt="x", tokens=["y"])
+    scopes = prepared.client.get("/capabilities").json()["scopes"]
+    assert "tools:read" in scopes
+    assert "mcp:register" not in scopes

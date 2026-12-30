@@ -16,6 +16,7 @@ import {
   createApp as createV5App,
   createService as createV5Service,
   HeldBackError,
+  jsonBody,
   type LoreService,
   type LoreSession,
   type LoreStreamingChat,
@@ -23,6 +24,7 @@ import {
   type PreparedAnswer,
   type ProviderResponse,
   requireScope,
+  retrieverOf,
   type ServiceOptions,
 } from "../v5/index.ts";
 
@@ -42,6 +44,18 @@ export type StoreName =
   | "REDIS_CACHE"
   | "REPLAY_BUFFER";
 
+/** Where else a user's text may be. Each needs its own rule: delete, expire or keep. */
+export const NOT_CHECKED = [
+  "PENDING_APPROVALS",
+  "TOOL_RESULTS",
+  "AMBIENT_DIGESTS",
+  "TRACES",
+  "LOGS",
+  "EVAL_SETS",
+  "BACKUPS",
+] as const;
+export const CACHE_TTL_SECONDS = 3600;
+
 export interface PiiRedactionResult {
   sanitized: string;
   piiTypes: string[];
@@ -60,6 +74,8 @@ export interface DeletionAuditReceipt {
   remainingCopies: Record<StoreName, number>;
   tombstones: Partial<Record<StoreName, string>>;
   verifiedZeroCopies: boolean;
+  /** Places that may still hold something of this user: "verified" is not "everything". */
+  notChecked: string[];
   timestampMs: number;
 }
 
@@ -79,24 +95,38 @@ const OTHER_LINK = new RegExp(
 
 /**
  * App answers and gateway calls are separate stores with exact per-user ownership. An
- * owner is an `ownerKey(tenantId, userId)`: a user id alone is not unique.
+ * owner is an `ownerKey(tenantId, userId)`: a user id alone is not unique. An entry lives
+ * for CACHE_TTL_SECONDS.
  */
 export class ScopedCache {
-  private readonly entries = new Map<string, string>();
+  private readonly entries = new Map<
+    string,
+    { value: string; expiresAt: number }
+  >();
   private readonly owners = new Map<string, Set<string>>();
 
-  constructor(private readonly prefix: "app" | "gw") {}
+  constructor(
+    private readonly prefix: "app" | "gw",
+    private readonly clock: () => number,
+  ) {}
 
   key(...parts: unknown[]): string {
     return `${this.prefix}:${JSON.stringify(parts)}`;
   }
 
   get(key: string): string | null {
-    return this.entries.get(key) ?? null;
+    const entry = this.entries.get(key);
+    if (!entry) return null;
+    if (this.clock() < entry.expiresAt) return entry.value;
+    this.entries.delete(key);
+    return null;
   }
 
   set(key: string, value: string, owner: string): void {
-    this.entries.set(key, value);
+    this.entries.set(key, {
+      value,
+      expiresAt: this.clock() + CACHE_TTL_SECONDS,
+    });
     const owned = this.owners.get(owner) ?? new Set<string>();
     owned.add(key);
     this.owners.set(owner, owned);
@@ -110,6 +140,11 @@ export class ScopedCache {
     return removed;
   }
 
+  deleteTenant(tenantId: string): void {
+    for (const owner of [...this.owners.keys()])
+      if (JSON.parse(owner)[0] === tenantId) this.deleteOwner(owner);
+  }
+
   copiesOf(owner: string): number {
     const keys = this.owners.get(owner) ?? new Set<string>();
     return [...keys].filter((key) => this.entries.has(key)).length;
@@ -121,8 +156,8 @@ export class ScopedCache {
 }
 
 export class LoreHardenedCore {
-  readonly appCache = new ScopedCache("app");
-  readonly gatewayCache = new ScopedCache("gw");
+  readonly appCache: ScopedCache;
+  readonly gatewayCache: ScopedCache;
   /** Keyed by `ownerKey`, like the `ownerId` of a chunk and the owners of both caches. */
   readonly postgresUsers = new Map<string, { id: string; name: string }>();
   readonly vectorChunks = new Map<
@@ -138,7 +173,13 @@ export class LoreHardenedCore {
   /** Hosts that an image or a link in an answer may point to. */
   readonly allowedLinkHosts = new Set<string>();
 
-  constructor(private readonly stream: LoreStreamingChat) {}
+  constructor(
+    private readonly stream: LoreStreamingChat,
+    clock: () => number = () => Math.floor(Date.now() / 1000),
+  ) {
+    this.appCache = new ScopedCache("app", clock);
+    this.gatewayCache = new ScopedCache("gw", clock);
+  }
 
   redactPii(text: string): PiiRedactionResult {
     let out = text;
@@ -316,6 +357,7 @@ export class LoreHardenedCore {
       remainingCopies,
       tombstones,
       verifiedZeroCopies: Object.values(remainingCopies).every((n) => n === 0),
+      notChecked: [...NOT_CHECKED],
       timestampMs: nowMs,
     };
     this.receipts.push(receipt);
@@ -330,7 +372,16 @@ export function createService(options: ServiceOptions = {}): LoreService {
   const service = createV5Service(options);
   service.capabilities.push(...V6_CAPABILITIES);
   service.scopes.push("privacy:admin");
-  const core = new LoreHardenedCore(service.stream);
+  const core = new LoreHardenedCore(service.stream, () => service.now());
+
+  // A new, changed or restricted document can change any answer of its tenant. The gateway
+  // cache holds no answer that used documents.
+  const retriever = retrieverOf(service);
+  const storeDocument = retriever.addDocument.bind(retriever);
+  retriever.addDocument = (doc) => {
+    storeDocument(doc);
+    core.appCache.deleteTenant(doc.tenantId);
+  };
   service.state.hardened = core;
 
   // v0 builds the request from the guarded prompt, so its key matches what is sent.
@@ -431,7 +482,7 @@ export function createApp(
         "/guardrails/scan",
         requireScope(svc, "evals:read"),
         async (c) => {
-          const body = await c.req.json<{ text?: string }>();
+          const body = await jsonBody<{ text?: string }>(c);
           const core = hardenedOf(svc);
           return c.json({
             redaction: core.redactPii(body.text ?? ""),
@@ -444,7 +495,7 @@ export function createApp(
         "/privacy/forget",
         requireScope(svc, "privacy:admin"),
         async (c) => {
-          const body = await c.req.json<{ userId?: string }>();
+          const body = await jsonBody<{ userId?: string }>(c);
           if (!body.userId) return c.json({ error: "userId is required" }, 400);
           // An administrator erases users of the own tenant only.
           const { tenantId } = c.get("session");

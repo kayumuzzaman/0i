@@ -154,6 +154,13 @@ describe("Lab 34: Resilience gateway, caching and circuit breakers", () => {
     // These two strings collide in a 32-bit multiply-by-31 hash.
     cache.set("az", "t1", [], "answer for az", 10, 0.001);
     expect(cache.get("b[", "t1", [])).toBeNull();
+    // Another model or another prompt version is another answer.
+    cache.promptVersion = "v2";
+    expect(get("t1", ["hr", "staff"])).toBeUndefined();
+    cache.promptVersion = "v1";
+    expect(get("t1", ["hr", "staff"])).toBe("HR answer");
+    cache.model = "another-model";
+    expect(get("t1", ["hr", "staff"])).toBeUndefined();
   });
 
   it("Checkpoint 3: does not serve one scope's cached answer to another", () => {
@@ -171,5 +178,6 @@ describe("Lab 34: Resilience gateway, caching and circuit breakers", () => {
     expect(ask(["hr"]).fromCache).toBe(false);
     expect(ask(["staff"]).fromCache).toBe(false);
     expect(ask(["hr"]).fromCache).toBe(true);
+    expect(gateway.cache.model).toBe("p");
   });
 });

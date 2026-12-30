@@ -7,7 +7,9 @@
  * 409, 429 and 500 and above; wait as long as `retry-after` says, otherwise
  * back off exponentially from 0.5 s up to 8 s. Two choices are this book's:
  * full jitter on the backoff, and giving up (so the caller can fall back)
- * when `retry-after` asks for more than `maxRetryAfterS`.
+ * when `retry-after` asks for more than `maxRetryAfterS`. HTTP also allows a
+ * date in `retry-after`; this policy reads only seconds and treats anything
+ * else as no header, so the usual backoff applies.
  */
 
 export interface ProviderResponse {
@@ -58,8 +60,8 @@ export class RetryPolicy {
       return { retry: false, delayS: 0, reason: "not retryable" };
     if (attempt >= this.maxRetries)
       return { retry: false, delayS: 0, reason: "retry budget spent" };
-    const header = response.headers["retry-after"];
-    if (header !== undefined) {
+    const header = response.headers["retry-after"] ?? "";
+    if (/^[0-9]+(\.[0-9]+)?$/.test(header)) {
       const wait = Number(header);
       if (wait > this.maxRetryAfterS) {
         return {

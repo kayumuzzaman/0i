@@ -486,7 +486,9 @@ class LoreAgentRuntime:
             step = AgentStep(thought="Operator approved the tool call.", result=result)
             return _outcome_json(step, self._resume(found, _payload_of(result), result))
 
-        outcome = self.execute_idempotent(key, [call["name"], call["arguments"]], act)
+        outcome = self.execute_idempotent(
+            key, [call["id"], call["name"], call["arguments"]], act
+        )
         approve()
         return outcome
 

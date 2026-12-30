@@ -105,6 +105,15 @@ function resume(turn: Turn, approved: boolean, note: string): void {
   push(turn, { type: "finish", finishReason: "stop" });
 }
 
+/** The last event the client saw. A value that is not an id of this turn means: from the start. */
+export function resumeAfter(
+  header: string | string[] | undefined,
+  newest: number,
+): number {
+  const seen = /^[0-9]{1,9}$/.test(String(header)) ? Number(header) : 0;
+  return seen <= newest ? seen : 0;
+}
+
 function handler(req: IncomingMessage, res: ServerResponse): void {
   let body = "";
   req.on("data", (c) => (body += c));
@@ -122,8 +131,10 @@ function handler(req: IncomingMessage, res: ServerResponse): void {
         .end(JSON.stringify({ turnId: id }));
     } else if (req.method === "GET" && stream && turns.has(stream[1])) {
       const turn = turns.get(stream[1])!;
-      // Resume after the last event the client saw; 0 means from the start.
-      const after = Number(req.headers["last-event-id"] ?? 0);
+      const after = resumeAfter(
+        req.headers["last-event-id"],
+        turn.events.length,
+      );
       res.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",

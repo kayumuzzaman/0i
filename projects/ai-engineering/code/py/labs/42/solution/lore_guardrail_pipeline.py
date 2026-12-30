@@ -14,6 +14,7 @@ from shared.live import chat_text, live_provider
 
 # An inline Markdown image with a plain https URL: ![alt](url "title")
 INLINE_IMAGE = re.compile(r'!\[[^\[\]]*\]\((https://[^\s()<>\\]+)(?:\s+"[^"]*")?\)')
+HTML_ATTRIBUTE = re.compile(r"<[a-z][\w:-]*[\s/][^<>]*=|<(?:style|script)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -42,8 +43,8 @@ class LoreGuardrailPipeline:
 
     def _has_unsafe_image(self, answer: str) -> bool:
         """A client fetches an image as soon as it renders, so its URL can carry data
-        out. Only inline images on allowed hosts pass; any other image syntax
-        (another host, reference style, raw HTML) counts as unsafe.
+        out. Only inline images on allowed hosts pass; any other Markdown image, and
+        any HTML tag with an attribute (src, poster, style), counts as unsafe.
         """
 
         def drop_allowed(match: re.Match[str]) -> str:
@@ -54,7 +55,7 @@ class LoreGuardrailPipeline:
             return "" if host in self.allowed_image_hosts else match[0]
 
         rest = INLINE_IMAGE.sub(drop_allowed, answer)
-        return "![" in rest or re.search(r"<img\b", rest, re.IGNORECASE) is not None
+        return "![" in rest or HTML_ATTRIBUTE.search(rest) is not None
 
     def scrub_pii(self, input_text: str) -> PiiScrubResult:
         cleaned = input_text

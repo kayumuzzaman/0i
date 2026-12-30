@@ -40,6 +40,10 @@ def test_retry_after_is_obeyed_unless_it_is_too_long() -> None:
     d = policy.decide(0, resp(429, retry_after="3"), half)
     assert d.retry and math.isclose(d.delay_s, 3.0)
     assert not policy.decide(0, resp(429, retry_after="120"), half).retry
+    # HTTP also allows a date here. A value that is not a number of seconds means the usual backoff.
+    for value in ("Wed, 21 Oct 2026 07:28:00 GMT", "soon", "", "-5", "nan"):
+        d = policy.decide(0, resp(429, retry_after=value), half)
+        assert d.retry and math.isclose(d.delay_s, 0.25), value
 
 
 def test_the_retry_budget_is_respected() -> None:

@@ -412,6 +412,16 @@ export interface AppOptions {
   extend?: (app: Hono<Env>, service: LoreService) => void;
 }
 
+/** The JSON object in the body. Anything else, such as `null` or broken JSON, counts as empty. */
+export async function jsonBody<T extends object>(
+  c: Context,
+): Promise<Partial<T>> {
+  const body: unknown = await c.req.json().catch(() => null);
+  const isObject =
+    typeof body === "object" && body !== null && !Array.isArray(body);
+  return isObject ? (body as Partial<T>) : {};
+}
+
 export function createApp({ service, extend }: AppOptions): Hono<Env> {
   const app = new Hono<Env>();
 
@@ -442,14 +452,14 @@ export function createApp({ service, extend }: AppOptions): Hono<Env> {
     if (!service.options.allowDevSessions) {
       return c.json({ error: "development sessions are switched off" }, 403);
     }
-    const body = await c.req.json<{
+    const body = await jsonBody<{
       userId?: string;
       tenantId?: string;
       role?: string;
       accessGroups?: string[];
       scopes?: Scope[];
       ttlSeconds?: number;
-    }>();
+    }>(c);
     if (!body.userId || !body.tenantId) {
       return c.json({ error: "userId and tenantId are required" }, 400);
     }
@@ -473,12 +483,12 @@ export function createApp({ service, extend }: AppOptions): Hono<Env> {
 
   app.post("/chat", requireScope(service, "chat:read"), async (c) => {
     const session = c.get("session");
-    const body = await c.req.json<{
+    const body = await jsonBody<{
       prompt?: string;
       tenantId?: string;
       model?: string;
       cursor?: number;
-    }>();
+    }>(c);
     if (typeof body.prompt !== "string" || body.prompt.trim() === "") {
       return c.json({ error: "prompt must be a non-empty string" }, 400);
     }

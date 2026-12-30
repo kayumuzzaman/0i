@@ -28,6 +28,7 @@ import {
   type ChatContextInput,
   createApp as createV1App,
   createService as createV1Service,
+  jsonBody,
   type LoreProvider,
   type LoreService,
   type LoreSession,
@@ -501,7 +502,7 @@ export class LoreAgentRuntime {
     const approve = () => Object.assign(found, { decision: "approved", key });
     const outcome = await this.executeIdempotent(
       key,
-      [call.name, call.arguments],
+      [call.id, call.name, call.arguments],
       async (): Promise<ApprovalOutcome> => {
         // Before the tool runs, so that a second key cannot start it again.
         approve();
@@ -656,7 +657,7 @@ export function createApp(options: AppOptions): ReturnType<typeof createV1App> {
     extend(app, svc) {
       app.post("/agent/turn", requireScope(svc, "agent:run"), async (c) => {
         const session = c.get("session");
-        const body = await c.req.json<{ prompt?: string }>();
+        const body = await jsonBody<{ prompt?: string }>(c);
         if (typeof body.prompt !== "string") {
           return c.json({ error: "prompt must be a string" }, 400);
         }
@@ -667,11 +668,11 @@ export function createApp(options: AppOptions): ReturnType<typeof createV1App> {
         "/agent/approve",
         requireScope(svc, "agent:approve"),
         async (c) => {
-          const body = await c.req.json<{
+          const body = await jsonBody<{
             callId?: string;
             approved?: boolean;
             idempotencyKey?: string;
-          }>();
+          }>(c);
           if (!body.callId || typeof body.approved !== "boolean") {
             return c.json({ error: "callId and approved are required" }, 400);
           }

@@ -24,7 +24,6 @@ ALL_SCOPES = [
     "agent:approve",
     "tools:read",
     "tools:execute",
-    "mcp:register",
     "sandbox:run",
     "media:read",
     "ambient:run",

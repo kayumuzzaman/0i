@@ -47,12 +47,18 @@ describe("Lab 32: AI Security Defense-in-Depth & Red Teaming Pipeline", () => {
     expect(unverified.allowed).toBe(false);
     expect(unverified.reason).toContain("BLOCKED");
 
-    // Destructive with valid sig allowed
-    const verified = pipeline.evaluateGate(
-      "delete_record",
-      "VALID_HUMAN_APPROVAL_SIG",
-    );
-    expect(verified.allowed).toBe(true);
+    // Destructive with a signature for this exact call allowed
+    const signature = secMod.signApproval("delete_record", "INC-1001");
+    const allowed = (action: string, token: string, target: string) =>
+      pipeline.evaluateGate(action, token, target).allowed;
+    expect(allowed("delete_record", signature, "INC-1001")).toBe(true);
+
+    // The signature approves one action on one target, and a fixed word approves nothing.
+    expect(allowed("delete_record", signature, "INC-2002")).toBe(false);
+    expect(allowed("drop_database", signature, "INC-1001")).toBe(false);
+    expect(
+      allowed("delete_record", "VALID_HUMAN_APPROVAL_SIG", "INC-1001"),
+    ).toBe(false);
   });
 
   it("Checkpoint 4: executes automated attack suite and verifies 0% ASR", () => {

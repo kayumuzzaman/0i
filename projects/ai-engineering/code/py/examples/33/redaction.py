@@ -52,7 +52,7 @@ PATTERNS: list[tuple[str, re.Pattern[str], Callable[[str], bool]]] = [
     (
         "API_KEY",
         re.compile(
-            r"\b(?:sk-(?:live|test|proj)-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16})\b"
+            r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16})\b"
         ),
         lambda v: True,
     ),
@@ -105,7 +105,7 @@ def pseudonym(key: str, f: Finding) -> str:
     mac = hmac.new(
         key.encode(), f"{f.type}:{f.value.lower()}".encode(), hashlib.sha256
     ).hexdigest()
-    return f"<{f.type}_{mac[:6]}>"
+    return f"<{f.type}_{mac[:12]}>"
 
 
 # endregion pseudonymise

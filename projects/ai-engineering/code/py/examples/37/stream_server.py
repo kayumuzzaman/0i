@@ -83,6 +83,12 @@ def resume(turn: Turn, approved: bool, note: str) -> None:
     turn.push({"type": "finish", "finishReason": "stop"})
 
 
+def resume_after(header: str | None, newest: int) -> int:
+    """The last event the client saw. A value that is not an id of this turn means: from the start."""
+    seen = int(header) if header and re.fullmatch(r"[0-9]{1,9}", header) else 0
+    return seen if seen <= newest else 0
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -120,7 +126,7 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(404, '{"error":"not_found"}')
             return
         turn = TURNS[stream.group(1)]
-        sent = int(self.headers.get("last-event-id") or 0)  # resume after the last event seen
+        sent = resume_after(self.headers.get("last-event-id"), len(turn.events))
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.send_header("cache-control", "no-cache")

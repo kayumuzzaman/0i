@@ -54,7 +54,8 @@ export class TenantPolicyManager {
     tokens: number,
     costPerToken: number,
   ): QuotaResult {
-    // TODO: enforce the monthly quota and attribute cost.
+    // TODO: enforce the monthly quota and attribute cost. Add a method that
+    // gives both back, for a call that failed.
     void tenantId;
     void tokens;
     void costPerToken;

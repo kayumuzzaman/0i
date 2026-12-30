@@ -148,6 +148,9 @@ describe("Lab 42: Lore Guardrail Pipeline", () => {
       "![x][r]\n\n[r]: https://evil.example/p",
       "![a [b]](https://evil.example/p)",
       '<img src="https://evil.example/p">',
+      '<video poster="https://evil.example/p"></video>',
+      '<svg><image href="https://evil.example/p"/></svg>',
+      '<p style="background:url(https://evil.example/p)">x</p>',
     ]) {
       expect(send(bad).source, bad).toBe("HELD_BACK");
     }

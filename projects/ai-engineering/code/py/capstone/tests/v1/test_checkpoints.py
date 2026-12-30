@@ -134,3 +134,12 @@ def test_a_document_posted_again_replaces_the_old_one() -> None:
     assert [r.title for r in retriever.retrieve("restart notes", TENANT, ["hr"])] == ["secret restart plan"]
     # The same id in another tenant is another document.
     assert len(retriever.retrieve("restart notes", "another-tenant", [])) == 1
+
+
+def test_accented_words_are_whole_words() -> None:
+    retriever = v1.LoreKnowledgeRetriever()
+    # Split at the accent, "café" would be "caf" and match the first document.
+    for doc_id, content in (("a", "caf opening"), ("b", "café opening hours")):
+        retriever.add_document(v1.KnowledgeDocument(doc_id, TENANT, doc_id, content, "public"))
+    found = retriever.retrieve("café", TENANT, [])
+    assert [(r.doc_id, r.score) for r in found] == [("b", 1.0)]

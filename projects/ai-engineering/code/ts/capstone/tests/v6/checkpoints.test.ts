@@ -449,4 +449,67 @@ describe("Capstone v6 = v5 + guardrails and truthful erasure", () => {
     });
     expect(res.status).toBe(403);
   });
+
+  it("lets a cached answer expire, and drops it when a document changes", async () => {
+    let now = NOW;
+    const core = new v6.LoreHardenedCore(new v6.LoreStreamingChat(), () => now);
+    const owner = v6.ownerKey(TENANT, USER);
+    for (const cache of [core.appCache, core.gatewayCache]) {
+      now = NOW;
+      cache.set("k", "answer", owner);
+      now = NOW + v6.CACHE_TTL_SECONDS - 1;
+      expect(cache.get("k")).toBe("answer");
+      now = NOW + v6.CACHE_TTL_SECONDS;
+      expect(cache.get("k")).toBeNull();
+    }
+
+    const { service, received, ask } = observed(
+      ({ messages }) => messages.at(-1)?.content ?? "",
+    );
+    const store = (
+      content: string,
+      tenantId = TENANT,
+      requiredGroup?: string,
+    ) =>
+      v6.retrieverOf(service).addDocument({
+        id: "d1",
+        tenantId,
+        title: "Plan",
+        content,
+        requiredGroup,
+        confidentiality: "internal",
+      });
+    store("plan old words");
+    expect(await ask("plan?")).toContain("old words");
+    store("plan of a neighbour", "team_other");
+    await ask("plan?");
+    // Still from the cache: another tenant's document changed.
+    expect(received).toHaveLength(1);
+    store("plan new words", TENANT, "hr");
+    // Restricted now, and Alice is not in hr.
+    expect(await ask("plan?")).not.toContain("words");
+  });
+
+  it("lists in the receipt what it did not check", async () => {
+    const { app, token } = await prepare(v6 as never, {
+      prompt: "x",
+      tokens: ["y"],
+    });
+    const res = await app.request("/privacy/forget", {
+      method: "POST",
+      headers: { ...authHeader(token), "Content-Type": "application/json" },
+      body: JSON.stringify({ userId: USER }),
+    });
+    const receipt = (await res.json()) as V6Module.DeletionAuditReceipt;
+    expect(receipt.verifiedZeroCopies).toBe(true);
+    expect(receipt.notChecked).toEqual(
+      expect.arrayContaining([
+        "PENDING_APPROVALS",
+        "AMBIENT_DIGESTS",
+        "BACKUPS",
+      ]),
+    );
+    for (const store of receipt.notChecked)
+      expect(receipt.remainingCopies).not.toHaveProperty(store);
+  });
 });
