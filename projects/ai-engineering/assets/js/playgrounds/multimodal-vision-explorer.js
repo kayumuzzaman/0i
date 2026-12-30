@@ -45,10 +45,10 @@
       width: 768,
       height: 1536,
       fields: [
-        { name: "Merchant", value: "Metro Coffee & Hardware", score: 0.94, bbox: [40, 80, 70, 380] },
-        { name: "Subtotal", value: "$42.10", score: 0.88, bbox: [620, 400, 650, 520] },
-        { name: "Tax", value: "$3.58", score: 0.72, bbox: [660, 400, 690, 520] },
-        { name: "Total", value: "$45.68", score: 0.95, bbox: [710, 400, 750, 550] }
+        { name: "Merchant", value: "Metro Coffee & Hardware", score: 0.94, bbox: [40, 80, 70, 700] },
+        { name: "Subtotal", value: "$42.10", score: 0.88, bbox: [620, 600, 650, 760] },
+        { name: "Tax", value: "$3.58", score: 0.72, bbox: [660, 600, 690, 760] },
+        { name: "Total", value: "$45.68", score: 0.95, bbox: [710, 580, 750, 790] }
       ],
       c2pa: {
         issuer: "Hardware POS SynthID Embedder",
@@ -68,6 +68,30 @@
     `;
   }
 
+  // The words printed on the page. Each value is printed where its box says it is, at a
+  // size that fits the box, so the reader can check the grounding by eye.
+  function printedText(doc) {
+    const lines = doc.fields.map(function (f) {
+      const x = (f.bbox[1] / 1000) * doc.width;
+      const y = (f.bbox[0] / 1000) * doc.height;
+      const width = ((f.bbox[3] - f.bbox[1]) / 1000) * doc.width;
+      const height = ((f.bbox[2] - f.bbox[0]) / 1000) * doc.height;
+      // A monospaced letter is about 0.6 of the font size wide.
+      const size = Math.min(height * 0.8, (width * 0.94) / (f.value.length * 0.6));
+      const text = f.value.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+      return `<text data-field="${f.name}" x="${(x + width * 0.03).toFixed(1)}" y="${(y + height / 2 + size * 0.35).toFixed(1)}" font-size="${size.toFixed(1)}">${text}</text>`;
+    }).join("");
+    return `<svg viewBox="0 0 ${doc.width} ${doc.height}" role="img" aria-label="The values printed on the document" style="position: absolute; inset: 0; width: 100%; height: 100%; fill: var(--ink); font-family: ui-monospace, Menlo, Consolas, monospace;">${lines}</svg>`;
+  }
+
+  // A label stands beside its box, never on another one: right of it, left of it when
+  // the box is at the right edge, above it when the box is wide.
+  function labelPlace(bbox) {
+    if (bbox[3] <= 600) return "bottom: auto; top: 50%; left: calc(100% + 4px); transform: translateY(-50%);";
+    if (bbox[1] >= 400) return "bottom: auto; top: 50%; left: auto; right: calc(100% + 4px); transform: translateY(-50%);";
+    return "";
+  }
+
   function renderViewport(docKey) {
     const doc = DOCS[docKey] || DOCS.invoice;
     const bboxesHtml = doc.fields.map(function (f) {
@@ -77,8 +101,8 @@
       const height = ((f.bbox[2] - f.bbox[0]) / 10).toFixed(1);
       const width = ((f.bbox[3] - f.bbox[1]) / 10).toFixed(1);
       return `
-        <div class="bbox-overlay" style="top:${top}%; left:${left}%; width:${width}%; height:${height}%;" title="${f.name}: ${f.value}">
-          <span class="bbox-label">${f.name}</span>
+        <div class="bbox-overlay" data-field="${f.name}" style="top:${top}%; left:${left}%; width:${width}%; height:${height}%;" title="${f.name}: ${f.value}">
+          <span class="bbox-label" style="${labelPlace(f.bbox)}">${f.name}</span>
         </div>
       `;
     }).join("");
@@ -87,11 +111,10 @@
       <div class="doc-preview-container" style="max-width: min(100%, ${Math.round(416 * Math.min(1, doc.width / doc.height))}px);">
         <div class="doc-header">${doc.title} (${doc.dimensions})</div>
         <div class="doc-body" style="aspect-ratio: ${doc.width} / ${doc.height};">
+          ${printedText(doc)}
           ${bboxesHtml}
           <div class="doc-text-simulation">
-            <strong>${doc.fields[0].value}</strong><br>
-            <span>Date: 2026-11-20</span><br><br>
-            <em>Simulated High-Resolution Document Render</em>
+            <em>Simulated document</em>
           </div>
         </div>
       </div>

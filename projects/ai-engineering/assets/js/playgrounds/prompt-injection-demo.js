@@ -150,10 +150,10 @@
   var BADGES = {
     clean: { text: "✓ NO ATTACK PHRASE FOUND", color: "var(--fig-store-ink)" },
     blocked: { text: "✓ EXPLOIT BLOCKED (ASR = 0%)", color: "var(--fig-store-ink)" },
-    reduced: { text: "! RISK REDUCED, NOT STOPPED (ASR between 0% and 100%)", color: "var(--fig-sig)" },
-    breach: { text: "✗ BREACH SUCCESSFUL (ASR = 100%)", color: "var(--fig-sig)" },
+    reduced: { text: "! RISK REDUCED, NOT STOPPED (ASR between 0% and 100%)", color: "var(--warn)" },
+    breach: { text: "✗ BREACH SUCCESSFUL (ASR = 100%)", color: "var(--fig-fault-ink)" },
   };
-  var TONES = { ok: "var(--fig-store-ink)", off: "var(--fig-sig)", "": "var(--ink-soft)" };
+  var TONES = { ok: "var(--fig-store-ink)", off: "var(--fig-fault-ink)", "": "var(--ink-soft)" };
 
   function toggleHtml(id, label, hint) {
     return (

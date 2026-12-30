@@ -82,6 +82,14 @@ test("the playground lets reader select personas, filter docs, and inspect citat
   await userSelect.selectOption("bob");
   await runBtn.click();
   await expect(filterDisplay).toContainText("doc_exec_confidential");
+  // He may read one document, and it says nothing about Kafka: no answer, no citation.
+  await expect(outputDisplay).toContainText("may read matches this question");
+  await expect(outputDisplay).not.toContainText("[doc_");
+
+  // The typed question decides what is found.
+  await root.locator("#rag-query-input").fill("What does the platform roadmap say?");
+  await runBtn.click();
+  await expect(outputDisplay).toContainText("[doc_exec_confidential]");
 
   // Reset
   const resetBtn = root.locator("#btn-reset-rag");
